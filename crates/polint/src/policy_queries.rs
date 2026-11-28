@@ -2044,7 +2044,7 @@ fn source_node_label(store: &DataFlowStore, node: &DataFlowNodeFact) -> String {
 }
 
 fn place_by_id(db: &AnalysisDb, place: PlaceId) -> Option<&PlaceFact> {
-    db.mir_places().iter().find(|fact| fact.id == place)
+    db.mir_place(place)
 }
 
 fn place_matches_values(place: &PlaceFact, values: &[String]) -> bool {

@@ -19,7 +19,7 @@ use crate::analysis_api::{FunctionFact, ResolutionStatus, SourceFile, TS_JS_MODU
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::calls::facts::{CallCallee, CallSiteFact};
 use crate::analysis_neutral::package_graph::install_of;
-use crate::internal_core::{FileId, FunctionId};
+use crate::internal_core::{FileId, FunctionId, Language};
 use crate::ts::parse::parse_ts_file;
 
 use super::{TsCallableFlow, TsCallableFlowKind};
@@ -281,6 +281,7 @@ impl Drop for WalkFrame {
 /// walking them in turn does.
 fn walk_parsed_files<'db, H, T, F>(
     db: &'db H,
+    module_functions: &ModuleFunctions<'db>,
     select: impl Fn(&SourceFile) -> bool + Sync,
     walk: F,
 ) -> Vec<T>
@@ -297,7 +298,7 @@ where
     files
         .par_iter()
         .filter_map(|&file| {
-            let module = module_function(db, file)?;
+            let module = *module_functions.get(&(file.id, file.language))?;
             let allocator = Allocator::default();
             let parsed = parse_ts_file(&allocator, file);
             if !parsed.fully_parsed {
@@ -352,18 +353,24 @@ pub(in crate::ts) fn collect_callable_flows(
     let sites = db.call_sites();
     let sites_by_file = sites_by_file(sites);
     let functions_by_file_start = functions_by_file_start(db);
+    let module_functions = module_functions_by_file(db);
     let resolution_map = module_resolution_map(db);
-    let module_summaries =
-        compute_module_export_summaries(db, &functions_by_file_start, &resolution_map);
+    let module_summaries = compute_module_export_summaries(
+        db,
+        &module_functions,
+        &functions_by_file_start,
+        &resolution_map,
+    );
     let function_returns = compute_function_return_summaries(
         db,
+        &module_functions,
         &functions_by_file_start,
         &resolution_map,
         &module_summaries,
     );
 
     let has_sites = |file: &SourceFile| sites_by_file.contains_key(&file.id);
-    let mut rows = walk_parsed_files(db, has_sites, |file, module, program| {
+    let mut rows = walk_parsed_files(db, &module_functions, has_sites, |file, module, program| {
         let file_sites = sites_by_file.get(&file.id)?;
         let mut collector = new_collector(
             file,
@@ -561,8 +568,9 @@ fn module_resolution_map(db: &impl AnalysisHost) -> BTreeMap<(FileId, String), F
 /// upstream summaries (so only locally-defined exports resolve); each later
 /// round lets `require`/`import` results observe the previous round's
 /// summaries, converging re-export chains.
-fn compute_module_export_summaries(
-    db: &(impl AnalysisHost + Sync),
+fn compute_module_export_summaries<'db>(
+    db: &'db (impl AnalysisHost + Sync),
+    module_functions: &ModuleFunctions<'db>,
     functions_by_file_start: &BTreeMap<(FileId, u32), Vec<&FunctionFact>>,
     resolution_map: &BTreeMap<(FileId, String), FileId>,
 ) -> BTreeMap<FileId, ModuleExportSummary> {
@@ -578,6 +586,7 @@ fn compute_module_export_summaries(
         // Every file of a round reads the previous round's summaries only.
         let next: BTreeMap<FileId, ModuleExportSummary> = walk_parsed_files(
             db,
+            module_functions,
             |_| true,
             |file, module, program| {
                 let mut collector = new_collector(
@@ -614,8 +623,9 @@ fn compute_module_export_summaries(
 /// Each file's return summaries depend only on the module summaries, never on
 /// another file's return summaries, so the files are summarised in parallel.
 /// The per-file results are merged in file order.
-fn compute_function_return_summaries(
-    db: &(impl AnalysisHost + Sync),
+fn compute_function_return_summaries<'db>(
+    db: &'db (impl AnalysisHost + Sync),
+    module_functions: &ModuleFunctions<'db>,
     functions_by_file_start: &BTreeMap<(FileId, u32), Vec<&FunctionFact>>,
     resolution_map: &BTreeMap<(FileId, String), FileId>,
     module_summaries: &BTreeMap<FileId, ModuleExportSummary>,
@@ -623,6 +633,7 @@ fn compute_function_return_summaries(
     let empty_returns = BTreeMap::new();
     let per_file = walk_parsed_files(
         db,
+        module_functions,
         |_| true,
         |file, module, program| {
             let mut returns = BTreeMap::new();
@@ -8505,15 +8516,24 @@ fn functions_by_file_start(db: &impl AnalysisHost) -> BTreeMap<(FileId, u32), Ve
     by_start
 }
 
-fn module_function<'db>(
-    db: &'db impl AnalysisHost,
-    file: &SourceFile,
-) -> Option<&'db FunctionFact> {
-    db.functions().iter().find(|function| {
-        function.file == file.id
-            && function.language == file.language
-            && function.name == TS_JS_MODULE_FUNCTION_NAME
-    })
+/// The module function of each file, keyed by the file and its language.
+type ModuleFunctions<'db> = BTreeMap<(FileId, Language), &'db FunctionFact>;
+
+/// Finds every file's module function in one pass over the functions, so the
+/// passes over the files do not scan all functions per file. A file with
+/// several keeps the first, as a scan in function order would.
+fn module_functions_by_file(db: &impl AnalysisHost) -> ModuleFunctions<'_> {
+    let mut by_file = ModuleFunctions::new();
+    for function in db
+        .functions()
+        .iter()
+        .filter(|function| function.name == TS_JS_MODULE_FUNCTION_NAME)
+    {
+        by_file
+            .entry((function.file, function.language))
+            .or_insert(function);
+    }
+    by_file
 }
 
 fn binding_identifier_name(pattern: &BindingPattern<'_>) -> Option<String> {

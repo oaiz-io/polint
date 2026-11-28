@@ -3883,6 +3883,11 @@ impl AnalysisDb {
         self.semantic_mir_store_inner().places()
     }
 
+    /// The place with `id`, through the store's index rather than a scan.
+    pub(crate) fn mir_place(&self, id: crate::analysis::ids::PlaceId) -> Option<&PlaceFact> {
+        self.semantic_mir_store_inner().place(id)
+    }
+
     #[allow(
         dead_code,
         reason = "Retained for AnalysisDb until dual accessors are removed."
