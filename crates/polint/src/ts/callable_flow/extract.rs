@@ -325,6 +325,7 @@ fn new_collector<'db, 'ast, 'env>(
         functions_by_start,
         resolution_map,
         module_summaries,
+        summaries_asked: None,
         function_returns,
         function_declarations: BTreeMap::new(),
         function_flows_by_id: BTreeMap::new(),
@@ -404,6 +405,10 @@ struct TsCallableFlowCollector<'db, 'ast, 'env> {
     /// Converged per-file CommonJS/ESM export summaries used to seed
     /// `require(...)` / `import` results into the current file's value flow.
     module_summaries: &'env BTreeMap<FileId, ModuleExportSummary>,
+    /// While the export summaries are being built: the files whose summary
+    /// this walk has asked for, whether or not there was one. `None` in the
+    /// passes that read the finished summaries.
+    summaries_asked: Option<RefCell<BTreeSet<FileId>>>,
     /// Per-function return-value summaries (the object/callable shape a function
     /// returns), keyed by `FunctionId`, computed across all files. Lets a call to
     /// a function defined in another file seed its result — e.g. `express()`
@@ -582,12 +587,26 @@ fn compute_module_export_summaries<'db>(
     }
     // Function-return seeding is not active while building export summaries.
     let empty_returns: BTreeMap<FunctionId, ModuleExportSummary> = BTreeMap::new();
+    // A file's summary is a function of the file and of the summaries its walk
+    // asks for, so a round walks only the files that asked, last time, for a
+    // summary the round before changed. Every other file's walk would ask the
+    // same questions, get the same answers and summarise the file as before.
+    // `asked` holds each file's questions, answered or not; `changed` the
+    // files whose summary the last round changed, and is `None` before the
+    // first round, which walks every file.
+    let mut asked: BTreeMap<FileId, BTreeSet<FileId>> = BTreeMap::new();
+    let mut changed: Option<BTreeSet<FileId>> = None;
     for _round in 0..MAX_MODULE_SUMMARY_ROUNDS {
         // Every file of a round reads the previous round's summaries only.
-        let next: BTreeMap<FileId, ModuleExportSummary> = walk_parsed_files(
+        let walked = walk_parsed_files(
             db,
             module_functions,
-            |_| true,
+            |file| match &changed {
+                None => true,
+                Some(changed) => asked
+                    .get(&file.id)
+                    .is_some_and(|asked| !asked.is_disjoint(changed)),
+            },
             |file, module, program| {
                 let mut collector = new_collector(
                     file,
@@ -598,18 +617,84 @@ fn compute_module_export_summaries<'db>(
                     &summaries,
                     &empty_returns,
                 );
+                collector.summaries_asked = Some(RefCell::default());
+                collector.collect_program(program);
+                let asked = collector
+                    .summaries_asked
+                    .take()
+                    .map(RefCell::into_inner)
+                    .unwrap_or_default();
+                Some((file.id, collector.exports, asked))
+            },
+        );
+        let mut now_changed = BTreeSet::new();
+        for (file, exports, file_asked) in walked {
+            asked.insert(file, file_asked);
+            // A file without exports has no entry, as before.
+            let exports = (!exports.is_empty()).then_some(exports);
+            if summaries.get(&file) != exports.as_ref() {
+                now_changed.insert(file);
+                match exports {
+                    Some(exports) => summaries.insert(file, exports),
+                    None => summaries.remove(&file),
+                };
+            }
+        }
+        if now_changed.is_empty() {
+            break;
+        }
+        changed = Some(now_changed);
+    }
+    summaries
+}
+
+/// How many export summaries `db` has, and whether they equal the summaries
+/// built by walking every file in every round.
+#[cfg(all(test, feature = "lang-go"))]
+pub(super) fn export_summaries_against_walking_every_file(
+    db: &(impl AnalysisHost + Sync),
+) -> (usize, bool) {
+    let functions_by_file_start = functions_by_file_start(db);
+    let module_functions = module_functions_by_file(db);
+    let resolution_map = module_resolution_map(db);
+    let summaries = compute_module_export_summaries(
+        db,
+        &module_functions,
+        &functions_by_file_start,
+        &resolution_map,
+    );
+    let empty_returns = BTreeMap::new();
+    let mut every_file: BTreeMap<FileId, ModuleExportSummary> = BTreeMap::new();
+    for _round in 0..MAX_MODULE_SUMMARY_ROUNDS {
+        if resolution_map.is_empty() {
+            break;
+        }
+        let next: BTreeMap<FileId, ModuleExportSummary> = walk_parsed_files(
+            db,
+            &module_functions,
+            |_| true,
+            |file, module, program| {
+                let mut collector = new_collector(
+                    file,
+                    module,
+                    &[],
+                    &functions_by_file_start,
+                    &resolution_map,
+                    &every_file,
+                    &empty_returns,
+                );
                 collector.collect_program(program);
                 (!collector.exports.is_empty()).then_some((file.id, collector.exports))
             },
         )
         .into_iter()
         .collect();
-        if next == summaries {
+        if next == every_file {
             break;
         }
-        summaries = next;
+        every_file = next;
     }
-    summaries
+    (summaries.len(), summaries == every_file)
 }
 
 /// Compute each function's return-value summary (object/callable shape it
@@ -2787,7 +2872,17 @@ impl<'db, 'ast, 'env> TsCallableFlowCollector<'db, 'ast, 'env> {
         let target = self
             .resolution_map
             .get(&(self.file.id, specifier.to_string()))?;
-        self.module_summaries.get(target)
+        self.module_summary(*target)
+    }
+
+    /// The export summary of `file`, if it has one. Every read of a summary
+    /// goes through here, so the pass that builds the summaries knows which
+    /// ones this file's walk depends on, including the ones not there yet.
+    fn module_summary(&self, file: FileId) -> Option<&'env ModuleExportSummary> {
+        if let Some(asked) = &self.summaries_asked {
+            asked.borrow_mut().insert(file);
+        }
+        self.module_summaries.get(&file)
     }
 
     /// Bind ESM imports for this module into `env` before the body is walked.
@@ -5655,7 +5750,7 @@ impl<'db, 'ast, 'env> TsCallableFlowCollector<'db, 'ast, 'env> {
         &self,
         call: &'ast CallExpression<'ast>,
     ) -> Option<&'env ModuleExportSummary> {
-        self.module_summaries.get(&self.require_target_file(call)?)
+        self.module_summary(self.require_target_file(call)?)
     }
 
     /// The file a `require(...)` call resolves to, through the kernel module
@@ -5785,7 +5880,7 @@ impl<'db, 'ast, 'env> TsCallableFlowCollector<'db, 'ast, 'env> {
             // wrapped, so the one call that *is* reachable went unresolved.
             Expression::Identifier(identifier) => self
                 .module_bindings_lookup(identifier.name.as_str(), env)
-                .and_then(|file| self.module_summaries.get(&file)),
+                .and_then(|file| self.module_summary(file)),
             Expression::ParenthesizedExpression(inner) => {
                 self.interop_module_summary(&inner.expression, env)
             }
