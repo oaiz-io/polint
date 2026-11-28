@@ -690,7 +690,7 @@ impl SemanticIndexBuilder {
     ) -> ScopeId {
         let id = ScopeId(self.scopes.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.scopes.push(fact);
@@ -704,7 +704,7 @@ impl SemanticIndexBuilder {
     ) -> SemanticImportId {
         let id = SemanticImportId(self.semantic_imports.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = semantic_import_computed_stable_key(&fact, interner);
         }
         self.semantic_imports.push(fact);
@@ -718,7 +718,7 @@ impl SemanticIndexBuilder {
     ) -> ExportId {
         let id = ExportId(self.exports.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.exports.push(fact);
@@ -732,7 +732,7 @@ impl SemanticIndexBuilder {
     ) -> AliasId {
         let id = AliasId(self.aliases.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.aliases.push(fact);
@@ -746,7 +746,7 @@ impl SemanticIndexBuilder {
     ) -> ResolutionId {
         let id = ResolutionId(self.resolutions.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.resolutions.push(fact);
@@ -761,7 +761,7 @@ impl SemanticIndexBuilder {
     ) -> GeneratedSymbolId {
         let id = GeneratedSymbolId(self.generated_symbols.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.generated_symbols.push(fact);
@@ -775,7 +775,7 @@ impl SemanticIndexBuilder {
     ) -> StableExportId {
         let id = StableExportId(self.stable_exports.len() as u64);
         fact.id = id;
-        if interner.resolve(fact.stable_key).is_empty() {
+        if key_is_unset(interner, fact.stable_key) {
             fact.stable_key = fact.computed_stable_key(interner);
         }
         self.stable_exports.push(fact);
@@ -792,19 +792,13 @@ impl SemanticIndexBuilder {
 
     pub fn finish(self, interner: &crate::internal_core::StableKeyInterner) -> SemanticIndexOutput {
         SemanticIndexOutput {
-            scopes: sort_rows(self.scopes, |row| scope_sort_key(interner, row)),
-            semantic_imports: sort_rows(self.semantic_imports, |row| {
-                semantic_import_sort_key(interner, row)
-            }),
-            exports: sort_rows(self.exports, |row| export_sort_key(interner, row)),
+            scopes: sort_scopes(interner, self.scopes),
+            semantic_imports: sort_semantic_imports(interner, self.semantic_imports),
+            exports: sort_exports(interner, self.exports),
             aliases: sort_aliases(interner, self.aliases),
             resolutions: sort_resolutions(interner, self.resolutions),
-            generated_symbols: sort_rows(self.generated_symbols, |row| {
-                generated_symbol_sort_key(interner, row)
-            }),
-            stable_exports: sort_rows(self.stable_exports, |row| {
-                stable_export_sort_key(interner, row)
-            }),
+            generated_symbols: sort_generated_symbols(interner, self.generated_symbols),
+            stable_exports: sort_stable_exports(interner, self.stable_exports),
             value_functions: sort_rows(self.value_functions, |row| {
                 (
                     row.binding.file,
@@ -952,9 +946,7 @@ pub fn emit_native_generated_symbol_hooks(
     }
 
     NativeGeneratedHooksOutput {
-        generated_symbols: sort_rows(generated.into_values().collect(), |row| {
-            generated_symbol_sort_key(interner, row)
-        }),
+        generated_symbols: sort_generated_symbols(interner, generated.into_values().collect()),
         resolutions: sort_resolutions(interner, resolutions.into_values().collect()),
         diagnostics: diagnostics.into_values().collect(),
     }
@@ -1458,58 +1450,55 @@ fn sort_rows<T, K: Ord>(mut rows: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
     rows
 }
 
-fn scope_sort_key(
-    interner: &crate::internal_core::StableKeyInterner,
-    fact: &ScopeFact,
-) -> (String, Vec<String>, Option<FileId>, ScopeKind) {
-    (
-        interner.resolve(fact.stable_key).to_string(),
-        fact.scope_path.clone(),
-        fact.file,
-        fact.kind,
-    )
+/// Whether `id` is the empty key a caller leaves for the builder to compute.
+/// Read through a view: `resolve` would clone the key's `Arc` to look at its
+/// length, once per row, from every worker thread.
+fn key_is_unset(interner: &StableKeyInterner, id: StableKeyId) -> bool {
+    interner.read_view().text(id).is_empty()
 }
 
-fn semantic_import_sort_key(
-    interner: &crate::internal_core::StableKeyInterner,
-    fact: &SemanticImportFact,
-) -> (
-    String,
-    Option<FileId>,
-    String,
-    Option<String>,
-    SemanticImportKind,
-    SemanticStatus,
-) {
-    (
-        interner.resolve(fact.stable_key).to_string(),
-        fact.file,
-        fact.import_path.clone(),
-        fact.local_name.clone(),
-        fact.kind,
-        fact.status,
-    )
+// The sorts below compare borrowed key text under one read view. A sort by an
+// owned key tuple would build the tuple, with its copies of the key text and
+// of the row's strings, for every comparison.
+
+fn sort_scopes(interner: &StableKeyInterner, mut rows: Vec<ScopeFact>) -> Vec<ScopeFact> {
+    let keys = interner.read_view();
+    rows.sort_by(|left, right| {
+        keys.text(left.stable_key)
+            .cmp(keys.text(right.stable_key))
+            .then_with(|| left.scope_path.cmp(&right.scope_path))
+            .then_with(|| (left.file, left.kind).cmp(&(right.file, right.kind)))
+    });
+    rows
 }
 
-fn export_sort_key(
-    interner: &crate::internal_core::StableKeyInterner,
-    fact: &ExportFact,
-) -> (
-    String,
-    Option<FileId>,
-    String,
-    String,
-    ExportKind,
-    SemanticStatus,
-) {
-    (
-        interner.resolve(fact.stable_key).to_string(),
-        fact.file,
-        fact.export_name.clone(),
-        namespace_label(fact.namespace).to_string(),
-        fact.kind,
-        fact.status,
-    )
+fn sort_semantic_imports(
+    interner: &StableKeyInterner,
+    mut rows: Vec<SemanticImportFact>,
+) -> Vec<SemanticImportFact> {
+    let keys = interner.read_view();
+    rows.sort_by(|left, right| {
+        keys.text(left.stable_key)
+            .cmp(keys.text(right.stable_key))
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| left.import_path.cmp(&right.import_path))
+            .then_with(|| left.local_name.cmp(&right.local_name))
+            .then_with(|| (left.kind, left.status).cmp(&(right.kind, right.status)))
+    });
+    rows
+}
+
+fn sort_exports(interner: &StableKeyInterner, mut rows: Vec<ExportFact>) -> Vec<ExportFact> {
+    let keys = interner.read_view();
+    rows.sort_by(|left, right| {
+        keys.text(left.stable_key)
+            .cmp(keys.text(right.stable_key))
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| left.export_name.cmp(&right.export_name))
+            .then_with(|| namespace_label(left.namespace).cmp(namespace_label(right.namespace)))
+            .then_with(|| (left.kind, left.status).cmp(&(right.kind, right.status)))
+    });
+    rows
 }
 
 fn sort_aliases(interner: &StableKeyInterner, mut rows: Vec<AliasFact>) -> Vec<AliasFact> {
@@ -1562,52 +1551,51 @@ fn sort_resolutions(
     rows
 }
 
-fn generated_symbol_sort_key(
-    interner: &crate::internal_core::StableKeyInterner,
-    fact: &GeneratedSymbolFact,
-) -> (
-    String,
-    Option<FileId>,
-    String,
-    String,
-    GeneratedSymbolKind,
-    SemanticStatus,
-) {
-    (
-        interner.resolve(fact.stable_key).to_string(),
-        fact.file,
-        interner.resolve(fact.symbol_stable_key).to_string(),
-        fact.generated_discriminator.clone(),
-        fact.kind,
-        fact.status,
-    )
+fn sort_generated_symbols(
+    interner: &StableKeyInterner,
+    mut rows: Vec<GeneratedSymbolFact>,
+) -> Vec<GeneratedSymbolFact> {
+    let keys = interner.read_view();
+    rows.sort_by(|left, right| {
+        keys.text(left.stable_key)
+            .cmp(keys.text(right.stable_key))
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| {
+                keys.text(left.symbol_stable_key)
+                    .cmp(keys.text(right.symbol_stable_key))
+            })
+            .then_with(|| {
+                left.generated_discriminator
+                    .cmp(&right.generated_discriminator)
+            })
+            .then_with(|| (left.kind, left.status).cmp(&(right.kind, right.status)))
+    });
+    rows
 }
 
-type StableExportSortKey = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    String,
-    Option<String>,
-    SemanticStatus,
-);
-
-fn stable_export_sort_key(
-    interner: &crate::internal_core::StableKeyInterner,
-    fact: &StableExportIdentity,
-) -> StableExportSortKey {
-    (
-        interner.resolve(fact.stable_key).to_string(),
-        fact.package_key.clone(),
-        fact.module_key.clone(),
-        fact.export_name.clone(),
-        namespace_label(fact.namespace).to_string(),
-        interner.resolve(fact.symbol_stable_key).to_string(),
-        fact.generated_discriminator.clone(),
-        fact.status,
-    )
+fn sort_stable_exports(
+    interner: &StableKeyInterner,
+    mut rows: Vec<StableExportIdentity>,
+) -> Vec<StableExportIdentity> {
+    let keys = interner.read_view();
+    rows.sort_by(|left, right| {
+        keys.text(left.stable_key)
+            .cmp(keys.text(right.stable_key))
+            .then_with(|| left.package_key.cmp(&right.package_key))
+            .then_with(|| left.module_key.cmp(&right.module_key))
+            .then_with(|| left.export_name.cmp(&right.export_name))
+            .then_with(|| namespace_label(left.namespace).cmp(namespace_label(right.namespace)))
+            .then_with(|| {
+                keys.text(left.symbol_stable_key)
+                    .cmp(keys.text(right.symbol_stable_key))
+            })
+            .then_with(|| {
+                left.generated_discriminator
+                    .cmp(&right.generated_discriminator)
+            })
+            .then_with(|| left.status.cmp(&right.status))
+    });
+    rows
 }
 
 fn semantic_import_kind_label(kind: SemanticImportKind) -> &'static str {
