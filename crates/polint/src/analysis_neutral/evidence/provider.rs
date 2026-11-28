@@ -722,7 +722,7 @@ fn family_parts<T: Debug + Sync>(
     let mut parts = DigestParts::default();
     parts.extend_in_order(facts, |text, fact| {
         text.push_str(prefix);
-        text.push_str(&stable_fact_payload(interner, fact));
+        write_stable_fact_payload(interner, &mut String::new(), text, fact);
     });
     parts.sort();
     parts
@@ -763,11 +763,16 @@ fn emit_indexed_family<T: Debug + Sync>(
     id: impl Fn(&T) -> u64,
 ) {
     emit_header_before(digest, header, prefix);
+    // One row's text is live at a time, in two buffers every row reuses: the
+    // row as it prints, and the part with its keys resolved.
+    let mut printed = String::new();
+    let mut part = String::new();
     for fact in indexed_family_order(interner, facts, id) {
         // Stable keys can expand a tiny row into a large payload. Hash it
         // before expanding the next row rather than retaining a row-count batch.
-        let mut part = String::from(prefix);
-        part.push_str(&stable_fact_payload(interner, fact));
+        part.clear();
+        part.push_str(prefix);
+        write_stable_fact_payload(interner, &mut printed, &mut part, fact);
         digest.part(&part);
     }
 }
@@ -781,7 +786,7 @@ fn indexed_family_order<'a, T: Debug + Sync>(
     use rayon::slice::ParallelSliceMut as _;
     let mut indexed = facts
         .iter()
-        .map(|fact| (id(fact).to_string(), fact))
+        .map(|fact| (decimal_sort_key(id(fact)), fact))
         .collect::<Vec<_>>();
     indexed.par_sort_by(|(left_id, left), (right_id, right)| {
         left_id.cmp(right_id).then_with(|| {
@@ -804,40 +809,87 @@ fn extend_component_parts(parts: &mut Vec<String>, prefix: &str, components: &[I
     }));
 }
 
+/// The decimal digits of `id`, padded with NUL bytes, so that comparing two
+/// keys compares the two decimal texts: a text that is a prefix of another
+/// sorts first either way, and no allocation is made per row.
+fn decimal_sort_key(id: u64) -> [u8; 20] {
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    let mut rest = id;
+    loop {
+        digits[len] = b'0' + (rest % 10) as u8;
+        len += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    digits[..len].reverse();
+    digits
+}
+
 fn stable_fact_payload<T>(interner: &crate::internal_core::StableKeyInterner, fact: &T) -> String
 where
     T: Debug,
 {
-    resolve_stable_key_ids(interner, &format!("{fact:?}"))
+    let mut payload = String::new();
+    write_stable_fact_payload(interner, &mut String::new(), &mut payload, fact);
+    payload
 }
 
+/// Appends the payload of `fact` to `out`: its `Debug` text with every stable
+/// key id replaced by the key's text, which is what makes the payload the same
+/// from run to run. `printed` is scratch space for the text before the keys
+/// are resolved; a caller writing many rows passes the same buffer each time.
+fn write_stable_fact_payload<T>(
+    interner: &crate::internal_core::StableKeyInterner,
+    printed: &mut String,
+    out: &mut String,
+    fact: &T,
+) where
+    T: Debug,
+{
+    use std::fmt::Write as _;
+    printed.clear();
+    let _ = write!(printed, "{fact:?}");
+    resolve_stable_key_ids(interner, printed, out);
+}
+
+/// Appends `payload` to `out` with each `StableKeyId(n)` replaced by the
+/// quoted text of key `n`. The keys of one payload are read under one view of
+/// the interner, taken when the first id is met and dropped on return, so the
+/// view never outlives a row and is never held while this thread interns.
 fn resolve_stable_key_ids(
     interner: &crate::internal_core::StableKeyInterner,
     payload: &str,
-) -> String {
-    let mut resolved = String::with_capacity(payload.len());
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    out.reserve(payload.len());
+    let mut keys = None;
     let mut remaining = payload;
     while let Some(start) = remaining.find("StableKeyId(") {
-        resolved.push_str(&remaining[..start]);
+        out.push_str(&remaining[..start]);
         let id_start = start + "StableKeyId(".len();
         let Some(relative_end) = remaining[id_start..].find(')') else {
-            resolved.push_str(&remaining[start..]);
-            return resolved;
+            out.push_str(&remaining[start..]);
+            return;
         };
         let id_end = id_start + relative_end;
         let Ok(id) = remaining[id_start..id_end].parse::<u32>() else {
-            resolved.push_str(&remaining[start..=id_end]);
+            out.push_str(&remaining[start..=id_end]);
             remaining = &remaining[id_end + 1..];
             continue;
         };
-        resolved.push_str(&format!(
+        let keys = keys.get_or_insert_with(|| interner.read_view());
+        let _ = write!(
+            out,
             "{:?}",
-            interner.resolve(crate::internal_core::StableKeyId(id))
-        ));
+            keys.text(crate::internal_core::StableKeyId(id))
+        );
         remaining = &remaining[id_end + 1..];
     }
-    resolved.push_str(remaining);
-    resolved
+    out.push_str(remaining);
 }
 
 fn provider_error_diagnostic(message: String) -> Diagnostic {
@@ -852,6 +904,69 @@ fn provider_error_diagnostic(message: String) -> Diagnostic {
 #[cfg(test)]
 mod digest_order_tests {
     use super::*;
+
+    #[test]
+    fn decimal_sort_keys_order_ids_as_their_decimal_texts_do() {
+        let ids = [
+            0,
+            1,
+            9,
+            10,
+            11,
+            19,
+            99,
+            100,
+            101,
+            109,
+            999,
+            1_000,
+            4_099,
+            4_100,
+            u64::from(u32::MAX),
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for left in ids {
+            for right in ids {
+                assert_eq!(
+                    decimal_sort_key(left).cmp(&decimal_sort_key(right)),
+                    left.to_string().cmp(&right.to_string()),
+                    "{left} against {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_reads_each_key_id_as_the_quoted_key_text() {
+        // A fresh interner numbers its keys from zero in the order it sees
+        // them, so the ids below are the two keys.
+        let interner = crate::internal_core::StableKeyInterner::default();
+        let plain = interner.intern("function:src/app.ts#run");
+        interner.intern("quote\" back\\slash\nline λ");
+        // An id is replaced by the key text as a string literal prints it. An
+        // id that is not a number and an id that never closes are left alone.
+        let payload = "Row { a: StableKeyId(0), text: \"StableKeyId(x)\", b: Some(StableKeyId(1)), c: StableKeyId(";
+        let expected = "row=Row { a: \"function:src/app.ts#run\", text: \"StableKeyId(x)\", \
+                        b: Some(\"quote\\\" back\\\\slash\\nline λ\"), c: StableKeyId(";
+
+        let mut resolved = String::from("row=");
+        resolve_stable_key_ids(&interner, payload, &mut resolved);
+        assert_eq!(resolved, expected);
+
+        // A reused scratch buffer does not leak one row into the next.
+        struct Row(crate::internal_core::StableKeyId);
+        impl Debug for Row {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_tuple("Row").field(&self.0).finish()
+            }
+        }
+        let mut printed = String::from("left over from the previous row");
+        let mut out = String::new();
+        write_stable_fact_payload(&interner, &mut printed, &mut out, &Row(plain));
+        assert_eq!(out, "Row(\"function:src/app.ts#run\")");
+        assert_eq!(out, stable_fact_payload(&interner, &Row(plain)));
+    }
 
     #[test]
     fn indexed_family_streams_large_payloads() {
