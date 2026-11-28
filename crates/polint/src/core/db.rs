@@ -1780,6 +1780,16 @@ impl AnalysisDb {
         Ok(())
     }
 
+    /// Whether [`replace_ts_object_model_facts`](Self::replace_ts_object_model_facts)
+    /// would accept `output`, checked without taking the rows.
+    pub(crate) fn validate_ts_object_model_facts(
+        &self,
+        output: &TsObjectModelOutput,
+    ) -> Result<(), AnalysisError> {
+        TsObjectModelStore::validate_output(output, &self.stable_key_interner())
+            .map_err(crate::analysis::error_convert::from_ts)
+    }
+
     pub(crate) fn ts_object_allocations(&self) -> &[TsObjectAllocationFact] {
         self.ts_object_model_store_inner().allocations()
     }

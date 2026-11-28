@@ -145,12 +145,11 @@ pub(crate) fn build_semantic_graph_with_ts_direct_binding_collection_and_adaptat
     ),
     excluded_language: Option<crate::internal_core::Language>,
 ) -> SemanticGraphOutput {
-    let object_model = ts_direct_bindings.object_model_output();
     build_semantic_graph_with_inputs(
         db,
         ts_direct_bindings.bindings(),
         adaptation_models,
-        &object_model,
+        ts_direct_bindings.object_model(),
         Some(ts_direct_bindings.analyses.as_slice()),
         &ts_direct_bindings.callable_flows,
         project_additional_facts,
@@ -254,6 +253,7 @@ impl TsDirectBindingAnalysis for TsBindingFileAnalysis {
 pub(crate) struct TsDirectBindingCollection {
     output: TsDirectBindingOutput,
     analyses: Vec<TsFileAnalysis>,
+    object_model: TsObjectModelOutput,
     callable_flows: Vec<TsCallableFlow>,
 }
 
@@ -266,37 +266,40 @@ impl TsDirectBindingCollection {
         &self.output.bindings
     }
 
-    pub(crate) fn object_model_output(&self) -> TsObjectModelOutput {
-        let mut output = TsObjectModelOutput::default();
-        for analysis in &self.analyses {
-            output
-                .allocations
-                .extend(analysis.object_model.allocations.iter().cloned());
-            output
-                .property_writes
-                .extend(analysis.object_model.property_writes.iter().cloned());
-            output
-                .property_reads
-                .extend(analysis.object_model.property_reads.iter().cloned());
-            output
-                .receiver_bindings
-                .extend(analysis.object_model.receiver_bindings.iter().cloned());
-            output
-                .prototype_links
-                .extend(analysis.object_model.prototype_links.iter().cloned());
-        }
-        output
+    /// Every file's object-model rows, in file order.
+    pub(crate) fn object_model(&self) -> &TsObjectModelOutput {
+        &self.object_model
+    }
+
+    /// Gives the object-model rows away once nothing reads the collection.
+    pub(crate) fn into_object_model(self) -> TsObjectModelOutput {
+        self.object_model
     }
 }
 
 pub(crate) fn collect_ts_direct_binding_collection(
     db: &(impl AnalysisHost + Sync),
 ) -> TsDirectBindingCollection {
-    let (analyses, callable_flows) = collect_ts_file_analyses(db);
+    let (mut analyses, callable_flows) = collect_ts_file_analyses(db);
     let output = collect_ts_direct_bindings_from_analyses(db, &analyses);
+    // The rows are moved out of the per-file analyses, in file order, into the
+    // one list the graph build reads and the database then stores. Nothing
+    // reads a file's own object model after this point.
+    let mut object_model = TsObjectModelOutput::default();
+    for analysis in &mut analyses {
+        let file = std::mem::take(&mut analysis.object_model);
+        object_model.allocations.extend(file.allocations);
+        object_model.property_writes.extend(file.property_writes);
+        object_model.property_reads.extend(file.property_reads);
+        object_model
+            .receiver_bindings
+            .extend(file.receiver_bindings);
+        object_model.prototype_links.extend(file.prototype_links);
+    }
     TsDirectBindingCollection {
         output,
         analyses,
+        object_model,
         callable_flows,
     }
 }
