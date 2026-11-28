@@ -73,6 +73,149 @@ pub(crate) fn describe(flows: &TsValueFlows, has_node: impl Fn(FlowSpan) -> bool
         .unwrap_or_default()
 }
 
+/// A token by its rank among every token the program can hold. Ranks follow
+/// the order of [`Token`], so reading a set of ranks upwards reads its tokens
+/// in the order a `BTreeSet<Token>` holds them, and the solve can keep its
+/// sets and tables over small numbers without changing the order anything
+/// happens in.
+type Tok = u32;
+
+/// `Token::Unknown` and `Token::Prim` sort before every other token.
+const UNKNOWN: Tok = 0;
+const PRIM: Tok = 1;
+
+/// How many tokens a set keeps in a sorted vector before it becomes a tree.
+const FEW: usize = 32;
+
+/// A tree becomes a bit per token once it holds more than one token in this
+/// many of all tokens: from there the bits take no more room than twice the
+/// tree, and a membership test is one read.
+const DENSE_SHARE: usize = 64;
+
+/// The tokens of one node, read in ascending order.
+///
+/// Most nodes hold a handful of tokens and a few, such as the sink, hold a
+/// large share of all of them; the propagation tests membership far more often
+/// than it inserts.
+#[derive(Debug, Clone)]
+enum TokenSet {
+    Few(Vec<Tok>),
+    Tree(BTreeSet<Tok>),
+    Bits { words: Vec<u64>, len: usize },
+}
+
+impl Default for TokenSet {
+    fn default() -> Self {
+        Self::Few(Vec::new())
+    }
+}
+
+impl TokenSet {
+    /// Adds `token`, one of `universe` tokens, and says whether it is new.
+    fn insert(&mut self, token: Tok, universe: usize) -> bool {
+        match self {
+            Self::Few(tokens) => {
+                let Err(at) = tokens.binary_search(&token) else {
+                    return false;
+                };
+                if tokens.len() < FEW {
+                    tokens.insert(at, token);
+                } else {
+                    let mut tree: BTreeSet<Tok> = tokens.iter().copied().collect();
+                    tree.insert(token);
+                    *self = Self::Tree(tree);
+                }
+                true
+            }
+            Self::Tree(tokens) => {
+                if !tokens.insert(token) {
+                    return false;
+                }
+                if tokens.len().saturating_mul(DENSE_SHARE) > universe {
+                    let mut words = vec![0u64; universe.div_ceil(64)];
+                    for &token in tokens.iter() {
+                        words[token as usize / 64] |= 1 << (token % 64);
+                    }
+                    let len = tokens.len();
+                    *self = Self::Bits { words, len };
+                }
+                true
+            }
+            Self::Bits { words, len } => {
+                let word = &mut words[token as usize / 64];
+                let bit = 1 << (token % 64);
+                if *word & bit != 0 {
+                    return false;
+                }
+                *word |= bit;
+                *len += 1;
+                true
+            }
+        }
+    }
+
+    fn contains(&self, token: Tok) -> bool {
+        match self {
+            Self::Few(tokens) => tokens.binary_search(&token).is_ok(),
+            Self::Tree(tokens) => tokens.contains(&token),
+            Self::Bits { words, .. } => words
+                .get(token as usize / 64)
+                .is_some_and(|word| word & (1 << (token % 64)) != 0),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Few(tokens) => tokens.is_empty(),
+            Self::Tree(tokens) => tokens.is_empty(),
+            Self::Bits { len, .. } => *len == 0,
+        }
+    }
+
+    fn iter(&self) -> TokenIter<'_> {
+        match self {
+            Self::Few(tokens) => TokenIter::Few(tokens.iter()),
+            Self::Tree(tokens) => TokenIter::Tree(tokens.iter()),
+            Self::Bits { words, .. } => TokenIter::Bits {
+                words,
+                next: 0,
+                bits: 0,
+            },
+        }
+    }
+}
+
+enum TokenIter<'a> {
+    Few(std::slice::Iter<'a, Tok>),
+    Tree(std::collections::btree_set::Iter<'a, Tok>),
+    /// `bits` holds what is left of word `next - 1`.
+    Bits {
+        words: &'a [u64],
+        next: usize,
+        bits: u64,
+    },
+}
+
+impl Iterator for TokenIter<'_> {
+    type Item = Tok;
+
+    fn next(&mut self) -> Option<Tok> {
+        match self {
+            Self::Few(tokens) => tokens.next().copied(),
+            Self::Tree(tokens) => tokens.next().copied(),
+            Self::Bits { words, next, bits } => loop {
+                if *bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    *bits &= *bits - 1;
+                    return Some((*next as Tok - 1) * 64 + bit);
+                }
+                *bits = *words.get(*next)?;
+                *next += 1;
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Load {
     file: usize,
@@ -87,16 +230,45 @@ struct Store {
     field: usize,
 }
 
-/// What a prototype walk for one field finds from one object.
+/// One load of a field from one object that reached its base: the field is
+/// also looked up along the object's prototype chain.
+#[derive(Clone, Copy)]
+struct Lookup {
+    load: Load,
+    token: Tok,
+    /// Which [`LookupKey`] answers it: every lookup of one field from one
+    /// object shares a walk.
+    key: u32,
+    /// The pass in which the walk's result was last applied to this load;
+    /// zero before the first.
+    applied: u32,
+}
+
+/// What the walk of one field from one object found, for every lookup of it.
 #[derive(Default)]
+struct LookupKey {
+    /// The pass this was last worked out in; zero before the first.
+    pass: u32,
+    /// The pass in which `found` last became a different value.
+    changed: u32,
+    /// `None` while the object stores the field itself and inherits through
+    /// nothing escaped, when the load's own row is the whole answer.
+    found: Option<Rc<Found>>,
+}
+
+/// Marks a node that is no lookup's slot.
+const NO_KEY: u32 = u32::MAX;
+
+/// What a prototype walk for one field finds from one object.
+#[derive(Default, PartialEq, Eq)]
 struct Found {
     /// The objects on the chain that hold the field themselves.
-    holders: BTreeSet<Token>,
+    holders: BTreeSet<Tok>,
     unknown: bool,
     prim: bool,
     /// Functions on the chain without the field: outside code may add it, so
     /// they escape.
-    escaping: BTreeSet<Token>,
+    escaping: BTreeSet<Tok>,
 }
 
 #[derive(Clone)]
@@ -110,10 +282,13 @@ struct Call {
 struct Solve<'a> {
     files: &'a [&'a TsValueFlows],
     functions: HashMap<(u32, FlowSpan), u8>,
+    /// Every token the program can hold, ascending. A token's number is its
+    /// position here.
+    tokens: Vec<Token>,
     index: HashMap<(usize, FlowVar), usize>,
     vars: Vec<Option<(usize, FlowVar)>>,
-    sets: Vec<BTreeSet<Token>>,
-    delta: Vec<Vec<Token>>,
+    sets: Vec<TokenSet>,
+    delta: Vec<Vec<Tok>>,
     queue: VecDeque<usize>,
     successors: Vec<Vec<usize>>,
     edges: HashSet<(usize, usize)>,
@@ -122,15 +297,31 @@ struct Solve<'a> {
     calls_by_callee: Vec<Vec<Call>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
-    slots: HashMap<(Token, usize), usize>,
-    slots_of: HashMap<Token, Vec<usize>>,
-    stored: HashSet<(Token, usize)>,
-    loads_of: HashMap<Token, Vec<usize>>,
-    lookups: Vec<(Load, Token)>,
-    found: HashMap<(Token, usize), Rc<Found>>,
-    inherits_escaped: HashMap<Token, bool>,
-    escaped: HashSet<Token>,
-    exported: HashSet<Token>,
+    slots: HashMap<(Tok, usize), usize>,
+    /// By token: the slots of its fields.
+    slots_of: Vec<Vec<usize>>,
+    stored: HashSet<(Tok, usize)>,
+    /// By token: where loads from it write.
+    loads_of: Vec<Vec<usize>>,
+    /// By node: whether it is the prototype link of an object.
+    chain_link: Vec<bool>,
+    /// Whether propagation changed anything a prototype walk reads since the
+    /// last pass over the lookups: a prototype link's tokens, a stored field
+    /// or an escaped object.
+    chains_changed: bool,
+    lookups: Vec<Lookup>,
+    lookup_keys: Vec<LookupKey>,
+    /// By node: the lookup key of a slot, or [`NO_KEY`].
+    key_of_slot: Vec<u32>,
+    /// The number of the current pass over the lookups with fresh walks.
+    pass: u32,
+    found: HashMap<(Tok, usize), Rc<Found>>,
+    /// By token, for the current pass.
+    inherits_escaped: Vec<Option<bool>>,
+    /// By token.
+    escaped: Vec<bool>,
+    /// By token.
+    exported: Vec<bool>,
     descriptions: Vec<Described>,
     sink: usize,
     export: usize,
@@ -143,6 +334,7 @@ impl<'a> Solve<'a> {
         let mut solve = Self {
             files,
             functions: HashMap::new(),
+            tokens: Vec::new(),
             index: HashMap::new(),
             vars: Vec::new(),
             sets: Vec::new(),
@@ -156,14 +348,19 @@ impl<'a> Solve<'a> {
             fields: HashMap::new(),
             internal: Vec::new(),
             slots: HashMap::new(),
-            slots_of: HashMap::new(),
+            slots_of: Vec::new(),
             stored: HashSet::new(),
-            loads_of: HashMap::new(),
+            loads_of: Vec::new(),
+            chain_link: Vec::new(),
+            chains_changed: true,
             lookups: Vec::new(),
+            lookup_keys: Vec::new(),
+            key_of_slot: Vec::new(),
+            pass: 0,
             found: HashMap::new(),
-            inherits_escaped: HashMap::new(),
-            escaped: HashSet::new(),
-            exported: HashSet::new(),
+            inherits_escaped: Vec::new(),
+            escaped: Vec::new(),
+            exported: Vec::new(),
             descriptions: files.iter().map(|_| Described::default()).collect(),
             sink: 0,
             export: 0,
@@ -180,12 +377,14 @@ impl<'a> Solve<'a> {
     fn node(&mut self, var: Option<(usize, FlowVar)>) -> usize {
         let node = self.sets.len();
         self.vars.push(var);
-        self.sets.push(BTreeSet::new());
+        self.sets.push(TokenSet::default());
         self.delta.push(Vec::new());
         self.successors.push(Vec::new());
         self.loads_by_base.push(Vec::new());
         self.stores_by_base.push(Vec::new());
         self.calls_by_callee.push(Vec::new());
+        self.chain_link.push(false);
+        self.key_of_slot.push(NO_KEY);
         node
     }
 
@@ -215,12 +414,60 @@ impl<'a> Solve<'a> {
         id
     }
 
-    fn add(&mut self, node: usize, token: Token) {
-        if self.sets[node].insert(token) {
+    /// Numbers every token the solve can make: the two constants, each
+    /// function that has a node and its prototype object, and each allocated
+    /// object. The solve makes a token nowhere else, so every token has a
+    /// number before the first is added.
+    fn number_tokens(&mut self) {
+        let mut tokens = vec![Token::Unknown, Token::Prim];
+        for &(file, span) in self.functions.keys() {
+            tokens.push(Token::Function(file, span));
+            tokens.push(Token::Object(file, Obj::Prototype(span)));
+        }
+        for (file, flows) in self.files.iter().enumerate() {
+            if !flows.lowered {
+                continue;
+            }
+            for flow in &flows.rows {
+                if let FlowRow::Alloc { object, .. } = flow {
+                    tokens.push(Token::Object(file as u32, (*object).into()));
+                }
+            }
+        }
+        tokens.sort_unstable();
+        tokens.dedup();
+        debug_assert!(Tok::try_from(tokens.len()).is_ok());
+        debug_assert_eq!(tokens[UNKNOWN as usize], Token::Unknown);
+        debug_assert_eq!(tokens[PRIM as usize], Token::Prim);
+        self.slots_of = vec![Vec::new(); tokens.len()];
+        self.loads_of = vec![Vec::new(); tokens.len()];
+        self.inherits_escaped = vec![None; tokens.len()];
+        self.escaped = vec![false; tokens.len()];
+        self.exported = vec![false; tokens.len()];
+        self.tokens = tokens;
+    }
+
+    /// The number of `token`. A token `number_tokens` did not list would be a
+    /// defect; it reads as unknown, which claims nothing about the value.
+    fn tok(&self, token: Token) -> Tok {
+        match self.tokens.binary_search(&token) {
+            Ok(rank) => rank as Tok,
+            Err(_) => {
+                debug_assert!(false, "a token outside the numbered set");
+                UNKNOWN
+            }
+        }
+    }
+
+    fn add(&mut self, node: usize, token: Tok) {
+        if self.sets[node].insert(token, self.tokens.len()) {
             if self.delta[node].is_empty() {
                 self.queue.push_back(node);
             }
             self.delta[node].push(token);
+            if self.chain_link[node] {
+                self.chains_changed = true;
+            }
         }
     }
 
@@ -230,39 +477,48 @@ impl<'a> Solve<'a> {
             // `add` never touches `src` here, so its set is lent out
             // instead of copied.
             let tokens = std::mem::take(&mut self.sets[src]);
-            for &token in &tokens {
+            for token in tokens.iter() {
                 self.add(dst, token);
             }
             self.sets[src] = tokens;
         }
     }
 
-    fn slot(&mut self, token: Token, field: usize) -> usize {
+    fn slot(&mut self, token: Tok, field: usize) -> usize {
         if let Some(&node) = self.slots.get(&(token, field)) {
             return node;
         }
         let node = self.node(None);
         self.slots.insert((token, field), node);
-        self.slots_of.entry(token).or_default().push(node);
-        if self.escaped.contains(&token) {
+        self.slots_of[token as usize].push(node);
+        self.chain_link[node] = field == self.proto;
+        if self.escaped[token as usize] {
             self.edge(node, self.sink);
         }
-        if self.exported.contains(&token)
+        if self.exported[token as usize]
             || matches!(
-                token,
+                self.tokens[token as usize],
                 Token::Object(_, Obj::Namespace | Obj::Module | Obj::Exports)
             )
         {
             self.edge(node, self.export);
         }
         if field == self.prototype
-            && let Token::Function(file, span) = token
+            && let Token::Function(file, span) = self.tokens[token as usize]
         {
-            self.add(node, Token::Object(file, Obj::Prototype(span)));
-            self.stored.insert((token, field));
+            let object = self.tok(Token::Object(file, Obj::Prototype(span)));
+            self.add(node, object);
+            self.store_field(token, field);
             self.descriptions[file as usize].prototypes.insert(span);
         }
         node
+    }
+
+    /// Records that `token` holds `field` itself.
+    fn store_field(&mut self, token: Tok, field: usize) {
+        if self.stored.insert((token, field)) {
+            self.chains_changed = true;
+        }
     }
 
     fn seed(
@@ -270,10 +526,6 @@ impl<'a> Solve<'a> {
         has_node: impl Fn(usize, FlowSpan) -> bool,
         request_target: impl Fn(usize, u32) -> Option<usize>,
     ) {
-        let open = self.var(0, FlowVar::Open);
-        self.add(open, Token::Unknown);
-        let prim = self.var(0, FlowVar::Prim);
-        self.add(prim, Token::Prim);
         for (file, flows) in self.files.iter().enumerate() {
             if !flows.lowered {
                 continue;
@@ -285,6 +537,11 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        self.number_tokens();
+        let open = self.var(0, FlowVar::Open);
+        self.add(open, UNKNOWN);
+        let prim = self.var(0, FlowVar::Prim);
+        self.add(prim, PRIM);
         for (file, flows) in self.files.iter().enumerate() {
             if !flows.lowered {
                 continue;
@@ -302,7 +559,8 @@ impl<'a> Solve<'a> {
                     FlowRow::Alloc { dst, object } => {
                         written.insert(*dst);
                         let dst = self.var(file, *dst);
-                        self.add(dst, Token::Object(file as u32, (*object).into()));
+                        let object = self.tok(Token::Object(file as u32, (*object).into()));
+                        self.add(dst, object);
                     }
                     FlowRow::Load { dst, base, field } => {
                         written.insert(*dst);
@@ -352,14 +610,14 @@ impl<'a> Solve<'a> {
             for &var in read.union(&written) {
                 let node = self.var(file, var);
                 match var {
-                    FlowVar::Function(span) => self.add(
-                        node,
-                        if self.functions.contains_key(&(file as u32, span)) {
-                            Token::Function(file as u32, span)
+                    FlowVar::Function(span) => {
+                        let function = if self.functions.contains_key(&(file as u32, span)) {
+                            self.tok(Token::Function(file as u32, span))
                         } else {
-                            Token::Unknown
-                        },
-                    ),
+                            UNKNOWN
+                        };
+                        self.add(node, function);
+                    }
                     FlowVar::RequestNamespace(request) | FlowVar::RequestModule(request) => {
                         if let Some(target) = request_target(file, request)
                             .filter(|&target| self.files.get(target).is_some_and(|f| f.lowered))
@@ -372,11 +630,11 @@ impl<'a> Solve<'a> {
                             let src = self.var(target, target_var);
                             self.edge(src, node);
                         } else {
-                            self.add(node, Token::Unknown);
+                            self.add(node, UNKNOWN);
                         }
                     }
                     FlowVar::Local(_) | FlowVar::Temp(_) if !written.contains(&var) => {
-                        self.add(node, Token::Unknown)
+                        self.add(node, UNKNOWN)
                     }
                     _ => {}
                 }
@@ -392,89 +650,107 @@ impl<'a> Solve<'a> {
     fn open_signature(&mut self, file: u32, span: FlowSpan, params: u8, boundary: usize) {
         for position in 0..params {
             let param = self.var(file as usize, FlowVar::Param(span, position));
-            self.add(param, Token::Unknown);
+            self.add(param, UNKNOWN);
         }
         let this = self.var(file as usize, FlowVar::This(span));
-        self.add(this, Token::Unknown);
+        self.add(this, UNKNOWN);
         let ret = self.var(file as usize, FlowVar::Return(span));
         self.edge(ret, boundary);
     }
 
-    fn boundary(&mut self, token: Token, escape: bool) {
-        let fresh = if escape {
-            self.escaped.insert(token)
+    fn boundary(&mut self, token: Tok, escape: bool) {
+        let crossed = if escape {
+            &mut self.escaped
         } else {
-            self.exported.insert(token)
+            &mut self.exported
         };
-        if !fresh {
+        if std::mem::replace(&mut crossed[token as usize], true) {
             return;
         }
+        if escape {
+            self.chains_changed = true;
+        }
         let boundary = if escape { self.sink } else { self.export };
-        if let Token::Function(file, span) = token {
-            let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
-            self.open_signature(file, span, params, boundary);
-            if escape {
-                self.descriptions[file as usize]
-                    .escaped_functions
-                    .insert(span);
+        match self.tokens[token as usize] {
+            Token::Function(file, span) => {
+                let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
+                self.open_signature(file, span, params, boundary);
+                if escape {
+                    self.descriptions[file as usize]
+                        .escaped_functions
+                        .insert(span);
+                }
             }
-        } else if let Token::Object(file, object) = token
-            && escape
-        {
-            self.descriptions[file as usize]
-                .escaped_objects
-                .insert(object);
+            Token::Object(file, object) if escape => {
+                self.descriptions[file as usize]
+                    .escaped_objects
+                    .insert(object);
+            }
+            _ => {}
         }
         // The module boundary allows outside calls but assumes outside code
         // neither rewrites exports nor writes fields of exported objects.
-        for slot in self.slots_of.get(&token).cloned().unwrap_or_default() {
+        // Neither loop below gives the token a slot or a load, so each list
+        // is read in place.
+        for index in 0..self.slots_of[token as usize].len() {
+            let slot = self.slots_of[token as usize][index];
             self.edge(slot, boundary);
         }
         if escape {
-            for dst in self.loads_of.get(&token).cloned().unwrap_or_default() {
-                self.add(dst, Token::Unknown);
+            for index in 0..self.loads_of[token as usize].len() {
+                let dst = self.loads_of[token as usize][index];
+                self.add(dst, UNKNOWN);
             }
         }
     }
 
-    fn load(&mut self, load: Load, token: Token) {
-        if matches!(token, Token::Unknown | Token::Prim) {
+    fn load(&mut self, load: Load, token: Tok) {
+        if token == UNKNOWN || token == PRIM {
             self.add(
                 load.dst,
-                if token == Token::Prim && self.internal[load.field] {
-                    Token::Prim
+                if token == PRIM && self.internal[load.field] {
+                    PRIM
                 } else {
-                    Token::Unknown
+                    UNKNOWN
                 },
             );
             return;
         }
         let slot = self.slot(token, load.field);
         self.edge(slot, load.dst);
-        self.loads_of.entry(token).or_default().push(load.dst);
-        self.lookups.push((load, token));
-        if self.escaped.contains(&token) {
-            self.add(load.dst, Token::Unknown);
+        self.loads_of[token as usize].push(load.dst);
+        if self.key_of_slot[slot] == NO_KEY {
+            self.key_of_slot[slot] = self.lookup_keys.len() as u32;
+            self.lookup_keys.push(LookupKey::default());
+        }
+        self.lookups.push(Lookup {
+            load,
+            token,
+            key: self.key_of_slot[slot],
+            applied: 0,
+        });
+        if self.escaped[token as usize] {
+            self.add(load.dst, UNKNOWN);
         }
     }
 
-    fn store(&mut self, store: Store, token: Token) {
-        if matches!(token, Token::Unknown | Token::Prim) {
+    fn store(&mut self, store: Store, token: Tok) {
+        if token == UNKNOWN || token == PRIM {
             self.edge(store.src, self.sink);
         } else {
             let slot = self.slot(token, store.field);
-            self.stored.insert((token, store.field));
+            self.store_field(token, store.field);
             self.edge(store.src, slot);
         }
     }
 
-    fn call(&mut self, call: &Call, token: Token) {
-        let Token::Function(file, span) = token else {
-            if token != Token::Prim {
+    fn call(&mut self, call: &Call, token: Tok) {
+        let Token::Function(file, span) = self.tokens[token as usize] else {
+            if token != PRIM {
                 for &src in call.receiver.iter().chain(&call.arguments) {
                     self.edge(src, self.sink);
                 }
-                self.add(call.result, Token::Unknown);
+                self.add(call.result, UNKNOWN);
             }
             return;
         };
@@ -482,7 +758,7 @@ impl<'a> Solve<'a> {
         let this = self.var(file as usize, FlowVar::This(span));
         match call.receiver {
             Some(receiver) => self.edge(receiver, this),
-            None => self.add(this, Token::Unknown),
+            None => self.add(this, UNKNOWN),
         }
         let bound = call.spread_from.unwrap_or(call.arguments.len());
         for (position, &arg) in call.arguments.iter().enumerate() {
@@ -496,7 +772,7 @@ impl<'a> Solve<'a> {
         if call.spread_from.is_some() {
             for position in bound.min(usize::from(params))..usize::from(params) {
                 let param = self.var(file as usize, FlowVar::Param(span, position as u8));
-                self.add(param, Token::Unknown);
+                self.add(param, UNKNOWN);
             }
         }
         let ret = self.var(file as usize, FlowVar::Return(span));
@@ -539,9 +815,49 @@ impl<'a> Solve<'a> {
         }
     }
 
-    /// Reads `load` from what `token` inherits through its prototype chain.
-    fn lookup(&mut self, load: Load, token: Token) {
-        let found = self.walk(token, load.field, 0, &mut HashSet::new());
+    /// Reads lookup `index` from what its object inherits through its
+    /// prototype chain.
+    ///
+    /// The walk is worked out once per pass for every lookup of the same field
+    /// from the same object, at the first of them, which is where a walk per
+    /// lookup would have worked it out and kept it. Its result is applied to a
+    /// load only when the load has not had that result before: what a lookup
+    /// adds is never taken back, so applying the same result again adds
+    /// nothing.
+    fn lookup(&mut self, index: usize) {
+        let Lookup {
+            load,
+            token,
+            key,
+            applied,
+        } = self.lookups[index];
+        let key = key as usize;
+        if self.lookup_keys[key].pass != self.pass {
+            // An object that stores the field itself and inherits through
+            // nothing escaped is read by the load's own row alone.
+            let found = if !self.stored.contains(&(token, load.field))
+                || self.inherits_escaped(token, 0, &mut HashSet::new())
+            {
+                Some(self.walk(token, load.field, 0, &mut HashSet::new()))
+            } else {
+                None
+            };
+            let state = &mut self.lookup_keys[key];
+            if state.found != found {
+                state.changed = self.pass;
+                state.found = found;
+            }
+            state.pass = self.pass;
+        }
+        let state = &self.lookup_keys[key];
+        let Some(found) = &state.found else {
+            return;
+        };
+        if applied != 0 && applied >= state.changed {
+            return;
+        }
+        let found = Rc::clone(found);
+        self.lookups[index].applied = self.pass;
         for &holder in &found.holders {
             let slot = self.slot(holder, load.field);
             self.edge(slot, load.dst);
@@ -550,14 +866,14 @@ impl<'a> Solve<'a> {
             if holder != token {
                 self.descriptions[load.file]
                     .lookups
-                    .insert((load.row, holder));
+                    .insert((load.row, self.tokens[holder as usize]));
             }
         }
         if found.unknown {
-            self.add(load.dst, Token::Unknown);
+            self.add(load.dst, UNKNOWN);
         }
         if found.prim {
-            self.add(load.dst, Token::Prim);
+            self.add(load.dst, PRIM);
         }
         for &function in &found.escaping {
             self.add(self.sink, function);
@@ -565,21 +881,15 @@ impl<'a> Solve<'a> {
     }
 
     /// Walks `field` up the prototype chain from `token`. A result is kept for
-    /// the rest of the round, so every load of the field from an object shares
+    /// the rest of the pass, so every load of the field from an object shares
     /// one walk and the work stays linear in the prototype graph. A token met
     /// again on the current path is a cycle, and the walk is left open there,
     /// as it is past the depth limit.
-    fn walk(
-        &mut self,
-        token: Token,
-        field: usize,
-        depth: u8,
-        path: &mut HashSet<Token>,
-    ) -> Rc<Found> {
+    fn walk(&mut self, token: Tok, field: usize, depth: u8, path: &mut HashSet<Tok>) -> Rc<Found> {
         if let Some(found) = self.found.get(&(token, field)) {
             return Rc::clone(found);
         }
-        if depth >= 16 || matches!(token, Token::Unknown | Token::Prim) || !path.insert(token) {
+        if depth >= 16 || token == UNKNOWN || token == PRIM || !path.insert(token) {
             return Rc::new(Found {
                 unknown: true,
                 ..Found::default()
@@ -588,7 +898,7 @@ impl<'a> Solve<'a> {
         // Outside code may shadow any field of an escaped object, so the
         // inherited value is a candidate beside an unknown one.
         let mut found = Found {
-            unknown: self.escaped.contains(&token),
+            unknown: self.escaped[token as usize],
             ..Found::default()
         };
         if self.stored.contains(&(token, field)) {
@@ -601,7 +911,8 @@ impl<'a> Solve<'a> {
         } else if let Some(&proto) = self.slots.get(&(token, self.proto))
             && !self.sets[proto].is_empty()
         {
-            for parent in self.sets[proto].clone() {
+            let parents: Vec<Tok> = self.sets[proto].iter().collect();
+            for parent in parents {
                 let inherited = self.walk(parent, field, depth + 1, path);
                 found.holders.extend(&inherited.holders);
                 found.unknown |= inherited.unknown;
@@ -610,9 +921,12 @@ impl<'a> Solve<'a> {
             }
         } else if self.internal[field] {
             found.prim = true;
-        } else if !matches!(token, Token::Object(_, Obj::Namespace)) {
+        } else if !matches!(
+            self.tokens[token as usize],
+            Token::Object(_, Obj::Namespace)
+        ) {
             found.unknown = true;
-            if matches!(token, Token::Function(..)) {
+            if matches!(self.tokens[token as usize], Token::Function(..)) {
                 found.escaping.insert(token);
             }
         }
@@ -625,8 +939,8 @@ impl<'a> Solve<'a> {
     /// Whether an object `token` inherits through, past itself, has escaped.
     /// A chain past the depth limit or through a cycle counts as escaped; an
     /// outside prototype is one the receiver's claim assumes closed.
-    fn inherits_escaped(&mut self, token: Token, depth: u8, path: &mut HashSet<Token>) -> bool {
-        if let Some(&escaped) = self.inherits_escaped.get(&token) {
+    fn inherits_escaped(&mut self, token: Tok, depth: u8, path: &mut HashSet<Tok>) -> bool {
+        if let Some(escaped) = self.inherits_escaped[token as usize] {
             return escaped;
         }
         if depth >= 16 || !path.insert(token) {
@@ -634,38 +948,53 @@ impl<'a> Solve<'a> {
         }
         let mut escaped = false;
         if let Some(&proto) = self.slots.get(&(token, self.proto)) {
-            for parent in self.sets[proto].clone() {
-                if matches!(parent, Token::Unknown | Token::Prim) {
+            let parents: Vec<Tok> = self.sets[proto].iter().collect();
+            for parent in parents {
+                if parent == UNKNOWN || parent == PRIM {
                     continue;
                 }
-                escaped = self.escaped.contains(&parent)
-                    || self.inherits_escaped(parent, depth + 1, path);
+                escaped =
+                    self.escaped[parent as usize] || self.inherits_escaped(parent, depth + 1, path);
                 if escaped {
                     break;
                 }
             }
         }
         path.remove(&token);
-        self.inherits_escaped.insert(token, escaped);
+        self.inherits_escaped[token as usize] = Some(escaped);
         escaped
     }
 
     fn run(&mut self) {
+        // How many lookups the walks kept from the last pass have answered.
+        let mut answered = 0;
         loop {
             self.propagate();
-            // Propagation may have changed any chain, so walks start afresh.
-            self.found.clear();
-            self.inherits_escaped.clear();
-            // A lookup may record further lookups; those wait for the
-            // next round, as they would over a snapshot.
-            for index in 0..self.lookups.len() {
-                let (load, token) = self.lookups[index];
-                if !self.stored.contains(&(token, load.field))
-                    || self.inherits_escaped(token, 0, &mut HashSet::new())
-                {
-                    self.lookup(load, token);
-                }
+            if std::mem::take(&mut self.chains_changed) {
+                // Propagation changed a chain, so walks start afresh and
+                // every lookup is read again.
+                self.found.clear();
+                self.inherits_escaped.fill(None);
+                self.pass += 1;
+                answered = 0;
             }
+            // Otherwise nothing a walk reads has changed. Walking again
+            // would find, for each lookup already answered, what it found
+            // before, in the same order, and applying that again would add
+            // nothing; only the lookups propagation has recorded since are
+            // new, and they read on from the walks kept.
+            //
+            // A lookup changes nothing a walk reads and records no lookup:
+            // the slots it reads exist and it adds tokens to variables only.
+            let nodes = self.sets.len();
+            let recorded = self.lookups.len();
+            for index in answered..recorded {
+                self.lookup(index);
+            }
+            debug_assert_eq!(self.sets.len(), nodes, "a lookup made a slot");
+            debug_assert_eq!(self.lookups.len(), recorded, "a lookup recorded a lookup");
+            debug_assert!(!self.chains_changed, "a lookup changed a chain");
+            answered = recorded;
             if self.queue.is_empty() {
                 break;
             }
@@ -687,17 +1016,20 @@ impl<'a> Solve<'a> {
                     };
                 let set = &self.sets[self.index[&(callee_file, call.callee)]];
                 if call.model.is_some() {
-                    self.descriptions[file]
-                        .model_targets
-                        .insert(index, set.clone());
+                    self.descriptions[file].model_targets.insert(
+                        index,
+                        set.iter()
+                            .map(|token| self.tokens[token as usize])
+                            .collect(),
+                    );
                     sites.insert(call.site, None);
                     continue;
                 }
                 let mut pad = None::<u8>;
-                for token in set {
-                    match token {
+                for token in set.iter() {
+                    match self.tokens[token as usize] {
                         Token::Function(file, span) => {
-                            let params = self.functions.get(&(*file, *span)).copied().unwrap_or(0);
+                            let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
                             pad = Some(pad.map_or(params, |held| held.max(params)));
                         }
                         Token::Prim => {}
@@ -718,7 +1050,7 @@ impl<'a> Solve<'a> {
         for (var, set) in self.vars.iter().zip(&self.sets) {
             if let Some((file, var)) = var
                 && *file != usize::MAX
-                && set.contains(&Token::Unknown)
+                && set.contains(UNKNOWN)
             {
                 self.descriptions[*file].open.insert(*var);
             }
@@ -773,6 +1105,258 @@ mod tests {
 
     fn copy(dst: FlowVar, src: FlowVar) -> FlowRow {
         FlowRow::Copy { dst, src }
+    }
+
+    #[test]
+    fn a_token_set_reads_ascending_in_every_form() {
+        for universe in [1_usize, 40, 64, 65, 500, 5_000] {
+            let mut set = TokenSet::default();
+            let mut reference = BTreeSet::new();
+            // A fixed sequence that repeats tokens and reaches every one.
+            let mut state = 0x9E37_79B9_u32;
+            for step in 0..universe * 3 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let token = if step % 3 == 0 {
+                    (step / 3) as Tok
+                } else {
+                    state % universe as Tok
+                };
+                assert_eq!(
+                    set.insert(token, universe),
+                    reference.insert(token),
+                    "token {token} of {universe}"
+                );
+            }
+            assert_eq!(
+                set.iter().collect::<Vec<_>>(),
+                reference.iter().copied().collect::<Vec<_>>(),
+                "{universe} tokens"
+            );
+            for token in 0..universe as Tok {
+                assert!(set.contains(token), "token {token} of {universe}");
+            }
+            assert!(!set.is_empty());
+        }
+
+        let mut set = TokenSet::default();
+        assert!(set.is_empty());
+        assert_eq!(set.iter().next(), None);
+        // Descending inserts, so each form has to place a token before the
+        // ones it holds.
+        for token in (1_000..1_000 + FEW as Tok).rev() {
+            assert!(set.insert(token, 1_000_000));
+        }
+        assert!(matches!(set, TokenSet::Few(_)));
+        assert!(set.insert(7, 1_000_000));
+        assert!(matches!(set, TokenSet::Tree(_)));
+        assert!(!set.insert(7, 1_000_000));
+        assert!(!set.contains(8));
+        assert_eq!(set.iter().next(), Some(7));
+        // In a small universe the same number of tokens is a large share.
+        let mut dense = TokenSet::default();
+        for token in (0..FEW as Tok + 2).rev() {
+            assert!(dense.insert(token * 3, 200));
+        }
+        assert!(matches!(dense, TokenSet::Bits { .. }));
+        assert!(!dense.insert(3, 200));
+        assert!(!dense.contains(4));
+        assert!(!dense.contains(100_000));
+        assert_eq!(
+            dense.iter().collect::<Vec<_>>(),
+            (0..FEW as Tok + 2)
+                .map(|token| token * 3)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A lookup recorded after the prototype chains have settled reads the
+    /// walks kept from the pass before: here the object the second load reads
+    /// from reaches its base only through the first load's lookup.
+    #[test]
+    fn a_lookup_recorded_after_the_chains_settle_is_answered() {
+        const PROTO: FlowSpan = (80, 90);
+        const INNER: FlowSpan = (100, 110);
+        const INNER_PROTO: FlowSpan = (120, 130);
+        let rows = vec![
+            FlowRow::Alloc {
+                dst: FlowVar::Local(1),
+                object: FlowObject::Site(PROTO),
+            },
+            FlowRow::Alloc {
+                dst: FlowVar::Local(2),
+                object: FlowObject::Site(INNER),
+            },
+            FlowRow::Alloc {
+                dst: FlowVar::Local(3),
+                object: FlowObject::Site(INNER_PROTO),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(3),
+                field: "exact:run".into(),
+                src: FlowVar::Function(G),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(2),
+                field: "$proto".into(),
+                src: FlowVar::Local(3),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(1),
+                field: "exact:next".into(),
+                src: FlowVar::Local(2),
+            },
+            FlowRow::Alloc {
+                dst: FlowVar::Local(0),
+                object: FlowObject::Site(OBJ),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(0),
+                field: "$proto".into(),
+                src: FlowVar::Local(1),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(1),
+                base: FlowVar::Local(0),
+                field: "exact:next".into(),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(2),
+                base: FlowVar::Temp(1),
+                field: "exact:run".into(),
+            },
+        ];
+        let described = describe(
+            &flows(rows, vec![call(FlowVar::Temp(2), Vec::new())]),
+            |_| true,
+        );
+        assert_eq!(described.named, BTreeMap::from([(SITE, 0)]));
+        assert_eq!(
+            described.lookups,
+            BTreeSet::from([
+                (8, Token::Object(0, Obj::Site(PROTO))),
+                (9, Token::Object(0, Obj::Site(INNER_PROTO))),
+            ])
+        );
+    }
+
+    /// A walk whose result changes between passes is applied again: the
+    /// field is stored on the prototype only through a value the first pass
+    /// of lookups delivers, so the first walk for it finds nothing and the
+    /// second finds its holder.
+    #[test]
+    fn a_lookup_is_applied_again_when_its_walk_finds_something_new() {
+        const PROTO: FlowSpan = (80, 90);
+        let rows = vec![
+            FlowRow::Alloc {
+                dst: FlowVar::Local(1),
+                object: FlowObject::Site(PROTO),
+            },
+            FlowRow::Alloc {
+                dst: FlowVar::Local(0),
+                object: FlowObject::Site(OBJ),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(0),
+                field: "$proto".into(),
+                src: FlowVar::Local(1),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(1),
+                field: "exact:self".into(),
+                src: FlowVar::Local(1),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(1),
+                base: FlowVar::Local(0),
+                field: "exact:self".into(),
+            },
+            FlowRow::Store {
+                base: FlowVar::Temp(1),
+                field: "exact:run".into(),
+                src: FlowVar::Function(G),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(2),
+                base: FlowVar::Local(0),
+                field: "exact:run".into(),
+            },
+        ];
+        let described = describe(
+            &flows(rows, vec![call(FlowVar::Temp(2), Vec::new())]),
+            |_| true,
+        );
+        // The first walk left the load open; the second added the holder.
+        assert!(described.open.contains(&FlowVar::Temp(2)));
+        assert!(described.named.is_empty());
+        assert_eq!(
+            described.lookups,
+            BTreeSet::from([
+                (4, Token::Object(0, Obj::Site(PROTO))),
+                (6, Token::Object(0, Obj::Site(PROTO))),
+            ])
+        );
+    }
+
+    /// Two objects that are each other's prototype: a walk stops where it
+    /// meets its own path and leaves the load open, and a field one of them
+    /// holds is still found, beside an unknown value.
+    #[test]
+    fn a_prototype_cycle_leaves_its_lookups_open() {
+        const PROTO: FlowSpan = (80, 90);
+        let rows = vec![
+            FlowRow::Alloc {
+                dst: FlowVar::Local(1),
+                object: FlowObject::Site(PROTO),
+            },
+            FlowRow::Alloc {
+                dst: FlowVar::Local(0),
+                object: FlowObject::Site(OBJ),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(0),
+                field: "$proto".into(),
+                src: FlowVar::Local(1),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(1),
+                field: "$proto".into(),
+                src: FlowVar::Local(0),
+            },
+            FlowRow::Store {
+                base: FlowVar::Local(1),
+                field: "exact:run".into(),
+                src: FlowVar::Function(G),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(1),
+                base: FlowVar::Local(0),
+                field: "exact:missing".into(),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(2),
+                base: FlowVar::Local(0),
+                field: "exact:run".into(),
+            },
+            FlowRow::Load {
+                dst: FlowVar::Temp(3),
+                base: FlowVar::Local(1),
+                field: "exact:missing".into(),
+            },
+        ];
+        let described = describe(
+            &flows(rows, vec![call(FlowVar::Temp(2), Vec::new())]),
+            |_| true,
+        );
+        for temp in [1, 2, 3] {
+            assert!(described.open.contains(&FlowVar::Temp(temp)), "temp {temp}");
+        }
+        assert!(described.named.is_empty());
+        assert_eq!(
+            described.lookups,
+            BTreeSet::from([(6, Token::Object(0, Obj::Site(PROTO)))])
+        );
     }
 
     #[test]
