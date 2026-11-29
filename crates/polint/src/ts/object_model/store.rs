@@ -166,6 +166,17 @@ impl TsObjectModelStore {
         output: TsObjectModelOutput,
         interner: &StableKeyInterner,
     ) -> Result<Self, AnalysisError> {
+        Self::validate_output(&output, interner)?;
+        Ok(Self::from_output(output, interner))
+    }
+
+    /// Rejects rows [`try_from_output`](Self::try_from_output) would reject,
+    /// without taking them, so a caller that still reads the rows can check
+    /// them before it hands them over.
+    pub(crate) fn validate_output(
+        output: &TsObjectModelOutput,
+        interner: &StableKeyInterner,
+    ) -> Result<(), AnalysisError> {
         validate_unique_stable_keys(
             "object allocation",
             output
@@ -196,9 +207,7 @@ impl TsObjectModelStore {
             "prototype link",
             output.prototype_links.iter().map(|link| link.stable_key),
             interner,
-        )?;
-
-        Ok(Self::from_output(output, interner))
+        )
     }
 
     pub fn allocations(&self) -> &[TsObjectAllocationFact] {

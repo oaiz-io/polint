@@ -103,6 +103,56 @@ mod tests {
         }
     }
 
+    /// A round of the export summaries walks only the files that read a
+    /// summary the round before changed. The summaries are the ones every
+    /// file walked in every round gives: along a chain of re-exports as long
+    /// as the round bound reaches, one link past it, around two files that
+    /// require each other, and beside files no change reaches.
+    #[test]
+    fn export_summaries_do_not_depend_on_which_files_a_round_walks() {
+        let repo = tempfile::tempdir().unwrap();
+        let files = [
+            ("past.js", "module.exports = require('./a');\n"),
+            ("a.js", "module.exports = require('./b');\n"),
+            ("b.js", "module.exports = require('./c');\n"),
+            ("c.js", "module.exports = require('./d');\n"),
+            ("d.js", "function leaf() {}\nmodule.exports = { leaf };\n"),
+            ("alone.js", "module.exports = { solo() {} };\n"),
+            (
+                "both.js",
+                "const { leaf } = require('./c');\nconst { solo } = require('./alone');\n\
+                 module.exports = { leaf, solo, own() {} };\n",
+            ),
+            // Two files that require each other.
+            (
+                "ring1.js",
+                "const other = require('./ring2');\n\
+                 module.exports = { one() {}, two: other.two };\n",
+            ),
+            (
+                "ring2.js",
+                "const other = require('./ring1');\n\
+                 module.exports = { two() {}, one: other.one };\n",
+            ),
+            (
+                "main.js",
+                "require('./a').leaf();\nrequire('./past').leaf();\n\
+                 require('./both').own();\nrequire('./alone').solo();\n\
+                 require('./ring1').two();\n",
+            ),
+        ];
+        for (path, source) in files {
+            std::fs::write(repo.path().join(path), source).unwrap();
+        }
+        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let (summaries, equal) =
+            super::extract::export_summaries_against_walking_every_file(&output.db);
+        assert!(equal, "the summaries differ from walking every file");
+        // `d`, `c`, `b`, `a`, `alone`, `both` and the ring of two; `past` is
+        // one round too far.
+        assert_eq!(summaries, 8);
+    }
+
     /// A function that calls itself at `k` sites is not walked once per path
     /// through its call tree, about `k^d` walks for `d` levels of nesting,
     /// and not even once per level before keying starts: a recursive call is

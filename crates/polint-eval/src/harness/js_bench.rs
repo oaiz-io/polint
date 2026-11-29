@@ -95,7 +95,7 @@ fn dump_tree(
     solver_input: Option<&Path>,
     package_graph: Option<&Path>,
     recording: Option<&Recording<'_>>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Document> {
     let loaded = crate::cli::load_config_for_check(tree, &[])?;
     let config_digest = crate::cache::keys::config_hash(&loaded);
     let rule_digest = crate::cache::keys::rule_hash(&[], None, &BTreeMap::new());
@@ -113,19 +113,22 @@ fn dump_tree(
     let mut document = Dump::new(&output.db).document(capabilities);
     // Whether the TypeScript type tier ran is part of the result: a typed run
     // whose sidecar could not start must read as that, not as a typed answer.
-    document["ts_types"] = json!({
-        "callsites": output.db.ts_type_callsites().len(),
-        "callees": output.db.ts_type_callees().len(),
-        "diagnostics": sorted(
-            output
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.rule_id == "polint/ts-types")
-                .map(|diagnostic| json!(diagnostic.message)),
-        ),
-    });
+    document.set(
+        "ts_types",
+        json!({
+            "callsites": output.db.ts_type_callsites().len(),
+            "callees": output.db.ts_type_callees().len(),
+            "diagnostics": sorted(
+                output
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.rule_id == "polint/ts-types")
+                    .map(|diagnostic| json!(diagnostic.message)),
+            ),
+        }),
+    );
     if with_census {
-        document["syntax_census"] = syntax_census(&output.db);
+        document.set("syntax_census", syntax_census(&output.db));
     }
     if let Some(path) = solver_input {
         crate::ts::points_to::write_solver_input(
@@ -485,14 +488,14 @@ impl<'a> Dump<'a> {
         })
     }
 
-    fn document(&self, capabilities: &[&str]) -> Value {
+    fn document(&self, capabilities: &[&str]) -> Document {
         let db = self.db;
         let available: BTreeMap<&str, bool> = capabilities
             .iter()
             .map(|&name| (name, db.capability_available(name)))
             .collect();
 
-        let files = sorted(db.files().iter().map(|file| {
+        let files = Rows::sorted(db.files().iter().map(|file| {
             json!({
                 "path": file.relative_path,
                 "bytes": file.source.len(),
@@ -500,7 +503,7 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let functions = sorted(db.functions().iter().map(|function| {
+        let functions = Rows::sorted(db.functions().iter().map(|function| {
             json!({
                 "key": self.functions.get(&function.id),
                 "file": self.path(function.file),
@@ -513,7 +516,7 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let call_sites = sorted(db.call_sites().iter().map(|site| {
+        let call_sites = Rows::sorted(db.call_sites().iter().map(|site| {
             json!({
                 "key": self.span_key(&site.span),
                 "file": self.path(site.file),
@@ -528,7 +531,7 @@ impl<'a> Dump<'a> {
         }));
 
         let index = db.call_graph_index();
-        let base_edges = sorted((0..index.edges.len()).map(|position| {
+        let base_edges = Rows::sorted((0..index.edges.len()).map(|position| {
             let row = &db.refined_call_edges()[index.edges[position]];
             let edge = index.edge(db, u32::try_from(position).expect("edge index fits u32"));
             json!({
@@ -546,7 +549,7 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let call_targets = sorted(db.call_targets().iter().map(|target| {
+        let call_targets = Rows::sorted(db.call_targets().iter().map(|target| {
             json!({
                 "site": self.site_key(target.site),
                 "status": debug(&target.status),
@@ -557,7 +560,7 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let refined_edges = sorted(db.refined_call_edges().iter().map(|edge| {
+        let refined_edges = Rows::sorted(db.refined_call_edges().iter().map(|edge| {
             json!({
                 "site": self.site_key(edge.site),
                 "caller": self.function_key(edge.caller),
@@ -580,7 +583,7 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let unresolved_calls = sorted(db.unresolved_calls().iter().map(|call| {
+        let unresolved_calls = Rows::sorted(db.unresolved_calls().iter().map(|call| {
             json!({
                 "site": self.site_key(call.site),
                 "caller": self.function_key(call.caller),
@@ -589,15 +592,16 @@ impl<'a> Dump<'a> {
             })
         }));
 
-        let exported_symbols = sorted(db.symbols().iter().filter(|s| s.is_exported).map(|s| {
-            json!({
-                "file": s.file.map(|file| self.path(file)),
-                "name": s.name,
-                "kind": debug(&s.kind),
-            })
-        }));
+        let exported_symbols =
+            Rows::sorted(db.symbols().iter().filter(|s| s.is_exported).map(|s| {
+                json!({
+                    "file": s.file.map(|file| self.path(file)),
+                    "name": s.name,
+                    "kind": debug(&s.kind),
+                })
+            }));
 
-        let exports = sorted(db.exports().iter().map(|export| {
+        let exports = Rows::sorted(db.exports().iter().map(|export| {
             json!({
                 "file": export.file.map(|file| self.path(file)),
                 "name": export.export_name,
@@ -624,7 +628,9 @@ impl<'a> Dump<'a> {
             .map(String::as_str)
             .collect();
 
-        json!({
+        // The row lists are left out of the tree and written from their own
+        // texts; `null` holds each one's place among the keys.
+        let skeleton = json!({
             "schema": SCHEMA,
             "capabilities": capabilities,
             "capability_available": available,
@@ -632,18 +638,166 @@ impl<'a> Dump<'a> {
                 "status": debug(&db.solver_budget_status()),
                 "reasons": budget_reasons,
             },
-            "files": files,
-            "functions": functions,
-            "call_sites": call_sites,
-            "base_edges": base_edges,
-            "call_targets": call_targets,
-            "refined_edges": refined_edges,
-            "unresolved_calls": unresolved_calls,
-            "exported_symbols": exported_symbols,
-            "exports": exports,
+            "files": null,
+            "functions": null,
+            "call_sites": null,
+            "base_edges": null,
+            "call_targets": null,
+            "refined_edges": null,
+            "unresolved_calls": null,
+            "exported_symbols": null,
+            "exports": null,
             "references_by_file": references,
-        })
+        });
+        let Value::Object(skeleton) = skeleton else {
+            unreachable!("the literal above is an object")
+        };
+        Document {
+            skeleton,
+            rows: BTreeMap::from([
+                ("files", files),
+                ("functions", functions),
+                ("call_sites", call_sites),
+                ("base_edges", base_edges),
+                ("call_targets", call_targets),
+                ("refined_edges", refined_edges),
+                ("unresolved_calls", unresolved_calls),
+                ("exported_symbols", exported_symbols),
+                ("exports", exports),
+            ]),
+        }
     }
+}
+
+/// One tree's dump: a JSON object whose long row lists are kept as text.
+///
+/// A package has tens of thousands of call edges. Held as one
+/// `serde_json::Value` tree and printed in one piece, they cost several times
+/// the memory of the analysis itself. So each row of a long list is serialised
+/// once, when it is made, and only its text is kept; the document is written
+/// key by key. The bytes written are those `serde_json::to_string_pretty`
+/// writes for the same document as one tree.
+struct Document {
+    /// Every key of the document in the order it is written. A key of `rows`
+    /// holds `null` here.
+    skeleton: serde_json::Map<String, Value>,
+    rows: BTreeMap<&'static str, Rows>,
+}
+
+/// The indent `serde_json` prints per nesting level.
+const INDENT: &str = "  ";
+
+impl Document {
+    fn set(&mut self, key: &str, value: Value) {
+        self.skeleton.insert(key.to_string(), value);
+    }
+
+    /// Writes the document as `serde_json::to_string_pretty` would, without
+    /// the final newline.
+    fn write_pretty(&self, out: &mut impl std::io::Write) -> anyhow::Result<()> {
+        if self.skeleton.is_empty() {
+            out.write_all(b"{}")?;
+            return Ok(());
+        }
+        out.write_all(b"{")?;
+        for (position, (key, value)) in self.skeleton.iter().enumerate() {
+            out.write_all(if position == 0 { b"\n" } else { b",\n" })?;
+            out.write_all(INDENT.as_bytes())?;
+            out.write_all(serde_json::to_string(key)?.as_bytes())?;
+            out.write_all(b": ")?;
+            match self.rows.get(key.as_str()) {
+                Some(rows) => rows.write_pretty(out)?,
+                None => write_nested(out, &serde_json::to_string_pretty(value)?, 1)?,
+            }
+        }
+        out.write_all(b"\n}")?;
+        Ok(())
+    }
+
+    /// The rows under `key`, parsed back.
+    #[cfg(test)]
+    fn rows(&self, key: &str) -> Vec<Value> {
+        self.rows[key]
+            .0
+            .iter()
+            .map(|row| serde_json::from_str(row.compact()).expect("a row is JSON"))
+            .collect()
+    }
+}
+
+/// A sorted list of rows, each kept as its two texts.
+struct Rows(Vec<Row>);
+
+/// One row: its compact text, which the list is sorted by, followed by its
+/// pretty text, which is what the document shows.
+struct Row {
+    text: String,
+    pretty_from: usize,
+}
+
+impl Row {
+    fn new(row: &Value) -> Self {
+        let mut text = row.to_string();
+        let pretty_from = text.len();
+        // Serialising a `Value` into memory cannot fail: its keys are strings.
+        let pretty = serde_json::to_string_pretty(row).expect("a JSON value serialises");
+        text.push_str(&pretty);
+        Self { text, pretty_from }
+    }
+
+    fn compact(&self) -> &str {
+        &self.text[..self.pretty_from]
+    }
+
+    fn pretty(&self) -> &str {
+        &self.text[self.pretty_from..]
+    }
+}
+
+impl Rows {
+    /// Sorts rows by their serialized text, as [`sorted`] does, keeping only
+    /// each row's text.
+    fn sorted(rows: impl Iterator<Item = Value>) -> Self {
+        let mut rows: Vec<Row> = rows.map(|row| Row::new(&row)).collect();
+        rows.sort_by(|left, right| left.compact().cmp(right.compact()));
+        Self(rows)
+    }
+
+    /// Writes the list as the value of a key of the document.
+    fn write_pretty(&self, out: &mut impl std::io::Write) -> anyhow::Result<()> {
+        if self.0.is_empty() {
+            out.write_all(b"[]")?;
+            return Ok(());
+        }
+        out.write_all(b"[")?;
+        for (position, row) in self.0.iter().enumerate() {
+            out.write_all(if position == 0 { b"\n" } else { b",\n" })?;
+            out.write_all(INDENT.as_bytes())?;
+            out.write_all(INDENT.as_bytes())?;
+            write_nested(out, row.pretty(), 2)?;
+        }
+        out.write_all(b"\n")?;
+        out.write_all(INDENT.as_bytes())?;
+        out.write_all(b"]")?;
+        Ok(())
+    }
+}
+
+/// Writes `pretty`, the pretty text of a value printed on its own, as it
+/// prints `depth` levels down: every line after the first starts `depth`
+/// indents further in. A line break in the text is always one the printer
+/// made, because JSON escapes the line breaks inside strings.
+fn write_nested(out: &mut impl std::io::Write, pretty: &str, depth: usize) -> anyhow::Result<()> {
+    for (position, line) in pretty.split('\n').enumerate() {
+        if position > 0 {
+            out.write_all(b"\n")?;
+            for _ in 0..depth {
+                out.write_all(INDENT.as_bytes())?;
+            }
+        }
+        out.write_all(line.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// The dispatch kind a type-directed edge records in its evidence, such as
@@ -673,6 +827,16 @@ fn sorted(rows: impl Iterator<Item = Value>) -> Vec<Value> {
     let mut keyed: Vec<(String, Value)> = rows.map(|row| (row.to_string(), row)).collect();
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
     keyed.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Writes `document` to `path`, ending in a newline.
+fn write_document(document: &Document, path: &Path) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    document.write_pretty(&mut out)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 fn manifest_entries(manifest: &str) -> Vec<ManifestEntry> {
@@ -761,10 +925,8 @@ mod tests {
                 recording.as_ref(),
             )
             .unwrap_or_else(|error| panic!("analyse {}: {error:#}", tree.display()));
-            let mut text = serde_json::to_string_pretty(&document).expect("serialize dump");
-            text.push('\n');
-            std::fs::write(&out, text)
-                .unwrap_or_else(|error| panic!("write {}: {error}", out.display()));
+            write_document(&document, &out)
+                .unwrap_or_else(|error| panic!("write {}: {error:#}", out.display()));
         }
     }
 
@@ -889,7 +1051,7 @@ mod tests {
                 copy_case(&case, &tree);
                 let document = dump_tree(&tree, &["syntax"], false, None, None, None)
                     .unwrap_or_else(|error| panic!("analyse {id}: {error:#}"));
-                for function in document["functions"].as_array().expect("functions") {
+                for function in document.rows("functions") {
                     let key = function["key"].as_str().expect("function key");
                     keys.push(format!("{id}\t{key}"));
                 }
@@ -928,6 +1090,89 @@ mod tests {
             "construct functions lost or renamed (set {FUNCTION_KEYS_UPDATE_ENV}=1 only when the change is intended):\n{}",
             missing.join("\n")
         );
+    }
+
+    /// The document as one tree, which is what it was written from before.
+    fn as_tree(document: &Document) -> Value {
+        let mut tree = document.skeleton.clone();
+        for key in document.rows.keys() {
+            tree.insert((*key).to_string(), Value::Array(document.rows(key)));
+        }
+        Value::Object(tree)
+    }
+
+    fn written(document: &Document) -> String {
+        let mut out = Vec::new();
+        document.write_pretty(&mut out).expect("write to memory");
+        String::from_utf8(out).expect("JSON is UTF-8")
+    }
+
+    #[test]
+    fn a_document_is_written_as_its_tree_pretty_prints() {
+        let nested = json!({
+            "site": "src/a \"quoted\"\\path\n.js@1..2",
+            "function": null,
+            "symbol": {"key": "k", "name": "λ", "kind": "Function", "empty": {}},
+            "assumptions": ["one", "two"],
+            "none": [],
+            "count": 3,
+            "ok": true,
+        });
+        let Value::Object(skeleton) = json!({
+            "schema": "test",
+            "capabilities": ["syntax", "call_graph"],
+            "nothing": {},
+            "none": [],
+            "solver_budget": {"status": "Complete", "reasons": []},
+            "many": null,
+            "one": null,
+            "empty": null,
+            "references_by_file": {"a.js": {"Resolved": 2}},
+        }) else {
+            unreachable!()
+        };
+        let mut document = Document {
+            skeleton,
+            rows: BTreeMap::from([
+                (
+                    "many",
+                    Rows::sorted(
+                        [nested.clone(), json!({"b": 2}), json!("text"), json!(7)].into_iter(),
+                    ),
+                ),
+                ("one", Rows::sorted([nested].into_iter())),
+                ("empty", Rows::sorted(std::iter::empty())),
+            ]),
+        };
+        document.set(
+            "ts_types",
+            json!({"callsites": 0, "diagnostics": ["a", "b"]}),
+        );
+        document.set("schema", json!("replaced in place"));
+
+        assert_eq!(
+            written(&document),
+            serde_json::to_string_pretty(&as_tree(&document)).expect("serialize tree")
+        );
+
+        document.skeleton.clear();
+        document.rows.clear();
+        assert_eq!(written(&document), "{}");
+    }
+
+    #[test]
+    fn document_rows_are_sorted_by_their_compact_text() {
+        let rows = [
+            json!({"a": 10}),
+            json!({"a": 9}),
+            json!({"a": 1, "b": [1, 2]}),
+        ];
+        let kept: Vec<Value> = Rows::sorted(rows.clone().into_iter())
+            .0
+            .iter()
+            .map(|row| serde_json::from_str(row.compact()).expect("a row is JSON"))
+            .collect();
+        assert_eq!(kept, sorted(rows.into_iter()));
     }
 
     #[test]

@@ -172,20 +172,12 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     let ts_direct_bindings = collect_ts_direct_binding_collection(db);
     checkpoint("ts_direct_bindings");
 
-    // Step: refresh private TS object-model rows. This keeps the projection's
-    // consumed object/property facts deterministic and digest-visible without
-    // promoting a public object-model provider surface.
-    let object_model = ts_direct_bindings.object_model_output();
-    if let Err(error) = db.replace_ts_object_model_facts(object_model) {
-        return SemanticGraphProviderRunOutput {
-            diagnostics: vec![provider_error_diagnostic(error.to_string())],
-            cache_stats,
-            output_digest: None,
-            execution: ProviderExecution::Failed {
-                stage: ProviderFailureStage::Validation,
-                reason: ProviderFailureReason::ValidationRejected,
-            },
-        };
+    // Step: check the private TS object-model rows before the build reads
+    // them. The rows are built once: the build below borrows them and the
+    // database takes them afterwards, so rows it would reject stop the run
+    // here, before any graph is built from them.
+    if let Err(error) = db.validate_ts_object_model_facts(ts_direct_bindings.object_model()) {
+        return object_model_rejected(error, cache_stats);
     }
 
     // Step: project + normalize. The build is read-only; normalized() fixes the
@@ -217,6 +209,13 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     };
 
     checkpoint("adaptation_models");
+    // Step: refresh private TS object-model rows. This keeps the projection's
+    // consumed object/property facts deterministic and digest-visible without
+    // promoting a public object-model provider surface. The digest below
+    // reads them from the database.
+    if let Err(error) = db.replace_ts_object_model_facts(ts_direct_bindings.into_object_model()) {
+        return object_model_rejected(error, cache_stats);
+    }
     // Step: digest over the stored stable KEYS (never dense IDs — see
     // `semantic_graph_output_digest`), with the empty-output sentinel.
     let output_digest = semantic_graph_output_digest(
@@ -271,6 +270,22 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
                 stage: ProviderFailureStage::Validation,
                 reason: ProviderFailureReason::ValidationRejected,
             },
+        },
+    }
+}
+
+/// The run output for object-model rows the database does not accept.
+fn object_model_rejected(
+    error: impl std::fmt::Display,
+    cache_stats: CacheStats,
+) -> SemanticGraphProviderRunOutput {
+    SemanticGraphProviderRunOutput {
+        diagnostics: vec![provider_error_diagnostic(error.to_string())],
+        cache_stats,
+        output_digest: None,
+        execution: ProviderExecution::Failed {
+            stage: ProviderFailureStage::Validation,
+            reason: ProviderFailureReason::ValidationRejected,
         },
     }
 }

@@ -22,6 +22,9 @@ pub struct TsFileAnalysis {
     pub file: crate::internal_core::FileId,
     pub inventory: TsInventoryOutput,
     pub scope: TsScopeOutput,
+    /// The file's object-model rows. The collection of all files moves them
+    /// into its own list once its direct bindings are read, and this is
+    /// empty from then on.
     pub object_model: TsObjectModelOutput,
     pub(crate) value_flows: TsValueFlows,
 }
