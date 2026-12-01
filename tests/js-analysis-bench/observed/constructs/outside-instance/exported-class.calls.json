@@ -1,0 +1,69 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 5,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@131..154",
+      "name": "format"
+    },
+    {
+      "function": "main.js@177..297",
+      "name": "parse"
+    },
+    {
+      "function": "main.js@301..361",
+      "name": "peek"
+    },
+    {
+      "function": "main.js@365..451",
+      "name": "describe"
+    },
+    {
+      "function": "main.js@45..173",
+      "name": "constructor"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@218..229",
+      "syntax": "member",
+      "callee": "main.js@301..361",
+      "callee_name": "peek"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@257..275",
+      "syntax": "member",
+      "callee": "main.js@131..154",
+      "callee_name": "format"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@418..432",
+      "syntax": "member",
+      "callee": "main.js@177..297",
+      "callee_name": "parse"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@601..637",
+      "syntax": "member",
+      "callee": "main.js@45..173",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@671..687",
+      "syntax": "identifier",
+      "callee": "main.js@365..451",
+      "callee_name": "describe"
+    }
+  ]
+}

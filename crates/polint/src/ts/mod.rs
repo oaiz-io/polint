@@ -60,6 +60,8 @@ mod direct_call_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod exact_claim_soundness_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
+mod method_call_tests;
+#[cfg(all(test, feature = "lang-typescript"))]
 mod package_graph_composition_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod package_graph_corrections_tests;

@@ -1,0 +1,101 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 6,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@109..203",
+      "name": "greet"
+    },
+    {
+      "function": "main.js@229..282",
+      "name": "label"
+    },
+    {
+      "function": "main.js@29..84",
+      "name": "Base"
+    },
+    {
+      "function": "main.js@316..398",
+      "name": "constructor"
+    },
+    {
+      "function": "main.js@402..490",
+      "name": "label"
+    },
+    {
+      "function": "main.js@494..566",
+      "name": "run"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@158..170",
+      "syntax": "member",
+      "callee": "main.js@229..282",
+      "callee_name": "label"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@158..170",
+      "syntax": "member",
+      "callee": "main.js@402..490",
+      "callee_name": "label"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@367..378",
+      "syntax": "super",
+      "callee": "main.js@29..84",
+      "callee_name": "Base"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@450..463",
+      "syntax": "super-member",
+      "callee": "main.js@229..282",
+      "callee_name": "label"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@535..547",
+      "syntax": "member",
+      "callee": "main.js@109..203",
+      "callee_name": "greet"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@705..740",
+      "syntax": "identifier",
+      "callee": "main.js@494..566",
+      "callee_name": "run"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@709..739",
+      "syntax": "member",
+      "callee": "main.js@29..84",
+      "callee_name": "Base"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@771..809",
+      "syntax": "identifier",
+      "callee": "main.js@494..566",
+      "callee_name": "run"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@775..808",
+      "syntax": "member",
+      "callee": "main.js@316..398",
+      "callee_name": "constructor"
+    }
+  ]
+}

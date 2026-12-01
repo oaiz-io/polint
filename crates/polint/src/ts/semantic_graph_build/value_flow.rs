@@ -612,6 +612,21 @@ impl FileProjection<'_, '_> {
             });
         }
         let site = real_site.filter(|site| named.is_some() || !self.earlier_callees.contains(site));
+        if named.is_some() {
+            // The functions the rows find at a site they leave open, read
+            // from a receiver outside code may have constructed, are callee
+            // values of the site. The instance they are read from is not a
+            // value of the graph: outside code holds it.
+            for token in described.open_named.get(&call.site).into_iter().flatten() {
+                if let Token::Function(file, span) = token
+                    && let Some(function) =
+                        self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+                {
+                    let src = function.node;
+                    self.push(ConstraintKind::CopyEdge { dst: callee, src });
+                }
+            }
+        }
         if let (Some(params), None) = (named, call.spread_from) {
             // A parameter the call leaves out is `undefined`.
             let prim = self.var(FlowVar::Prim, false);
@@ -739,6 +754,7 @@ impl FileProjection<'_, '_> {
         let suffix = match object {
             Obj::Site(span) => format!("{}:{}", span.0, span.1),
             Obj::Prototype(span) => format!("prototype#{}:{}", span.0, span.1),
+            Obj::Instance((start, end)) => format!("instance#{start}:{end}"),
             Obj::Namespace => "namespace".into(),
             Obj::Module => "module".into(),
             Obj::Exports => "exports".into(),

@@ -23,8 +23,25 @@ export { parse };
 ";
 
 /// `this.name()` is answered by points-to with a heuristic edge, which claims
-/// no tier, while the base layer marks the site unresolved.
+/// no tier, while the base layer marks the site unresolved: only the method
+/// reaches outside code, so nothing says what `this` holds when it is called.
 const METHOD_THROUGH_THIS: &str = "\
+class Command {
+  name() {
+    return \"command\";
+  }
+  describe() {
+    return this.name();
+  }
+}
+const command = new Command();
+module.exports = { describe: command.describe };
+";
+
+/// `this.name()` in a method of a class outside code can construct: `this`
+/// may be an instance outside code made, so the class's `name` is a
+/// conservative candidate, and the site stays open.
+const METHOD_OF_EXPORTED_CLASS: &str = "\
 class Command {
   name() {
     return \"command\";
@@ -194,4 +211,44 @@ fn a_site_whose_refined_edges_claim_nothing_keeps_its_unresolved_row() {
             .any(|edge| edge.status != CallTargetStatus::Resolved),
         "the refined answer has no unresolved row"
     );
+}
+
+#[test]
+fn a_method_of_an_exported_class_has_its_class_method_as_an_open_candidate() {
+    for (plan, capabilities) in [("base", BASE), ("refined", REFINED)] {
+        let output = run(METHOD_OF_EXPORTED_CLASS, capabilities);
+        let site = member_site(&output, "name");
+        let function = output
+            .db
+            .functions()
+            .iter()
+            .find(|function| function.name.ends_with("name"))
+            .expect("the method");
+        let refined = output
+            .db
+            .refined_call_edges()
+            .iter()
+            .filter(|edge| edge.site == site.id)
+            .collect::<Vec<_>>();
+        assert!(
+            refined
+                .iter()
+                .any(|edge| edge.status == CallTargetStatus::Resolved
+                    && edge.target_function == Some(function.id)
+                    && edge.precision.tier() == ClaimTier::Conservative),
+            "{plan}: the class's method is a conservative candidate"
+        );
+        assert!(
+            refined
+                .iter()
+                .all(|edge| edge.precision.tier() != ClaimTier::Exact),
+            "{plan}: a candidate claims an exact edge"
+        );
+        assert!(
+            refined
+                .iter()
+                .any(|edge| edge.status != CallTargetStatus::Resolved),
+            "{plan}: the site is not left open"
+        );
+    }
 }
