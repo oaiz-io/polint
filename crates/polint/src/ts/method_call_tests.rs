@@ -261,3 +261,133 @@ fn a_class_outside_code_cannot_reach_keeps_its_exact_answers() {
     assert_eq!(answer.exact, BTreeSet::from(["Counter.step".to_string()]));
     assert!(answer.conservative.is_empty());
 }
+
+const ALIASED_THIS_AND_CHAIN: &str = r#"
+class Builder {
+  constructor() {
+    this.value = "";
+  }
+  setValue(v) {
+    this.value = v;
+    return this;
+  }
+  build() {
+    const self = this;
+    return self.format();
+  }
+  format() {
+    return this.value;
+  }
+  run() {
+    return this.setValue("ok").build();
+  }
+}
+module.exports = { Builder };
+"#;
+
+#[test]
+fn aliased_this_and_method_chaining_keep_conservative_open_candidates() {
+    assert_eq!(
+        served(ALIASED_THIS_AND_CHAIN, "self.format()"),
+        candidates(&["Builder.format"])
+    );
+    assert_eq!(
+        served(ALIASED_THIS_AND_CHAIN, r#"this.setValue("ok").build()"#),
+        candidates(&["Builder.build"])
+    );
+}
+
+const PRIVATE_BASE_EXPORTED_SUBCLASS: &str = r#"
+class Base {
+  greet() {
+    return this.label();
+  }
+  label() {
+    return "base";
+  }
+}
+class Derived extends Base {
+  label() {
+    return "derived";
+  }
+}
+module.exports = { Derived };
+"#;
+
+#[test]
+fn exported_subclass_of_private_base_feeds_this_in_inherited_method() {
+    // Outside code can reach `Base` through `Object.getPrototypeOf(Derived)`
+    // and construct either class, so both `Base.label` and `Derived.label`
+    // are conservative candidates.
+    assert_eq!(
+        served(PRIVATE_BASE_EXPORTED_SUBCLASS, "this.label()"),
+        candidates(&["Base.label", "Derived.label"])
+    );
+}
+
+const STATIC_AND_CLOSED_HELPER: &str = r#"
+class Exported {
+  static create() {
+    return new Exported();
+  }
+  peek() {
+    return "exported";
+  }
+  run(other) {
+    this.create();
+    return other.create();
+  }
+}
+class Internal {
+  peek() {
+    return "internal";
+  }
+}
+function closedHelper(item) {
+  return item.peek();
+}
+closedHelper(new Internal());
+module.exports = { Exported };
+"#;
+
+#[test]
+fn static_methods_are_not_instance_candidates_and_closed_helpers_stay_exact() {
+    let on_this = served(STATIC_AND_CLOSED_HELPER, "this.create()");
+    assert!(on_this.exact.is_empty());
+    assert!(!on_this.conservative.contains("Exported.create"));
+    assert!(on_this.open);
+
+    let on_param = served(STATIC_AND_CLOSED_HELPER, "other.create()");
+    assert!(on_param.exact.is_empty());
+    assert!(!on_param.conservative.contains("Exported.create"));
+    assert!(on_param.open);
+
+    let closed = served(STATIC_AND_CLOSED_HELPER, "item.peek()");
+    assert_eq!(closed.exact, BTreeSet::from(["Internal.peek".to_string()]));
+    assert!(closed.conservative.is_empty());
+}
+
+const PROTOTYPE_CYCLE: &str = r#"
+function A() {}
+function B() {}
+A.prototype.ping = function ping() {
+  return this.pong();
+};
+B.prototype.pong = function pong() {
+  return this.ping();
+};
+A.prototype.__proto__ = B.prototype;
+B.prototype.__proto__ = A.prototype;
+module.exports = { A, B };
+"#;
+
+#[test]
+fn cyclic_prototypes_on_exported_constructors_terminate_and_stay_open() {
+    let ping = served(PROTOTYPE_CYCLE, "this.pong()");
+    assert!(ping.exact.is_empty());
+    assert!(ping.open);
+
+    let pong = served(PROTOTYPE_CYCLE, "this.ping()");
+    assert!(pong.exact.is_empty());
+    assert!(pong.open);
+}

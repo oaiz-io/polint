@@ -612,18 +612,25 @@ impl FileProjection<'_, '_> {
             });
         }
         let site = real_site.filter(|site| named.is_some() || !self.earlier_callees.contains(site));
-        if named.is_some() {
-            // The functions the rows find at a site they leave open, read
-            // from a receiver outside code may have constructed, are callee
-            // values of the site. The instance they are read from is not a
-            // value of the graph: outside code holds it.
-            for token in described.open_named.get(&call.site).into_iter().flatten() {
-                if let Token::Function(file, span) = token
-                    && let Some(function) =
-                        self.all_nodes[&self.file_ids[*file as usize]].function(*span)
-                {
-                    let src = function.node;
-                    self.push(ConstraintKind::CopyEdge { dst: callee, src });
+        if named.is_some()
+            && let Some(tokens) = described.open_named.get(&index)
+            && !tokens.is_empty()
+            && !matches!(call.callee, FlowVar::Open | FlowVar::Prim)
+        {
+            let open = self.var(FlowVar::Open, false);
+            if callee != open {
+                // The functions the rows find at a call they leave open, read
+                // from a receiver outside code may have constructed, are callee
+                // values of the call. The instance they are read from is not a
+                // value of the graph: outside code holds it.
+                for token in tokens {
+                    if let Token::Function(file, span) = token
+                        && let Some(function) =
+                            self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+                    {
+                        let src = function.node;
+                        self.push(ConstraintKind::CopyEdge { dst: callee, src });
+                    }
                 }
             }
         }

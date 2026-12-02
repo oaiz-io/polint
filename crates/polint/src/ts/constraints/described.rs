@@ -49,10 +49,10 @@ pub(crate) enum Token {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) named: BTreeMap<FlowSpan, u8>,
-    /// Named sites whose callee is read from a receiver outside code may
-    /// have constructed, and whose callee set also holds an unknown value:
-    /// the functions the set holds, which the site may call.
-    pub(crate) open_named: BTreeMap<FlowSpan, BTreeSet<Token>>,
+    /// Named calls (by call index) whose callee is read from a receiver
+    /// outside code may have constructed, and whose callee set also holds an
+    /// unknown value: the functions the set holds, which the call may invoke.
+    pub(crate) open_named: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) open: BTreeSet<FlowVar>,
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
@@ -599,18 +599,25 @@ impl<'a> Solve<'a> {
             let mut read = BTreeSet::new();
             // Outside code hands a receiver in through a parameter: the
             // parameters, and the bindings a parameter is copied into.
+            let mut copies_from = HashMap::<FlowVar, Vec<FlowVar>>::new();
             let mut receivers = BTreeSet::new();
-            loop {
-                let before = receivers.len();
-                for flow in &flows.rows {
-                    if let FlowRow::Copy { dst, src } = flow
-                        && (matches!(src, FlowVar::Param(..)) || receivers.contains(src))
-                    {
-                        receivers.insert(*dst);
+            let mut pending = VecDeque::new();
+            for flow in &flows.rows {
+                if let FlowRow::Copy { dst, src } = flow {
+                    if matches!(src, FlowVar::Param(..)) {
+                        if receivers.insert(*dst) {
+                            pending.push_back(*dst);
+                        }
+                    } else {
+                        copies_from.entry(*src).or_default().push(*dst);
                     }
                 }
-                if receivers.len() == before {
-                    break;
+            }
+            while let Some(var) = pending.pop_front() {
+                for &dst in copies_from.get(&var).into_iter().flatten() {
+                    if receivers.insert(dst) {
+                        pending.push_back(dst);
+                    }
                 }
             }
             for (row, flow) in flows.rows.iter().enumerate() {
@@ -1209,15 +1216,19 @@ impl<'a> Solve<'a> {
         file: usize,
         var: FlowVar,
         loads_by_dst: &HashMap<FlowVar, Vec<(usize, FlowVar)>>,
-        depth: u8,
     ) -> bool {
-        loads_by_dst
-            .get(&var)
-            .into_iter()
-            .flatten()
-            .any(|&(row, base)| {
-                self.outside_reads.contains(&(file, row))
-                    || self.index.get(&(file, base)).is_some_and(|&node| {
+        let mut seen = HashSet::new();
+        seen.insert(var);
+        let mut queue = VecDeque::from([(var, 0u8)]);
+        while let Some((current, depth)) = queue.pop_front() {
+            for &(row, base) in loads_by_dst.get(&current).into_iter().flatten() {
+                let base_file = if matches!(base, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
+                    usize::MAX
+                } else {
+                    file
+                };
+                if self.outside_reads.contains(&(file, row))
+                    || self.index.get(&(base_file, base)).is_some_and(|&node| {
                         self.sets[node].iter().any(|token| {
                             matches!(
                                 self.tokens[token as usize],
@@ -1225,8 +1236,15 @@ impl<'a> Solve<'a> {
                             )
                         })
                     })
-                    || (depth < 4 && self.read_on_instance(file, base, loads_by_dst, depth + 1))
-            })
+                {
+                    return true;
+                }
+                if depth < 4 && seen.insert(base) {
+                    queue.push_back((base, depth + 1));
+                }
+            }
+        }
+        false
     }
 
     fn run(&mut self) {
@@ -1283,7 +1301,7 @@ impl<'a> Solve<'a> {
             // holds an outside instance. Elsewhere the unknown value says
             // only that the object read from escaped, and the earlier answer
             // at the site stands.
-            let mut open = BTreeMap::<FlowSpan, BTreeSet<Token>>::new();
+            let mut open = BTreeMap::<usize, BTreeSet<Token>>::new();
             let mut unnamed = BTreeSet::<FlowSpan>::new();
             let mut loads_by_dst = HashMap::<FlowVar, Vec<(usize, FlowVar)>>::new();
             for (row, flow) in flows.rows.iter().enumerate() {
@@ -1326,8 +1344,8 @@ impl<'a> Solve<'a> {
                 let entry = sites.entry(call.site).or_insert(Some(0));
                 *entry = entry.zip(pad).map(|(held, pad)| held.max(pad));
                 if set.contains(UNKNOWN) {
-                    if self.read_on_instance(file, call.callee, &loads_by_dst, 0) {
-                        open.entry(call.site).or_default().extend(
+                    if self.read_on_instance(file, call.callee, &loads_by_dst) {
+                        open.entry(index).or_default().extend(
                             set.iter()
                                 .map(|token| self.tokens[token as usize])
                                 .filter(|token| matches!(token, Token::Function(..))),
@@ -1342,7 +1360,7 @@ impl<'a> Solve<'a> {
                 .filter(|(site, _)| !unnamed.contains(site))
                 .filter_map(|(site, pad)| Some((site, pad?)))
                 .collect::<BTreeMap<_, _>>();
-            open.retain(|site, _| named.contains_key(site));
+            open.retain(|&index, _| named.contains_key(&flows.calls[index].site));
             self.descriptions[file].open_named = open;
             self.descriptions[file].named = named;
         }
@@ -1909,5 +1927,60 @@ mod tests {
         );
         unlowered.lowered = false;
         assert_eq!(describe(&unlowered, |_| true), Described::default());
+    }
+
+    #[test]
+    fn open_named_is_isolated_per_call_index_and_follows_reverse_param_copy_chain() {
+        let mut file_flows = flows(
+            vec![
+                // Export F (constructible) with prototype method G so an outside instance exists.
+                FlowRow::Alloc {
+                    dst: FlowVar::Exports,
+                    object: FlowObject::Exports,
+                },
+                FlowRow::Store {
+                    base: FlowVar::Exports,
+                    field: "exact:F".into(),
+                    src: FlowVar::Function(F),
+                },
+                FlowRow::Load {
+                    dst: FlowVar::Temp(1),
+                    base: FlowVar::Function(F),
+                    field: "exact:prototype".into(),
+                },
+                FlowRow::Store {
+                    base: FlowVar::Temp(1),
+                    field: "exact:run".into(),
+                    src: FlowVar::Function(G),
+                },
+                // Reverse-ordered copy chain from Param(F, 0) -> Local(2) -> Local(1) -> Local(0).
+                copy(FlowVar::Local(0), FlowVar::Local(1)),
+                copy(FlowVar::Local(1), FlowVar::Local(2)),
+                copy(FlowVar::Local(2), FlowVar::Param(F, 0)),
+                FlowRow::Load {
+                    dst: FlowVar::Temp(2),
+                    base: FlowVar::Local(0),
+                    field: "exact:run".into(),
+                },
+                copy(FlowVar::Local(3), FlowVar::Function(G)),
+            ],
+            vec![
+                // Call 0: closed call at SITE.
+                call(FlowVar::Local(3), Vec::new()),
+                // Call 1: open call read from outside-instance receiver at the same SITE.
+                call(FlowVar::Temp(2), Vec::new()),
+            ],
+        );
+        file_flows.functions[0].invocable = Invocable {
+            call: true,
+            construct: true,
+        };
+        let described = describe(&file_flows, |_| true);
+        assert!(described.named.contains_key(&SITE));
+        assert!(!described.open_named.contains_key(&0));
+        assert_eq!(
+            described.open_named.get(&1),
+            Some(&BTreeSet::from([Token::Function(0, G)]))
+        );
     }
 }
