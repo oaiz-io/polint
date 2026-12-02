@@ -1,0 +1,3 @@
+construct = "outside-instance"
+held_out = true
+description = "A constructor function and a class that extends it, both constructed by outside code: a prototype method calls a method the subclass overrides through this, and a function calls the inherited method on a parameter."

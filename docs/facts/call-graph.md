@@ -181,6 +181,30 @@ unary and binary expressions (`!function () { ... }()`). A call through a
 comma sequence, `(0, m.f)(x)` as compilers emit for imports, is a call of its
 last operand, `m.f`, run with `this` undefined.
 
+A class or constructor function that code outside the analysed files can
+reach (an export, or a value passed to code the analysis does not see) is
+also constructed there. `PointsTo` reads such an instance where the outside
+code may hand it in:
+
+- `this` of an escaped method holds the instances whose prototype chain
+  reaches the object the method is stored on, so `this.m()` in a class method
+  or in `F.prototype.g = function () { ... }` has the `m` of that class and
+  of every subclass in the analysed files as candidates;
+- `this` of the constructor holds its instance, so a function the constructor
+  stores on `this` is a candidate wherever the field is read;
+- a field read from a value outside code passes in (a parameter of an
+  exported function, say) is also read from every such instance: `cmd.name()`
+  lists the `name` method of each class outside code can construct that has
+  or inherits one.
+
+These edges are `Conservative`, and the site stays open with the inflow that
+reached it (`InwardThis`, `InwardParameter`, `EscapedObject`): outside code may
+pass any other value, and may construct a subclass of its own. The candidates
+are answers at the call site only: a method read from such an instance and
+passed on as a value is not followed further, and a call through `super` is
+not answered this way. A class nothing outside reaches is answered from the
+instances the analysed code creates, as before.
+
 ## Optional use
 
 A rule that can do without the graph requests `Option<CallGraph<'_>>`. When the

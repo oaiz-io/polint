@@ -18,6 +18,10 @@ use super::{FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
 pub(crate) enum Obj {
     Site(FlowSpan),
     Prototype(FlowSpan),
+    /// An instance outside code constructs with the function of this span:
+    /// it inherits from what the function's `prototype` holds, and outside
+    /// code holds it, so it has escaped.
+    Instance(FlowSpan),
     Namespace,
     Module,
     Exports,
@@ -45,6 +49,10 @@ pub(crate) enum Token {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) named: BTreeMap<FlowSpan, u8>,
+    /// Named calls (by call index) whose callee is read from a receiver
+    /// outside code may have constructed, and whose callee set also holds an
+    /// unknown value: the functions the set holds, which the call may invoke.
+    pub(crate) open_named: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) open: BTreeSet<FlowVar>,
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
@@ -218,11 +226,22 @@ impl Iterator for TokenIter<'_> {
 
 #[derive(Clone, Copy)]
 struct Load {
+    /// [`OUTSIDE_FIELD`] for the read of a field from the outside instances.
     file: usize,
     row: usize,
     dst: usize,
     field: usize,
+    /// Whether a read from an outside value also reads the field from the
+    /// outside instances: a read from a parameter, through which outside
+    /// code hands a receiver in. An unknown value reaches other bindings
+    /// too, from an escaped object outside code may write; and what `this`
+    /// of a method holds from outside is given by the objects the method is
+    /// stored on.
+    outside: bool,
 }
+
+/// The file of a [`Load`] that reads a field from the outside instances.
+const OUTSIDE_FIELD: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
 struct Store {
@@ -327,6 +346,22 @@ struct Solve<'a> {
     export: usize,
     prototype: usize,
     proto: usize,
+    /// Functions with a node that `new` may invoke.
+    constructible: HashSet<(u32, FlowSpan)>,
+    /// Functions that may have an outside instance, to check once the queue
+    /// drains.
+    constructors: Vec<Tok>,
+    /// By function token: whether it has an outside instance.
+    constructed: HashSet<Tok>,
+    /// The outside instances, in the order they were made.
+    outside: Vec<Tok>,
+    /// By field: the node that reads it from every outside instance, in the
+    /// order they were made.
+    outside_fields: HashMap<usize, usize>,
+    outside_field_list: Vec<(usize, usize)>,
+    /// Loads, by file and row, of a field from an outside value, which also
+    /// read the field from every outside instance.
+    outside_reads: HashSet<(usize, usize)>,
 }
 
 impl<'a> Solve<'a> {
@@ -366,6 +401,13 @@ impl<'a> Solve<'a> {
             export: 0,
             prototype: 0,
             proto: 0,
+            constructible: HashSet::new(),
+            constructors: Vec::new(),
+            constructed: HashSet::new(),
+            outside: Vec::new(),
+            outside_fields: HashMap::new(),
+            outside_field_list: Vec::new(),
+            outside_reads: HashSet::new(),
         };
         solve.sink = solve.var(0, FlowVar::Sink);
         solve.export = solve.node(None);
@@ -423,6 +465,9 @@ impl<'a> Solve<'a> {
         for &(file, span) in self.functions.keys() {
             tokens.push(Token::Function(file, span));
             tokens.push(Token::Object(file, Obj::Prototype(span)));
+        }
+        for &(file, span) in &self.constructible {
+            tokens.push(Token::Object(file, Obj::Instance(span)));
         }
         for (file, flows) in self.files.iter().enumerate() {
             if !flows.lowered {
@@ -510,6 +555,7 @@ impl<'a> Solve<'a> {
             self.add(node, object);
             self.store_field(token, field);
             self.descriptions[file as usize].prototypes.insert(span);
+            self.constructors.push(token);
         }
         node
     }
@@ -534,6 +580,9 @@ impl<'a> Solve<'a> {
                 if has_node(file, function.span) {
                     self.functions
                         .insert((file as u32, function.span), function.params);
+                    if function.invocable.construct {
+                        self.constructible.insert((file as u32, function.span));
+                    }
                 }
             }
         }
@@ -548,6 +597,29 @@ impl<'a> Solve<'a> {
             }
             let mut written = BTreeSet::new();
             let mut read = BTreeSet::new();
+            // Outside code hands a receiver in through a parameter: the
+            // parameters, and the bindings a parameter is copied into.
+            let mut copies_from = HashMap::<FlowVar, Vec<FlowVar>>::new();
+            let mut receivers = BTreeSet::new();
+            let mut pending = VecDeque::new();
+            for flow in &flows.rows {
+                if let FlowRow::Copy { dst, src } = flow {
+                    if matches!(src, FlowVar::Param(..)) {
+                        if receivers.insert(*dst) {
+                            pending.push_back(*dst);
+                        }
+                    } else {
+                        copies_from.entry(*src).or_default().push(*dst);
+                    }
+                }
+            }
+            while let Some(var) = pending.pop_front() {
+                for &dst in copies_from.get(&var).into_iter().flatten() {
+                    if receivers.insert(dst) {
+                        pending.push_back(dst);
+                    }
+                }
+            }
             for (row, flow) in flows.rows.iter().enumerate() {
                 match flow {
                     FlowRow::Copy { dst, src } => {
@@ -565,6 +637,8 @@ impl<'a> Solve<'a> {
                     FlowRow::Load { dst, base, field } => {
                         written.insert(*dst);
                         read.insert(*base);
+                        let outside =
+                            matches!(base, FlowVar::Param(..)) || receivers.contains(base);
                         let (dst, base, field) = (
                             self.var(file, *dst),
                             self.var(file, *base),
@@ -575,6 +649,7 @@ impl<'a> Solve<'a> {
                             row,
                             dst,
                             field,
+                            outside,
                         });
                     }
                     FlowRow::Store { base, field, src } => {
@@ -675,12 +750,15 @@ impl<'a> Solve<'a> {
             Token::Function(file, span) => {
                 let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
                 self.open_signature(file, span, params, boundary);
+                self.constructors.push(token);
                 if escape {
                     self.descriptions[file as usize]
                         .escaped_functions
                         .insert(span);
                 }
             }
+            // An outside instance is not a value of the graph.
+            Token::Object(_, Obj::Instance(_)) => {}
             Token::Object(file, object) if escape => {
                 self.descriptions[file as usize]
                     .escaped_objects
@@ -714,6 +792,18 @@ impl<'a> Solve<'a> {
                     UNKNOWN
                 },
             );
+            // An outside value may be an instance outside code made with a
+            // constructor of the package. Its internal slots and prototype
+            // link are not fields a program reads by name.
+            if token == UNKNOWN
+                && load.outside
+                && !self.internal[load.field]
+                && load.field != self.proto
+            {
+                let node = self.outside_field(load.field);
+                self.edge(node, load.dst);
+                self.outside_reads.insert((load.file, load.row));
+            }
             return;
         }
         let slot = self.slot(token, load.field);
@@ -863,7 +953,15 @@ impl<'a> Solve<'a> {
             self.edge(slot, load.dst);
             // The load's own row already reads a field the loaded object
             // stores itself; only a field held up the chain needs a lookup.
-            if holder != token {
+            // What an outside instance holds reaches the graph only as the
+            // candidates of the sites it names.
+            if load.file != OUTSIDE_FIELD
+                && holder != token
+                && !matches!(
+                    self.tokens[token as usize],
+                    Token::Object(_, Obj::Instance(_))
+                )
+            {
                 self.descriptions[load.file]
                     .lookups
                     .insert((load.row, self.tokens[holder as usize]));
@@ -965,6 +1063,190 @@ impl<'a> Solve<'a> {
         escaped
     }
 
+    /// The node that reads `field` from every outside instance, now and as
+    /// more are made.
+    fn outside_field(&mut self, field: usize) -> usize {
+        if let Some(&node) = self.outside_fields.get(&field) {
+            return node;
+        }
+        let node = self.node(None);
+        self.outside_fields.insert(field, node);
+        self.outside_field_list.push((field, node));
+        for index in 0..self.outside.len() {
+            let instance = self.outside[index];
+            self.read_outside(field, node, instance);
+        }
+        node
+    }
+
+    fn read_outside(&mut self, field: usize, node: usize, instance: Tok) {
+        let load = Load {
+            file: OUTSIDE_FIELD,
+            row: usize::MAX,
+            dst: node,
+            field,
+            outside: false,
+        };
+        self.load(load, instance);
+    }
+
+    /// Makes the outside instance of each function that outside code can
+    /// reach and construct with, and whose `prototype` the program reads:
+    /// an escaped object that inherits from what `prototype` holds, and
+    /// `this` of the function when outside code constructs with it. A
+    /// function whose `prototype` nothing reads gives its instances nothing
+    /// to inherit, so it is left without one. Says whether one was made.
+    fn construct_outside(&mut self) -> bool {
+        let mut made = false;
+        let mut index = 0;
+        while index < self.constructors.len() {
+            let function = self.constructors[index];
+            index += 1;
+            let Token::Function(file, span) = self.tokens[function as usize] else {
+                continue;
+            };
+            if !self.constructible.contains(&(file, span))
+                || !(self.escaped[function as usize] || self.exported[function as usize])
+                || !self.slots.contains_key(&(function, self.prototype))
+                || !self.constructed.insert(function)
+            {
+                continue;
+            }
+            let instance = self.tok(Token::Object(file, Obj::Instance(span)));
+            let prototype = self.slot(function, self.prototype);
+            let link = self.slot(instance, self.proto);
+            self.store_field(instance, self.proto);
+            self.edge(prototype, link);
+            self.receive(file, span, instance);
+            self.boundary(instance, true);
+            self.outside.push(instance);
+            for at in 0..self.outside_field_list.len() {
+                let (field, node) = self.outside_field_list[at];
+                self.read_outside(field, node, instance);
+            }
+            made = true;
+        }
+        self.constructors.clear();
+        made
+    }
+
+    /// Adds `instance` to `this` of the function of `span`; says whether it
+    /// was new there.
+    fn receive(&mut self, file: u32, span: FlowSpan, instance: Tok) -> bool {
+        let this = self.var(file as usize, FlowVar::This(span));
+        if self.sets[this].contains(instance) {
+            return false;
+        }
+        self.add(this, instance);
+        true
+    }
+
+    /// Outside code calls an escaped method on the objects that inherit the
+    /// object it is stored on: `this` of an escaped function stored in a
+    /// field of an object holds each outside instance whose prototype chain
+    /// reaches that object. Says whether `this` of any function grew.
+    fn receive_outside(&mut self) -> bool {
+        if self.outside.is_empty() {
+            return false;
+        }
+        // Every object on each instance's prototype chain, the instance
+        // itself included, with the instances that inherit it.
+        let mut inheritors = BTreeMap::<Tok, Vec<Tok>>::new();
+        for index in 0..self.outside.len() {
+            let instance = self.outside[index];
+            let mut seen = BTreeSet::from([instance]);
+            let mut frontier = vec![instance];
+            for _ in 0..16 {
+                let mut next = Vec::new();
+                for token in frontier {
+                    if let Some(&link) = self.slots.get(&(token, self.proto)) {
+                        for parent in self.sets[link].iter() {
+                            if parent != UNKNOWN && parent != PRIM && seen.insert(parent) {
+                                next.push(parent);
+                            }
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
+            }
+            for token in seen {
+                inheritors.entry(token).or_default().push(instance);
+            }
+        }
+        let mut grew = false;
+        for (holder, instances) in inheritors {
+            for at in 0..self.slots_of[holder as usize].len() {
+                let slot = self.slots_of[holder as usize][at];
+                if self.chain_link[slot] {
+                    continue;
+                }
+                let methods: Vec<(u32, FlowSpan)> = self.sets[slot]
+                    .iter()
+                    .filter_map(|token| match self.tokens[token as usize] {
+                        Token::Function(file, span) => Some((file, span)),
+                        _ => None,
+                    })
+                    .collect();
+                for (file, span) in methods {
+                    let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span))) else {
+                        continue;
+                    };
+                    // Only `this` outside code may bind: an escaped method's.
+                    if !self.sets[this].contains(UNKNOWN) {
+                        continue;
+                    }
+                    for &instance in &instances {
+                        grew |= self.receive(file, span, instance);
+                    }
+                }
+            }
+        }
+        grew
+    }
+
+    /// Whether one of the loads that write `var` reads its field from an
+    /// outside value or from a binding that holds an outside instance, or
+    /// reads it from what such a load wrote, a few fields deep
+    /// (`this.output.write()`).
+    fn read_on_instance(
+        &self,
+        file: usize,
+        var: FlowVar,
+        loads_by_dst: &HashMap<FlowVar, Vec<(usize, FlowVar)>>,
+    ) -> bool {
+        let mut seen = HashSet::new();
+        seen.insert(var);
+        let mut queue = VecDeque::from([(var, 0u8)]);
+        while let Some((current, depth)) = queue.pop_front() {
+            for &(row, base) in loads_by_dst.get(&current).into_iter().flatten() {
+                let base_file = if matches!(base, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
+                    usize::MAX
+                } else {
+                    file
+                };
+                if self.outside_reads.contains(&(file, row))
+                    || self.index.get(&(base_file, base)).is_some_and(|&node| {
+                        self.sets[node].iter().any(|token| {
+                            matches!(
+                                self.tokens[token as usize],
+                                Token::Object(_, Obj::Instance(_))
+                            )
+                        })
+                    })
+                {
+                    return true;
+                }
+                if depth < 4 && seen.insert(base) {
+                    queue.push_back((base, depth + 1));
+                }
+            }
+        }
+        false
+    }
+
     fn run(&mut self) {
         // How many lookups the walks kept from the last pass have answered.
         let mut answered = 0;
@@ -996,7 +1278,13 @@ impl<'a> Solve<'a> {
             debug_assert!(!self.chains_changed, "a lookup changed a chain");
             answered = recorded;
             if self.queue.is_empty() {
-                break;
+                // Outside instances and the methods they receive are read
+                // from the propagated sets, once they are settled.
+                let constructed = self.construct_outside();
+                let received = self.receive_outside();
+                if !(constructed || received || self.chains_changed) && self.queue.is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -1007,6 +1295,20 @@ impl<'a> Solve<'a> {
                 continue;
             }
             let mut sites = BTreeMap::<FlowSpan, Option<u8>>::new();
+            // A site whose callee set holds functions beside an unknown value
+            // is named only when its callee is read from a receiver outside
+            // code may have constructed: an outside value, or an object that
+            // holds an outside instance. Elsewhere the unknown value says
+            // only that the object read from escaped, and the earlier answer
+            // at the site stands.
+            let mut open = BTreeMap::<usize, BTreeSet<Token>>::new();
+            let mut unnamed = BTreeSet::<FlowSpan>::new();
+            let mut loads_by_dst = HashMap::<FlowVar, Vec<(usize, FlowVar)>>::new();
+            for (row, flow) in flows.rows.iter().enumerate() {
+                if let FlowRow::Load { dst, base, .. } = flow {
+                    loads_by_dst.entry(*dst).or_default().push((row, *base));
+                }
+            }
             for (index, call) in flows.calls.iter().enumerate() {
                 let callee_file =
                     if matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
@@ -1032,7 +1334,7 @@ impl<'a> Solve<'a> {
                             let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
                             pad = Some(pad.map_or(params, |held| held.max(params)));
                         }
-                        Token::Prim => {}
+                        Token::Prim | Token::Unknown => {}
                         _ => {
                             pad = None;
                             break;
@@ -1041,11 +1343,26 @@ impl<'a> Solve<'a> {
                 }
                 let entry = sites.entry(call.site).or_insert(Some(0));
                 *entry = entry.zip(pad).map(|(held, pad)| held.max(pad));
+                if set.contains(UNKNOWN) {
+                    if self.read_on_instance(file, call.callee, &loads_by_dst) {
+                        open.entry(index).or_default().extend(
+                            set.iter()
+                                .map(|token| self.tokens[token as usize])
+                                .filter(|token| matches!(token, Token::Function(..))),
+                        );
+                    } else {
+                        unnamed.insert(call.site);
+                    }
+                }
             }
-            self.descriptions[file].named = sites
+            let named = sites
                 .into_iter()
+                .filter(|(site, _)| !unnamed.contains(site))
                 .filter_map(|(site, pad)| Some((site, pad?)))
-                .collect();
+                .collect::<BTreeMap<_, _>>();
+            open.retain(|&index, _| named.contains_key(&flows.calls[index].site));
+            self.descriptions[file].open_named = open;
+            self.descriptions[file].named = named;
         }
         for (var, set) in self.vars.iter().zip(&self.sets) {
             if let Some((file, var)) = var
@@ -1610,5 +1927,60 @@ mod tests {
         );
         unlowered.lowered = false;
         assert_eq!(describe(&unlowered, |_| true), Described::default());
+    }
+
+    #[test]
+    fn open_named_is_isolated_per_call_index_and_follows_reverse_param_copy_chain() {
+        let mut file_flows = flows(
+            vec![
+                // Export F (constructible) with prototype method G so an outside instance exists.
+                FlowRow::Alloc {
+                    dst: FlowVar::Exports,
+                    object: FlowObject::Exports,
+                },
+                FlowRow::Store {
+                    base: FlowVar::Exports,
+                    field: "exact:F".into(),
+                    src: FlowVar::Function(F),
+                },
+                FlowRow::Load {
+                    dst: FlowVar::Temp(1),
+                    base: FlowVar::Function(F),
+                    field: "exact:prototype".into(),
+                },
+                FlowRow::Store {
+                    base: FlowVar::Temp(1),
+                    field: "exact:run".into(),
+                    src: FlowVar::Function(G),
+                },
+                // Reverse-ordered copy chain from Param(F, 0) -> Local(2) -> Local(1) -> Local(0).
+                copy(FlowVar::Local(0), FlowVar::Local(1)),
+                copy(FlowVar::Local(1), FlowVar::Local(2)),
+                copy(FlowVar::Local(2), FlowVar::Param(F, 0)),
+                FlowRow::Load {
+                    dst: FlowVar::Temp(2),
+                    base: FlowVar::Local(0),
+                    field: "exact:run".into(),
+                },
+                copy(FlowVar::Local(3), FlowVar::Function(G)),
+            ],
+            vec![
+                // Call 0: closed call at SITE.
+                call(FlowVar::Local(3), Vec::new()),
+                // Call 1: open call read from outside-instance receiver at the same SITE.
+                call(FlowVar::Temp(2), Vec::new()),
+            ],
+        );
+        file_flows.functions[0].invocable = Invocable {
+            call: true,
+            construct: true,
+        };
+        let described = describe(&file_flows, |_| true);
+        assert!(described.named.contains_key(&SITE));
+        assert!(!described.open_named.contains_key(&0));
+        assert_eq!(
+            described.open_named.get(&1),
+            Some(&BTreeSet::from([Token::Function(0, G)]))
+        );
     }
 }
