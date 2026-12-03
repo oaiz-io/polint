@@ -38,7 +38,14 @@ import report
 COMPARE_SCHEMA = "polint-js-analysis-bench-compare-1"
 # The plan a rule reads without types: the rows the public `CallGraph` view serves.
 NO_TYPES_PLAN = "base"
-PLAN_TITLES = {NO_TYPES_PLAN: "No types", report.TYPED_PLAN: "With types"}
+# The plan a rule that also asks for `Calls`, `ControlFlow` or `DataFlow` runs.
+# Its call edges are the raw refined rows. It is compared only on request.
+REFINED_PLAN = "refined"
+PLAN_TITLES = {
+    NO_TYPES_PLAN: "No types",
+    REFINED_PLAN: "No types, refined plan",
+    report.TYPED_PLAN: "With types",
+}
 # The table's tiers: (view, label, the claim tiers whose targets it counts).
 VIEWS = (
     ("exact", "exact", ("exact",)),
@@ -441,6 +448,8 @@ def run(args) -> int:
     packages = bench.select_packages(inputs, args.only)
     typescript = report.find_typescript(args)
     plans = [NO_TYPES_PLAN]
+    if args.refined:
+        plans.append(REFINED_PLAN)
     if typescript is not None:
         report.PLANS[report.TYPED_PLAN] = report.PLANS["refined"]
         plans.append(report.TYPED_PLAN)
