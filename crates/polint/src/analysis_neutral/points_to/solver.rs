@@ -101,6 +101,9 @@ pub struct SetGrounds {
     /// Some object reached the set through a heap slot, so the set relies on
     /// what the package stores in that field.
     pub through_slot: bool,
+    /// Every way a value from outside may reach the set, with the mark of a
+    /// store through an open base. Empty where `inflow` is `None`.
+    pub inflows: InflowSet,
 }
 
 /// The size of one solve: what went in and how much work it took. Counts
@@ -1391,12 +1394,16 @@ impl<'a> Solver<'a> {
                     .chain(&data.dependencies)
                     .map(|(dst, _)| (*dst, added)),
             );
+            // The package's own store may write these slots, through an
+            // alias the open base holds: that is more than outside code
+            // writing them, and the mark says so.
+            let through_store = added.with(InflowSet::THROUGH_OPEN_STORE);
             for store in &data.stores {
                 work.extend(
                     self.slots_by_field[store.field as usize]
                         .iter()
                         .filter(|slot| !self.slot_is_outside_read_only(**slot))
-                        .map(|slot| (*slot, added)),
+                        .map(|slot| (*slot, through_store)),
                 );
             }
             if opened {
@@ -1635,6 +1642,7 @@ impl<'a> Solver<'a> {
                     SetGrounds {
                         inflow,
                         through_slot: through_slot[var],
+                        inflows: inflow.map_or_else(InflowSet::default, |_| open[var]),
                     },
                 );
             }

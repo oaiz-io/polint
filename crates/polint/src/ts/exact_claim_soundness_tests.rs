@@ -115,7 +115,9 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
     let inputs = TsPointsToInputs::from_db(db);
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
     for answer in site_answers(&inputs, &result) {
-        if site_nodes.contains(&answer.callsite) && matches!(answer.claim, EdgeClaim::Exact(_)) {
+        if site_nodes.contains(&answer.callsite)
+            && matches!(answer.claim, EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..))
+        {
             targets.whole.extend(
                 answer
                     .targets
@@ -147,7 +149,9 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
         .map(|entry| entry.node)
         .collect::<BTreeSet<_>>();
     for entry in &graph.sites {
-        if graph_sites.contains(&entry.callsite) && matches!(entry.claim, EdgeClaim::Exact(_)) {
+        if graph_sites.contains(&entry.callsite)
+            && matches!(entry.claim, EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..))
+        {
             targets.stored.extend(
                 entry
                     .targets

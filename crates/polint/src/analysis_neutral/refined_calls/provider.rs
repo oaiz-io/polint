@@ -406,7 +406,7 @@ pub fn derive_solver_refinements_with_inputs(
         let Some((refined, site)) = refined_edge_from_solver_edge(interner, &index, edge) else {
             continue;
         };
-        if let EdgeClaim::Open(inflow) = edge.claim {
+        if let EdgeClaim::Open(inflow) | EdgeClaim::ExactOpen(_, inflow) = edge.claim {
             open_sites.entry(site.id).or_insert((site, inflow));
         }
         output.edges.push(refined);
@@ -892,15 +892,19 @@ fn unresolved_reason_for_solver_edge(status: PointsToStatus) -> Option<Unresolve
 
 /// The precision a solver edge states, and the assumptions an exact one
 /// rests on. Only an exact claim makes an edge exact; a set the solve did not
-/// claim a tier for may still miss values, so it is conservative.
+/// claim a tier for may still miss values, so it is conservative. An exact
+/// claim at an open site is exact too: its site keeps the open row.
 fn claimed_precision(edge: &DerivedEdgeFact) -> (CallPrecision, Vec<Assumption>) {
     match &edge.claim {
-        EdgeClaim::Exact(assumptions) if !assumptions.is_empty() => {
+        EdgeClaim::Exact(assumptions) | EdgeClaim::ExactOpen(assumptions, _)
+            if !assumptions.is_empty() =>
+        {
             (CallPrecision::Exact, assumptions.clone())
         }
-        EdgeClaim::Exact(_) | EdgeClaim::Complete | EdgeClaim::Open(_) => {
-            (CallPrecision::Conservative, Vec::new())
-        }
+        EdgeClaim::Exact(_)
+        | EdgeClaim::ExactOpen(..)
+        | EdgeClaim::Complete
+        | EdgeClaim::Open(_) => (CallPrecision::Conservative, Vec::new()),
         EdgeClaim::Unassigned => (call_precision_for_solver_edge(edge.precision), Vec::new()),
     }
 }

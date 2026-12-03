@@ -575,3 +575,138 @@ fn a_member_call_through_an_exports_object_outside_code_holds_stays_open() {
         assert!(answer.open, "the site is complete");
     }
 }
+
+const HELD_OBJECT: &str = r#"
+const api = {
+  step: function step() { return 1; },
+  skip: function skip() { return 0; },
+};
+function run() {
+  return api.step();
+}
+module.exports = { api, run };
+Reflect.ownKeys(api);
+"#;
+
+/// The package stores one function in a field of an object outside code
+/// holds. The call reaches it unless outside code writes the field: the edge
+/// is exact, and the site stays open to say so.
+// Node: `require("./main").run()` returns 1.
+#[test]
+fn a_call_through_a_field_only_outside_code_could_rewrite_is_exact_and_open() {
+    let answer = served(HELD_OBJECT, "api.step()");
+    assert_eq!(answer.exact, BTreeSet::from(["step".to_string()]));
+    assert!(answer.conservative.is_empty());
+    assert!(answer.open, "the site claims a complete answer");
+}
+
+const HELD_OBJECT_REWRITTEN: &str = r#"
+const hooks = {
+  done: function first() { return 1; },
+};
+function replace() {
+  hooks.done = function second() { return 2; };
+}
+function finish() {
+  return hooks.done();
+}
+module.exports = { hooks, finish, replace };
+Reflect.ownKeys(hooks);
+"#;
+
+/// A field the package itself writes twice holds two functions: both are
+/// candidates and neither is exact.
+// Node: `finish()` returns 1, and 2 after `replace()`.
+#[test]
+fn a_field_the_package_writes_twice_is_never_exact() {
+    assert_eq!(
+        served(HELD_OBJECT_REWRITTEN, "hooks.done()"),
+        candidates(&["first", "second"])
+    );
+}
+
+const HELD_OBJECT_WRITTEN_THROUGH_AN_ALIAS: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function patch(target) {
+  target.step = function patched() { return 2; };
+}
+function run() {
+  return api.step();
+}
+module.exports = { api, run, patch };
+Reflect.ownKeys(api);
+"#;
+
+/// A function of the package writes the same field through a parameter,
+/// which outside code may fill with the held object. The package may have
+/// written the field itself, so the call claims no exact target.
+// Node: `patch(require("./main").api)` makes `run()` return 2.
+#[test]
+fn a_field_the_package_may_write_through_an_alias_is_not_exact() {
+    let answer = served(HELD_OBJECT_WRITTEN_THROUGH_AN_ALIAS, "api.step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.conservative.contains("step"));
+    assert!(answer.open);
+}
+
+const CALLEE_FROM_A_PARAMETER_OR_A_FIELD: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function run(override) {
+  const step = override || api.step;
+  return step();
+}
+module.exports = { api, run };
+Reflect.ownKeys(api);
+"#;
+
+/// A value outside code passes in reaches the callee beside the field: the
+/// assumption about the field does not cover it, so nothing is exact.
+// Node: `run(() => 2)` returns 2.
+#[test]
+fn a_callee_a_parameter_may_also_fill_is_not_exact() {
+    let answer = served(CALLEE_FROM_A_PARAMETER_OR_A_FIELD, "step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.open);
+}
+
+const HELD_OBJECT_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function install(name) {
+  api[name] = function installed() { return 2; };
+}
+function run() {
+  return api.step();
+}
+module.exports = { api, run, install };
+Reflect.ownKeys(api);
+"#;
+
+/// The package writes the object under a key the analysis cannot name. The
+/// field the call reads may hold what the package put there, which the
+/// assumption about outside code does not cover: nothing is exact.
+// Node: `install("step")` makes `run()` return 2.
+#[test]
+fn a_field_the_package_may_write_under_a_computed_key_is_not_exact() {
+    let answer = served(HELD_OBJECT_WRITTEN_UNDER_A_COMPUTED_KEY, "api.step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.conservative.contains("step"));
+    assert!(answer.open);
+}

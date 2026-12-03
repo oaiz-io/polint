@@ -114,7 +114,7 @@ pub(crate) fn lower_ts_program_value_flows(
     if lowerer.dynamic.opens_wrapper() && !lowerer.aborted {
         for wrapper in [FlowVar::Module, FlowVar::Exports] {
             lowerer.copy(wrapper, FlowVar::Open);
-            lowerer.sink(wrapper);
+            lowerer.rewrite(wrapper);
         }
     }
     let written = lowerer.dynamic.bindings().clone();
@@ -125,7 +125,7 @@ pub(crate) fn lower_ts_program_value_flows(
             if written.contains(symbol) {
                 lowerer.copy(local, FlowVar::Open);
             }
-            lowerer.sink(local);
+            lowerer.rewrite(local);
         }
     }
     lowerer.statements(&program.body);
@@ -289,6 +289,18 @@ impl Lowerer<'_> {
                 src: value,
             });
         }
+    }
+
+    /// Lets `object` escape because the package writes it in a way the rows
+    /// cannot name: under a computed key, from a source of unknown shape,
+    /// through an accessor or a decorator. The objects it holds are recorded
+    /// as rewritten, so that an unknown value in one of their fields is not
+    /// taken for something only outside code could have put there.
+    fn rewrite(&mut self, object: FlowVar) {
+        if !matches!(object, FlowVar::Prim | FlowVar::Open | FlowVar::Sink) {
+            self.flows.rewritten.push(object);
+        }
+        self.sink(object);
     }
 
     fn join(&mut self, left: FlowVar, right: FlowVar) -> FlowVar {
@@ -569,7 +581,7 @@ impl Lowerer<'_> {
         for decorator in &class.decorators {
             let decorator = self.expression(&decorator.expression);
             self.sink(decorator);
-            self.sink(value);
+            self.rewrite(value);
         }
         self.classes.push(ClassFrame {
             constructor: value,
@@ -614,14 +626,14 @@ impl Lowerer<'_> {
                             // `this` in it is an instance like in any method.
                             self.store(base, UNNAMED_MEMBER.into(), function);
                             self.sink(function);
-                            self.sink(base);
+                            self.rewrite(base);
                         }
                     }
                     for decorator in &method.decorators {
                         let decorator = self.expression(&decorator.expression);
                         self.sink(decorator);
                         self.sink(function);
-                        self.sink(base);
+                        self.rewrite(base);
                     }
                 }
                 ClassElement::PropertyDefinition(property) => {
@@ -645,7 +657,7 @@ impl Lowerer<'_> {
                             if let Some(field) = field {
                                 lowerer.store(this, field, init);
                             } else {
-                                lowerer.sink(this);
+                                lowerer.rewrite(this);
                                 lowerer.sink(init);
                             }
                         });
@@ -655,7 +667,7 @@ impl Lowerer<'_> {
                     for decorator in &property.decorators {
                         let decorator = self.expression(&decorator.expression);
                         self.sink(decorator);
-                        self.sink(this);
+                        self.rewrite(this);
                     }
                 }
                 ClassElement::StaticBlock(block) => {
@@ -1281,7 +1293,7 @@ impl Lowerer<'_> {
             Place::Var(var) => self.copy(*var, value),
             Place::Field { base, field } => self.store(*base, field.clone(), value),
             Place::UnknownField { base } => {
-                self.sink(*base);
+                self.rewrite(*base);
                 self.sink(value);
             }
             Place::Global => self.sink(value),
@@ -1749,7 +1761,7 @@ impl Lowerer<'_> {
         }
         if self.dynamic.opens_context(call.span) {
             let this = self.this();
-            self.sink(this);
+            self.rewrite(this);
             self.arguments();
         }
         FlowVar::Open
@@ -1832,7 +1844,7 @@ impl Lowerer<'_> {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     let value = self.expression(&spread.argument);
                     self.sink(value);
-                    self.sink(instance);
+                    self.rewrite(instance);
                 }
                 ObjectPropertyKind::ObjectProperty(property) => {
                     self.object_property(instance, property);
@@ -1853,7 +1865,7 @@ impl Lowerer<'_> {
                 value => self.expression(value),
             };
             self.sink(value);
-            self.sink(instance);
+            self.rewrite(instance);
             return;
         }
         let value = match &property.value {
@@ -1874,7 +1886,7 @@ impl Lowerer<'_> {
         match field {
             Some(field) if !sets_prototype => self.store(instance, field, value),
             _ => {
-                self.sink(instance);
+                self.rewrite(instance);
                 self.sink(value);
             }
         }
@@ -2194,9 +2206,30 @@ mod tests {
                 .named
                 .contains_key(&site_of(&flows, source, "api.run()"))
         );
+        // Outside code holds the object and may write the field: the rows
+        // still name the one function the package stores there, and the
+        // callee is open in that way alone.
         let source = "const api = {run() {}}; unknown(api); api.run();";
         let flows = lower(source);
         let described = describe(&flows, |_| true);
+        let call = flows
+            .calls
+            .iter()
+            .position(|call| call.site == site_of(&flows, source, "api.run()"))
+            .expect("the call is lowered");
+        assert!(described.callee_open_by_field.contains(&call));
+        assert!(
+            described
+                .named
+                .contains_key(&site_of(&flows, source, "api.run()"))
+        );
+        // The package writes the object under a key the rows cannot name:
+        // the field may hold what the package put there, so the callee is
+        // not described.
+        let source = "const api = {run() {}}; api[key] = other; api.run();";
+        let flows = lower(source);
+        let described = describe(&flows, |_| true);
+        assert!(described.callee_open_by_field.is_empty());
         assert!(
             !described
                 .named

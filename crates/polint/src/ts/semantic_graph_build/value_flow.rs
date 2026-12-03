@@ -308,6 +308,7 @@ impl GraphBuilder {
                 next_place: &mut next_place,
                 pending: &mut pending,
                 rows: 0,
+                held_field: None,
             };
             projection.project(flows, &described[file_index], &results_by_callsite);
             described_sites.extend(flows.calls.iter().map(|call| (file, call.site)));
@@ -395,6 +396,8 @@ struct FileProjection<'b, 'n> {
     next_place: &'b mut u64,
     pending: &'b mut Pending,
     rows: usize,
+    /// The place [`Self::held_field`] made, once it has.
+    held_field: Option<SemanticNodeId>,
 }
 
 impl FileProjection<'_, '_> {
@@ -524,7 +527,15 @@ impl FileProjection<'_, '_> {
             }
             let dst = self.var(*var, true);
             if dst != sink {
-                self.push(ConstraintKind::CopyEdge { dst, src: open });
+                // A variable whose unknown value only outside code writing a
+                // field of an object it holds explains is open in that way,
+                // and in no other.
+                let src = if described.open_by_field.contains(var) {
+                    self.held_field()
+                } else {
+                    open
+                };
+                self.push(ConstraintKind::CopyEdge { dst, src });
             }
         }
         for span in &described.escaped_functions {
@@ -603,10 +614,12 @@ impl FileProjection<'_, '_> {
             let open = self.var(FlowVar::Open, false);
             // The open source must stay unwritten, and Prim must stay closed.
             if callee != open && call.callee != FlowVar::Prim {
-                self.push(ConstraintKind::CopyEdge {
-                    dst: callee,
-                    src: open,
-                });
+                let src = if described.callee_open_by_field.contains(&index) {
+                    self.held_field()
+                } else {
+                    open
+                };
+                self.push(ConstraintKind::CopyEdge { dst: callee, src });
             }
         }
         let real_site = self.nodes.callsite(call.site);
@@ -668,6 +681,39 @@ impl FileProjection<'_, '_> {
             spread_from: call.spread_from,
             result: Some(result),
         });
+    }
+
+    /// The place that is open in one way: it reads a field of an object
+    /// code outside holds, which that code may have written. The object is
+    /// one of this file's own, passed to the unresolved call that takes what
+    /// escapes, and nothing stores the field, so the place holds no value.
+    fn held_field(&mut self) -> SemanticNodeId {
+        if let Some(place) = self.held_field {
+            return place;
+        }
+        let holder = self.place("held#holder".to_string());
+        let object = self.builder.value_flow_place(
+            self.interner,
+            self.next_place,
+            format!("{}#object#held", self.path),
+        );
+        self.push(ConstraintKind::Alloc {
+            dst: holder,
+            object,
+        });
+        let sink = self.var(FlowVar::Sink, true);
+        self.push(ConstraintKind::CopyEdge {
+            dst: sink,
+            src: holder,
+        });
+        let place = self.place("held#field".to_string());
+        self.push(ConstraintKind::FieldLoad {
+            dst: place,
+            base: holder,
+            field: "$held".into(),
+        });
+        self.held_field = Some(place);
+        place
     }
 
     /// The node of a variable. A variable of a function the graph has no node

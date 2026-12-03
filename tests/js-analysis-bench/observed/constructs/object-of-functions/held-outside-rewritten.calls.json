@@ -1,0 +1,65 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 4,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@112..217",
+      "name": "replace"
+    },
+    {
+      "function": "main.js@163..214",
+      "name": "second"
+    },
+    {
+      "function": "main.js@219..300",
+      "name": "finish"
+    },
+    {
+      "function": "main.js@57..106",
+      "name": "first"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@262..274",
+      "syntax": "member",
+      "callee": "main.js@163..214",
+      "callee_name": "second"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@262..274",
+      "syntax": "member",
+      "callee": "main.js@57..106",
+      "callee_name": "first"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@469..477",
+      "syntax": "identifier",
+      "callee": "main.js@219..300",
+      "callee_name": "finish"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@496..505",
+      "syntax": "identifier",
+      "callee": "main.js@112..217",
+      "callee_name": "replace"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@525..533",
+      "syntax": "identifier",
+      "callee": "main.js@219..300",
+      "callee_name": "finish"
+    }
+  ]
+}
