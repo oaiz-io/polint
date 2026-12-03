@@ -15,6 +15,11 @@
 pub(crate) mod described;
 #[cfg(feature = "lang-typescript")]
 mod lower;
+
+/// The field a call reads its callee `o[k]` through when the rows cannot
+/// fold `k`. It stands for the elements of `o` when `o` is an array the
+/// package alone holds and writes by name; it reads nothing otherwise.
+pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;

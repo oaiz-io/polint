@@ -1,0 +1,54 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 3,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@12..66",
+      "name": "low"
+    },
+    {
+      "function": "main.js@157..252",
+      "name": "pick"
+    },
+    {
+      "function": "main.js@68..124",
+      "name": "high"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@208..230",
+      "syntax": "computed-member",
+      "callee": "main.js@12..66",
+      "callee_name": "low"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@208..230",
+      "syntax": "computed-member",
+      "callee": "main.js@68..124",
+      "callee_name": "high"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@254..264",
+      "syntax": "identifier",
+      "callee": "main.js@157..252",
+      "callee_name": "pick"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@281..291",
+      "syntax": "identifier",
+      "callee": "main.js@157..252",
+      "callee_name": "pick"
+    }
+  ]
+}

@@ -29,8 +29,8 @@ use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
 use super::{
-    FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, Invocable, LoweredFunction,
-    TsValueFlows,
+    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, Invocable,
+    LoweredFunction, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -1592,6 +1592,16 @@ impl Lowerer<'_> {
         }
     }
 
+    /// The callee `o[k]` of a call, with a key the rows cannot fold. It is
+    /// one of the elements when `o` is an array and any field otherwise, so
+    /// the elements are candidates beside an unknown value (see
+    /// [`CALLEE_ELEMENTS`]). Reading `o` lets nothing escape: the call passes
+    /// `o` as the receiver, and an unknown callee lets it escape there.
+    fn unknown_field_read(&mut self, base: FlowVar) -> FlowVar {
+        let elements = self.load(base, CALLEE_ELEMENTS.into());
+        self.join(elements, FlowVar::Open)
+    }
+
     fn binary(&mut self, binary: &BinaryExpression<'_>) -> FlowVar {
         let left = self.expression(&binary.left);
         let right = self.expression(&binary.right);
@@ -1687,10 +1697,7 @@ impl Lowerer<'_> {
         };
         let function = match self.member_field(key) {
             Some(field) => self.load(base, field),
-            None => {
-                self.sink(base);
-                FlowVar::Open
-            }
+            None => self.unknown_field_read(base),
         };
         (function, Some(receiver))
     }

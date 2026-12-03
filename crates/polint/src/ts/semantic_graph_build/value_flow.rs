@@ -26,7 +26,8 @@ use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::described::{Described, Obj, Token, describe_program};
 use crate::ts::constraints::{
-    FlowCall, FlowRow, FlowSpan, FlowVar, TsValueFlows, lower_ts_source_value_flows,
+    CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, TsValueFlows,
+    lower_ts_source_value_flows,
 };
 
 use super::{GraphBuilder, TsFileAnalysis};
@@ -465,6 +466,11 @@ impl FileProjection<'_, '_> {
         self.push(ConstraintKind::OutsideReadOnly { object: namespace });
 
         for row in &flows.rows {
+            // A callee read through `o[k]` reaches the graph through
+            // `element_reads` alone.
+            if matches!(row, FlowRow::Load { field, .. } if field.as_ref() == CALLEE_ELEMENTS) {
+                continue;
+            }
             let kind = match row {
                 FlowRow::Copy { dst, src } => ConstraintKind::CopyEdge {
                     dst: self.var(*dst, true),
@@ -498,6 +504,18 @@ impl FileProjection<'_, '_> {
                 base: function.node,
                 field: "exact:prototype".into(),
                 src: prototype,
+            });
+        }
+        for &(row, token) in &described.element_reads {
+            let FlowRow::Load { dst, .. } = &flows.rows[row] else {
+                continue;
+            };
+            let base = self.token_value(token);
+            let dst = self.var(*dst, true);
+            self.push(ConstraintKind::FieldLoad {
+                dst,
+                base,
+                field: "$elements".into(),
             });
         }
         for &(row, token) in &described.lookups {

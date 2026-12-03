@@ -87,6 +87,15 @@ is open with `escaped_object`. Two refinements:
   outside code writes. The functions found this way are conservative
   candidates at a site that stays open with `inward_this`.
 
+### A callee read from an array by an unfolded index
+
+`o[k](...)` with a key the rows cannot fold reads one element of `o` when `o`
+is an array. The elements are conservative candidates beside the unknown value
+the read gives, and the site stays open. They are read only when every value
+the package itself put into the array is known and the package never writes
+it under an unfolded key; otherwise the array may hold anything and the read
+names no candidate.
+
 ### When an open site is still exact
 
 The claim "this call reaches this function unless outside code writes the

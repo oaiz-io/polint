@@ -12,7 +12,7 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
+use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Obj {
@@ -68,6 +68,10 @@ pub(crate) struct Described {
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
     pub(crate) lookups: BTreeSet<(usize, Token)>,
+    /// Loads (by row) of a callee `o[k]` with an unfolded key, and each array
+    /// `o` may be that the package alone holds and writes by name: the load
+    /// reads its elements.
+    pub(crate) element_reads: BTreeSet<(usize, Token)>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
 }
@@ -375,6 +379,9 @@ struct Solve<'a> {
     proto: usize,
     /// The field [`COPIED_FROM`].
     copied: usize,
+    /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
+    callee_elements: usize,
+    elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
     /// By token: whether a store marked the object as [`REWRITTEN`].
@@ -445,6 +452,8 @@ impl<'a> Solve<'a> {
             prototype: 0,
             proto: 0,
             copied: 0,
+            callee_elements: 0,
+            elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
             constructible: HashSet::new(),
@@ -463,6 +472,8 @@ impl<'a> Solve<'a> {
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
         solve.copied = solve.field(COPIED_FROM);
+        solve.callee_elements = solve.field(CALLEE_ELEMENTS);
+        solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
         solve
     }
@@ -921,6 +932,18 @@ impl<'a> Solve<'a> {
     }
 
     fn load(&mut self, load: Load, token: Tok) {
+        if load.field == self.callee_elements {
+            // Recorded only: the graph reads the elements of the arrays that
+            // pass the check in `finish`. The callee here is the unknown
+            // value the rows give beside it, so no site is named from it.
+            if token != UNKNOWN && token != PRIM {
+                self.slot(token, self.elements);
+                self.descriptions[load.file]
+                    .element_reads
+                    .insert((load.row, self.tokens[token as usize]));
+            }
+            return;
+        }
         if token == UNKNOWN || token == PRIM {
             if token == PRIM && self.internal[load.field] {
                 self.add(load.dst, PRIM);
@@ -1548,6 +1571,24 @@ impl<'a> Solve<'a> {
 
     fn finish(mut self) -> Vec<Described> {
         let plain = self.plain_unknown_nodes();
+        // The elements are candidates of the callee when the package put
+        // only values the rows know into the array, by name. An array that
+        // holds an unknown value, or that the package writes under a key the
+        // rows cannot fold, may hold anything: its elements are no narrower
+        // than the unknown value the read already gives.
+        for file in 0..self.descriptions.len() {
+            let reads = std::mem::take(&mut self.descriptions[file].element_reads);
+            self.descriptions[file].element_reads = reads
+                .into_iter()
+                .filter(|&(_, token)| {
+                    let token = self.tok(token);
+                    self.slots
+                        .get(&(token, self.elements))
+                        .is_some_and(|&slot| !self.sets[slot].contains(UNKNOWN))
+                        && !self.reads_rewritten(token)
+                })
+                .collect();
+        }
         for (file, flows) in self.files.iter().enumerate() {
             if !flows.lowered {
                 continue;

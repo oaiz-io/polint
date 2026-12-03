@@ -710,3 +710,74 @@ fn a_field_the_package_may_write_under_a_computed_key_is_not_exact() {
     assert!(answer.conservative.contains("step"));
     assert!(answer.open);
 }
+
+const ARRAY_OF_FUNCTIONS: &str = r#"
+function low(value) { return value - 1; }
+function high(value) { return value + 1; }
+const handlers = [low, high];
+function pick(level, value) {
+  return handlers[level](value);
+}
+module.exports = { pick };
+"#;
+
+/// A callee selected from an array of known functions by an index the
+/// analysis cannot fold is one of the elements: each is a candidate, and the
+/// site stays open.
+// Node: `pick(0, 5)` returns 4 and `pick(1, 5)` returns 6.
+#[test]
+fn a_callee_read_from_an_array_of_known_functions_has_its_elements_as_candidates() {
+    assert_eq!(
+        served(ARRAY_OF_FUNCTIONS, "handlers[level](value)"),
+        candidates(&["low", "high"])
+    );
+}
+
+const ARRAY_WITH_AN_UNKNOWN_ELEMENT: &str = r#"
+function low(value) { return value - 1; }
+function register(extra) {
+  const handlers = [low, extra];
+  return (level, value) => handlers[level](value);
+}
+module.exports = { register };
+"#;
+
+/// An array that also holds a value from outside may hold anything: the read
+/// names no candidate, and the site stays open.
+// Node: `register((v) => v * 2)(1, 5)` returns 10.
+#[test]
+fn an_array_holding_an_unknown_element_names_no_candidate() {
+    let answer = served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)");
+    assert!(
+        answer.exact.is_empty() && answer.conservative.is_empty(),
+        "{answer:?}"
+    );
+    assert!(answer.open);
+}
+
+const ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"
+function low(value) { return value - 1; }
+function high(value) { return value + 1; }
+const handlers = [low];
+function install(at, handler) {
+  handlers[at] = handler;
+}
+function pick(level, value) {
+  return handlers[level](value);
+}
+install(1, high);
+module.exports = { pick, install };
+"#;
+
+/// An array the package writes under an index the analysis cannot fold may
+/// hold anything: the read names no candidate.
+// Node: `install(2, (v) => 0)` makes `pick(2, 5)` return 0.
+#[test]
+fn an_array_written_under_an_unfolded_index_names_no_candidate() {
+    let answer = served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)");
+    assert!(
+        answer.exact.is_empty() && answer.conservative.is_empty(),
+        "{answer:?}"
+    );
+    assert!(answer.open);
+}

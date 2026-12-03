@@ -143,6 +143,15 @@ computed-key-foldable/const-key-literal	main.js@73..143#stringify
 computed-key-foldable/constant-concatenation	main.js@0..327#<polint:module>
 computed-key-foldable/constant-concatenation	main.js@12..64#onOpen
 computed-key-foldable/constant-concatenation	main.js@66..121#onClose
+computed-key-unknown/array-from-factory	main.js@0..465#<polint:module>
+computed-key-unknown/array-from-factory	main.js@12..231#makeConverters
+computed-key-unknown/array-from-factory	main.js@140..176#<polint:anonymous:140:176>
+computed-key-unknown/array-from-factory	main.js@326..421#<polint:anonymous:326:421>
+computed-key-unknown/array-from-factory	main.js@83..107#<polint:anonymous:83:107>
+computed-key-unknown/array-of-functions	main.js@0..308#<polint:module>
+computed-key-unknown/array-of-functions	main.js@12..66#low
+computed-key-unknown/array-of-functions	main.js@157..252#pick
+computed-key-unknown/array-of-functions	main.js@68..124#high
 computed-key-unknown/escaped-object	main.js@0..422#<polint:module>
 computed-key-unknown/escaped-object	main.js@201..300#dispatch
 computed-key-unknown/escaped-object	main.js@24..78#save
