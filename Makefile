@@ -16,7 +16,7 @@ ACCURACY ?= 1
 NPM_JELLY ?= 0
 BUILD_COST ?= 0
 
-.PHONY: install test lint doc install-smoke deny check readme-assets fetch-scale-repos scale-corpus-run eval-gate bench-run build-cost build-cost-baseline js-bench-fetch js-bench-record-observed js-bench
+.PHONY: install test lint doc install-smoke deny check readme-assets fetch-scale-repos scale-corpus-run eval-gate bench-run build-cost build-cost-baseline js-bench-fetch js-bench-record-observed js-bench js-bench-compare
 
 install:
 	$(CARGO) install --locked --path crates/polint --force
@@ -139,6 +139,13 @@ js-bench-record-observed: js-bench-fetch
 
 js-bench: js-bench-fetch
 	$(PYTHON) tests/js-analysis-bench/bench.py report $(JS_BENCH_ARGS)
+
+# The standard report of a correctness change: recall, precision and F1 per
+# package and tier, cost, wrong exact targets, lost edges and heuristic edges,
+# each against BASE (default: the merge-base of HEAD and origin/main). It builds
+# BASE in its own target directory and writes nothing into the repository.
+js-bench-compare: js-bench-fetch
+	$(PYTHON) tests/js-analysis-bench/bench.py compare $(if $(BASE),--base $(BASE)) $(JS_BENCH_ARGS)
 
 # Regenerate the colored-output SVGs embedded in README.md from the tracked
 # ANSI fixtures under docs/img/. Run after changing diagnostic colors/format.
