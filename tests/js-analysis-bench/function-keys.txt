@@ -300,6 +300,15 @@ new-and-prototype/return-override	main.js@124..295#makeClass
 new-and-prototype/return-override	main.js@166..184#Made
 new-and-prototype/return-override	main.js@222..277#<polint:anonymous:222:277>
 new-and-prototype/return-override	main.js@65..122#Wrapper
+object-of-functions/held-outside-one-function	main.js@0..391#<polint:module>
+object-of-functions/held-outside-one-function	main.js@152..217#run
+object-of-functions/held-outside-one-function	main.js@42..89#<polint:anonymous:42:89>
+object-of-functions/held-outside-one-function	main.js@99..146#<polint:anonymous:99:146>
+object-of-functions/held-outside-rewritten	main.js@0..552#<polint:module>
+object-of-functions/held-outside-rewritten	main.js@112..217#replace
+object-of-functions/held-outside-rewritten	main.js@163..214#<polint:anonymous:163:214>
+object-of-functions/held-outside-rewritten	main.js@219..300#finish
+object-of-functions/held-outside-rewritten	main.js@57..106#<polint:anonymous:57:106>
 object-of-functions/literal-methods	main.js@0..174#<polint:module>
 object-of-functions/literal-methods	main.js@108..128#<polint:anonymous:108:128>
 object-of-functions/literal-methods	main.js@28..96#<polint:anonymous:28:96>

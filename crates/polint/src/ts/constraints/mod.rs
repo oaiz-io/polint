@@ -133,6 +133,9 @@ pub(crate) struct TsValueFlows {
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,
     pub(crate) functions: Vec<LoweredFunction>,
+    /// The variables whose objects the package writes in a way the rows
+    /// cannot name; the rows let them escape as well.
+    pub(crate) rewritten: Vec<FlowVar>,
 }
 
 /// Lowers a file that was not lowered during extraction.

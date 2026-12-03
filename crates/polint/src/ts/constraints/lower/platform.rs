@@ -91,7 +91,7 @@ impl Lowerer<'_> {
             property.as_deref(),
         );
         if spread.is_some() {
-            self.sink(value);
+            self.rewrite(value);
         }
         let expression_at =
             |index: usize| call.arguments.get(index).and_then(Argument::as_expression);
@@ -109,7 +109,7 @@ impl Lowerer<'_> {
             _ => true,
         };
         if !complete_shape {
-            self.sink(value);
+            self.rewrite(value);
         }
         if global.is_none()
             && let Some(name) = member_name
@@ -361,7 +361,7 @@ impl Lowerer<'_> {
                         arg(2),
                     );
                 } else {
-                    self.sink(arg(0));
+                    self.rewrite(arg(0));
                     self.sink(arg(2));
                 }
             }
@@ -373,7 +373,7 @@ impl Lowerer<'_> {
                 };
                 let descriptors = self.known_fields(arg(1));
                 if descriptors.is_empty() && arg(1) != FlowVar::Prim {
-                    self.sink(target);
+                    self.rewrite(target);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -588,7 +588,7 @@ impl Lowerer<'_> {
             // answered from the source, beside the unknown value an escaped
             // object holds.
             self.store(target, COPIED_FROM.into(), source);
-            self.sink(target);
+            self.rewrite(target);
             self.sink(source);
         }
         for (field, values) in fields {
@@ -619,16 +619,16 @@ impl Lowerer<'_> {
                 let returned = self.model_invoke(site, model, getter, target, Vec::new(), None);
                 self.store(target, field.into(), returned);
             }
-            self.sink(target);
+            self.rewrite(target);
         }
         if let Some(setters) = fields.get("exact:set") {
             for &setter in setters {
                 self.sink(setter);
             }
-            self.sink(target);
+            self.rewrite(target);
         }
         if fields.is_empty() {
-            self.sink(target);
+            self.rewrite(target);
             self.sink(descriptor);
         }
     }

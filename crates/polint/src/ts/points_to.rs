@@ -19,7 +19,7 @@ use crate::analysis_neutral::points_to::solver::{
     PointsToCall, PointsToCallInputs, PointsToSignature, PointsToSolveResult, SignaturePlace,
     solve_points_to_logged,
 };
-use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim};
+use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim, Inflow, InflowSet};
 use crate::analysis_neutral::semantic_graph::constraints::{
     ConstraintFact, ConstraintKind, Invocable, invocations, outside_read_only,
 };
@@ -375,8 +375,10 @@ fn solve_ts_points_to_with_output(
 ///
 /// The same site holding several functions is complete: it reaches some of
 /// them and nothing else. A site values from outside can reach is open, with
-/// the most specific way they reach it. Any other site claims nothing beyond
-/// its precision.
+/// the most specific way they reach it. An open site still claims its one
+/// function exactly when the only way in is a field of an object outside code
+/// holds: the claim then rests on outside code not writing that field, and
+/// the site stays open. Any other site claims nothing beyond its precision.
 fn site_claim(
     inputs: &TsPointsToInputs,
     points_to: &PointsToSolveResult,
@@ -394,13 +396,41 @@ fn site_claim(
         .get(&set.variable)
         .copied()
         .unwrap_or_default();
-    if let Some(inflow) = grounds.inflow {
-        return EdgeClaim::Open(inflow);
-    }
     let callable = set
         .objects
         .iter()
         .all(|object| inputs.callable_objects.contains_key(object));
+    if let Some(inflow) = grounds.inflow {
+        // The package stores one function in the field the callee is read
+        // from, and the one way another value reaches the site is code
+        // outside writing that field, or an export or a prototype the read
+        // goes through. Under the assumption that it does not, the site
+        // reaches the function. A store of the package through an open base
+        // may be such a write by the package itself, so it rules the claim
+        // out, as any other kind of inflow does.
+        let only_outside_writes = grounds.inflows == InflowSet::of(Inflow::EscapedObject);
+        let one_function = set.objects.len() == 1
+            && callable
+            && set.objects.iter().all(|object| {
+                invokes_compatibly(
+                    inputs,
+                    callsite.callsite_node,
+                    inputs.callable_objects[object].0,
+                )
+            });
+        if only_outside_writes && one_function {
+            let mut assumptions = vec![
+                Assumption::SealedBindings,
+                Assumption::WithinBudget,
+                Assumption::ExportNotRewritten,
+                Assumption::PrototypeClosed,
+                Assumption::NoOutsideFieldWrite,
+            ];
+            assumptions.sort();
+            return EdgeClaim::ExactOpen(assumptions, inflow);
+        }
+        return EdgeClaim::Open(inflow);
+    }
     if set.precision > PointsToPrecision::LocalFlowSensitive || !callable {
         return EdgeClaim::Unassigned;
     }

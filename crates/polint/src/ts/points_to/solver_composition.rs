@@ -1255,6 +1255,132 @@ fn an_object_outside_code_holds_and_cannot_write_keeps_its_fields() {
     }
 }
 
+/// The assumptions of an exact claim at a site that stays open because
+/// outside code holds the object its callee is read from.
+fn exact_unless_outside_writes() -> EdgeClaim {
+    EdgeClaim::ExactOpen(
+        vec![
+            Assumption::SealedBindings,
+            Assumption::WithinBudget,
+            Assumption::ExportNotRewritten,
+            Assumption::PrototypeClosed,
+            Assumption::NoOutsideFieldWrite,
+        ],
+        Inflow::EscapedObject,
+    )
+}
+
+/// An object outside code holds, with a call that reads one of its fields.
+/// `stores` are the functions the package stores in the field, and `extra`
+/// adds one more way a value reaches the callee.
+fn held_field_fixture(stores: &[&str], extra: impl FnOnce(&mut Fixture)) -> Fixture {
+    let mut fixture = Fixture::new();
+    for function in ["main", "h", "k", "g"] {
+        fixture.function(function);
+    }
+    fixture.alloc("o", "o:object");
+    for function in stores {
+        fixture.store("o", "f", function);
+    }
+    fixture.load("o.f", "o", "f");
+    fixture.call(
+        "main",
+        "o.f()",
+        Call {
+            callee: "o.f",
+            ..Call::default()
+        },
+    );
+    // `w` holds nothing, so the call may run code outside, which then holds
+    // the object.
+    fixture.call(
+        "main",
+        "w(o)",
+        Call {
+            callee: "w",
+            arguments: vec!["o"],
+            ..Call::default()
+        },
+    );
+    extra(&mut fixture);
+    fixture
+}
+
+/// The package stores one function in a field of an object outside code
+/// holds. Outside code writing the field is the only way the call reaches
+/// anything else, so the call claims its function under that assumption, and
+/// the site stays open.
+#[test]
+fn one_function_in_a_field_outside_code_may_write_is_exact_and_open() {
+    let fixture = held_field_fixture(&["h"], |_| {});
+    let result = fixture.solve(&SolverBudget::default());
+    assert_eq!(
+        fixture.claims(&result, "o.f()"),
+        BTreeSet::from([exact_unless_outside_writes()])
+    );
+    assert_eq!(
+        fixture.targets(&result, "o.f()").keys().collect::<Vec<_>>(),
+        ["h"]
+    );
+}
+
+/// Two functions the package stores in the field are two candidates: the
+/// site is open and claims neither exactly.
+#[test]
+fn two_functions_in_a_field_outside_code_may_write_are_candidates() {
+    let fixture = held_field_fixture(&["h", "k"], |_| {});
+    let result = fixture.solve(&SolverBudget::default());
+    assert_eq!(
+        fixture.claims(&result, "o.f()"),
+        BTreeSet::from([EdgeClaim::Open(Inflow::EscapedObject)])
+    );
+}
+
+/// A store of the package through a base nothing defines may write the same
+/// field through an alias outside code handed in. That is the package
+/// writing the field, not outside code, so the claim does not hold.
+#[test]
+fn a_store_through_an_unknown_base_into_the_field_keeps_the_site_from_claiming_exact() {
+    let fixture = held_field_fixture(&["h"], |fixture| fixture.store("x", "f", "k"));
+    let result = fixture.solve(&SolverBudget::default());
+    assert_eq!(
+        fixture.claims(&result, "o.f()"),
+        BTreeSet::from([EdgeClaim::Open(Inflow::EscapedObject)])
+    );
+}
+
+/// A value that reaches the callee in another way than through the field,
+/// here a parameter outside code fills, is not covered by the assumption.
+#[test]
+fn another_way_in_beside_the_field_keeps_the_site_from_claiming_exact() {
+    let fixture = held_field_fixture(&["h"], |fixture| {
+        let p = fixture.param("g", 0);
+        fixture.copy("o.f", &p);
+        fixture.call(
+            "main",
+            "w(g)",
+            Call {
+                callee: "w",
+                arguments: vec!["g"],
+                ..Call::default()
+            },
+        );
+    });
+    let result = fixture.solve(&SolverBudget::default());
+    assert_eq!(
+        fixture.claims(&result, "o.f()"),
+        BTreeSet::from([EdgeClaim::Open(Inflow::InwardParameter)])
+    );
+
+    let fixture = held_field_fixture(&["h"], |fixture| fixture.copy("o.f", "nothing_defines"));
+    let result = fixture.solve(&SolverBudget::default());
+    assert_eq!(
+        fixture.claims(&result, "o.f()"),
+        BTreeSet::from([EdgeClaim::Open(Inflow::EscapedObject)]),
+        "a place nothing defines is another way in"
+    );
+}
+
 /// A closed set of several functions is complete, not exact.
 #[test]
 fn a_closed_set_of_several_functions_is_complete() {

@@ -504,11 +504,15 @@ fn the_checker_leaves_an_answer_it_agrees_with_where_it_was() {
     // Each call keeps the tier value flow gave it: the checker agrees with
     // these answers, so it neither moves nor adds to them. `super(1)` runs the
     // parent class's constructor, so the class it names is no mismatch.
+    // `kid` reaches unknown code as the receiver of `this.missing()`, and its
+    // class stores one `run` and one `hello`: each call reaches that method
+    // unless outside code writes the field, so value flow claims it exactly
+    // at a site it leaves open.
     for (needle, exact, conservative) in [
         ("new Kid()", Some("Kid"), None),
         ("new Quiet()", Some("Quiet"), None),
-        ("kid.run()", None, Some("Kid.run")),
-        ("kid.hello()", None, Some("Base.hello")),
+        ("kid.run()", Some("Kid.run"), None),
+        ("kid.hello()", Some("Base.hello"), None),
         ("super(1)", Some("Base"), None),
     ] {
         let names = |name: Option<&str>| {

@@ -58,6 +58,13 @@ pub(crate) struct Described {
     /// unknown value: the functions the set holds, which the call may invoke.
     pub(crate) open_named: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) open: BTreeSet<FlowVar>,
+    /// The open variables whose unknown value has one explanation: code
+    /// outside the package wrote a field of an object it holds. A variable
+    /// an unknown value reaches in any other way is not among them.
+    pub(crate) open_by_field: BTreeSet<FlowVar>,
+    /// The calls (by call index) whose callee set holds functions beside an
+    /// unknown value with that one explanation, and nothing else.
+    pub(crate) callee_open_by_field: BTreeSet<usize>,
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
     pub(crate) lookups: BTreeSet<(usize, Token)>,
@@ -97,6 +104,13 @@ type Tok = u32;
 /// unknown shape). A read of a field follows the link; `super` and the
 /// prototype chain do not.
 pub(crate) const COPIED_FROM: &str = "$copied";
+
+/// The field that marks an object the package writes in a way the rows
+/// cannot name (a computed key, a source of unknown shape, an accessor, a
+/// decorator). An unknown value in a field of such an object is not only
+/// what outside code may have put there. The field holds nothing and no read
+/// names it.
+const REWRITTEN: &str = "$rewritten";
 
 /// `Token::Unknown` and `Token::Prim` sort before every other token.
 const UNKNOWN: Tok = 0;
@@ -294,6 +308,9 @@ struct Found {
     /// The objects on the chain that hold the field themselves.
     holders: BTreeSet<Tok>,
     unknown: bool,
+    /// The unknown value has an explanation other than outside code writing
+    /// a field of an object it holds.
+    plain: bool,
     prim: bool,
     /// Functions on the chain without the field: outside code may add it, so
     /// they escape.
@@ -358,6 +375,10 @@ struct Solve<'a> {
     proto: usize,
     /// The field [`COPIED_FROM`].
     copied: usize,
+    /// The field [`REWRITTEN`].
+    rewritten: usize,
+    /// By token: whether a store marked the object as [`REWRITTEN`].
+    rewritten_objects: Vec<bool>,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
     /// Functions that may have an outside instance, to check once the queue
@@ -373,6 +394,10 @@ struct Solve<'a> {
     held_outside: Vec<Tok>,
     /// By token: whether it is in `held_outside`.
     held: Vec<bool>,
+    /// The nodes an unknown value was added to for a reason other than
+    /// outside code writing a field of an object it holds. Every node an
+    /// edge reaches from one holds such a value too.
+    plain_unknown: Vec<usize>,
     /// By field: the node that reads it from every outside instance, in the
     /// order they were made.
     outside_fields: HashMap<usize, usize>,
@@ -420,12 +445,15 @@ impl<'a> Solve<'a> {
             prototype: 0,
             proto: 0,
             copied: 0,
+            rewritten: 0,
+            rewritten_objects: Vec::new(),
             constructible: HashSet::new(),
             constructors: Vec::new(),
             constructed: HashSet::new(),
             outside: Vec::new(),
             held_outside: Vec::new(),
             held: Vec::new(),
+            plain_unknown: Vec::new(),
             outside_fields: HashMap::new(),
             outside_field_list: Vec::new(),
             outside_reads: HashSet::new(),
@@ -435,6 +463,7 @@ impl<'a> Solve<'a> {
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
         solve.copied = solve.field(COPIED_FROM);
+        solve.rewritten = solve.field(REWRITTEN);
         solve
     }
 
@@ -513,6 +542,7 @@ impl<'a> Solve<'a> {
         self.escaped = vec![false; tokens.len()];
         self.exported = vec![false; tokens.len()];
         self.held = vec![false; tokens.len()];
+        self.rewritten_objects = vec![false; tokens.len()];
         self.tokens = tokens;
         // Outside code reaches a file's module objects by importing the file.
         for token in 0..self.tokens.len() {
@@ -587,6 +617,15 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// Adds an unknown value to `node` that outside code writing a field of
+    /// an object it holds does not explain: a parameter outside code fills,
+    /// an import nothing links, the result of unknown code, a field of an
+    /// unknown object.
+    fn add_unknown(&mut self, node: usize) {
+        self.plain_unknown.push(node);
+        self.add(node, UNKNOWN);
+    }
+
     fn edge(&mut self, src: usize, dst: usize) {
         if src != dst && self.edges.insert((src, dst)) {
             self.successors[src].push(dst);
@@ -659,7 +698,7 @@ impl<'a> Solve<'a> {
         }
         self.number_tokens();
         let open = self.var(0, FlowVar::Open);
-        self.add(open, UNKNOWN);
+        self.add_unknown(open);
         let prim = self.var(0, FlowVar::Prim);
         self.add(prim, PRIM);
         for (file, flows) in self.files.iter().enumerate() {
@@ -735,6 +774,15 @@ impl<'a> Solve<'a> {
                     }
                 }
             }
+            for var in &flows.rewritten {
+                read.insert(*var);
+                let node = self.var(file, *var);
+                // The store holds nothing: it marks the objects it reaches.
+                self.stores_by_base[node].push(Store {
+                    src: node,
+                    field: self.rewritten,
+                });
+            }
             for call in &flows.calls {
                 written.insert(call.result);
                 read.insert(call.callee);
@@ -757,12 +805,12 @@ impl<'a> Solve<'a> {
                 let node = self.var(file, var);
                 match var {
                     FlowVar::Function(span) => {
-                        let function = if self.functions.contains_key(&(file as u32, span)) {
-                            self.tok(Token::Function(file as u32, span))
+                        if self.functions.contains_key(&(file as u32, span)) {
+                            let function = self.tok(Token::Function(file as u32, span));
+                            self.add(node, function);
                         } else {
-                            UNKNOWN
-                        };
-                        self.add(node, function);
+                            self.add_unknown(node);
+                        }
                     }
                     FlowVar::RequestNamespace(request) | FlowVar::RequestModule(request) => {
                         if let Some(target) = request_target(file, request)
@@ -776,11 +824,11 @@ impl<'a> Solve<'a> {
                             let src = self.var(target, target_var);
                             self.edge(src, node);
                         } else {
-                            self.add(node, UNKNOWN);
+                            self.add_unknown(node);
                         }
                     }
                     FlowVar::Local(_) | FlowVar::Temp(_) if !written.contains(&var) => {
-                        self.add(node, UNKNOWN)
+                        self.add_unknown(node)
                     }
                     _ => {}
                 }
@@ -796,10 +844,10 @@ impl<'a> Solve<'a> {
     fn open_signature(&mut self, file: u32, span: FlowSpan, params: u8, boundary: usize) {
         for position in 0..params {
             let param = self.var(file as usize, FlowVar::Param(span, position));
-            self.add(param, UNKNOWN);
+            self.add_unknown(param);
         }
         let this = self.var(file as usize, FlowVar::This(span));
-        self.add(this, UNKNOWN);
+        self.add_unknown(this);
         let ret = self.var(file as usize, FlowVar::Return(span));
         self.edge(ret, boundary);
     }
@@ -874,14 +922,11 @@ impl<'a> Solve<'a> {
 
     fn load(&mut self, load: Load, token: Tok) {
         if token == UNKNOWN || token == PRIM {
-            self.add(
-                load.dst,
-                if token == PRIM && self.internal[load.field] {
-                    PRIM
-                } else {
-                    UNKNOWN
-                },
-            );
+            if token == PRIM && self.internal[load.field] {
+                self.add(load.dst, PRIM);
+            } else {
+                self.add_unknown(load.dst);
+            }
             // An outside value may be an instance outside code made with a
             // constructor of the package. Its internal slots and prototype
             // link are not fields a program reads by name.
@@ -915,6 +960,12 @@ impl<'a> Solve<'a> {
     }
 
     fn store(&mut self, store: Store, token: Tok) {
+        if store.field == self.rewritten {
+            if token != UNKNOWN && token != PRIM {
+                self.rewritten_objects[token as usize] = true;
+            }
+            return;
+        }
         if token == UNKNOWN || token == PRIM {
             self.edge(store.src, self.sink);
         } else {
@@ -930,7 +981,7 @@ impl<'a> Solve<'a> {
                 for &src in call.receiver.iter().chain(&call.arguments) {
                     self.edge(src, self.sink);
                 }
-                self.add(call.result, UNKNOWN);
+                self.add_unknown(call.result);
             }
             return;
         };
@@ -938,7 +989,7 @@ impl<'a> Solve<'a> {
         let this = self.var(file as usize, FlowVar::This(span));
         match call.receiver {
             Some(receiver) => self.edge(receiver, this),
-            None => self.add(this, UNKNOWN),
+            None => self.add_unknown(this),
         }
         let bound = call.spread_from.unwrap_or(call.arguments.len());
         for (position, &arg) in call.arguments.iter().enumerate() {
@@ -952,7 +1003,7 @@ impl<'a> Solve<'a> {
         if call.spread_from.is_some() {
             for position in bound.min(usize::from(params))..usize::from(params) {
                 let param = self.var(file as usize, FlowVar::Param(span, position as u8));
-                self.add(param, UNKNOWN);
+                self.add_unknown(param);
             }
         }
         let ret = self.var(file as usize, FlowVar::Return(span));
@@ -1057,7 +1108,9 @@ impl<'a> Solve<'a> {
                     .insert((load.row, self.tokens[holder as usize]));
             }
         }
-        if found.unknown {
+        if found.plain {
+            self.add_unknown(load.dst);
+        } else if found.unknown {
             self.add(load.dst, UNKNOWN);
         }
         if found.prim {
@@ -1080,6 +1133,7 @@ impl<'a> Solve<'a> {
         if depth >= 16 || token == UNKNOWN || token == PRIM || !path.insert(token) {
             return Rc::new(Found {
                 unknown: true,
+                plain: true,
                 ..Found::default()
             });
         }
@@ -1095,7 +1149,12 @@ impl<'a> Solve<'a> {
             // outside code may define one on an escaped object: a store
             // through a setter an ancestor holds writes no own field, so the
             // own value is a candidate beside an unknown one.
-            found.unknown |= self.inherits_escaped(token, 0, &mut HashSet::new());
+            if self.inherits_escaped(token, 0, &mut HashSet::new()) {
+                found.unknown = true;
+                // A chain too long or too tangled to walk is not an object
+                // outside code holds.
+                found.plain |= self.chain_is_irregular(token);
+            }
         } else if let Some(&proto) = self.slots.get(&(token, self.proto))
             && !self.sets[proto].is_empty()
         {
@@ -1104,6 +1163,7 @@ impl<'a> Solve<'a> {
                 let inherited = self.walk(parent, field, depth + 1, path);
                 found.holders.extend(&inherited.holders);
                 found.unknown |= inherited.unknown;
+                found.plain |= inherited.plain;
                 found.prim |= inherited.prim;
                 found.escaping.extend(&inherited.escaping);
             }
@@ -1113,7 +1173,11 @@ impl<'a> Solve<'a> {
             self.tokens[token as usize],
             Token::Object(_, Obj::Namespace)
         ) {
+            // A field nothing on the chain stores. On an object outside code
+            // holds, outside code may have added it; on any other, only the
+            // package can have, through a store the rows do not name.
             found.unknown = true;
+            found.plain |= !self.outside_writes(token);
             if matches!(self.tokens[token as usize], Token::Function(..)) {
                 found.escaping.insert(token);
             }
@@ -1129,6 +1193,7 @@ impl<'a> Solve<'a> {
                 let from_source = self.walk(source, field, depth + 1, path);
                 found.holders.extend(&from_source.holders);
                 found.unknown |= from_source.unknown;
+                found.plain |= from_source.plain;
                 found.escaping.extend(&from_source.escaping);
             }
         }
@@ -1402,7 +1467,87 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// By node: whether an unknown value reaches it that outside code
+    /// writing a field of an object it holds does not explain. Every value
+    /// follows the edges, so such a value reaches what its node reaches.
+    fn plain_unknown_nodes(&self) -> Vec<bool> {
+        let mut plain = vec![false; self.sets.len()];
+        let mut work = self.plain_unknown.clone();
+        // A read from an object the package may have rewritten, or from one
+        // that inherits or was copied from such an object, may find what the
+        // package wrote there.
+        for token in 0..self.tokens.len() {
+            if !self.loads_of[token].is_empty() && self.reads_rewritten(token as Tok) {
+                work.extend(&self.loads_of[token]);
+            }
+        }
+        while let Some(node) = work.pop() {
+            if !std::mem::replace(&mut plain[node], true) {
+                work.extend(&self.successors[node]);
+            }
+        }
+        plain
+    }
+
+    /// Whether the prototype chain of `token` reaches an object twice or runs
+    /// past the depth a walk follows.
+    fn chain_is_irregular(&self, token: Tok) -> bool {
+        let mut seen = BTreeSet::from([token]);
+        let mut frontier = vec![token];
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for token in frontier {
+                if let Some(&slot) = self.slots.get(&(token, self.proto)) {
+                    for parent in self.sets[slot].iter() {
+                        if parent == UNKNOWN || parent == PRIM {
+                            continue;
+                        }
+                        if !seen.insert(parent) {
+                            return true;
+                        }
+                        next.push(parent);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            frontier = next;
+        }
+        true
+    }
+
+    /// Whether `token`, or an object it inherits or was copied from, is one
+    /// the package may have rewritten. A chain past the depth limit counts.
+    fn reads_rewritten(&self, token: Tok) -> bool {
+        let mut seen = BTreeSet::from([token]);
+        let mut frontier = vec![token];
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for token in frontier {
+                if self.rewritten_objects[token as usize] {
+                    return true;
+                }
+                for link in [self.proto, self.copied] {
+                    if let Some(&slot) = self.slots.get(&(token, link)) {
+                        for parent in self.sets[slot].iter() {
+                            if parent != UNKNOWN && parent != PRIM && seen.insert(parent) {
+                                next.push(parent);
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            frontier = next;
+        }
+        true
+    }
+
     fn finish(mut self) -> Vec<Described> {
+        let plain = self.plain_unknown_nodes();
         for (file, flows) in self.files.iter().enumerate() {
             if !flows.lowered {
                 continue;
@@ -1456,7 +1601,16 @@ impl<'a> Solve<'a> {
                 }
                 let entry = sites.entry(call.site).or_insert(Some(0));
                 *entry = entry.zip(pad).map(|(held, pad)| held.max(pad));
-                if set.contains(UNKNOWN) {
+                let by_field = set.contains(UNKNOWN)
+                    && pad.is_some()
+                    && !plain[self.index[&(callee_file, call.callee)]];
+                if by_field {
+                    // The rows name every function the package gives the
+                    // callee. What else it may hold is what outside code
+                    // wrote into a field: the site is named, and its callee
+                    // stays open in that one way.
+                    self.descriptions[file].callee_open_by_field.insert(index);
+                } else if set.contains(UNKNOWN) {
                     if self.read_on_instance(file, call.callee, &loads_by_dst) {
                         open.entry(index).or_default().extend(
                             set.iter()
@@ -1477,12 +1631,15 @@ impl<'a> Solve<'a> {
             self.descriptions[file].open_named = open;
             self.descriptions[file].named = named;
         }
-        for (var, set) in self.vars.iter().zip(&self.sets) {
+        for (node, (var, set)) in self.vars.iter().zip(&self.sets).enumerate() {
             if let Some((file, var)) = var
                 && *file != usize::MAX
                 && set.contains(UNKNOWN)
             {
                 self.descriptions[*file].open.insert(*var);
+                if !plain[node] {
+                    self.descriptions[*file].open_by_field.insert(*var);
+                }
             }
         }
         std::mem::take(&mut self.descriptions)
@@ -1934,8 +2091,12 @@ mod tests {
             &flows(rows, vec![call(FlowVar::Temp(1), Vec::new())]),
             |_| true,
         );
-        assert!(described.named.is_empty());
+        // The rows name the one method the chain holds; what else the call
+        // may reach is what outside code writes on the escaped object.
+        assert!(described.named.contains_key(&SITE));
+        assert!(described.callee_open_by_field.contains(&0));
         assert!(described.open.contains(&FlowVar::Temp(1)));
+        assert!(described.open_by_field.contains(&FlowVar::Temp(1)));
         assert!(
             described
                 .lookups
@@ -1977,8 +2138,10 @@ mod tests {
             |_| true,
         );
         // A setter the escaped prototype may gain takes the store, so the
-        // load is open; the load's own row reads the own field.
-        assert!(described.named.is_empty());
+        // load is open, in the one way outside code writing a held object
+        // explains; the load's own row reads the own field.
+        assert!(described.named.contains_key(&SITE));
+        assert!(described.callee_open_by_field.contains(&0));
         assert!(described.open.contains(&FlowVar::Temp(1)));
         assert!(described.lookups.is_empty());
     }

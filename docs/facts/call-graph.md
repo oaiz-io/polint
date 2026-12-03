@@ -124,6 +124,21 @@ Every edge belongs to one tier, read from its precision:
 An answer the engine marks ambiguous is never served as exact: the view
 reports it as `Conservative` whatever its analysis claimed.
 
+An exact edge says which callee the call reaches. It does not say the answer
+is complete: whether the call may also reach something else is the call
+site's own state (`polint unknowns` lists the open sites). One kind of exact
+edge sits at an open site by design. In TypeScript and JavaScript, when a call
+reads its callee from a field of an object that code outside the package also
+holds, and the package stores one function in that field, the edge to that
+function is `Exact` under the assumption that outside code does not write the
+field. The site stays open with the reason `Inflow(EscapedObject)`. The claim
+is made per package and checked again when package graphs are stitched: a
+package in the program that writes the field makes the edge `Conservative`.
+It is not made when the package itself may write the field in a way the
+analysis cannot name (a computed key, `Object.assign` from an unknown source,
+a store through a value from outside), or when a value reaches the callee in
+any other way.
+
 `CallEdgePrecision::at_least(minimum)` compares precisions; `Exact` is the
 highest. A walk with `with_min_precision(CallEdgePrecision::SetupAware)` stays
 in the exact tier; `with_min_precision(CallEdgePrecision::Conservative)` adds

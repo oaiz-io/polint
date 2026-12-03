@@ -31,6 +31,13 @@ After the solve, each site whose callee set it derived gets one claim:
 - **Open**: a value the constraints do not describe reaches the set. Each
   edge is `Conservative`, and the site gets one unresolved row with reason
   `Inflow(kind)` and evidence `solver_open`, `inflow:<kind>`.
+- **Exact and open**: the set holds one function, and the only way another
+  value reaches it is code outside the package writing a field of an object
+  it holds (`escaped_object` and no other kind). The edge is `Exact` and
+  lists `sealed_bindings`, `within_budget`, `export_not_rewritten`,
+  `prototype_closed` and `no_outside_field_write`; the site keeps its
+  unresolved row, so it is exact and not complete. See "When an open site is
+  still exact" below.
 - **Unassigned**: any edge after a budget event, and edges of other solves
   (Go). The set's precision decides: flow-insensitive and locally
   flow-sensitive sets give `Conservative`, summary-projected and heuristic
@@ -79,6 +86,38 @@ is open with `escaped_object`. Two refinements:
   method reads the object's fields and the object itself does not become one
   outside code writes. The functions found this way are conservative
   candidates at a site that stays open with `inward_this`.
+
+### When an open site is still exact
+
+The claim "this call reaches this function unless outside code writes the
+field" needs the unknown value at the site to have that one explanation. Three
+things keep it honest:
+
+- **Where the unknown value came from.** The describe solve records every
+  place it adds an unknown value for another reason: a parameter outside code
+  fills, an import nothing links, the result of unknown code, a field of an
+  unknown object, a prototype chain too tangled to walk. Whatever such a place
+  reaches is open in the plain way (`outside_value`). A variable whose unknown
+  value none of them reaches is projected as a read of a field of an escaped
+  object, so the solve sees `escaped_object` alone.
+- **Writes of the package the rows cannot name.** Where the package writes an
+  object under a computed key, from a source of unknown shape, through an
+  accessor, a decorator or `eval`, the lowering marks the object as rewritten.
+  A read from it, or from an object that inherits or was copied from it, is
+  open in the plain way.
+- **Stores through an open base.** `x.f = v` where `x` may be an alias from
+  outside may write field `f` of any object. The solve opens every slot of
+  `f` with a mark beside the kind, and a set that carries the mark claims
+  nothing exact.
+
+What the assumption covers and the stitch checks: another package of the
+program storing into the field (a second target after the stitch, so the
+claim is gone), and code outside every analysed package doing so. What the
+package itself cannot rule out, and so assumes: outside code handing the
+object to a function of the package that stores under a computed key
+(`function set(o, k, v) { o[k] = v }`). That is outside code writing the
+field through the package's own function; the stitch cannot see which key it
+passes.
 
 A member of a class the rows cannot read by name (an accessor, or a method
 under a computed key that is not a literal) is kept on the class under a field
