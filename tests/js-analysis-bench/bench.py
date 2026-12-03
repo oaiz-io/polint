@@ -706,6 +706,11 @@ def main() -> int:
         help="TypeScript package directory for the typed plan (default: $POLINT_TS_TYPESCRIPT)",
     )
     compare_parser.add_argument("--no-types", action="store_true", help="skip the typed plan even with a compiler")
+    compare_parser.add_argument(
+        "--refined",
+        action="store_true",
+        help="also compare the refined plan (calls, control_flow and dataflow beside the call graph)",
+    )
     compare_parser.set_defaults(run=run_compare)
 
     lock_parser = commands.add_parser("lock-test-modules", help="resolve the test manifests to lockfiles")

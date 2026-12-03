@@ -67,6 +67,7 @@ make js-bench-compare                          # against the merge-base of HEAD 
 make js-bench-compare BASE=<revision>          # against another revision
 POLINT_TS_TYPESCRIPT=<typescript package dir> make js-bench-compare   # adds the typed table
 make js-bench-compare JS_BENCH_ARGS="--only zod,axios --runs 1"       # a quick look; not the report
+make js-bench-compare JS_BENCH_ARGS="--refined"                       # adds the refined plan's table and cost
 ```
 
 It exports the base revision into its own directory under the target
@@ -303,6 +304,10 @@ Two columns are reported throughout:
   (`syntax,calls,control_flow,dataflow,call_graph,symbols,references`)
   produces. Rules have no public view of these facts. The benchmark reads them
   through an internal hook and adds no public view.
+  For TypeScript and JavaScript the plan adds no call row of its own: the
+  engine no longer derives summary-assisted rows there, so the column shows
+  the base plan's targets read from the raw rows, and what the plan costs is
+  the cost of the other capabilities a rule asks for.
 
 ## Outside tools
 
