@@ -3,7 +3,7 @@
 //! This module owns the frontend-specific projection from semantic-graph constraints
 //! to Andersen constraints and the derived indirect-call edges.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::analysis_neutral::AnalysisHost;
 
@@ -21,7 +21,7 @@ use crate::analysis_neutral::points_to::solver::{
 };
 use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim};
 use crate::analysis_neutral::semantic_graph::constraints::{
-    ConstraintFact, ConstraintKind, Invocable, invocations,
+    ConstraintFact, ConstraintKind, Invocable, invocations, outside_read_only,
 };
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::analysis_neutral::solver::budget::{BudgetStatus, SolverBudget};
@@ -50,6 +50,9 @@ pub struct TsPointsToInputs {
     /// How each function can be invoked, and how each call site invokes, by
     /// node; see [`invocations`].
     invocations: BTreeMap<SemanticNodeId, Invocable>,
+    /// The objects no code outside the package can write; see
+    /// [`outside_read_only`].
+    outside_read_only: BTreeSet<ObjectTokenId>,
 }
 
 impl TsPointsToInputs {
@@ -162,12 +165,22 @@ impl TsPointsToInputs {
         let constraints = db.semantic_constraints().to_vec();
         Self {
             invocations: invocations(&constraints),
+            outside_read_only: read_only_objects(&constraints),
             constraints,
             callable_objects,
             callsites,
             signatures,
         }
     }
+}
+
+/// The object tokens of the objects `constraints` mark as ones no code
+/// outside the package can write.
+fn read_only_objects(constraints: &[ConstraintFact]) -> BTreeSet<ObjectTokenId> {
+    outside_read_only(constraints)
+        .into_iter()
+        .map(object_for_node)
+        .collect()
 }
 
 /// Whether the site invokes `target` in a way the target accepts. A site or a
@@ -580,7 +593,8 @@ fn project_constraints(
             ConstraintKind::CallConstraint { .. }
             | ConstraintKind::ModelEdge { .. }
             | ConstraintKind::TypeConstraint { .. }
-            | ConstraintKind::Invocation { .. } => {}
+            | ConstraintKind::Invocation { .. }
+            | ConstraintKind::OutsideReadOnly { .. } => {}
         }
     }
 
@@ -645,7 +659,7 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
                 ..
             } if receiver.is_some() || !arguments.is_empty() || result.is_some() => {
                 // The callsite's set is the site's callees: the callee place
-                // copies into it, and so do the walker and the object model.
+                // copies into it, and so does the object model.
                 Some(PointsToCall {
                     stable_key: constraint.stable_key,
                     callee: var_for_node(*callsite),
@@ -662,6 +676,7 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
     PointsToCallInputs {
         calls,
         signatures: inputs.signatures.clone(),
+        outside_read_only: inputs.outside_read_only.clone(),
     }
 }
 
@@ -764,6 +779,7 @@ mod tests {
                 .collect(),
             signatures: BTreeMap::new(),
             invocations: BTreeMap::new(),
+            outside_read_only: BTreeSet::new(),
         };
         let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
         assert_eq!(budget_status(&result.points_to), BudgetStatus::WithinBudget);

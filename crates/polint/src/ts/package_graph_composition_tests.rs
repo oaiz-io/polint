@@ -332,6 +332,56 @@ fn stitched_package_graphs_answer_as_the_whole_program() {
     assert_eq!(stitched, whole);
 }
 
+/// A dependency whose module calls through a namespace object it also
+/// re-exports and hands to code outside. Nothing can write a namespace
+/// object, so the call is exact in the package's own graph, and the stitch
+/// with a program that imports the namespace answers as the whole program.
+#[test]
+fn a_call_through_a_namespace_object_outside_code_holds_stitches_as_the_whole_program() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app","type":"module"}"#);
+    write(
+        "main.mjs",
+        "import { build, core } from \"nslib\";\nbuild(\"a\");\ncore.other();\n",
+    );
+    write(
+        "node_modules/nslib/package.json",
+        r#"{"name":"nslib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/nslib/index.mjs",
+        "import * as core from \"./core.mjs\";\nexport * as core from \"./core.mjs\";\n\
+         export function build(name) {\n  return core.make(name);\n}\nReflect.ownKeys(core);\n",
+    );
+    write(
+        "node_modules/nslib/core.mjs",
+        "export function make(name) { return { name }; }\nexport function other() {}\n",
+    );
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert_eq!(stitched, whole);
+    let through_namespace = whole
+        .values()
+        .find(|answer| {
+            answer
+                .targets
+                .iter()
+                .any(|target| target.ends_with("#make"))
+        })
+        .expect("the call through the namespace object has a target");
+    assert_eq!(through_namespace.targets.len(), 1);
+    assert!(
+        through_namespace.claim.contains("Exact("),
+        "the call claims {}",
+        through_namespace.claim
+    );
+}
+
 /// Two installs of one package, `dual` at the top and another version of it
 /// under `outer`, are two packages: each import reaches the install Node
 /// resolves from its file, and the stitch of their graphs answers as the

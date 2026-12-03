@@ -148,13 +148,13 @@ fn class_constructor_bodies_are_owned_by_the_class_function() {
     }
 }
 
-/// Iteration, collections and callbacks of built-ins are callable models the
-/// value flow does not describe: their edges stay heuristic. Destructuring
-/// and a returned parameter are described by the value flow, which answers
-/// them on the exact tier, under the assumptions it names.
+/// Collections and callbacks of built-ins are answered through platform
+/// models: the target is a conservative candidate. Array iteration,
+/// destructuring and a returned parameter are described by the value flow,
+/// which answers them on the exact tier, under the assumptions it names.
 #[test]
 fn callable_models_reach_the_shared_solver_on_the_tier_that_describes_them() {
-    use CallPrecision::{Exact, Heuristic};
+    use CallPrecision::{Conservative, Exact};
     let cases = [
         (
             "const list = [target]; for (const callable of list) { callable(); }",
@@ -170,15 +170,15 @@ fn callable_models_reach_the_shared_solver_on_the_tier_that_describes_them() {
         ),
         (
             "const list = new Set([target]); for (const callable of list) { callable(); }",
-            Heuristic,
+            Conservative,
         ),
         (
             "const list = [target]; list.forEach(callable => callable());",
-            Heuristic,
+            Conservative,
         ),
         (
             "Promise.resolve(target).then(callable => callable());",
-            Heuristic,
+            Conservative,
         ),
         (
             "const box = { nested: { method: target } }; const { nested: { method: callable } } = box; callable();",
@@ -186,7 +186,7 @@ fn callable_models_reach_the_shared_solver_on_the_tier_that_describes_them() {
         ),
         (
             "function* sequence() { yield target; } for (const callable of sequence()) { callable(); }",
-            Heuristic,
+            Conservative,
         ),
     ];
     for (suffix, precision) in cases {
@@ -808,11 +808,12 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             &["function right() {}"],
             "function wrong() {}",
         ),
-        // Return summary, rest parameter.
+        // A rest parameter is open: the rows have no element rows for it, so
+        // the value it returns has no target, and never the module's.
         (
             "const callback = function wrong() {};\nfunction identity(...callback) { return callback[0]; }\nconst result = identity(function right() {});\nresult();\n",
             "result()",
-            &["function right() {}"],
+            &[],
             "function wrong() {}",
         ),
         // Constructor and method parameters receive arguments through

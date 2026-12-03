@@ -352,7 +352,8 @@ impl GraphBuilder {
                 ConstraintKind::FieldStore { .. }
                 | ConstraintKind::ModelEdge { .. }
                 | ConstraintKind::TypeConstraint { .. }
-                | ConstraintKind::Invocation { .. } => true,
+                | ConstraintKind::Invocation { .. }
+                | ConstraintKind::OutsideReadOnly { .. } => true,
             });
         self.inner.push_constraints(interner, constraints);
     }
@@ -454,6 +455,11 @@ impl FileProjection<'_, '_> {
                 });
             }
         }
+
+        // A module namespace object is written by its module alone: outside
+        // code that holds it reads its fields and can write none.
+        let namespace = self.object_place(self.file_index, Obj::Namespace);
+        self.push(ConstraintKind::OutsideReadOnly { object: namespace });
 
         for row in &flows.rows {
             let kind = match row {
@@ -787,7 +793,8 @@ impl FileProjection<'_, '_> {
                 let src = src.unwrap_or_else(|| self.var(FlowVar::Open, false));
                 self.push(ConstraintKind::CopyEdge { dst: tmp, src });
             }
-            Token::Unknown | Token::Prim => {}
+            // An object as outside code holds it is no value of the graph.
+            Token::Unknown | Token::Prim | Token::Outside(..) => {}
         }
         tmp
     }

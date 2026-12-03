@@ -188,6 +188,10 @@ struct Lowerer<'s> {
     bodiless: BTreeSet<u32>,
 }
 
+/// The field that holds the members of a class the rows cannot read by name:
+/// accessors, and methods under a computed key that is not a literal.
+const UNNAMED_MEMBER: &str = "$member";
+
 fn flow_span(span: Span) -> FlowSpan {
     (span.start, span.end)
 }
@@ -602,6 +606,13 @@ impl Lowerer<'_> {
                         {
                             self.store(base, field, function);
                         } else {
+                            // An accessor, or a method under a key the rows
+                            // cannot name, runs for whoever reads or calls
+                            // it: it escapes with the object that holds it.
+                            // It is still a member of that object, so it is
+                            // kept there under a field no read names, and
+                            // `this` in it is an instance like in any method.
+                            self.store(base, UNNAMED_MEMBER.into(), function);
                             self.sink(function);
                             self.sink(base);
                         }

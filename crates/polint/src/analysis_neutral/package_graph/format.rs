@@ -17,7 +17,7 @@ use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 
 /// The version of the stored form. It changes whenever a field changes.
-pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 2;
+pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 3;
 
 /// The call graph of one package version, its constraints and its boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
