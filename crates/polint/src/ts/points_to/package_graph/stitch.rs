@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{TsPointsToCallsite, TsPointsToInputs, object_for_node, var_for_node};
-use super::super::{invocations, site_answers, solve_ts_points_to};
+use super::super::{invocations, read_only_objects, site_answers, solve_ts_points_to};
 use crate::analysis_api::ImportSyntax;
 use crate::analysis_neutral::ids::{SemanticConstraintId, SemanticNodeId};
 use crate::analysis_neutral::package_graph::{
@@ -284,6 +284,7 @@ pub(crate) fn stitch(
         .collect::<Vec<_>>();
     let mut inputs = TsPointsToInputs {
         invocations: invocations(&constraints),
+        outside_read_only: read_only_objects(&constraints),
         constraints,
         ..TsPointsToInputs::default()
     };

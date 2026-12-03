@@ -1,0 +1,20 @@
+{
+  "schema": "polint-js-bench-observed-exports-1",
+  "node": "v24.22.3",
+  "transformed_not_instrumented": [],
+  "files": {
+    "main.js": {
+      "system": "cjs",
+      "names": [],
+      "whole_value": "object"
+    },
+    "settings.js": {
+      "system": "cjs",
+      "names": [
+        "enable",
+        "set"
+      ],
+      "whole_value": "object"
+    }
+  }
+}

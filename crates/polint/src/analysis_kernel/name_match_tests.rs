@@ -1,7 +1,7 @@
-//! A call answered only by a name match has no complete answer, and every
-//! layer says so: the call layer keeps the site unresolved, the refined layer
-//! carries the unresolved row, and no edge derived from the name match claims
-//! more than the name match does.
+//! A call whose callee is known only by its property name has no complete
+//! answer, and every layer says so: the call layer keeps the site unresolved,
+//! the refined layer carries the unresolved row, and nothing names a target
+//! because a function somewhere has the same name.
 
 use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
 use crate::analysis_neutral::calls::facts::{
@@ -22,9 +22,10 @@ function parse(input) {
 export { parse };
 ";
 
-/// `this.name()` is answered by points-to with a heuristic edge, which claims
-/// no tier, while the base layer marks the site unresolved: only the method
-/// reaches outside code, so nothing says what `this` holds when it is called.
+/// `this.name()` in a method that leaves the package detached from its
+/// class: outside code calls it on the exported object, which has no `name`,
+/// or on a receiver of its own. Nothing says `this` is a `Command`, so the
+/// class's `name` is not a target of the site.
 const METHOD_THROUGH_THIS: &str = "\
 class Command {
   name() {
@@ -177,40 +178,40 @@ fn the_refined_answer_for_a_stored_property_uses_its_function() {
 }
 
 #[test]
-fn a_site_whose_refined_edges_claim_nothing_keeps_its_unresolved_row() {
-    let output = run(METHOD_THROUGH_THIS, REFINED);
-    let site = member_site(&output, "name");
-    assert!(
-        output
+fn a_detached_method_names_no_target_by_name_and_keeps_its_unresolved_row() {
+    for (plan, capabilities) in [("base", BASE), ("refined", REFINED)] {
+        let output = run(METHOD_THROUGH_THIS, capabilities);
+        let site = member_site(&output, "name");
+        assert!(
+            output
+                .db
+                .unresolved_calls()
+                .iter()
+                .any(|row| row.site == site.id),
+            "{plan}: the base layer marks the site unresolved"
+        );
+        let refined = output
             .db
-            .unresolved_calls()
+            .refined_call_edges()
             .iter()
-            .any(|row| row.site == site.id),
-        "the base layer marks the site unresolved"
-    );
-    let refined = output
-        .db
-        .refined_call_edges()
-        .iter()
-        .filter(|edge| edge.site == site.id)
-        .collect::<Vec<_>>();
+            .filter(|edge| edge.site == site.id)
+            .collect::<Vec<_>>();
 
-    assert!(
-        refined
-            .iter()
-            .any(|edge| edge.status == CallTargetStatus::Resolved),
-        "the refined layer resolves an edge at the site"
-    );
-    assert!(
-        refined.iter().all(|edge| !claims(edge.precision.tier())),
-        "a refined edge claims a tier"
-    );
-    assert!(
-        refined
-            .iter()
-            .any(|edge| edge.status != CallTargetStatus::Resolved),
-        "the refined answer has no unresolved row"
-    );
+        assert!(
+            refined.iter().all(|edge| edge.target_function.is_none()),
+            "{plan}: a method with the same name is a target of the site"
+        );
+        assert!(
+            refined.iter().all(|edge| !claims(edge.precision.tier())),
+            "{plan}: a refined edge claims a tier"
+        );
+        assert!(
+            refined
+                .iter()
+                .any(|edge| edge.status != CallTargetStatus::Resolved),
+            "{plan}: the refined answer has no unresolved row"
+        );
+    }
 }
 
 #[test]

@@ -9,7 +9,6 @@ mod unavailable;
 #[cfg(not(feature = "lang-typescript"))]
 pub use unavailable::semantic_graph;
 pub mod binding;
-mod callable_flow;
 pub(crate) mod constraints;
 pub mod error;
 mod frontend;

@@ -263,6 +263,14 @@ impl Fixture {
                 .map(|&node| (node, Invocable::PLAIN))
                 .chain(self.sites.values().map(|site| (site.node, Invocable::CALL)))
                 .collect(),
+            outside_read_only: self
+                .constraints
+                .iter()
+                .filter_map(|constraint| match constraint.kind {
+                    ConstraintKind::OutsideReadOnly { object } => Some(object_for_node(object)),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 
@@ -1149,6 +1157,102 @@ fn an_escaped_place_is_open_with_the_way_it_escaped() {
         fixture.claims(&result, "o.f()"),
         BTreeSet::from([EdgeClaim::Open(Inflow::EscapedObject)])
     );
+}
+
+/// A module namespace object passed to code the solve cannot see, with one
+/// function in a field and a call that reads the field. `read_only` marks
+/// the object as one outside code cannot write. A store through an unknown
+/// base into a field of the same name is there too.
+fn held_object_fixture(read_only: bool) -> Fixture {
+    let mut fixture = Fixture::new();
+    for function in ["main", "h", "cb"] {
+        fixture.function(function);
+    }
+    fixture.alloc("ns", "ns:object");
+    if read_only {
+        let object = fixture.node("ns:object");
+        fixture.push(
+            "read_only:ns".to_string(),
+            ConstraintKind::OutsideReadOnly { object },
+            PointsToPrecision::FlowInsensitive,
+        );
+    }
+    fixture.store("ns", "f", "cb");
+    fixture.load("ns.f", "ns", "f");
+    fixture.call(
+        "main",
+        "ns.f()",
+        Call {
+            callee: "ns.f",
+            ..Call::default()
+        },
+    );
+    // `w` holds nothing, so this call may run code outside, which then
+    // holds the object.
+    fixture.call(
+        "main",
+        "w(ns)",
+        Call {
+            callee: "w",
+            arguments: vec!["ns"],
+            ..Call::default()
+        },
+    );
+    // `x` is a place nothing defines: the store may write any object's `f`.
+    fixture.store("x", "f", "h");
+    let p = fixture.param("cb", 0);
+    fixture.call(
+        "main",
+        "cb(h)",
+        Call {
+            callee: "cb",
+            arguments: vec!["h"],
+            ..Call::default()
+        },
+    );
+    fixture.call(
+        "cb",
+        "p()",
+        Call {
+            callee: &p,
+            ..Call::default()
+        },
+    );
+    fixture
+}
+
+/// Outside code that holds an object may write its fields, so a call read
+/// from one is open. An object outside code cannot write keeps the fields
+/// the package gave it: the call is exact, also beside a store through an
+/// unknown base. What the field holds has escaped either way: outside code
+/// reads it and calls it with anything.
+#[test]
+fn an_object_outside_code_holds_and_cannot_write_keeps_its_fields() {
+    let writable = held_object_fixture(false);
+    let result = writable.solve(&SolverBudget::default());
+    assert_eq!(
+        writable.claims(&result, "ns.f()"),
+        BTreeSet::from([EdgeClaim::Open(Inflow::EscapedObject)])
+    );
+
+    let read_only = held_object_fixture(true);
+    let result = read_only.solve(&SolverBudget::default());
+    assert_eq!(
+        read_only.claims(&result, "ns.f()"),
+        BTreeSet::from([exact_through_slot()])
+    );
+    assert_eq!(
+        read_only.targets(&result, "ns.f()"),
+        BTreeMap::from([("cb".to_string(), EXACT)])
+    );
+    for fixture in [&writable, &read_only] {
+        let result = fixture.solve(&SolverBudget::default());
+        assert_eq!(
+            fixture.claims(&result, "p()"),
+            BTreeSet::from([EdgeClaim::Open(Inflow::InwardParameter)]),
+            "the function the field holds reaches outside code"
+        );
+    }
 }
 
 /// A closed set of several functions is complete, not exact.

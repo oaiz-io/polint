@@ -56,6 +56,38 @@ several ways reports the first.
 A set whose precision is already above locally flow-sensitive when it opens is
 raised to `Heuristic` and records no inflow.
 
+### Objects outside code holds
+
+An object is *escaped* when code the constraints do not describe may hold it.
+Such code may write any field of it, so a value read from one of its fields
+is open with `escaped_object`. Two refinements:
+
+- **An object outside code cannot write.** A module namespace object is
+  written by its module alone: an assignment to one of its fields throws, and
+  it takes no new field and no accessor. The frontend marks it
+  (`ConstraintKind::OutsideReadOnly`); the solve lets what its fields hold
+  escape with it and leaves the fields as the package wrote them. A call
+  through `import * as ns` therefore stays exact and complete when `ns` is
+  re-exported or passed to outside code. A CommonJS exports object is an
+  ordinary object and has no such mark.
+- **The receiver of a method outside code calls.** `this` of a function that
+  reaches outside code holds the receivers outside code may call it on: an
+  outside instance of each constructor whose prototype chain holds the
+  function, and each object outside code holds whose own fields or prototype
+  chain hold it (`exports.a = function () { this.b() }`). An object the
+  package only exports is read through a view that inherits from it, so the
+  method reads the object's fields and the object itself does not become one
+  outside code writes. The functions found this way are conservative
+  candidates at a site that stays open with `inward_this`.
+
+A member of a class the rows cannot read by name (an accessor, or a method
+under a computed key that is not a literal) is kept on the class under a field
+no read names, so `this` in it is an instance like in any other method.
+`Object.assign(target, source)` with a source whose fields the rows do not
+know lets both objects escape and links the target to the source: a read of a
+field of the target is also answered from the source. The link is not the
+prototype link, so `super` and prototype lookups do not follow it.
+
 ## Assumptions
 
 | Id | Scope | Meaning |

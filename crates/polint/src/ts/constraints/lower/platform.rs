@@ -1,6 +1,7 @@
 //! Instantiates validated platform operations as value-flow rows.
 
 use super::*;
+use crate::ts::constraints::described::COPIED_FROM;
 use crate::ts::constraints::platform::{Invocation, Method, Operation, embedded};
 
 #[derive(Clone)]
@@ -581,6 +582,12 @@ impl Lowerer<'_> {
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
         let fields = self.known_fields(source);
         if fields.is_empty() && source != FlowVar::Prim {
+            // The rows do not know which fields the source has, so both
+            // objects escape. Every field of the source may be one of the
+            // target from here on: a read of a field of the target is also
+            // answered from the source, beside the unknown value an escaped
+            // object holds.
+            self.store(target, COPIED_FROM.into(), source);
             self.sink(target);
             self.sink(source);
         }

@@ -44,6 +44,10 @@ pub(crate) enum Token {
     Prim,
     Function(u32, FlowSpan),
     Object(u32, Obj),
+    /// An object of the program as a receiver outside code holds: the object
+    /// itself, or one made from it that inherits its fields. It inherits
+    /// from the object and has escaped, and it is not a value of the graph.
+    Outside(u32, Obj),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -87,6 +91,12 @@ pub(crate) fn describe(flows: &TsValueFlows, has_node: impl Fn(FlowSpan) -> bool
 /// sets and tables over small numbers without changing the order anything
 /// happens in.
 type Tok = u32;
+
+/// The field that links an object to the objects whose fields were copied
+/// into it without the rows knowing which (`Object.assign` from a source of
+/// unknown shape). A read of a field follows the link; `super` and the
+/// prototype chain do not.
+pub(crate) const COPIED_FROM: &str = "$copied";
 
 /// `Token::Unknown` and `Token::Prim` sort before every other token.
 const UNKNOWN: Tok = 0;
@@ -346,6 +356,8 @@ struct Solve<'a> {
     export: usize,
     prototype: usize,
     proto: usize,
+    /// The field [`COPIED_FROM`].
+    copied: usize,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
     /// Functions that may have an outside instance, to check once the queue
@@ -355,6 +367,12 @@ struct Solve<'a> {
     constructed: HashSet<Tok>,
     /// The outside instances, in the order they were made.
     outside: Vec<Tok>,
+    /// The objects of the program outside code holds, in the order it came
+    /// to hold them: the module objects of each file, and each object that
+    /// escaped or was exported.
+    held_outside: Vec<Tok>,
+    /// By token: whether it is in `held_outside`.
+    held: Vec<bool>,
     /// By field: the node that reads it from every outside instance, in the
     /// order they were made.
     outside_fields: HashMap<usize, usize>,
@@ -401,10 +419,13 @@ impl<'a> Solve<'a> {
             export: 0,
             prototype: 0,
             proto: 0,
+            copied: 0,
             constructible: HashSet::new(),
             constructors: Vec::new(),
             constructed: HashSet::new(),
             outside: Vec::new(),
+            held_outside: Vec::new(),
+            held: Vec::new(),
             outside_fields: HashMap::new(),
             outside_field_list: Vec::new(),
             outside_reads: HashSet::new(),
@@ -413,6 +434,7 @@ impl<'a> Solve<'a> {
         solve.export = solve.node(None);
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
+        solve.copied = solve.field(COPIED_FROM);
         solve
     }
 
@@ -476,6 +498,7 @@ impl<'a> Solve<'a> {
             for flow in &flows.rows {
                 if let FlowRow::Alloc { object, .. } = flow {
                     tokens.push(Token::Object(file as u32, (*object).into()));
+                    tokens.push(Token::Outside(file as u32, (*object).into()));
                 }
             }
         }
@@ -489,7 +512,55 @@ impl<'a> Solve<'a> {
         self.inherits_escaped = vec![None; tokens.len()];
         self.escaped = vec![false; tokens.len()];
         self.exported = vec![false; tokens.len()];
+        self.held = vec![false; tokens.len()];
         self.tokens = tokens;
+        // Outside code reaches a file's module objects by importing the file.
+        for token in 0..self.tokens.len() {
+            if matches!(
+                self.tokens[token],
+                Token::Object(_, Obj::Namespace | Obj::Module | Obj::Exports)
+            ) {
+                self.hold_outside(token as Tok);
+            }
+        }
+    }
+
+    /// The receiver outside code calls the methods of the held object
+    /// `object` on. An object that escaped is one outside code may also
+    /// write, so it is its own receiver. An object the package only exports
+    /// keeps the fields the package gave it, so its receiver is a view of it:
+    /// an escaped object of its own that inherits from it, where a method
+    /// reads the object's fields through `this` and writes none of them.
+    /// An object with no view (a function's `prototype`, whose receivers are
+    /// the function's outside instances) has none until it escapes.
+    fn receiver(&mut self, object: Tok) -> Option<Tok> {
+        if self.escaped[object as usize] {
+            return Some(object);
+        }
+        let Token::Object(file, obj) = self.tokens[object as usize] else {
+            return None;
+        };
+        // Only an allocated object has a view.
+        let view = self.tokens.binary_search(&Token::Outside(file, obj)).ok()? as Tok;
+        if !self.escaped[view as usize] {
+            // The link is made before the view counts as escaped, so it
+            // carries nothing to the sink: outside code holding the view
+            // does not thereby hold the object to write it. What a method
+            // stores on the view itself does escape.
+            let link = self.slot(view, self.proto);
+            self.store_field(view, self.proto);
+            self.add(link, object);
+            self.escaped[view as usize] = true;
+            self.chains_changed = true;
+        }
+        Some(view)
+    }
+
+    /// Records that outside code holds the object `token`.
+    fn hold_outside(&mut self, token: Tok) {
+        if !std::mem::replace(&mut self.held[token as usize], true) {
+            self.held_outside.push(token);
+        }
     }
 
     /// The number of `token`. A token `number_tokens` did not list would be a
@@ -536,7 +607,7 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
-        self.chain_link[node] = field == self.proto;
+        self.chain_link[node] = field == self.proto || field == self.copied;
         if self.escaped[token as usize] {
             self.edge(node, self.sink);
         }
@@ -757,12 +828,19 @@ impl<'a> Solve<'a> {
                         .insert(span);
                 }
             }
-            // An outside instance is not a value of the graph.
-            Token::Object(_, Obj::Instance(_)) => {}
-            Token::Object(file, object) if escape => {
-                self.descriptions[file as usize]
-                    .escaped_objects
-                    .insert(object);
+            // An outside instance is not a value of the graph, and neither is
+            // an object as outside code holds it.
+            Token::Object(_, Obj::Instance(_)) | Token::Outside(..) => {}
+            // What a namespace object holds escapes with it, through its
+            // slots below. The object itself is not one outside code writes.
+            Token::Object(_, Obj::Namespace) => self.hold_outside(token),
+            Token::Object(file, object) => {
+                if escape {
+                    self.descriptions[file as usize]
+                        .escaped_objects
+                        .insert(object);
+                }
+                self.hold_outside(token);
             }
             _ => {}
         }
@@ -774,12 +852,24 @@ impl<'a> Solve<'a> {
             let slot = self.slots_of[token as usize][index];
             self.edge(slot, boundary);
         }
-        if escape {
+        if escape && self.outside_writes(token) {
             for index in 0..self.loads_of[token as usize].len() {
                 let dst = self.loads_of[token as usize][index];
                 self.add(dst, UNKNOWN);
             }
         }
+    }
+
+    /// Whether code outside the package can write a field of the object: it
+    /// holds the object, and the object is not a module namespace object,
+    /// whose fields are the module's own export bindings and which nothing
+    /// outside the module can write, extend or give an accessor.
+    fn outside_writes(&self, token: Tok) -> bool {
+        self.escaped[token as usize]
+            && !matches!(
+                self.tokens[token as usize],
+                Token::Object(_, Obj::Namespace)
+            )
     }
 
     fn load(&mut self, load: Load, token: Tok) {
@@ -819,7 +909,7 @@ impl<'a> Solve<'a> {
             key: self.key_of_slot[slot],
             applied: 0,
         });
-        if self.escaped[token as usize] {
+        if self.outside_writes(token) {
             self.add(load.dst, UNKNOWN);
         }
     }
@@ -959,7 +1049,7 @@ impl<'a> Solve<'a> {
                 && holder != token
                 && !matches!(
                     self.tokens[token as usize],
-                    Token::Object(_, Obj::Instance(_))
+                    Token::Object(_, Obj::Instance(_)) | Token::Outside(..)
                 )
             {
                 self.descriptions[load.file]
@@ -996,7 +1086,7 @@ impl<'a> Solve<'a> {
         // Outside code may shadow any field of an escaped object, so the
         // inherited value is a candidate beside an unknown one.
         let mut found = Found {
-            unknown: self.escaped[token as usize],
+            unknown: self.outside_writes(token),
             ..Found::default()
         };
         if self.stored.contains(&(token, field)) {
@@ -1028,6 +1118,20 @@ impl<'a> Solve<'a> {
                 found.escaping.insert(token);
             }
         }
+        // Every field of an object this one was copied from may be a field
+        // of this one, beside what it holds or inherits itself.
+        if let Some(&copied) = self.slots.get(&(token, self.copied))
+            && !self.sets[copied].is_empty()
+            && field != self.copied
+        {
+            let sources: Vec<Tok> = self.sets[copied].iter().collect();
+            for source in sources {
+                let from_source = self.walk(source, field, depth + 1, path);
+                found.holders.extend(&from_source.holders);
+                found.unknown |= from_source.unknown;
+                found.escaping.extend(&from_source.escaping);
+            }
+        }
         path.remove(&token);
         let found = Rc::new(found);
         self.found.insert((token, field), Rc::clone(&found));
@@ -1052,7 +1156,7 @@ impl<'a> Solve<'a> {
                     continue;
                 }
                 escaped =
-                    self.escaped[parent as usize] || self.inherits_escaped(parent, depth + 1, path);
+                    self.outside_writes(parent) || self.inherits_escaped(parent, depth + 1, path);
                 if escaped {
                     break;
                 }
@@ -1141,19 +1245,28 @@ impl<'a> Solve<'a> {
         true
     }
 
-    /// Outside code calls an escaped method on the objects that inherit the
-    /// object it is stored on: `this` of an escaped function stored in a
-    /// field of an object holds each outside instance whose prototype chain
-    /// reaches that object. Says whether `this` of any function grew.
+    /// Outside code calls an escaped method on the objects it holds that
+    /// inherit the object the method is stored on: `this` of an escaped
+    /// function stored in a field of an object holds each outside instance
+    /// and each escaped object whose prototype chain reaches that object,
+    /// the object itself included (`exports.a = function () { this.b() }`).
+    /// Says whether `this` of any function grew.
     fn receive_outside(&mut self) -> bool {
-        if self.outside.is_empty() {
+        if self.outside.is_empty() && self.held_outside.is_empty() {
             return false;
         }
-        // Every object on each instance's prototype chain, the instance
-        // itself included, with the instances that inherit it.
+        // Every object on the prototype chain of each receiver outside code
+        // holds, the receiver itself included, with the receivers that
+        // inherit it.
         let mut inheritors = BTreeMap::<Tok, Vec<Tok>>::new();
-        for index in 0..self.outside.len() {
-            let instance = self.outside[index];
+        for index in 0..self.outside.len() + self.held_outside.len() {
+            let instance = match index.checked_sub(self.outside.len()) {
+                None => self.outside[index],
+                Some(held) => match self.receiver(self.held_outside[held]) {
+                    Some(receiver) => receiver,
+                    None => continue,
+                },
+            };
             let mut seen = BTreeSet::from([instance]);
             let mut frontier = vec![instance];
             for _ in 0..16 {
@@ -1232,7 +1345,7 @@ impl<'a> Solve<'a> {
                         self.sets[node].iter().any(|token| {
                             matches!(
                                 self.tokens[token as usize],
-                                Token::Object(_, Obj::Instance(_))
+                                Token::Object(_, Obj::Instance(_)) | Token::Outside(..)
                             )
                         })
                     })

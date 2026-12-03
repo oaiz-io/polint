@@ -176,6 +176,9 @@ pub struct PointsToSignature {
 pub struct PointsToCallInputs {
     pub calls: Vec<PointsToCall>,
     pub signatures: BTreeMap<ObjectTokenId, PointsToSignature>,
+    /// Objects no code outside the package can write: outside code that
+    /// holds one reads what its slots hold and writes none of them.
+    pub outside_read_only: BTreeSet<ObjectTokenId>,
 }
 
 pub fn solve_points_to(
@@ -357,6 +360,8 @@ struct Object {
     signature: Option<u32>,
     /// The object's heap slots.
     slots: Vec<u32>,
+    /// No code outside the package can write the object's slots.
+    outside_read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -554,6 +559,7 @@ impl<'a> Solver<'a> {
                 identity: Vec::new(),
                 signature: None,
                 slots: Vec::new(),
+                outside_read_only: false,
             });
         }
         for (index, name) in fields.into_iter().enumerate() {
@@ -678,6 +684,11 @@ impl<'a> Solver<'a> {
             self.signatures.push(signature);
             if let Some(object) = self.object_index.get(object) {
                 self.objects[*object as usize].signature = Some(index);
+            }
+        }
+        for object in &inputs.outside_read_only {
+            if let Some(object) = self.object_index.get(object) {
+                self.objects[*object as usize].outside_read_only = true;
             }
         }
     }
@@ -1274,6 +1285,9 @@ impl<'a> Solver<'a> {
     /// escaped object and call an escaped function with anything, so those
     /// slots hold an escaped object's field, the function's parameters and
     /// rest parameter an inward parameter and its `this` an inward `this`.
+    /// An object outside code cannot write is the exception: what its slots
+    /// hold escapes with it, and its slots stay as the package wrote them,
+    /// also where a store goes through an open base.
     /// Openness and escape feed each other until neither grows.
     fn open_variables(&self, precisions: &[PointsToPrecision]) -> Vec<InflowSet> {
         let mut targets = vec![false; self.vars.len()];
@@ -1335,8 +1349,10 @@ impl<'a> Solver<'a> {
                     continue;
                 }
                 let slots = &self.objects[object as usize].slots;
-                let field = InflowSet::of(Inflow::EscapedObject);
-                work.extend(slots.iter().map(|slot| (*slot, field)));
+                if !self.objects[object as usize].outside_read_only {
+                    let field = InflowSet::of(Inflow::EscapedObject);
+                    work.extend(slots.iter().map(|slot| (*slot, field)));
+                }
                 escaping.extend(slots);
                 if let Some(signature) = self.objects[object as usize].signature {
                     let signature = &self.signatures[signature as usize];
@@ -1379,6 +1395,7 @@ impl<'a> Solver<'a> {
                 work.extend(
                     self.slots_by_field[store.field as usize]
                         .iter()
+                        .filter(|slot| !self.slot_is_outside_read_only(**slot))
                         .map(|slot| (*slot, added)),
                 );
             }
@@ -1391,6 +1408,13 @@ impl<'a> Solver<'a> {
             }
         }
         open
+    }
+
+    /// Whether `slot` is a slot of an object outside code cannot write.
+    fn slot_is_outside_read_only(&self, slot: u32) -> bool {
+        self.vars[slot as usize]
+            .slot
+            .is_some_and(|(object, _)| self.objects[object as usize].outside_read_only)
     }
 
     /// The variables some object reached through a heap slot: the slots, and

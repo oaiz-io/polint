@@ -1,10 +1,12 @@
-//! Method calls on instances outside code constructs.
+//! Method calls on receivers outside code holds.
 //!
 //! A class or constructor function the package lets outside code reach is
 //! constructed there too. `this` of its methods and the values outside code
 //! passes in may be such an instance, so the methods it has or inherits are
 //! the call's candidates: conservative edges at a site that stays open, never
-//! an exact claim. Each program runs in Node as its comment says.
+//! an exact claim. The same holds for an object the package exports: outside
+//! code calls its methods on it, so `this` in them reads the object's
+//! fields. Each program runs in Node as its comment says.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -59,8 +61,17 @@ fn served(source: &str, site: &str) -> Served {
 
 /// [`Served`] at the last call site whose text is `site` in `main.js`.
 fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
+    served_in(&[("main.js", source)], site, capabilities)
+}
+
+/// [`Served`] at the last call site whose text is `site` in the first of
+/// `files`, analysed with the others beside it.
+fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Served {
     let temp = tempfile::tempdir().expect("temp dir");
-    std::fs::write(temp.path().join("main.js"), source).expect("write source");
+    for (path, text) in files {
+        std::fs::write(temp.path().join(path), text).expect("write source");
+    }
+    let (main, source) = files[0];
     let start = u32::try_from(source.rfind(site).expect("the site is in the source"))
         .expect("small source");
     let end = start + u32::try_from(site.len()).expect("small site");
@@ -69,7 +80,7 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
     let file = db
         .files()
         .iter()
-        .find(|file| file.relative_path == "main.js")
+        .find(|file| file.relative_path == main)
         .expect("the file is analysed")
         .id;
     let sites = db
@@ -86,7 +97,15 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
         .functions()
         .iter()
         .map(|function| {
-            let text = &source[function.span.start_byte as usize..];
+            let text = files
+                .iter()
+                .find(|(path, _)| {
+                    db.files()
+                        .iter()
+                        .any(|file| file.id == function.file && file.relative_path == *path)
+                })
+                .map_or("", |(_, text)| *text);
+            let text = &text[function.span.start_byte as usize..];
             let declared = text
                 .strip_prefix("function ")
                 .map(|rest| rest.split(['(', ' ']).next().unwrap_or_default())
@@ -390,4 +409,169 @@ fn cyclic_prototypes_on_exported_constructors_terminate_and_stay_open() {
     let pong = served(PROTOTYPE_CYCLE, "this.ping()");
     assert!(pong.exact.is_empty());
     assert!(pong.open);
+}
+
+const EXPORTS_OBJECT: &str = r#"
+exports.set = function set(key, value) {
+  return [key, value];
+};
+exports.enable = function enable(key) {
+  return this.set(key, true);
+};
+exports.set("ready", false);
+"#;
+
+// Node: `Reflect.apply(require("./main").enable, require("./main"), ["k"])`
+// returns ["k", true].
+#[test]
+fn this_in_a_function_on_the_exports_object_reads_the_objects_fields() {
+    assert_eq!(
+        served(EXPORTS_OBJECT, "this.set(key, true)"),
+        candidates(&["set"])
+    );
+}
+
+/// Outside code holds the exports object to call its methods on it. That
+/// does not make the object one outside code writes: a call the package
+/// makes through it keeps its exact answer.
+#[test]
+fn an_exported_object_used_as_a_receiver_keeps_its_exact_answers() {
+    let answer = served(EXPORTS_OBJECT, r#"exports.set("ready", false)"#);
+    assert_eq!(answer.exact, BTreeSet::from(["set".to_string()]));
+    assert!(answer.conservative.is_empty());
+}
+
+const EXPORTED_LITERAL: &str = r#"
+const values = new Map();
+module.exports = {
+  read: function read(key) {
+    return values.get(key);
+  },
+  has: function has(key) {
+    return this.read(key) !== undefined;
+  },
+};
+"#;
+
+// Node: `Reflect.apply(require("./main").has, require("./main"), ["k"])`
+// returns false.
+#[test]
+fn this_in_a_method_of_an_exported_object_literal_reads_its_siblings() {
+    assert_eq!(
+        served(EXPORTED_LITERAL, "this.read(key)"),
+        candidates(&["read"])
+    );
+}
+
+const UNNAMED_MEMBERS: &str = r#"
+class Bag {
+  constructor(items) {
+    this.items = items;
+  }
+  list() {
+    return this.items.slice();
+  }
+  count() {
+    return this.items.length;
+  }
+  [Symbol.iterator]() {
+    return this.list()[Symbol.iterator]();
+  }
+  get empty() {
+    return this.count() === 0;
+  }
+}
+module.exports = { Bag };
+"#;
+
+// Node: `[...Reflect.construct(Bag, [[1, 2]])]` is [1, 2], and
+// `Reflect.construct(Bag, [[]]).empty` is true.
+#[test]
+fn this_in_an_accessor_or_a_computed_method_is_an_instance_of_the_class() {
+    assert_eq!(
+        served(UNNAMED_MEMBERS, "this.list()"),
+        candidates(&["Bag.list"])
+    );
+    assert_eq!(
+        served(UNNAMED_MEMBERS, "this.count()"),
+        candidates(&["Bag.count"])
+    );
+}
+
+const ASSIGNED_FROM_UNKNOWN_SHAPE: &str = r#"
+const proto = require("./proto");
+function make() {
+  const app = {};
+  Object.assign(app, proto);
+  return app;
+}
+make().handle();
+module.exports = make;
+"#;
+
+// Node: `require("./main")().handle()` returns 1.
+#[test]
+fn a_field_object_assign_copies_from_another_module_is_a_candidate() {
+    let files = [
+        ("main.js", ASSIGNED_FROM_UNKNOWN_SHAPE),
+        (
+            "proto.js",
+            "exports.handle = function handle() { return 1; };\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        assert_eq!(
+            served_in(&files, "make().handle()", capabilities),
+            candidates(&["handle"])
+        );
+    }
+}
+
+const NAMESPACE_HELD_OUTSIDE: &str = r#"
+import * as core from "./core.mjs";
+export * as core from "./core.mjs";
+export const registry = { core };
+export function build(name) {
+  return core.make(name);
+}
+Reflect.ownKeys(core);
+"#;
+
+/// Outside code holds a namespace object it cannot write: a member call
+/// through it reaches the one exported function, and the site is complete.
+#[test]
+fn a_member_call_through_a_namespace_object_outside_code_holds_is_exact_and_complete() {
+    let files = [
+        ("main.mjs", NAMESPACE_HELD_OUTSIDE),
+        (
+            "core.mjs",
+            "export function make(name) { return { name }; }\nexport function other() {}\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let answer = served_in(&files, "core.make(name)", capabilities);
+        assert_eq!(answer.exact, BTreeSet::from(["make".to_string()]));
+        assert!(answer.conservative.is_empty());
+        assert!(!answer.open, "the site is left open");
+    }
+}
+
+/// A CommonJS exports object is one outside code can write, so a member
+/// call through it stays open once outside code holds the object.
+#[test]
+fn a_member_call_through_an_exports_object_outside_code_holds_stays_open() {
+    let files = [
+        (
+            "main.js",
+            "const core = require(\"./core\");\nmodule.exports = function build(name) {\n  return core.make(name);\n};\nReflect.ownKeys(core);\n",
+        ),
+        (
+            "core.js",
+            "exports.make = function make(name) { return { name }; };\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let answer = served_in(&files, "core.make(name)", capabilities);
+        assert!(answer.open, "the site is complete");
+    }
 }

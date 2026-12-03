@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,11 @@ pub enum ConstraintKind {
         call: bool,
         construct: bool,
     },
+    /// No code outside the package writes a field of `object`, adds one or
+    /// gives it an accessor, though that code may hold the object and read
+    /// it. A module namespace object is one: its fields are the module's own
+    /// export bindings, and an assignment to one throws.
+    OutsideReadOnly { object: SemanticNodeId },
 }
 
 impl ConstraintKind {
@@ -135,6 +140,7 @@ impl ConstraintKind {
             Self::ModelEdge { .. } => "model_edge",
             Self::TypeConstraint { .. } => "type_constraint",
             Self::Invocation { .. } => "invocation",
+            Self::OutsideReadOnly { .. } => "outside_read_only",
         }
     }
 
@@ -187,6 +193,7 @@ impl ConstraintKind {
                 call: _,
                 construct: _,
             } => vec![*node],
+            Self::OutsideReadOnly { object } => vec![*object],
         }
     }
 
@@ -257,6 +264,9 @@ impl ConstraintKind {
                 construct: _,
             } => {
                 *node = map(*node);
+            }
+            Self::OutsideReadOnly { object } => {
+                *object = map(*object);
             }
         }
     }
@@ -352,6 +362,17 @@ pub(crate) fn invocations(constraints: &[ConstraintFact]) -> BTreeMap<SemanticNo
         .collect()
 }
 
+/// The objects of `constraints` no code outside the package can write.
+pub(crate) fn outside_read_only(constraints: &[ConstraintFact]) -> BTreeSet<SemanticNodeId> {
+    constraints
+        .iter()
+        .filter_map(|constraint| match constraint.kind {
+            ConstraintKind::OutsideReadOnly { object } => Some(object),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn constraint_kind_has_exactly_8_variants() {
+    fn constraint_kind_has_exactly_9_variants() {
         // Compile-time exhaustive match over every arm; the array length lock fails
         // to compile if a variant is added without updating this test.
         fn assert_all(kind: &ConstraintKind) -> &'static str {
@@ -399,6 +420,7 @@ mod tests {
                 ConstraintKind::ModelEdge { .. } => "model_edge",
                 ConstraintKind::TypeConstraint { .. } => "type_constraint",
                 ConstraintKind::Invocation { .. } => "invocation",
+                ConstraintKind::OutsideReadOnly { .. } => "outside_read_only",
             }
         }
         let variants = [
@@ -431,8 +453,11 @@ mod tests {
                 call: true,
                 construct: false,
             }),
+            assert_all(&ConstraintKind::OutsideReadOnly {
+                object: SemanticNodeId(0),
+            }),
         ];
-        assert_eq!(variants.len(), 8);
+        assert_eq!(variants.len(), 9);
     }
 
     #[test]
@@ -441,6 +466,9 @@ mod tests {
         // ordering is declaration-driven, so kind ordering is stable regardless of
         // payload values.
         let mut kinds = [
+            ConstraintKind::OutsideReadOnly {
+                object: SemanticNodeId(0),
+            },
             ConstraintKind::Invocation {
                 node: SemanticNodeId(0),
                 call: false,
@@ -484,6 +512,7 @@ mod tests {
                 "model_edge",
                 "type_constraint",
                 "invocation",
+                "outside_read_only",
             ]
         );
     }
