@@ -19,9 +19,14 @@ The cases are the ones the tier rules exist for:
 - the outside scorer matches an observed edge to the same site and callee
   keys as polint's scorer, because both use `report.Spans`;
 - driver coverage counts each census function once, leaves classes out, and
-  flags a recording under the floor;
-- the held-out gate leaves a flagged package out of recall and keeps its wrong
-  exact targets, and a held-out score keeps no cause and no missed-edge example;
+  marks a recording that entered few functions;
+- the held-out summary pools every held-out package, a low-coverage one
+  included, states no pass or fail, and keeps the wrong exact targets; a
+  held-out score keeps no cause and no missed-edge example;
+- pooled recall is reported as measured, with no target beside it;
+- the standard comparison (`compare.py`): recall, precision and F1 per tier
+  from two dumps, a loss in bold even when it rounds to 0.0, an edge that left
+  a tier listed, a wrong exact target counted, and heuristic edges totalled;
 - a typed plan that finds fewer observed edges than refined in an exact or
   conservative view, on a tune or a held-out package, is reported;
 - the authorship guard refuses analysis code and held-out files in one change,
@@ -37,6 +42,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import compare
 import held_out_guard
 import report
 
@@ -230,7 +236,7 @@ def check_held_out(entry: dict, failures: list[str]) -> None:
     check((row["census_functions"], row["entered_census_functions"], row["flagged"]) == (3, 2, False),
           f"driver coverage: {row}", failures)
     row = report.driver_coverage({"entered_functions": entered[:1], "instrumented_functions": 3}, census)
-    check(row["flagged"], f"coverage under the floor not flagged: {row}", failures)
+    check(row["flagged"], f"low coverage not marked: {row}", failures)
 
     scored = copy.deepcopy(entry["refined"])
     scored["outcome_examples"]["callee not reached"] = [{}]
@@ -239,16 +245,20 @@ def check_held_out(entry: dict, failures: list[str]) -> None:
     check("causes" not in scored and list(scored["outcome_examples"]) == [report.FALSE_COMPLETE],
           f"held-out score keeps miss attribution: {sorted(scored)} {sorted(scored['outcome_examples'])}", failures)
 
-    counted = {**copy.deepcopy(entry), "coverage": {"flagged": False}}
-    flagged = {**copy.deepcopy(entry), "coverage": {"flagged": True}}
+    covered = {**copy.deepcopy(entry), "coverage": {"flagged": False}}
+    low = {**copy.deepcopy(entry), "coverage": {"flagged": True}}
     for plan in ("base", "refined"):
-        flagged[plan]["tiers"]["found"] = {view: 0 for view, _ in report.TIER_VIEWS}
-    gate = report.held_out_gate({"synthetic": entry}, {"counted": counted, "flagged": flagged}, ["base", "refined"])
-    check(gate["counted"] == ["counted"] and gate["flagged"] == ["flagged"], f"gate sets: {gate}", failures)
-    check(all(row["within"] for plan in gate["plans"].values() for row in plan["tiers"].values()),
-          f"a flagged package moved held-out recall: {gate['plans']}", failures)
-    check(gate["plans"]["refined"]["wrong_exact_targets"] == 2,
-          f"held-out wrong exact targets: {gate['plans']['refined']['wrong_exact_targets']}", failures)
+        low[plan]["tiers"]["found"] = {view: 0 for view, _ in report.TIER_VIEWS}
+    summary = report.held_out_summary({"synthetic": entry}, {"covered": covered, "low": low}, ["base", "refined"])
+    check(summary["packages"] == ["covered", "low"] and summary["low_coverage"] == ["low"],
+          f"held-out sets: {summary}", failures)
+    exact = summary["plans"]["base"]["tiers"]["exact"]
+    check(exact["held_out"] == round(exact["tune"] / 2, 4) and exact["points_from_tune"] < 0,
+          f"a low-coverage package was left out of pooled held-out recall: {exact}", failures)
+    check(all("within" not in row for plan in summary["plans"].values() for row in plan["tiers"].values()),
+          f"the held-out summary states a pass or fail: {summary['plans']}", failures)
+    check(summary["plans"]["refined"]["wrong_exact_targets"] == 2,
+          f"held-out wrong exact targets: {summary['plans']['refined']['wrong_exact_targets']}", failures)
 
     package = {"version": "1.0.0", "format": "cjs", "files": 1, "files_selected": 1, "source_bytes": len(SOURCE),
                "coverage": report.driver_coverage({"entered_functions": entered, "instrumented_functions": 3}, census)}
@@ -257,12 +267,12 @@ def check_held_out(entry: dict, failures: list[str]) -> None:
         {
             "plans": {"base": [], "refined": []},
             "held_out": {"synthetic": {**copy.deepcopy(entry), **package}},
-            "held_out_gate": gate,
+            "held_out_summary": summary,
         },
         lines.append,
     )
     text = "\n".join(lines)
-    for heading in ("## Held-out packages", "### Held-out gate", *(f"{heading} (held-out)" for heading in SECTIONS)):
+    for heading in ("## Held-out packages", "### Held-out set beside the tune set", *(f"{heading} (held-out)" for heading in SECTIONS)):
         check(f"\n{heading}\n" in f"\n{text}\n", f"held-out section missing: {heading}", failures)
 
 
@@ -380,30 +390,93 @@ def check_types_never_lose(failures: list[str]) -> None:
           "a deleted edge was not reported", failures)
 
 
-def check_recall_targets(failures: list[str]) -> None:
-    """Recall below a target is reported as not met; recall at or above it as met. Neither fails a run."""
+def check_pooled_recall(failures: list[str]) -> None:
+    """Pooled recall is the measured number per plan and tier, with no target and no verdict."""
 
     def package(found: int, observed_edges: int) -> dict:
         tiers = {"found": {"exact_complete": 0, "exact": found, "exact_conservative": found, "apart_only": 0}}
         return {"refined": {"tiers": tiers, "observed_edges": observed_edges}}
 
-    below = report.recall_targets({"a": package(67, 100), "b": package(68, 100)}, ["base", "refined"])
-    rows = {row["measure"]: row for row in below["overall"]}
-    check(sorted(rows) == ["recall, exact tier alone, no types", "recall, no types", "recall, no types, floor"],
-          f"recall targets without the typed plan: {sorted(rows)}", failures)
-    check(rows["recall, no types"]["recall"] == 0.675 and not rows["recall, no types"]["met"],
-          f"recall under the target reported as met: {rows['recall, no types']}", failures)
-    check(not rows["recall, no types, floor"]["met"], f"recall under the floor reported as met: {rows}", failures)
-    check(rows["recall, exact tier alone, no types"]["met"], f"exact recall over its target not met: {rows}", failures)
-    check(below["per_package"]["packages"] == {"a": {"recall": 0.67, "met": True}, "b": {"recall": 0.68, "met": True}},
-          f"per-package recall targets: {below['per_package']}", failures)
-    above = report.recall_targets({"a": package(80, 100)}, ["refined"])
-    check(all(row["met"] for row in above["overall"]), f"recall at the target not met: {above['overall']}", failures)
+    rows = report.pooled_recall({"a": package(67, 100), "b": package(68, 100)}, ["refined"])
+    by_tier = {row["tier"]: row for row in rows}
+    check(sorted(by_tier) == ["exact", "exact_complete", "exact_conservative"], f"pooled recall tiers: {sorted(by_tier)}", failures)
+    check(by_tier["exact_conservative"] == {"plan": "refined", "tier": "exact_conservative", "observed_edges": 200, "recall": 0.675},
+          f"pooled recall row: {by_tier['exact_conservative']}", failures)
     lines: list[str] = []
-    report.render_recall_targets({"recall_targets": below}, lines.append)
+    report.render_pooled_recall({"pooled_recall": rows}, lines.append)
     text = "\n".join(lines)
-    check("## Recall targets" in text and "| recall, no types | refined | exact + conservative | 67.5% | 80% | no |" in text,
-          f"recall targets not rendered:\n{text}", failures)
+    check("| refined | exact + conservative | 200 | 67.5% |" in text, f"pooled recall not rendered:\n{text}", failures)
+    check("met" not in text and "floor" not in text, f"pooled recall states a verdict:\n{text}", failures)
+
+
+def check_compare(sources, failures: list[str]) -> None:
+    """The standard comparison of two engines over the synthetic package.
+
+    The base engine answers `a()` exactly and `f()` with a heuristic edge. The
+    branch moves the `f()` answer to the conservative tier and adds a second
+    candidate there, and answers `a()` with the wrong function."""
+    base_dump, _ = dumps()
+    head_dump = copy.deepcopy(base_dump)
+    for edge in head_dump["base_edges"]:
+        if edge["precision"] == "Heuristic":
+            edge.update(precision="Conservative", claim_tier="conservative")
+    head_dump["base_edges"].append(base_edge(key("f()"), key("function a() {}"), "Conservative"))
+    for edge in head_dump["base_edges"]:
+        if edge["site"] == key("a()") and edge["function"] == key("function a() {}"):
+            edge["function"] = key("function b() {}")
+    base = compare.score(observed(), report.Facts(base_dump, "base"), sources)
+    head = compare.score(observed(), report.Facts(head_dump, "base"), sources)
+    check(base["observed_edges"] == 3 and base["views"]["exact"]["found"] == 2 and base["views"]["all"]["found"] == 3,
+          f"base comparison counts: {base['views']}", failures)
+    check(base["heuristic_edges"] == 1 and head["heuristic_edges"] == 0,
+          f"heuristic edges: {base['heuristic_edges']} -> {head['heuristic_edges']}", failures)
+    check(head["wrong_exact_count"] == 1 and len(head["wrong_exact"]) == 1, f"wrong exact target: {head['wrong_exact']}", failures)
+    either = compare.measures(head, "exact_conservative")
+    check(head["views"]["exact_conservative"] == {"found": 2, "claimed": 4, "called": 2},
+          f"exact + conservative counts: {head['views']['exact_conservative']}", failures)
+    check(round(either["f1"], 4) == round(2 * 0.5 * (2 / 3) / (0.5 + 2 / 3), 4), f"F1: {either}", failures)
+    lost = compare.lost_edges(base, head)
+    check([row["views"] for row in lost] == [["exact_complete", "exact", "exact_conservative", "all"]],
+          f"lost edges: {lost}", failures)
+    check(compare.lost_edges(base, base) == [], "an engine lost edges against itself", failures)
+
+    check(compare.points(0.5, 0.64) == "+14.0", f"a gain: {compare.points(0.5, 0.64)}", failures)
+    check(compare.points(0.5, 0.4) == "**-10.0**", f"a loss is not bold: {compare.points(0.5, 0.4)}", failures)
+    check(compare.points(0.5, 0.4999) == "**-0.0**", f"a loss that rounds to 0.0 is hidden: {compare.points(0.5, 0.4999)}", failures)
+    check(compare.points(0.5, 0.5) == "+0.0", f"no change: {compare.points(0.5, 0.5)}", failures)
+    check(compare.points(0.5, None) == "**gone**" and compare.points(None, 0.5) == "new", "an undefined side", failures)
+
+    scores = {"tuned": {"base": base, "head": head}, "held": {"base": base, "head": base}}
+    plan = compare.plan_result(scores, {"tuned": "tune", "held": "held_out"})
+    result = {
+        "base": {"commit": "b" * 40},
+        "head": {"commit": "a" * 40, "dirty": False},
+        "plans": {compare.NO_TYPES_PLAN: plan},
+        "cost": {
+            "instructions": False, "runs": 1, "load_start": [0.0, 0.0, 0.0], "load_end": [0.0, 0.0, 0.0],
+            "rows": [{"package": "tuned", "plan": compare.NO_TYPES_PLAN,
+                      "base": {"wall_ms": 2000, "cpu_ms": 1000, "peak_rss_bytes": 50_000_000, "instructions": None},
+                      "head": {"wall_ms": 1000, "cpu_ms": 500, "peak_rss_bytes": 40_000_000, "instructions": None}}],
+        },
+        "failures": [],
+    }
+    text = compare.render(result, {"tuned": sources})
+    rows = [line for line in text.splitlines() if line.startswith("| ")]
+    order = [line.split(" | ")[0].lstrip("| ") for line in rows if " | exact | " in line]
+    check(order == ["tuned", "tune set, pooled", "held", "held-out set, pooled"], f"table rows: {order}", failures)
+    check("| tuned | exact | 33.3% | **-33.3** | 50.0% | **-50.0** | 40.0% | **-40.0** |" in text,
+          f"exact row not rendered:\n{text}", failures)
+    check("| tuned | all | 66.7% | **-33.3** | 50.0% | **-50.0** | 57.1% | **-42.9** |" in text,
+          f"all row not rendered:\n{text}", failures)
+    check("| held | exact | 66.7% | +0.0 | 100.0% | +0.0 | 80.0% | +0.0 |" in text, f"unchanged row:\n{text}", failures)
+    check("| tuned | no types | 1.00 → 0.50 (-50.0%) | 2.00 → 1.00 | 50 → 40 |" in text, f"cost row:\n{text}", failures)
+    check("CPU seconds" in text, "the cost table does not say it counts CPU seconds", failures)
+    check("- Wrong exact targets: 1 (main 0)." in text, f"wrong exact line:\n{text}", failures)
+    check("- Edges lost against main: 1 (exact-complete 1, exact 1, exact + conservative 1, all 1)." in text
+          and "call `lib.js:1` `a()`" in text, f"lost edge line:\n{text}", failures)
+    check("- Heuristic edges, no types (main → branch): tune 1 → 0; held-out 1 → 1." in text,
+          f"heuristic line:\n{text}", failures)
+    check("lower bound" in text, "the table does not say precision is a lower bound", failures)
 
 
 def check(condition: bool, message: str, failures: list[str]) -> None:
@@ -430,6 +503,7 @@ def main() -> int:
             if plan != "base":
                 entry[plan]["refined_edge_census"] = report.refined_edge_census(dump)
                 entry[plan]["sites_gained"] = report.sites_gained(plans["base"], facts, executed[plan])
+        check_compare(sources, failures)
 
     base, refined = entry["base"]["tiers"], entry["refined"]["tiers"]
     check(base["found"] == {"exact_complete": 2, "exact": 2, "exact_conservative": 2, "apart_only": 1},
@@ -467,7 +541,7 @@ def main() -> int:
 
     check_outside(failures)
     check_types_never_lose(failures)
-    check_recall_targets(failures)
+    check_pooled_recall(failures)
     check_held_out(entry, failures)
     check_guard(failures)
     check_exports(failures)

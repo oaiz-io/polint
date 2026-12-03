@@ -37,8 +37,9 @@ The research done before the iteration starts, 2026-11-17:
   records on an exact edge.
 - [STORAGE-A.md](STORAGE-A.md): the monotonicity argument against this
   solver's real behaviour, and what the stitch must re-derive.
-- [TARGETS.md](TARGETS.md): every target kept, replaced or added, with the
-  reason.
+- [TARGETS.md](TARGETS.md): the measures as measured and how they moved.
+  There are no gates and no fixed % targets; a change is reported with
+  `make js-bench-compare`.
 - [implementation/README.md](implementation/README.md): the pull-request
   sequence for WP0 to WP6 and the map to the GSD phases under
   `.planning/phases/72-…` to `79-…`.

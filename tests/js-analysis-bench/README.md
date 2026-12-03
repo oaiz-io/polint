@@ -56,6 +56,61 @@ until the recorder runs it without network. The lockfile is written with
 `python3 tests/js-analysis-bench/bench.py lock-test-modules --only <package>`
 when the manifest changes.
 
+## Reporting a correctness change
+
+`make js-bench-compare` is the standard way to report what a change to the
+analysis does. Every pull request that changes call edges puts its output in
+the pull request body, unedited.
+
+```sh
+make js-bench-compare                          # against the merge-base of HEAD and origin/main
+make js-bench-compare BASE=<revision>          # against another revision
+POLINT_TS_TYPESCRIPT=<typescript package dir> make js-bench-compare   # adds the typed table
+make js-bench-compare JS_BENCH_ARGS="--only zod,axios --runs 1"       # a quick look; not the report
+```
+
+It exports the base revision into its own directory under the target
+directory, builds the fact-dump binary there, and dumps every package with
+both engines. Both sides are scored by this checkout's scorer against this
+checkout's recordings, so they differ in the engine only. It writes
+`compare.md` and `compare.json` under `target/js-bench-compare/out` (or
+`--out`) and prints the Markdown. Nothing in the repository is written.
+
+What it prints:
+
+- **One table per plan**, `| Package | Tier | Recall | ± | Precision | ± | F1 | ± |`.
+  Rows are each tune package, the pooled tune set, each held-out package, and
+  the pooled held-out set. Tiers are **exact**, **exact + conservative** and
+  **all** (heuristic edges included). Values are % with one decimal; `±` is
+  percentage points against the base, and a loss is bold, also when it rounds
+  to 0.0. The first table is the plan without types (the rows the public
+  `CallGraph` view serves, the `base` plan below); with a TypeScript compiler
+  set, a second table gives the typed plan.
+- **Recall** is over the observed calls and callbacks, as everywhere in this
+  bench. **Precision** is the precision by tier at executed sites (see
+  Measures) over the tiers of the row: of the targets claimed at a site the
+  run called from, the share the run called there. It is a lower bound.
+  **F1** is `2PR / (P + R)`. Pooled rows sum the counts; they are never a mean
+  of package ratios.
+- **One cost table**, `| Package | Plan | Instructions ± | Wall s | Peak RSS MB |`,
+  for one fact dump per package and plan, the median of `--runs` (default 3)
+  with the two engines run in turn. Instructions are user instructions from
+  `perf stat`. Where the machine does not allow `perf`
+  (`kernel.perf_event_paranoid`), the column is CPU seconds and the table says
+  so. The line under the table gives the machine's load: on a machine with
+  other jobs, the same engine on both sides has differed by up to 10% in CPU
+  seconds on the small packages and by more in wall time.
+- **Wrong exact targets**, which must be 0, with every case listed.
+- **Edges lost against main**: observed edges a view found on the base and not
+  on the branch, counted for exact-complete, exact, exact + conservative and
+  all, and listed. An edge that moves from exact to conservative is lost from
+  exact. A change that loses an edge fixes it or lists it with the reason.
+- **Heuristic edges**, base and branch, for the tune set and the held-out set.
+
+The command states no target and passes no verdict on a percentage. It exits
+with status 1 only when a fact dump fails or the branch claims a wrong exact
+target.
+
 ## Inputs
 
 - `constructs/<construct>/<case>/`: small hand-labelled programs, two per
@@ -183,7 +238,7 @@ Several directives may share a line (`@callback isEven arrow @fn arrow @calls is
 - **Precision by tier**: at executed sites, as for wrong targets, the share of
   each tier's claimed targets the run called there. It is a lower bound: a run
   takes some paths only. A single exact target the run never called there is
-  a **wrong exact target**; the target is 0 on every plan, and every case is
+  a **wrong exact target**; there must be none on any plan, and every case is
   listed.
 - **Targets per site**: mean, nearest-rank p95 and maximum over the sites that
   claim any target in the tier; how wide a tier's answers are.
@@ -207,9 +262,10 @@ Several directives may share a line (`@callback isEven arrow @fn arrow @calls is
   outside-tool scorer: position conversion on a line with non-ASCII and astral
   characters before a call, and that it matches an observed edge to the same
   site and callee as polint's scorer. It checks driver coverage, that a
-  held-out package's misses lose their causes and examples, that the gate
-  leaves a flagged package out of recall but counts its wrong exact targets,
-  that recall under a recall target is reported as not met, and the
+  held-out package's misses lose their causes and examples, that the held-out
+  summary pools every held-out package and counts its wrong exact targets,
+  that pooled recall is reported with no target beside it, the tables of the
+  standard comparison (a loss in bold, a lost edge listed), and the
   authorship guard's classification of changed paths.
 - **Driver coverage** (packages): the functions the recording entered, over
   the census's functions in the analysed files (classes and static blocks
@@ -221,17 +277,15 @@ Several directives may share a line (`@callback isEven arrow @fn arrow @calls is
   and no example of a missed edge, so nothing in the report invites tuning on
   them. Wrong exact targets and answers with other targets and no unresolved
   marker keep their examples: either is a defect to fix. A package whose
-  recording entered under 40% of its functions is flagged and left out of
-  held-out recall. The **held-out gate** pools recall per tier over the tune
-  set and over the unflagged held-out packages; it passes on a plan when
-  every held-out tier is within 5 points of the tune set and no held-out
-  package, flagged or not, has a wrong exact target or a false-complete
-  answer. The tune-set tables, cost and outside tools cover the tune set only.
-- **Recall targets**: `## Recall targets` compares the pooled tune-set recall of
-  each plan and tier against the targets of
-  `research/package-graphs/ITERATION-1-CLASSICAL.md`, and each tune package's
-  no-types recall against the per-package target. It is a report: a target
-  not met is a row marked `no` and does not fail the run.
+  recording entered under 40% of its functions is marked as low coverage; the
+  mark changes no number. `### Held-out set beside the tune set` gives recall
+  per tier pooled over each set and the difference in points, and the wrong
+  exact targets and false-complete answers of the held-out set. The two sets
+  call different things, so the difference is a measurement, not a pass or a
+  fail. The tune-set tables, cost and outside tools cover the tune set only.
+- **Pooled recall**: `## Pooled recall` gives the measured recall of each plan
+  and tier over the pooled tune set. The bench states no target; the change a
+  branch makes is reported by `make js-bench-compare`.
 - **Cost**: `polint check` with the census rule pack in `rule-pack/` (asks for
   `Functions`, `CallGraph`, `Symbols`, `References`), cold and warm, wall time
   and peak RSS from the in-process cost record (`POLINT_GOLDEN_COST_PATH`) and
@@ -385,8 +439,7 @@ These are found by the benchmark and are not changed by it:
 - `.polint/cache` holds tens to hundreds of MB per MB of source after a
   cold run, mostly layer blobs.
 - On the shipped set the refined plan's dump on zod takes about 11 s and
-  1.0 GB, against about 4 s and 0.5 GB for the base plan, within its 180 s
-  budget; `semantic_graph` is about 30% of its summed stage time. Refined
+  1.0 GB, against about 4 s and 0.5 GB for the base plan; `semantic_graph` is about 30% of its summed stage time. Refined
   recall on zod equals base recall (721 of 1308 observed edges).
 - Sites the base plan stops at an import binding (1 on axios, 1 on zod)
   have no target and no unresolved marker on the refined plan.
