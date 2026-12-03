@@ -18,8 +18,8 @@ compare their rows with the other cases to see whether a change generalises.
 
 | construct | cases (held out) | call recall base | call recall refined | callback recall base | callback recall refined | precision base | precision refined | hidden paths base: reported / false-complete / silent | hidden paths refined | false-complete call lines base / refined | stops at import binding (base) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| accessor | 2 (1) | 3/6 (50%) | 3/6 (50%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 0 / 0 | 0 |
-| argument-flow | 2 (1) | 14/14 (100%) | 14/14 (100%) | 1/1 (100%) | 1/1 (100%) | 15/15 (100%) | 15/15 (100%) | – | – | 0 / 0 | 0 |
+| accessor | 2 (1) | 2/6 (33%) | 2/6 (33%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 0 / 0 | 0 |
+| argument-flow | 2 (1) | 12/14 (86%) | 12/14 (86%) | 1/1 (100%) | 1/1 (100%) | 13/13 (100%) | 13/13 (100%) | – | – | 0 / 0 | 0 |
 | await | 2 (1) | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0 / 0 | 0 |
 | block-function | 2 (1) | 9/9 (100%) | 9/9 (100%) | – | – | 9/9 (100%) | 9/9 (100%) | – | – | 0 / 0 | 0 |
 | call-apply-bind | 2 (1) | 5/5 (100%) | 5/5 (100%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 0 / 0 | 0 |
@@ -27,22 +27,22 @@ compare their rows with the other cases to see whether a change generalises.
 | cjs-exports-property | 3 (1) | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0 / 0 | 0 |
 | cjs-interop | 2 (1) | 3/4 (75%) | 3/4 (75%) | – | – | 3/4 (75%) | 3/4 (75%) | – | – | 0 / 0 | 0 |
 | cjs-module-exports | 2 (1) | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0 / 0 | 0 |
-| class-features | 2 (1) | 12/13 (92%) | 12/13 (92%) | – | – | 12/14 (86%) | 12/14 (86%) | – | – | 0 / 0 | 0 |
+| class-features | 4 (2) | 14/15 (93%) | 14/15 (93%) | 0/3 (0%) | 0/3 (0%) | 14/16 (88%) | 14/16 (88%) | – | – | 0 / 0 | 0 |
 | class-method | 2 (1) | 9/9 (100%) | 9/9 (100%) | – | – | 9/10 (90%) | 9/10 (90%) | – | – | 0 / 0 | 0 |
 | closure | 3 (1) | 9/11 (82%) | 9/11 (82%) | – | – | 9/9 (100%) | 9/9 (100%) | – | – | 0 / 0 | 0 |
 | computed-key-foldable | 2 (1) | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 0 / 0 | 0 |
 | computed-key-unknown | 2 (1) | 4/6 (67%) | 4/6 (67%) | – | – | 4/4 (100%) | 4/4 (100%) | 1 / 0 / 0 | 1 / 0 / 0 | 0 / 0 | 0 |
 | constant-key-field | 2 (1) | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0 / 0 | 0 |
-| destructuring | 2 (1) | 7/7 (100%) | 7/7 (100%) | – | – | 7/7 (100%) | 7/7 (100%) | – | – | 0 / 0 | 0 |
+| destructuring | 2 (1) | 5/7 (71%) | 5/7 (71%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 0 / 0 | 0 |
 | dynamic-import | 2 (0) | 1/2 (50%) | 1/2 (50%) | – | – | 1/1 (100%) | 1/1 (100%) | 1 / 0 / 0 | 1 / 0 / 0 | 0 / 0 | 0 |
 | dynamic-property | 2 (1) | 0/2 (0%) | 0/2 (0%) | – | – | – | – | 1 / 0 / 0 | 1 / 0 / 0 | 0 / 0 | 0 |
-| esm-namespace | 2 (1) | 7/7 (100%) | 7/7 (100%) | – | – | 7/9 (78%) | 7/9 (78%) | – | – | 0 / 0 | 0 |
+| esm-namespace | 4 (2) | 13/13 (100%) | 13/13 (100%) | – | – | 13/15 (87%) | 13/15 (87%) | – | – | 0 / 0 | 0 |
 | esm-reexport | 2 (1) | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 0 / 0 | 0 |
 | eval | 2 (1) | – | – | – | – | – | – | 2 / 0 / 0 | 2 / 0 / 0 | 0 / 0 | 0 |
 | exported-initializer | 2 (1) | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0 / 0 | 0 |
 | function-object | 2 (1) | 5/5 (100%) | 5/5 (100%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 0 / 0 | 0 |
 | iteration | 2 (1) | 8/8 (100%) | 8/8 (100%) | – | – | 8/9 (89%) | 8/9 (89%) | – | – | 0 / 0 | 0 |
-| literal-spread | 2 (1) | 5/7 (71%) | 5/7 (71%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 0 / 0 | 0 |
+| literal-spread | 2 (1) | 2/7 (29%) | 2/7 (29%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 0 / 0 | 0 |
 | logical-join | 2 (1) | 21/21 (100%) | 21/21 (100%) | – | – | 21/21 (100%) | 21/21 (100%) | – | – | 0 / 0 | 0 |
 | module-initializer | 6 (2) | 23/23 (100%) | 23/23 (100%) | – | – | 23/23 (100%) | 23/23 (100%) | – | – | 0 / 0 | 0 |
 | new-and-prototype | 2 (1) | 8/8 (100%) | 8/8 (100%) | – | – | 8/8 (100%) | 8/8 (100%) | – | – | 0 / 0 | 0 |
@@ -56,13 +56,13 @@ compare their rows with the other cases to see whether a change generalises.
 | returned-function | 4 (2) | 23/23 (100%) | 23/23 (100%) | – | – | 23/23 (100%) | 23/23 (100%) | – | – | 0 / 0 | 0 |
 | same-name-member | 2 (1) | 4/4 (100%) | 4/4 (100%) | – | – | 4/6 (67%) | 4/6 (67%) | – | – | 0 / 0 | 0 |
 | sequence-callee | 2 (1) | 8/8 (100%) | 8/8 (100%) | – | – | 8/8 (100%) | 8/8 (100%) | – | – | 0 / 0 | 0 |
-| this-forms | 2 (1) | 11/11 (100%) | 11/11 (100%) | – | – | 11/11 (100%) | 11/11 (100%) | – | – | 0 / 0 | 0 |
+| this-forms | 4 (2) | 13/13 (100%) | 13/13 (100%) | 0/2 (0%) | 0/2 (0%) | 13/13 (100%) | 13/13 (100%) | – | – | 0 / 0 | 0 |
 | typed-join | 10 (5) | 32/32 (100%) | 32/32 (100%) | 1/2 (50%) | 1/2 (50%) | 33/37 (89%) | 33/37 (89%) | – | – | 0 / 0 | 0 |
 | unary-iife | 2 (1) | 13/13 (100%) | 13/13 (100%) | 1/1 (100%) | 1/1 (100%) | 13/13 (100%) | 13/13 (100%) | – | – | 0 / 0 | 0 |
 
 **False-complete count** (a labelled hidden path where polint gives a resolved answer with no unresolved marker): base 0, refined 0, over 5 labelled hidden paths.
 
-**False-complete call lines** (a labelled call line where polint gives resolved targets that miss a labelled callee, with no unresolved marker on the line): base 0, refined 0, over 307 labelled call lines.
+**False-complete call lines** (a labelled call line where polint gives resolved targets that miss a labelled callee, with no unresolved marker on the line): base 0, refined 0, over 316 labelled call lines.
 
 | case | plan | line | resolved to | missed |
 |---|---|---|---|---|
@@ -73,9 +73,9 @@ compare their rows with the other cases to see whether a change generalises.
 | case | held out | calls base | calls refined | callbacks base | callbacks refined | precision base | precision refined | hidden paths base | hidden paths refined | unresolved call share base | labels = observed |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | accessor/class-accessor-pair | yes | 2/4 (50%) | 2/4 (50%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 67% | yes |
-| accessor/getter-returns-function | no | 1/2 (50%) | 1/2 (50%) | – | – | 1/1 (100%) | 1/1 (100%) | – | – | 100% | yes |
+| accessor/getter-returns-function | no | 0/2 (0%) | 0/2 (0%) | – | – | – | – | – | – | 100% | yes |
 | argument-flow/parameter-and-return | no | 8/8 (100%) | 8/8 (100%) | – | – | 8/8 (100%) | 8/8 (100%) | – | – | 0% | yes |
-| argument-flow/rest-and-spread | yes | 6/6 (100%) | 6/6 (100%) | 1/1 (100%) | 1/1 (100%) | 7/7 (100%) | 7/7 (100%) | – | – | 33% | yes |
+| argument-flow/rest-and-spread | yes | 4/6 (67%) | 4/6 (67%) | 1/1 (100%) | 1/1 (100%) | 5/5 (100%) | 5/5 (100%) | – | – | 33% | yes |
 | await/awaited-function | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 33% | yes |
 | await/promise-resolve-value | yes | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 25% | yes |
 | block-function/catch-and-finally | yes | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 17% | yes |
@@ -93,7 +93,9 @@ compare their rows with the other cases to see whether a change generalises.
 | cjs-module-exports/function-with-property | yes | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 25% | yes |
 | cjs-module-exports/object-literal | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 40% | yes |
 | class-features/class-expression | yes | 3/4 (75%) | 3/4 (75%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 0% | yes |
+| class-features/computed-method-this | no | 1/1 (100%) | 1/1 (100%) | 0/2 (0%) | 0/2 (0%) | 1/1 (100%) | 1/1 (100%) | – | – | 80% | yes |
 | class-features/fields-statics-super | no | 9/9 (100%) | 9/9 (100%) | – | – | 9/11 (82%) | 9/11 (82%) | – | – | 0% | yes |
+| class-features/getter-this | yes | 1/1 (100%) | 1/1 (100%) | 0/1 (0%) | 0/1 (0%) | 1/1 (100%) | 1/1 (100%) | – | – | 33% | no |
 | class-method/instance-and-static | no | 5/5 (100%) | 5/5 (100%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 17% | yes |
 | class-method/subclass-override | yes | 4/4 (100%) | 4/4 (100%) | – | – | 4/5 (80%) | 4/5 (80%) | – | – | 60% | yes |
 | closure/captured-callback | no | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 0% | yes |
@@ -105,13 +107,15 @@ compare their rows with the other cases to see whether a change generalises.
 | computed-key-unknown/known-literal-table | no | 2/4 (50%) | 2/4 (50%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 60% | yes |
 | constant-key-field/private-field | yes | 2/2 (100%) | 2/2 (100%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 0% | yes |
 | constant-key-field/string-and-numeric-keys | no | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 0% | yes |
-| destructuring/array-and-nested | yes | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 67% | yes |
-| destructuring/object-defaults-and-rest | no | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 75% | yes |
+| destructuring/array-and-nested | yes | 2/3 (67%) | 2/3 (67%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 67% | yes |
+| destructuring/object-defaults-and-rest | no | 3/4 (75%) | 3/4 (75%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 75% | yes |
 | dynamic-import/computed-specifier | no | – | – | – | – | – | – | reported-unknown | reported-unknown | 100% | yes |
 | dynamic-import/literal-specifier | no | 1/2 (50%) | 1/2 (50%) | – | – | 1/1 (100%) | 1/1 (100%) | – | – | 50% | yes |
 | dynamic-property/computed-key-known-set | no | 0/2 (0%) | 0/2 (0%) | – | – | – | – | – | – | 100% | yes |
 | dynamic-property/key-from-input | yes | – | – | – | – | – | – | reported-unknown | reported-unknown | 100% | yes |
+| esm-namespace/namespace-held-outside | yes | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 33% | yes |
 | esm-namespace/namespace-object | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 40% | yes |
+| esm-namespace/reexported-namespace-member | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 0% | yes |
 | esm-namespace/star-and-live-binding | yes | 4/4 (100%) | 4/4 (100%) | – | – | 4/6 (67%) | 4/6 (67%) | – | – | 0% | yes |
 | esm-reexport/named-barrel | no | 2/2 (100%) | 2/2 (100%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 50% | yes |
 | esm-reexport/star-and-alias | yes | 2/2 (100%) | 2/2 (100%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 0% | yes |
@@ -123,8 +127,8 @@ compare their rows with the other cases to see whether a change generalises.
 | function-object/own-properties | no | 2/2 (100%) | 2/2 (100%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 0% | yes |
 | iteration/for-of-array | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 67% | yes |
 | iteration/generator | yes | 5/5 (100%) | 5/5 (100%) | – | – | 5/6 (83%) | 5/6 (83%) | – | – | 25% | yes |
-| literal-spread/object-spread | no | 3/4 (75%) | 3/4 (75%) | – | – | 3/3 (100%) | 3/3 (100%) | – | – | 100% | yes |
-| literal-spread/override-after-spread | yes | 2/3 (67%) | 2/3 (67%) | – | – | 2/2 (100%) | 2/2 (100%) | – | – | 100% | yes |
+| literal-spread/object-spread | no | 1/4 (25%) | 1/4 (25%) | – | – | 1/1 (100%) | 1/1 (100%) | – | – | 100% | yes |
+| literal-spread/override-after-spread | yes | 1/3 (33%) | 1/3 (33%) | – | – | 1/1 (100%) | 1/1 (100%) | – | – | 100% | yes |
 | logical-join/conditional-callee | yes | 10/10 (100%) | 10/10 (100%) | – | – | 10/10 (100%) | 10/10 (100%) | – | – | 0% | yes |
 | logical-join/default-operand | no | 11/11 (100%) | 11/11 (100%) | – | – | 11/11 (100%) | 11/11 (100%) | – | – | 0% | yes |
 | module-initializer/arrow-in-initializer | no | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 20% | yes |
@@ -160,7 +164,9 @@ compare their rows with the other cases to see whether a change generalises.
 | same-name-member/wrapper-of-static-method | no | 2/2 (100%) | 2/2 (100%) | – | – | 2/3 (67%) | 2/3 (67%) | – | – | 0% | yes |
 | sequence-callee/compiled-interop | no | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 33% | yes |
 | sequence-callee/local-sequence | yes | 4/4 (100%) | 4/4 (100%) | – | – | 4/4 (100%) | 4/4 (100%) | – | – | 0% | yes |
+| this-forms/exports-method-this | no | 1/1 (100%) | 1/1 (100%) | 0/1 (0%) | 0/1 (0%) | 1/1 (100%) | 1/1 (100%) | – | – | 100% | yes |
 | this-forms/literal-method-this | no | 5/5 (100%) | 5/5 (100%) | – | – | 5/5 (100%) | 5/5 (100%) | – | – | 80% | yes |
+| this-forms/module-exports-literal-this | yes | 1/1 (100%) | 1/1 (100%) | 0/1 (0%) | 0/1 (0%) | 1/1 (100%) | 1/1 (100%) | – | – | 100% | yes |
 | this-forms/union-receiver | yes | 6/6 (100%) | 6/6 (100%) | – | – | 6/6 (100%) | 6/6 (100%) | – | – | 0% | yes |
 | typed-join/closure-field-assigned | yes | 4/4 (100%) | 4/4 (100%) | – | – | 4/5 (80%) | 4/5 (80%) | – | – | 75% | yes |
 | typed-join/closure-field-typed | no | 3/3 (100%) | 3/3 (100%) | – | – | 3/4 (75%) | 3/4 (75%) | – | – | 0% | yes |
@@ -185,8 +191,8 @@ that the recording entered.
 
 | package | format | files analysed / selected | source KB | coverage | observed edges | recall base | recall refined | stops at import binding (base) | not mappable to a polint site or function | unresolved call share base | call sites without target base / refined | unresolved reference share |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| axios 1.21.1 | ESM source, Node and browser adapters | 72 / 72 | 282 | 300/534 (56%) | 675 | 604/675 (89%) | 604/675 (89%) | 0 | 0 | 63% | 47% / 47% | 9% |
-| zod 4.6.7 | TypeScript ESM source | 125 / 125 | 1354 | 566/2469 (23%) (low coverage) | 1308 | 1199/1308 (92%) | 1199/1308 (92%) | 0 | 0 | 68% | 32% / 32% | 5% |
+| axios 1.21.1 | ESM source, Node and browser adapters | 72 / 72 | 282 | 300/534 (56%) | 675 | 605/675 (90%) | 605/675 (90%) | 0 | 0 | 63% | 47% / 47% | 9% |
+| zod 4.6.7 | TypeScript ESM source | 125 / 125 | 1354 | 566/2469 (23%) (low coverage) | 1308 | 1199/1308 (92%) | 1199/1308 (92%) | 0 | 0 | 50% | 32% / 32% | 5% |
 | commander 14.0.3 | CommonJS only | 7 / 7 | 127 | 218/296 (74%) | 318 | 314/318 (99%) | 314/318 (99%) | 0 | 0 | 89% | 40% / 40% | 10% |
 | async 3.2.6 | CommonJS transpiled from ESM | 129 / 129 | 321 | 308/504 (61%) | 637 | 631/637 (99%) | 631/637 (99%) | 0 | 0 | 62% | 40% / 40% | 27% |
 | chalk 6.0.1 | ESM only, with subpath imports | 5 / 5 | 22 | 41/53 (77%) | 72 | 56/72 (78%) | 56/72 (78%) | 0 | 0 | 44% | 55% / 55% | 12% |
@@ -200,15 +206,15 @@ what a change moves, per package and tier, is the standard table of `make js-ben
 
 | plan | tier | observed edges | recall |
 |---|---|---|---|
-| base | exact-complete | 3382 | 42.4% |
-| base | exact | 3382 | 47.5% |
-| base | exact + conservative | 3382 | 75.0% |
-| refined | exact-complete | 3382 | 42.4% |
-| refined | exact | 3382 | 47.5% |
-| refined | exact + conservative | 3382 | 75.0% |
-| typed | exact-complete | 3382 | 42.4% |
-| typed | exact | 3382 | 47.5% |
-| typed | exact + conservative | 3382 | 76.7% |
+| base | exact-complete | 3382 | 49.6% |
+| base | exact | 3382 | 49.6% |
+| base | exact + conservative | 3382 | 89.0% |
+| refined | exact-complete | 3382 | 49.6% |
+| refined | exact | 3382 | 49.6% |
+| refined | exact + conservative | 3382 | 89.0% |
+| typed | exact-complete | 3382 | 49.6% |
+| typed | exact | 3382 | 49.6% |
+| typed | exact + conservative | 3382 | 89.4% |
 
 ### Claimed targets the run never called
 
@@ -220,14 +226,14 @@ by its end byte can also inflate both counts.
 
 | package | base: single / multi | refined: single / multi | typed: single / multi |
 |---|---|---|---|
-| axios | 1 / 30 | 1 / 30 | 1 / 30 |
-| zod | 0 / 132 | 0 / 132 | 0 / 132 |
-| commander | 0 / 18 | 0 / 18 | 0 / 18 |
+| axios | 1 / 34 | 1 / 34 | 1 / 34 |
+| zod | 0 / 1591 | 0 / 1591 | 0 / 1591 |
+| commander | 0 / 19 | 0 / 19 | 0 / 19 |
 | async | 0 / 764 | 0 / 764 | 0 / 764 |
 | chalk | 0 / 0 | 0 / 0 | 0 / 0 |
 | dayjs | 0 / 0 | 0 / 0 | 0 / 0 |
 | underscore | 0 / 249 | 0 / 249 | 0 / 249 |
-| **total** | **1 / 1193** | **1 / 1193** | **1 / 1193** |
+| **total** | **1 / 2657** | **1 / 2657** | **1 / 2657** |
 
 | package | plan | site | site text | single-target answer | the run called |
 |---|---|---|---|---|---|
@@ -243,13 +249,13 @@ Dump time and peak RSS are one fact dump each, sidecar included.
 
 | package | recall refined | recall typed | false-complete refined / typed | type callsite rows | dump s refined / typed | dump peak MB refined / typed |
 |---|---|---|---|---|---|---|
-| axios | 604/675 (89%) | 606/675 (90%) | 0 / 0 | 2098 | 3.0 / 4.4 | 320.4 / 338.5 |
-| zod | 1199/1308 (92%) | 1206/1308 (92%) | 0 / 0 | 6125 | 9.4 / 11.1 | 1204.9 / 1225.0 |
-| commander | 314/318 (99%) | 314/318 (99%) | 0 / 0 | 814 | 0.8 / 1.5 | 188.3 / 238.6 |
-| async | 631/637 (99%) | 631/637 (99%) | 0 / 0 | 1605 | 8.2 / 10.5 | 1299.5 / 1323.1 |
-| chalk | 56/72 (78%) | 56/72 (78%) | 0 / 0 | 144 | 0.2 / 0.7 | 63.5 / 219.9 |
-| dayjs | 102/112 (91%) | 102/112 (91%) | 0 / 0 | 181 | 0.2 / 0.7 | 63.7 / 225.8 |
-| underscore | 250/260 (96%) | 250/260 (96%) | 0 / 0 | 455 | 0.7 / 1.2 | 144.9 / 226.3 |
+| axios | 605/675 (90%) | 607/675 (90%) | 0 / 0 | 2098 | 9.4 / 30.7 | 350.5 / 370.3 |
+| zod | 1199/1308 (92%) | 1206/1308 (92%) | 0 / 0 | 6125 | 34.6 / 50.9 | 1180.0 / 1203.4 |
+| commander | 314/318 (99%) | 314/318 (99%) | 0 / 0 | 814 | 3.0 / 6.9 | 211.7 / 247.1 |
+| async | 631/637 (99%) | 631/637 (99%) | 0 / 0 | 1605 | 43.7 / 55.9 | 1350.2 / 1359.9 |
+| chalk | 56/72 (78%) | 56/72 (78%) | 0 / 0 | 144 | 2.7 / 8.4 | 71.6 / 227.9 |
+| dayjs | 102/112 (91%) | 102/112 (91%) | 0 / 0 | 181 | 1.9 / 7.2 | 66.1 / 230.8 |
+| underscore | 250/260 (96%) | 250/260 (96%) | 0 / 0 | 455 | 4.4 / 10.1 | 158.8 / 245.9 |
 
 How the type rows joined the syntax facts. A callsite row joins a call site by span and adds nothing when it does not. A deferred callsite joined but sits in a file dense with `any` and is not resolved, so it adds nothing either. A callee row joins a function by span, then by name for the kinds a call runs (an accessor joins by span only); a callee outside the tree counts as matched. An unmatched callee is a declaration in the tree that names no function polint extracted, and adds no edge.
 
@@ -268,7 +274,7 @@ What the type step changed in the refined plan's answer: `type_mismatch` is an e
 | package | type_mismatch | type_seed |
 |---|---|---|
 | axios | 0 | 0 |
-| zod | 0 | 0 |
+| zod | 0 | 4 |
 | commander | 0 | 0 |
 | async | 0 | 0 |
 | chalk | 0 | 0 |
@@ -284,12 +290,12 @@ Constructs, typed: false-complete hidden paths 0, false-complete call lines 0.
 | package | kind / syntax | observed | base | refined |
 |---|---|---|---|---|
 | axios | kind: call | 632 | 575/632 (91%) | 575/632 (91%) |
-| axios | kind: callback | 43 | 29/43 (67%) | 29/43 (67%) |
+| axios | kind: callback | 43 | 30/43 (70%) | 30/43 (70%) |
 | axios | kind: implicit | 6 | 0/6 (0%) | 0/6 (0%) |
 | axios | syntax: computed-member | 2 | 1/2 (50%) | 1/2 (50%) |
 | axios | syntax: expression | 8 | 8/8 (100%) | 8/8 (100%) |
 | axios | syntax: identifier | 317 | 306/317 (97%) | 306/317 (97%) |
-| axios | syntax: member | 326 | 268/326 (82%) | 268/326 (82%) |
+| axios | syntax: member | 326 | 269/326 (83%) | 269/326 (83%) |
 | axios | syntax: new | 21 | 20/21 (95%) | 20/21 (95%) |
 | axios | syntax: super | 1 | 1/1 (100%) | 1/1 (100%) |
 | zod | kind: call | 1265 | 1168/1265 (92%) | 1168/1265 (92%) |
@@ -337,7 +343,7 @@ Constructs, typed: false-complete hidden paths 0, false-complete call lines 0.
 
 | package | found | no target, marked unresolved | other targets, marked unresolved |
 |---|---|---|---|
-| axios | 604 / 604 / 606 | 49 / 49 / 47 | 22 / 22 / 22 |
+| axios | 605 / 605 / 607 | 48 / 48 / 46 | 22 / 22 / 22 |
 | zod | 1199 / 1199 / 1206 | 107 / 107 / 100 | 2 / 2 / 2 |
 | commander | 314 / 314 / 314 | 4 / 4 / 4 | 0 / 0 / 0 |
 | async | 631 / 631 / 631 | 4 / 4 / 4 | 2 / 2 / 2 |
@@ -355,13 +361,13 @@ charged to the outermost function around it that polint does not extract. **attr
 once; **applying** counts every gap whose condition holds. The recall gain is an upper bound: it assumes
 every attributed edge is found once the gap is fixed. The syntax census behind this is described in the README.
 
-Base: 226 missed of 3382 observed edges. Refined: 226 missed of 3382.
+Base: 225 missed of 3382 observed edges. Refined: 225 missed of 3382.
 
 | rank | gap | attributed base | applying base | recall gain base (upper bound) | attributed refined | recall gain refined (upper bound) | base by package |
 |---|---|---|---|---|---|---|---|
 | 1 | _other member calls (object-literal functions, namespaces)_ | 125 | 0 | 3.7% | 125 | 3.7% | zod 65, axios 38, dayjs 9, chalk 6, underscore 6, async 1 |
 | 2 | _other resolution misses_ | 35 | 0 | 1.0% | 35 | 1.0% | zod 18, axios 11, async 5, underscore 1 |
-| 3 | callbacks invoked by built-ins | 31 | 32 | 0.9% | 31 | 0.9% | axios 13, zod 12, commander 4, underscore 2 |
+| 3 | callbacks invoked by built-ins | 30 | 31 | 0.9% | 30 | 0.9% | axios 12, zod 12, commander 4, underscore 2 |
 | 4 | prototype and class methods, incl. inheritance | 17 | 17 | 0.5% | 17 | 0.5% | zod 9, axios 7, underscore 1 |
 | 5 | computed-key member calls | 17 | 17 | 0.5% | 17 | 0.5% | chalk 10, zod 5, axios 1, dayjs 1 |
 | 6 | class constructors and `new` | 1 | 1 | 0.0% | 1 | 0.0% | axios 1 |
@@ -460,15 +466,15 @@ no unresolved row.
 
 | package | plan | observed edges | exact-complete | exact | exact + conservative | apart only | apart edges |
 |---|---|---|---|---|---|---|---|
-| axios | base | 675 | 300/675 (44%) | 301/675 (45%) | 570/675 (84%) | 34/675 (5%) | 53 |
-| axios | refined | 675 | 300/675 (44%) | 301/675 (45%) | 570/675 (84%) | 34/675 (5%) | 184 |
-| axios | typed | 675 | 300/675 (44%) | 301/675 (45%) | 603/675 (89%) | 3/675 (0%) | 184 |
-| zod | base | 1308 | 502/1308 (38%) | 674/1308 (52%) | 773/1308 (59%) | 426/1308 (33%) | 3439 |
-| zod | refined | 1308 | 502/1308 (38%) | 674/1308 (52%) | 773/1308 (59%) | 426/1308 (33%) | 4012 |
-| zod | typed | 1308 | 502/1308 (38%) | 674/1308 (52%) | 780/1308 (60%) | 426/1308 (33%) | 4012 |
-| commander | base | 318 | 34/318 (11%) | 34/318 (11%) | 299/318 (94%) | 15/318 (5%) | 28 |
-| commander | refined | 318 | 34/318 (11%) | 34/318 (11%) | 299/318 (94%) | 15/318 (5%) | 28 |
-| commander | typed | 318 | 34/318 (11%) | 34/318 (11%) | 313/318 (98%) | 1/318 (0%) | 28 |
+| axios | base | 675 | 300/675 (44%) | 301/675 (45%) | 605/675 (90%) | 0/675 (0%) | 7 |
+| axios | refined | 675 | 300/675 (44%) | 301/675 (45%) | 605/675 (90%) | 0/675 (0%) | 138 |
+| axios | typed | 675 | 300/675 (44%) | 301/675 (45%) | 607/675 (90%) | 0/675 (0%) | 138 |
+| zod | base | 1308 | 744/1308 (57%) | 745/1308 (57%) | 1199/1308 (92%) | 0/1308 (0%) | 7 |
+| zod | refined | 1308 | 744/1308 (57%) | 745/1308 (57%) | 1199/1308 (92%) | 0/1308 (0%) | 320 |
+| zod | typed | 1308 | 744/1308 (57%) | 745/1308 (57%) | 1206/1308 (92%) | 0/1308 (0%) | 320 |
+| commander | base | 318 | 34/318 (11%) | 34/318 (11%) | 314/318 (99%) | 0/318 (0%) | 0 |
+| commander | refined | 318 | 34/318 (11%) | 34/318 (11%) | 314/318 (99%) | 0/318 (0%) | 0 |
+| commander | typed | 318 | 34/318 (11%) | 34/318 (11%) | 314/318 (99%) | 0/318 (0%) | 0 |
 | async | base | 637 | 325/637 (51%) | 325/637 (51%) | 485/637 (76%) | 146/637 (23%) | 46124 |
 | async | refined | 637 | 325/637 (51%) | 325/637 (51%) | 485/637 (76%) | 146/637 (23%) | 46124 |
 | async | typed | 637 | 325/637 (51%) | 325/637 (51%) | 490/637 (77%) | 141/637 (22%) | 46124 |
@@ -481,23 +487,23 @@ no unresolved row.
 | underscore | base | 260 | 196/260 (75%) | 196/260 (75%) | 250/260 (96%) | 0/260 (0%) | 0 |
 | underscore | refined | 260 | 196/260 (75%) | 196/260 (75%) | 250/260 (96%) | 0/260 (0%) | 8 |
 | underscore | typed | 260 | 196/260 (75%) | 196/260 (75%) | 250/260 (96%) | 0/260 (0%) | 8 |
-| **total** | base | 3382 | 1434/3382 (42%) | 1607/3382 (48%) | 2535/3382 (75%) | 621/3382 (18%) | 49644 |
-| **total** | refined | 3382 | 1434/3382 (42%) | 1607/3382 (48%) | 2535/3382 (75%) | 621/3382 (18%) | 50366 |
-| **total** | typed | 3382 | 1434/3382 (42%) | 1607/3382 (48%) | 2594/3382 (77%) | 571/3382 (17%) | 50366 |
+| **total** | base | 3382 | 1676/3382 (50%) | 1678/3382 (50%) | 3011/3382 (89%) | 146/3382 (4%) | 46138 |
+| **total** | refined | 3382 | 1676/3382 (50%) | 1678/3382 (50%) | 3011/3382 (89%) | 146/3382 (4%) | 46600 |
+| **total** | typed | 3382 | 1676/3382 (50%) | 1678/3382 (50%) | 3025/3382 (89%) | 141/3382 (4%) | 46600 |
 
 Targets per site that claims any in the tier: mean / p95 (nearest rank) / max.
 
 | package | plan | exact | conservative | exact + conservative | apart |
 |---|---|---|---|---|---|
-| axios | base | 1.0 / 1 / 1 (612 sites) | 1.18 / 2 / 19 (458 sites) | 1.08 / 1 / 19 (1070 sites) | 1.04 / 1 / 2 (51 sites) |
-| axios | refined | 1.0 / 1 / 1 (612 sites) | 1.18 / 2 / 19 (458 sites) | 1.08 / 1 / 19 (1070 sites) | 1.02 / 1 / 2 (114 sites) |
-| axios | typed | 1.0 / 1 / 1 (612 sites) | 1.16 / 2 / 19 (505 sites) | 1.07 / 1 / 19 (1117 sites) | 1.02 / 1 / 2 (114 sites) |
-| zod | base | 1.0 / 1 / 1 (2530 sites) | 1.68 / 1 / 51 (927 sites) | 1.18 / 1 / 51 (3457 sites) | 5.06 / 51 / 252 (679 sites) |
-| zod | refined | 1.0 / 1 / 1 (2530 sites) | 1.36 / 1 / 51 (1775 sites) | 1.18 / 1 / 51 (3457 sites) | 3.91 / 46 / 252 (949 sites) |
-| zod | typed | 1.0 / 1 / 1 (2530 sites) | 1.37 / 1 / 51 (1903 sites) | 1.2 / 1 / 51 (3585 sites) | 3.91 / 46 / 252 (949 sites) |
-| commander | base | 1.0 / 1 / 1 (61 sites) | 1.1 / 2 / 5 (400 sites) | 1.09 / 1 / 5 (461 sites) | 1.17 / 2 / 3 (24 sites) |
-| commander | refined | 1.0 / 1 / 1 (61 sites) | 1.1 / 2 / 5 (400 sites) | 1.09 / 1 / 5 (461 sites) | 1.17 / 2 / 3 (24 sites) |
-| commander | typed | 1.0 / 1 / 1 (61 sites) | 1.09 / 1 / 5 (425 sites) | 1.08 / 1 / 5 (486 sites) | 1.17 / 2 / 3 (24 sites) |
+| axios | base | 1.0 / 1 / 1 (612 sites) | 1.17 / 2 / 19 (503 sites) | 1.08 / 1 / 19 (1115 sites) | 1.0 / 1 / 1 (7 sites) |
+| axios | refined | 1.0 / 1 / 1 (612 sites) | 1.17 / 2 / 19 (503 sites) | 1.08 / 1 / 19 (1115 sites) | 1.0 / 1 / 1 (71 sites) |
+| axios | typed | 1.0 / 1 / 1 (612 sites) | 1.17 / 2 / 19 (516 sites) | 1.08 / 1 / 19 (1128 sites) | 1.0 / 1 / 1 (71 sites) |
+| zod | base | 1.0 / 1 / 1 (2728 sites) | 3.44 / 5 / 252 (1436 sites) | 1.84 / 1 / 252 (4164 sites) | 1.0 / 1 / 1 (7 sites) |
+| zod | refined | 1.0 / 1 / 1 (2728 sites) | 3.44 / 5 / 252 (1436 sites) | 1.84 / 1 / 252 (4164 sites) | 1.0 / 1 / 1 (160 sites) |
+| zod | typed | 1.0 / 1 / 1 (2728 sites) | 3.3 / 4 / 252 (1542 sites) | 1.83 / 1 / 252 (4270 sites) | 1.0 / 1 / 1 (160 sites) |
+| commander | base | 1.0 / 1 / 1 (61 sites) | 1.1 / 2 / 5 (424 sites) | 1.09 / 1 / 5 (485 sites) | – |
+| commander | refined | 1.0 / 1 / 1 (61 sites) | 1.1 / 2 / 5 (424 sites) | 1.09 / 1 / 5 (485 sites) | – |
+| commander | typed | 1.0 / 1 / 1 (61 sites) | 1.1 / 2 / 5 (426 sites) | 1.09 / 1 / 5 (487 sites) | – |
 | async | base | 1.0 / 1 / 1 (448 sites) | 10.9 / 166 / 183 (218 sites) | 4.24 / 4 / 183 (666 sites) | 154.78 / 169 / 180 (298 sites) |
 | async | refined | 1.0 / 1 / 1 (448 sites) | 10.9 / 166 / 183 (218 sites) | 4.24 / 4 / 183 (666 sites) | 154.78 / 169 / 180 (298 sites) |
 | async | typed | 1.0 / 1 / 1 (448 sites) | 10.51 / 12 / 183 (227 sites) | 4.2 / 4 / 183 (675 sites) | 154.78 / 169 / 180 (298 sites) |
@@ -520,15 +526,15 @@ called on a single-target answer in the exact tier is a **wrong exact target**; 
 
 | package | plan | exact: precision, single / multi not called | conservative: precision, single / multi not called | apart: precision, single / multi not called |
 |---|---|---|---|---|
-| axios | base | 301/301 (100%), 0 / 0 | 269/300 (90%), 1 / 30 | 34/35 (97%), 0 / 1 |
-| axios | refined | 301/301 (100%), 0 / 0 | 269/300 (90%), 1 / 30 | 44/45 (98%), 0 / 1 |
-| axios | typed | 301/301 (100%), 0 / 0 | 302/333 (91%), 1 / 30 | 44/45 (98%), 0 / 1 |
-| zod | base | 674/674 (100%), 0 / 0 | 99/231 (43%), 0 / 132 | 426/1859 (23%), 0 / 1433 |
-| zod | refined | 674/674 (100%), 0 / 0 | 271/403 (67%), 0 / 132 | 687/2120 (32%), 0 / 1433 |
-| zod | typed | 674/674 (100%), 0 / 0 | 278/410 (68%), 0 / 132 | 687/2120 (32%), 0 / 1433 |
-| commander | base | 34/34 (100%), 0 / 0 | 265/283 (94%), 0 / 18 | 15/16 (94%), 0 / 1 |
-| commander | refined | 34/34 (100%), 0 / 0 | 265/283 (94%), 0 / 18 | 15/16 (94%), 0 / 1 |
-| commander | typed | 34/34 (100%), 0 / 0 | 279/297 (94%), 0 / 18 | 15/16 (94%), 0 / 1 |
+| axios | base | 301/301 (100%), 0 / 0 | 304/339 (90%), 1 / 34 | – |
+| axios | refined | 301/301 (100%), 0 / 0 | 304/339 (90%), 1 / 34 | 11/11 (100%), 0 / 0 |
+| axios | typed | 301/301 (100%), 0 / 0 | 306/341 (90%), 1 / 34 | 11/11 (100%), 0 / 0 |
+| zod | base | 745/745 (100%), 0 / 0 | 454/2045 (22%), 0 / 1591 | – |
+| zod | refined | 745/745 (100%), 0 / 0 | 454/2045 (22%), 0 / 1591 | 51/51 (100%), 0 / 0 |
+| zod | typed | 745/745 (100%), 0 / 0 | 461/2052 (22%), 0 / 1591 | 51/51 (100%), 0 / 0 |
+| commander | base | 34/34 (100%), 0 / 0 | 280/299 (94%), 0 / 19 | – |
+| commander | refined | 34/34 (100%), 0 / 0 | 280/299 (94%), 0 / 19 | – |
+| commander | typed | 34/34 (100%), 0 / 0 | 280/299 (94%), 0 / 19 | – |
 | async | base | 325/325 (100%), 0 / 0 | 160/924 (17%), 0 / 764 | 146/14812 (1%), 0 / 14666 |
 | async | refined | 325/325 (100%), 0 / 0 | 160/924 (17%), 0 / 764 | 146/14812 (1%), 0 / 14666 |
 | async | typed | 325/325 (100%), 0 / 0 | 165/929 (18%), 0 / 764 | 146/14812 (1%), 0 / 14666 |
@@ -541,9 +547,9 @@ called on a single-target answer in the exact tier is a **wrong exact target**; 
 | underscore | base | 196/196 (100%), 0 / 0 | 54/303 (18%), 0 / 249 | – |
 | underscore | refined | 196/196 (100%), 0 / 0 | 54/303 (18%), 0 / 249 | 1/1 (100%), 0 / 0 |
 | underscore | typed | 196/196 (100%), 0 / 0 | 54/303 (18%), 0 / 249 | 1/1 (100%), 0 / 0 |
-| **total** | base | **1607/1607 (100%), 0 / 0** | **928/2122 (44%), 1 / 1193** | **621/16722 (4%), 0 / 16101** |
-| **total** | refined | **1607/1607 (100%), 0 / 0** | **1100/2294 (48%), 1 / 1193** | **893/16994 (5%), 0 / 16101** |
-| **total** | typed | **1607/1607 (100%), 0 / 0** | **1159/2353 (49%), 1 / 1193** | **893/16994 (5%), 0 / 16101** |
+| **total** | base | **1678/1678 (100%), 0 / 0** | **1333/3991 (33%), 1 / 2657** | **146/14812 (1%), 0 / 14666** |
+| **total** | refined | **1678/1678 (100%), 0 / 0** | **1333/3991 (33%), 1 / 2657** | **209/14875 (1%), 0 / 14666** |
+| **total** | typed | **1678/1678 (100%), 0 / 0** | **1347/4005 (34%), 1 / 2657** | **209/14875 (1%), 0 / 14666** |
 
 | package | plan | wrong exact target at | site text | target | the run called |
 |---|---|---|---|---|---|
@@ -557,15 +563,15 @@ which the engine must not produce.
 
 | package | plan | call sites | complete | open | open with a claimed target | open by reason |
 |---|---|---|---|---|---|---|
-| axios | base | 2098 | 616/2098 (29%) | 1482 | 454 | DynamicProperty 853, MissingSemanticReference 397, Inflow(EscapedObject) 271, none recorded 170, Unknown 113, Inflow(InwardParameter) 52, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 7, Inflow(OpenResult) 2, MissingImportResolution 2 |
-| axios | refined | 2098 | 616/2098 (29%) | 1482 | 454 | DynamicProperty 853, MissingSemanticReference 397, Inflow(EscapedObject) 271, none recorded 170, Unknown 113, Inflow(InwardParameter) 52, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 7, Inflow(OpenResult) 2, MissingImportResolution 2 |
-| axios | typed | 2098 | 616/2098 (29%) | 1482 | 501 | DynamicProperty 853, MissingSemanticReference 397, UnknownCallee 351, Inflow(EscapedObject) 271, none recorded 157, Unknown 113, Inflow(InwardParameter) 52, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 7, Inflow(OpenResult) 2, MissingImportResolution 2 |
-| zod | base | 6109 | 1689/6109 (28%) | 4420 | 1768 | DynamicProperty 2269, Inflow(EscapedObject) 981, MissingSemanticReference 921, Inflow(InwardParameter) 469, none recorded 295, Unknown 239, Inflow(InwardThis) 77, CallApplyBind 45, MissingImportResolution 3, Inflow(OutsideValue) 2, Reflection 1 |
-| zod | refined | 6109 | 1689/6109 (28%) | 4420 | 1768 | DynamicProperty 2269, Inflow(EscapedObject) 981, MissingSemanticReference 921, Inflow(InwardParameter) 469, none recorded 295, Unknown 239, Inflow(InwardThis) 77, CallApplyBind 45, MissingImportResolution 3, Inflow(OutsideValue) 2, Reflection 1 |
-| zod | typed | 6109 | 1689/6109 (28%) | 4420 | 1896 | DynamicProperty 2269, Inflow(EscapedObject) 981, MissingSemanticReference 921, Inflow(InwardParameter) 469, none recorded 295, Unknown 239, UnknownCallee 120, Inflow(InwardThis) 77, CallApplyBind 45, MissingImportResolution 3, Inflow(OutsideValue) 2, Reflection 1 |
-| commander | base | 814 | 62/814 (8%) | 752 | 399 | DynamicProperty 589, Inflow(InwardParameter) 271, MissingSemanticReference 135, Unknown 77, Inflow(InwardThis) 50, none recorded 27, CallApplyBind 1, Inflow(EscapedObject) 1 |
-| commander | refined | 814 | 62/814 (8%) | 752 | 399 | DynamicProperty 589, Inflow(InwardParameter) 271, MissingSemanticReference 135, Unknown 77, Inflow(InwardThis) 50, none recorded 27, CallApplyBind 1, Inflow(EscapedObject) 1 |
-| commander | typed | 814 | 62/814 (8%) | 752 | 424 | DynamicProperty 589, Inflow(InwardParameter) 271, MissingSemanticReference 135, UnknownCallee 101, Unknown 77, Inflow(InwardThis) 50, none recorded 26, CallApplyBind 1, Inflow(EscapedObject) 1 |
+| axios | base | 2098 | 616/2098 (29%) | 1482 | 499 | DynamicProperty 853, MissingSemanticReference 397, Inflow(EscapedObject) 284, none recorded 169, Unknown 115, Inflow(InwardParameter) 87, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 3, Inflow(OpenResult) 2, MissingImportResolution 2 |
+| axios | refined | 2098 | 616/2098 (29%) | 1482 | 499 | DynamicProperty 853, MissingSemanticReference 397, Inflow(EscapedObject) 284, none recorded 169, Unknown 115, Inflow(InwardParameter) 87, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 3, Inflow(OpenResult) 2, MissingImportResolution 2 |
+| axios | typed | 2098 | 616/2098 (29%) | 1482 | 512 | DynamicProperty 853, MissingSemanticReference 397, UnknownCallee 340, Inflow(EscapedObject) 284, none recorded 157, Unknown 115, Inflow(InwardParameter) 87, CallApplyBind 35, Inflow(OutsideValue) 15, Inflow(InwardThis) 3, Inflow(OpenResult) 2, MissingImportResolution 2 |
+| zod | base | 6109 | 2732/6109 (45%) | 3377 | 1432 | DynamicProperty 2165, MissingSemanticReference 827, Inflow(InwardParameter) 561, Inflow(EscapedObject) 490, none recorded 295, Unknown 239, Inflow(OutsideValue) 70, Inflow(InwardThis) 69, CallApplyBind 45, MissingImportResolution 3, Reflection 1 |
+| zod | refined | 6109 | 2732/6109 (45%) | 3377 | 1432 | DynamicProperty 2165, MissingSemanticReference 827, Inflow(InwardParameter) 561, Inflow(EscapedObject) 490, none recorded 295, Unknown 239, Inflow(OutsideValue) 70, Inflow(InwardThis) 69, CallApplyBind 45, MissingImportResolution 3, Reflection 1 |
+| zod | typed | 6109 | 2732/6109 (45%) | 3377 | 1538 | DynamicProperty 2165, MissingSemanticReference 827, Inflow(InwardParameter) 561, Inflow(EscapedObject) 490, none recorded 295, Unknown 239, UnknownCallee 116, Inflow(OutsideValue) 70, Inflow(InwardThis) 69, CallApplyBind 45, MissingImportResolution 3, Reflection 1 |
+| commander | base | 814 | 62/814 (8%) | 752 | 423 | DynamicProperty 589, Inflow(InwardParameter) 293, MissingSemanticReference 135, Unknown 77, Inflow(InwardThis) 52, none recorded 27, CallApplyBind 1, Inflow(EscapedObject) 1 |
+| commander | refined | 814 | 62/814 (8%) | 752 | 423 | DynamicProperty 589, Inflow(InwardParameter) 293, MissingSemanticReference 135, Unknown 77, Inflow(InwardThis) 52, none recorded 27, CallApplyBind 1, Inflow(EscapedObject) 1 |
+| commander | typed | 814 | 62/814 (8%) | 752 | 425 | DynamicProperty 589, Inflow(InwardParameter) 293, MissingSemanticReference 135, UnknownCallee 100, Unknown 77, Inflow(InwardThis) 52, none recorded 26, CallApplyBind 1, Inflow(EscapedObject) 1 |
 | async | base | 1605 | 451/1605 (28%) | 1154 | 215 | MissingSemanticReference 622, DynamicProperty 362, Inflow(EscapedObject) 159, none recorded 155, Unknown 48, CallApplyBind 14, Inflow(InwardParameter) 4, Inflow(OutsideValue) 3, Inflow(InwardThis) 1, UnsupportedSyntax 1 |
 | async | refined | 1605 | 451/1605 (28%) | 1154 | 215 | MissingSemanticReference 622, DynamicProperty 362, Inflow(EscapedObject) 159, none recorded 155, Unknown 48, CallApplyBind 14, Inflow(InwardParameter) 4, Inflow(OutsideValue) 3, Inflow(InwardThis) 1, UnsupportedSyntax 1 |
 | async | typed | 1605 | 451/1605 (28%) | 1154 | 224 | UnknownCallee 666, MissingSemanticReference 622, DynamicProperty 362, Inflow(EscapedObject) 159, none recorded 155, Unknown 48, CallApplyBind 14, Inflow(InwardParameter) 4, Inflow(OutsideValue) 3, Inflow(InwardThis) 1, UnsupportedSyntax 1 |
@@ -615,41 +621,40 @@ names a function. Rows with a status other than `Resolved` or `Ambiguous` claim 
 
 | package | plan | tier | algorithm | status | precision | names a function | rows |
 |---|---|---|---|---|---|---|---|
-| axios | refined | none | PointsTo | Unresolved | Unknown | no | 1745 |
+| axios | refined | none | PointsTo | Unresolved | Unknown | no | 1791 |
 | axios | refined | exact | PointsTo | Resolved | Exact | yes | 612 |
-| axios | refined | conservative | PointsTo | Resolved | Conservative | yes | 545 |
+| axios | refined | conservative | PointsTo | Resolved | Conservative | yes | 595 |
 | axios | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 488 |
 | axios | refined | exact | DirectReference | Resolved | SetupAware | yes | 388 |
 | axios | refined | exact | ImportBinding | Resolved | SetupAware | yes | 94 |
 | axios | refined | apart | SummaryAssisted | Resolved | Heuristic | yes | 67 |
 | axios | refined | apart | SyntaxOnly | Resolved | Heuristic | yes | 67 |
-| axios | refined | apart | PointsTo | Resolved | Heuristic | yes | 50 |
 | axios | refined | exact | ConstructorBinding | Resolved | SetupAware | yes | 6 |
 | axios | refined | exact | ImportBinding | Resolved | SetupAware | no | 6 |
 | axios | refined | exact | SummaryAssisted | Resolved | SetupAware | no | 6 |
+| axios | refined | apart | PointsTo | Resolved | Heuristic | yes | 4 |
 | axios | refined | conservative | ImportBinding | Ambiguous | Conservative | no | 2 |
 | axios | refined | conservative | SummaryAssisted | Ambiguous | Conservative | no | 2 |
-| axios | typed | none | PointsTo | Unresolved | Unknown | no | 1745 |
+| axios | typed | none | PointsTo | Unresolved | Unknown | no | 1791 |
 | axios | typed | exact | PointsTo | Resolved | Exact | yes | 612 |
-| axios | typed | conservative | PointsTo | Resolved | Conservative | yes | 545 |
+| axios | typed | conservative | PointsTo | Resolved | Conservative | yes | 595 |
 | axios | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 488 |
 | axios | typed | exact | DirectReference | Resolved | SetupAware | yes | 388 |
-| axios | typed | none | TypeHierarchy | Unresolved | Unknown | no | 351 |
+| axios | typed | none | TypeHierarchy | Unresolved | Unknown | no | 340 |
 | axios | typed | exact | ImportBinding | Resolved | SetupAware | yes | 94 |
 | axios | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 67 |
 | axios | typed | apart | SyntaxOnly | Resolved | Heuristic | yes | 67 |
-| axios | typed | apart | PointsTo | Resolved | Heuristic | yes | 50 |
-| axios | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 47 |
+| axios | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 13 |
 | axios | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 6 |
 | axios | typed | exact | ImportBinding | Resolved | SetupAware | no | 6 |
 | axios | typed | exact | SummaryAssisted | Resolved | SetupAware | no | 6 |
+| axios | typed | apart | PointsTo | Resolved | Heuristic | yes | 4 |
 | axios | typed | conservative | ImportBinding | Ambiguous | Conservative | no | 2 |
 | axios | typed | conservative | SummaryAssisted | Ambiguous | Conservative | no | 2 |
-| zod | refined | none | PointsTo | Unresolved | Unknown | no | 5003 |
-| zod | refined | apart | PointsTo | Resolved | Heuristic | yes | 3692 |
+| zod | refined | conservative | PointsTo | Resolved | Conservative | yes | 4940 |
+| zod | refined | none | PointsTo | Unresolved | Unknown | no | 4466 |
+| zod | refined | exact | PointsTo | Resolved | Exact | yes | 2728 |
 | zod | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 2506 |
-| zod | refined | conservative | PointsTo | Resolved | Conservative | yes | 2408 |
-| zod | refined | exact | PointsTo | Resolved | Exact | yes | 1422 |
 | zod | refined | exact | ImportBinding | Resolved | SetupAware | yes | 1300 |
 | zod | refined | exact | DirectReference | Resolved | SetupAware | yes | 1081 |
 | zod | refined | apart | SummaryAssisted | Resolved | Heuristic | yes | 160 |
@@ -658,36 +663,33 @@ names a function. Rows with a status other than `Resolved` or `Ambiguous` claim 
 | zod | refined | conservative | ImportBinding | Ambiguous | Conservative | no | 3 |
 | zod | refined | conservative | SummaryAssisted | Ambiguous | Conservative | no | 3 |
 | zod | refined | none | PointsTo | Unresolved | Unsupported | no | 1 |
-| zod | typed | none | PointsTo | Unresolved | Unknown | no | 5003 |
-| zod | typed | apart | PointsTo | Resolved | Heuristic | yes | 3692 |
+| zod | typed | conservative | PointsTo | Resolved | Conservative | yes | 4940 |
+| zod | typed | none | PointsTo | Unresolved | Unknown | no | 4466 |
+| zod | typed | exact | PointsTo | Resolved | Exact | yes | 2728 |
 | zod | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 2506 |
-| zod | typed | conservative | PointsTo | Resolved | Conservative | yes | 2408 |
-| zod | typed | exact | PointsTo | Resolved | Exact | yes | 1422 |
 | zod | typed | exact | ImportBinding | Resolved | SetupAware | yes | 1300 |
 | zod | typed | exact | DirectReference | Resolved | SetupAware | yes | 1081 |
-| zod | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 198 |
 | zod | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 160 |
 | zod | typed | apart | SyntaxOnly | Resolved | Heuristic | yes | 160 |
+| zod | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 145 |
 | zod | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 125 |
-| zod | typed | none | TypeHierarchy | Unresolved | Unknown | no | 120 |
+| zod | typed | none | TypeHierarchy | Unresolved | Unknown | no | 116 |
 | zod | typed | conservative | ImportBinding | Ambiguous | Conservative | no | 3 |
 | zod | typed | conservative | SummaryAssisted | Ambiguous | Conservative | no | 3 |
 | zod | typed | none | PointsTo | Unresolved | Unsupported | no | 1 |
-| commander | refined | none | PointsTo | Unresolved | Unknown | no | 1124 |
-| commander | refined | conservative | PointsTo | Resolved | Conservative | yes | 440 |
+| commander | refined | none | PointsTo | Unresolved | Unknown | no | 1148 |
+| commander | refined | conservative | PointsTo | Resolved | Conservative | yes | 468 |
 | commander | refined | exact | PointsTo | Resolved | Exact | yes | 61 |
 | commander | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 42 |
 | commander | refined | exact | DirectReference | Resolved | SetupAware | yes | 41 |
-| commander | refined | apart | PointsTo | Resolved | Heuristic | yes | 28 |
 | commander | refined | exact | ConstructorBinding | Resolved | SetupAware | yes | 1 |
-| commander | typed | none | PointsTo | Unresolved | Unknown | no | 1124 |
-| commander | typed | conservative | PointsTo | Resolved | Conservative | yes | 440 |
-| commander | typed | none | TypeHierarchy | Unresolved | Unknown | no | 101 |
+| commander | typed | none | PointsTo | Unresolved | Unknown | no | 1148 |
+| commander | typed | conservative | PointsTo | Resolved | Conservative | yes | 468 |
+| commander | typed | none | TypeHierarchy | Unresolved | Unknown | no | 100 |
 | commander | typed | exact | PointsTo | Resolved | Exact | yes | 61 |
 | commander | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 42 |
 | commander | typed | exact | DirectReference | Resolved | SetupAware | yes | 41 |
-| commander | typed | apart | PointsTo | Resolved | Heuristic | yes | 28 |
-| commander | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 25 |
+| commander | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 2 |
 | commander | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 1 |
 | async | refined | apart | PointsTo | Resolved | Heuristic | yes | 46124 |
 | async | refined | conservative | PointsTo | Resolved | Conservative | yes | 2377 |
@@ -766,11 +768,11 @@ the gained sites the run called a polint function from, the only ones recall can
 | package | plan | sites gained | in test paths | executed | top files |
 |---|---|---|---|---|---|
 | axios | refined | 0 | 0 | 0 | – |
-| axios | typed | 47 | 0 | 33 | lib/core/Axios.js 15, lib/adapters/http.js 12, lib/core/AxiosHeaders.js 8 |
+| axios | typed | 13 | 0 | 2 | lib/adapters/http.js 7, lib/core/mergeConfig.js 2, lib/core/Axios.js 1 |
 | zod | refined | 0 | 0 | 0 | – |
-| zod | typed | 128 | 0 | 7 | src/v4/classic/from-json-schema.ts 64, src/v3/types.ts 49, src/v4/core/to-json-schema.ts 7 |
+| zod | typed | 106 | 0 | 7 | src/v4/classic/from-json-schema.ts 64, src/v3/types.ts 27, src/v4/core/to-json-schema.ts 7 |
 | commander | refined | 0 | 0 | 0 | – |
-| commander | typed | 25 | 0 | 14 | lib/command.js 22, lib/help.js 3 |
+| commander | typed | 2 | 0 | 0 | lib/command.js 2 |
 | async | refined | 0 | 0 | 0 | – |
 | async | typed | 9 | 0 | 5 | internal/DoublyLinkedList.js 5, internal/Heap.js 3, internal/queue.js 1 |
 | chalk | refined | 0 | 0 | 0 | – |
@@ -788,12 +790,12 @@ scored both ways once, so this report reads against them. Every other table uses
 
 | package | set | files | source KB | plan | recall | exact / exact + conservative | wrong targets single / multi | wrong exact targets | call sites | dump s | dump peak MB |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| zod | globs alone | 332 | 3088 | base | 1199/1308 (92%) | 674 / 764 | 0 / 89 | 0 | 49016 | 23.3 | 2661 |
-| zod | globs alone | 332 | 3088 | refined | 1199/1308 (92%) | 674 / 764 | 0 / 89 | 0 | 49016 | 43.6 | 4067 |
-| zod | globs alone | 332 | 3088 | typed | 1206/1308 (92%) | 674 / 772 | 0 / 89 | 0 | 49016 | 107.4 | 4517 |
-| zod | shipped | 125 | 1354 | base | 1199/1308 (92%) | 674 / 773 | 0 / 132 | 0 | 6109 | 7.7 | 756 |
-| zod | shipped | 125 | 1354 | refined | 1199/1308 (92%) | 674 / 773 | 0 / 132 | 0 | 6109 | 9.4 | 1205 |
-| zod | shipped | 125 | 1354 | typed | 1206/1308 (92%) | 674 / 780 | 0 / 132 | 0 | 6109 | 11.1 | 1225 |
+| zod | globs alone | 332 | 3088 | base | 1199/1308 (92%) | 745 / 1097 | 0 / 234 | 0 | 49016 | 105.5 | 2753 |
+| zod | globs alone | 332 | 3088 | refined | 1199/1308 (92%) | 745 / 1097 | 0 / 234 | 0 | 49016 | 226.9 | 4141 |
+| zod | globs alone | 332 | 3088 | typed | 1206/1308 (92%) | 745 / 1104 | 0 / 234 | 0 | 49016 | 161.5 | 4549 |
+| zod | shipped | 125 | 1354 | base | 1199/1308 (92%) | 745 / 1199 | 0 / 1591 | 0 | 6109 | 22.8 | 763 |
+| zod | shipped | 125 | 1354 | refined | 1199/1308 (92%) | 745 / 1199 | 0 / 1591 | 0 | 6109 | 34.6 | 1180 |
+| zod | shipped | 125 | 1354 | typed | 1206/1308 (92%) | 745 / 1206 | 0 / 1591 | 0 | 6109 | 50.9 | 1203 |
 
 ## Outside tools
 
@@ -805,7 +807,7 @@ sites that the run never called there, split by answers with one target and with
 | package | polint base | polint refined | polint typed | jelly-static | jelly-approx |
 |---|---|---|---|---|---|
 | async | 99.1% | 99.1% | 99.1% | 55.7% | 55.7% |
-| axios | 89.5% | 89.5% | 89.8% | 89.2% | 89.3% |
+| axios | 89.6% | 89.6% | 89.9% | 89.2% | 89.3% |
 | chalk | 77.8% | 77.8% | 77.8% | 86.1% | 86.1% |
 | commander | 98.7% | 98.7% | 98.7% | 96.5% | 96.5% |
 | dayjs | 91.1% | 91.1% | 91.1% | 77.7% | 87.5% |
@@ -860,11 +862,11 @@ for a small part of it.
 | co 4.6.0 | CommonJS, generator and promise control flow | 1 / 1 | 5 | 20 | 20 | 20/20 (100%) | 22 | 22/22 (100%) | 22/22 (100%) | 22/22 (100%) |
 | pako 2.1.0 | minified UMD (Rollup and terser) | 1 / 1 | 47 | 99 | 94 | 94/99 (95%) | 257 | 255/257 (99%) | 255/257 (99%) | 255/257 (99%) |
 | nanostores 1.5.5 | ESM source | 14 / 14 | 18 | 97 | 91 | 91/97 (94%) | 103 | 71/103 (69%) | 71/103 (69%) | 71/103 (69%) |
-| express 5.3.0 | CommonJS framework with dependencies | 7 / 7 | 62 | 109 | 109 | 109/109 (100%) | 166 | 70/166 (42%) | 70/166 (42%) | 74/166 (45%) |
-| immer 11.2.10 | TypeScript source | 17 / 17 | 96 | 181 | 142 | 142/181 (78%) | 295 | 255/295 (86%) | 255/295 (86%) | 262/295 (89%) |
+| express 5.3.0 | CommonJS framework with dependencies | 7 / 7 | 62 | 109 | 109 | 109/109 (100%) | 166 | 116/166 (70%) | 116/166 (70%) | 118/166 (71%) |
+| immer 11.2.10 | TypeScript source | 17 / 17 | 96 | 181 | 142 | 142/181 (78%) | 295 | 261/295 (88%) | 261/295 (88%) | 262/295 (89%) |
 | js-yaml 4.1.0 | CommonJS source, table-driven schema compilation | 25 / 25 | 110 | 146 | 143 | 143/146 (98%) | 338 | 276/338 (82%) | 276/338 (82%) | 276/338 (82%) |
 | acorn 8.19.0 | bundled ESM output | 1 / 1 | 235 | 358 | 333 | 333/358 (93%) | 1141 | 1127/1141 (99%) | 1127/1141 (99%) | 1127/1141 (99%) |
-| node-forge 1.4.3 | CommonJS, large | 49 / 49 | 972 | 960 | 649 | 649/960 (68%) | 3131 | 2905/3131 (93%) | 2905/3131 (93%) | 2905/3131 (93%) |
+| node-forge 1.4.3 | CommonJS, large | 49 / 49 | 972 | 960 | 649 | 649/960 (68%) | 3131 | 2910/3131 (93%) | 2910/3131 (93%) | 2910/3131 (93%) |
 
 ### Held-out set beside the tune set
 
@@ -872,15 +874,15 @@ Recall per tier pooled over the tune set and over the held-out set (acorn, co, e
 
 | plan | tier | tune | held-out | held-out minus tune, points |
 |---|---|---|---|---|
-| base | exact-complete | 42.4% | 32.3% | -10.1 |
-| base | exact | 47.5% | 32.3% | -15.3 |
-| base | exact + conservative | 75.0% | 88.1% | +13.1 |
-| refined | exact-complete | 42.4% | 32.3% | -10.1 |
-| refined | exact | 47.5% | 32.3% | -15.3 |
-| refined | exact + conservative | 75.0% | 88.1% | +13.1 |
-| typed | exact-complete | 42.4% | 32.3% | -10.1 |
-| typed | exact | 47.5% | 32.3% | -15.3 |
-| typed | exact + conservative | 76.7% | 88.8% | +12.1 |
+| base | exact-complete | 49.6% | 32.3% | -17.3 |
+| base | exact | 49.6% | 32.3% | -17.4 |
+| base | exact + conservative | 89.0% | 92.4% | +3.4 |
+| refined | exact-complete | 49.6% | 32.3% | -17.3 |
+| refined | exact | 49.6% | 32.3% | -17.4 |
+| refined | exact + conservative | 89.0% | 92.4% | +3.4 |
+| typed | exact-complete | 49.6% | 32.3% | -17.3 |
+| typed | exact | 49.6% | 32.3% | -17.4 |
+| typed | exact + conservative | 89.4% | 92.4% | +3.0 |
 
 | plan | wrong exact targets | other targets, no unresolved marker |
 |---|---|---|
@@ -905,8 +907,8 @@ by its end byte can also inflate both counts.
 | immer | 0 / 3 | 0 / 3 | 0 / 7 |
 | js-yaml | 0 / 0 | 0 / 0 | 0 / 0 |
 | acorn | 0 / 54 | 0 / 54 | 0 / 54 |
-| node-forge | 2 / 305 | 2 / 305 | 2 / 305 |
-| **total** | **2 / 366** | **2 / 366** | **2 / 370** |
+| node-forge | 2 / 375 | 2 / 375 | 2 / 375 |
+| **total** | **2 / 436** | **2 / 436** | **2 / 440** |
 
 | package | plan | site | site text | single-target answer | the run called |
 |---|---|---|---|---|---|
@@ -946,24 +948,24 @@ no unresolved row.
 | nanostores | base | 103 | 32/103 (31%) | 32/103 (31%) | 71/103 (69%) | 0/103 (0%) | 0 |
 | nanostores | refined | 103 | 32/103 (31%) | 32/103 (31%) | 71/103 (69%) | 0/103 (0%) | 0 |
 | nanostores | typed | 103 | 32/103 (31%) | 32/103 (31%) | 71/103 (69%) | 0/103 (0%) | 0 |
-| express | base | 166 | 33/166 (20%) | 33/166 (20%) | 46/166 (28%) | 24/166 (14%) | 25 |
-| express | refined | 166 | 33/166 (20%) | 33/166 (20%) | 46/166 (28%) | 24/166 (14%) | 25 |
-| express | typed | 166 | 33/166 (20%) | 33/166 (20%) | 59/166 (36%) | 15/166 (9%) | 25 |
-| immer | base | 295 | 226/295 (77%) | 226/295 (77%) | 255/295 (86%) | 0/295 (0%) | 1 |
-| immer | refined | 295 | 226/295 (77%) | 226/295 (77%) | 255/295 (86%) | 0/295 (0%) | 2 |
+| express | base | 166 | 33/166 (20%) | 33/166 (20%) | 116/166 (70%) | 0/166 (0%) | 0 |
+| express | refined | 166 | 33/166 (20%) | 33/166 (20%) | 116/166 (70%) | 0/166 (0%) | 0 |
+| express | typed | 166 | 33/166 (20%) | 33/166 (20%) | 118/166 (71%) | 0/166 (0%) | 0 |
+| immer | base | 295 | 226/295 (77%) | 226/295 (77%) | 261/295 (88%) | 0/295 (0%) | 1 |
+| immer | refined | 295 | 226/295 (77%) | 226/295 (77%) | 261/295 (88%) | 0/295 (0%) | 2 |
 | immer | typed | 295 | 226/295 (77%) | 226/295 (77%) | 262/295 (89%) | 0/295 (0%) | 2 |
 | js-yaml | base | 338 | 265/338 (78%) | 265/338 (78%) | 276/338 (82%) | 0/338 (0%) | 0 |
 | js-yaml | refined | 338 | 265/338 (78%) | 265/338 (78%) | 276/338 (82%) | 0/338 (0%) | 4 |
 | js-yaml | typed | 338 | 265/338 (78%) | 265/338 (78%) | 276/338 (82%) | 0/338 (0%) | 4 |
-| acorn | base | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1121/1141 (98%) | 6/1141 (1%) | 9 |
-| acorn | refined | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1121/1141 (98%) | 6/1141 (1%) | 12 |
-| acorn | typed | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1127/1141 (99%) | 0/1141 (0%) | 12 |
-| node-forge | base | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2756/3131 (88%) | 149/3131 (5%) | 299 |
-| node-forge | refined | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2756/3131 (88%) | 149/3131 (5%) | 317 |
-| node-forge | typed | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2771/3131 (88%) | 134/3131 (4%) | 317 |
-| **total** | base | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 4802/5453 (88%) | 179/5453 (3%) | 334 |
-| **total** | refined | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 4802/5453 (88%) | 179/5453 (3%) | 382 |
-| **total** | typed | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 4843/5453 (89%) | 149/5453 (3%) | 382 |
+| acorn | base | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1127/1141 (99%) | 0/1141 (0%) | 3 |
+| acorn | refined | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1127/1141 (99%) | 0/1141 (0%) | 6 |
+| acorn | typed | 1141 | 179/1141 (16%) | 179/1141 (16%) | 1127/1141 (99%) | 0/1141 (0%) | 6 |
+| node-forge | base | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2910/3131 (93%) | 0/3131 (0%) | 0 |
+| node-forge | refined | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2910/3131 (93%) | 0/3131 (0%) | 18 |
+| node-forge | typed | 3131 | 777/3131 (25%) | 777/3131 (25%) | 2910/3131 (93%) | 0/3131 (0%) | 18 |
+| **total** | base | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 5038/5453 (92%) | 0/5453 (0%) | 4 |
+| **total** | refined | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 5038/5453 (92%) | 0/5453 (0%) | 52 |
+| **total** | typed | 5453 | 1759/5453 (32%) | 1759/5453 (32%) | 5041/5453 (92%) | 0/5453 (0%) | 52 |
 
 Targets per site that claims any in the tier: mean / p95 (nearest rank) / max.
 
@@ -978,21 +980,21 @@ Targets per site that claims any in the tier: mean / p95 (nearest rank) / max.
 | nanostores | base | 1.0 / 1 / 1 (37 sites) | 1.32 / 2 / 5 (38 sites) | 1.16 / 2 / 5 (75 sites) | – |
 | nanostores | refined | 1.0 / 1 / 1 (37 sites) | 1.32 / 2 / 5 (38 sites) | 1.16 / 2 / 5 (75 sites) | – |
 | nanostores | typed | 1.0 / 1 / 1 (37 sites) | 1.32 / 2 / 5 (38 sites) | 1.16 / 2 / 5 (75 sites) | – |
-| express | base | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (16 sites) | 1.0 / 1 / 1 (51 sites) | 1.0 / 1 / 1 (25 sites) |
-| express | refined | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (16 sites) | 1.0 / 1 / 1 (51 sites) | 1.0 / 1 / 1 (25 sites) |
-| express | typed | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (29 sites) | 1.0 / 1 / 1 (64 sites) | 1.0 / 1 / 1 (25 sites) |
-| immer | base | 1.0 / 1 / 1 (303 sites) | 1.57 / 6 / 6 (28 sites) | 1.05 / 1 / 6 (331 sites) | 1.0 / 1 / 1 (1 sites) |
-| immer | refined | 1.0 / 1 / 1 (303 sites) | 1.57 / 6 / 6 (28 sites) | 1.05 / 1 / 6 (331 sites) | 1.0 / 1 / 1 (1 sites) |
+| express | base | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (86 sites) | 1.0 / 1 / 1 (121 sites) | – |
+| express | refined | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (86 sites) | 1.0 / 1 / 1 (121 sites) | – |
+| express | typed | 1.0 / 1 / 1 (35 sites) | 1.0 / 1 / 1 (88 sites) | 1.0 / 1 / 1 (123 sites) | – |
+| immer | base | 1.0 / 1 / 1 (303 sites) | 1.4 / 3 / 6 (40 sites) | 1.05 / 1 / 6 (343 sites) | 1.0 / 1 / 1 (1 sites) |
+| immer | refined | 1.0 / 1 / 1 (303 sites) | 1.4 / 3 / 6 (40 sites) | 1.05 / 1 / 6 (343 sites) | 1.0 / 1 / 1 (1 sites) |
 | immer | typed | 1.0 / 1 / 1 (303 sites) | 1.2 / 3 / 6 (99 sites) | 1.05 / 1 / 6 (402 sites) | 1.0 / 1 / 1 (1 sites) |
 | js-yaml | base | 1.0 / 1 / 1 (305 sites) | 1.0 / 1 / 1 (20 sites) | 1.0 / 1 / 1 (325 sites) | – |
 | js-yaml | refined | 1.0 / 1 / 1 (305 sites) | 1.0 / 1 / 1 (20 sites) | 1.0 / 1 / 1 (325 sites) | 1.0 / 1 / 1 (2 sites) |
 | js-yaml | typed | 1.0 / 1 / 1 (305 sites) | 1.0 / 1 / 1 (20 sites) | 1.0 / 1 / 1 (325 sites) | 1.0 / 1 / 1 (2 sites) |
-| acorn | base | 1.0 / 1 / 1 (200 sites) | 1.11 / 2 / 9 (1319 sites) | 1.09 / 2 / 9 (1519 sites) | 1.0 / 1 / 1 (9 sites) |
-| acorn | refined | 1.0 / 1 / 1 (200 sites) | 1.11 / 2 / 9 (1319 sites) | 1.09 / 2 / 9 (1519 sites) | 1.0 / 1 / 1 (9 sites) |
-| acorn | typed | 1.0 / 1 / 1 (200 sites) | 1.1 / 2 / 9 (1325 sites) | 1.09 / 2 / 9 (1525 sites) | 1.0 / 1 / 1 (9 sites) |
-| node-forge | base | 1.0 / 1 / 1 (941 sites) | 1.22 / 2 / 11 (2383 sites) | 1.16 / 2 / 11 (3324 sites) | 1.47 / 3 / 4 (203 sites) |
-| node-forge | refined | 1.0 / 1 / 1 (941 sites) | 1.22 / 2 / 11 (2383 sites) | 1.16 / 2 / 11 (3324 sites) | 1.45 / 3 / 4 (212 sites) |
-| node-forge | typed | 1.0 / 1 / 1 (941 sites) | 1.21 / 2 / 11 (2411 sites) | 1.15 / 2 / 11 (3352 sites) | 1.45 / 3 / 4 (212 sites) |
+| acorn | base | 1.0 / 1 / 1 (200 sites) | 1.1 / 2 / 9 (1325 sites) | 1.09 / 2 / 9 (1525 sites) | 1.0 / 1 / 1 (3 sites) |
+| acorn | refined | 1.0 / 1 / 1 (200 sites) | 1.1 / 2 / 9 (1325 sites) | 1.09 / 2 / 9 (1525 sites) | 1.0 / 1 / 1 (3 sites) |
+| acorn | typed | 1.0 / 1 / 1 (200 sites) | 1.1 / 2 / 9 (1325 sites) | 1.09 / 2 / 9 (1525 sites) | 1.0 / 1 / 1 (3 sites) |
+| node-forge | base | 1.0 / 1 / 1 (941 sites) | 1.24 / 2 / 11 (2591 sites) | 1.17 / 2 / 11 (3532 sites) | – |
+| node-forge | refined | 1.0 / 1 / 1 (941 sites) | 1.24 / 2 / 11 (2591 sites) | 1.17 / 2 / 11 (3532 sites) | 1.0 / 1 / 1 (9 sites) |
+| node-forge | typed | 1.0 / 1 / 1 (941 sites) | 1.24 / 2 / 11 (2591 sites) | 1.17 / 2 / 11 (3532 sites) | 1.0 / 1 / 1 (9 sites) |
 
 ## Precision by tier (held-out)
 
@@ -1012,24 +1014,24 @@ called on a single-target answer in the exact tier is a **wrong exact target**; 
 | nanostores | base | 32/32 (100%), 0 / 0 | 39/43 (91%), 0 / 4 | – |
 | nanostores | refined | 32/32 (100%), 0 / 0 | 39/43 (91%), 0 / 4 | – |
 | nanostores | typed | 32/32 (100%), 0 / 0 | 39/43 (91%), 0 / 4 | – |
-| express | base | 33/33 (100%), 0 / 0 | 13/13 (100%), 0 / 0 | 24/24 (100%), 0 / 0 |
-| express | refined | 33/33 (100%), 0 / 0 | 13/13 (100%), 0 / 0 | 24/24 (100%), 0 / 0 |
-| express | typed | 33/33 (100%), 0 / 0 | 26/26 (100%), 0 / 0 | 24/24 (100%), 0 / 0 |
-| immer | base | 226/226 (100%), 0 / 0 | 29/32 (91%), 0 / 3 | – |
-| immer | refined | 226/226 (100%), 0 / 0 | 29/32 (91%), 0 / 3 | – |
+| express | base | 33/33 (100%), 0 / 0 | 83/83 (100%), 0 / 0 | – |
+| express | refined | 33/33 (100%), 0 / 0 | 83/83 (100%), 0 / 0 | – |
+| express | typed | 33/33 (100%), 0 / 0 | 85/85 (100%), 0 / 0 | – |
+| immer | base | 226/226 (100%), 0 / 0 | 35/38 (92%), 0 / 3 | – |
+| immer | refined | 226/226 (100%), 0 / 0 | 35/38 (92%), 0 / 3 | – |
 | immer | typed | 226/226 (100%), 0 / 0 | 36/43 (84%), 0 / 7 | – |
 | js-yaml | base | 265/265 (100%), 0 / 0 | 11/11 (100%), 0 / 0 | – |
 | js-yaml | refined | 265/265 (100%), 0 / 0 | 11/11 (100%), 0 / 0 | – |
 | js-yaml | typed | 265/265 (100%), 0 / 0 | 11/11 (100%), 0 / 0 | – |
-| acorn | base | 179/179 (100%), 0 / 0 | 942/996 (95%), 0 / 54 | 6/9 (67%), 3 / 0 |
-| acorn | refined | 179/179 (100%), 0 / 0 | 942/996 (95%), 0 / 54 | 6/9 (67%), 3 / 0 |
-| acorn | typed | 179/179 (100%), 0 / 0 | 948/1002 (95%), 0 / 54 | 6/9 (67%), 3 / 0 |
-| node-forge | base | 777/777 (100%), 0 / 0 | 1979/2286 (87%), 2 / 305 | 149/219 (68%), 0 / 70 |
-| node-forge | refined | 777/777 (100%), 0 / 0 | 1979/2286 (87%), 2 / 305 | 156/226 (69%), 0 / 70 |
-| node-forge | typed | 777/777 (100%), 0 / 0 | 1994/2301 (87%), 2 / 305 | 156/226 (69%), 0 / 70 |
-| **total** | base | **1759/1759 (100%), 0 / 0** | **3043/3411 (89%), 2 / 366** | **179/252 (71%), 3 / 70** |
-| **total** | refined | **1759/1759 (100%), 0 / 0** | **3043/3411 (89%), 2 / 366** | **194/267 (73%), 3 / 70** |
-| **total** | typed | **1759/1759 (100%), 0 / 0** | **3084/3456 (89%), 2 / 370** | **194/267 (73%), 3 / 70** |
+| acorn | base | 179/179 (100%), 0 / 0 | 948/1002 (95%), 0 / 54 | 0/3 (0%), 3 / 0 |
+| acorn | refined | 179/179 (100%), 0 / 0 | 948/1002 (95%), 0 / 54 | 0/3 (0%), 3 / 0 |
+| acorn | typed | 179/179 (100%), 0 / 0 | 948/1002 (95%), 0 / 54 | 0/3 (0%), 3 / 0 |
+| node-forge | base | 777/777 (100%), 0 / 0 | 2133/2510 (85%), 2 / 375 | – |
+| node-forge | refined | 777/777 (100%), 0 / 0 | 2133/2510 (85%), 2 / 375 | 7/7 (100%), 0 / 0 |
+| node-forge | typed | 777/777 (100%), 0 / 0 | 2133/2510 (85%), 2 / 375 | 7/7 (100%), 0 / 0 |
+| **total** | base | **1759/1759 (100%), 0 / 0** | **3279/3717 (88%), 2 / 436** | **0/3 (0%), 3 / 0** |
+| **total** | refined | **1759/1759 (100%), 0 / 0** | **3279/3717 (88%), 2 / 436** | **15/18 (83%), 3 / 0** |
+| **total** | typed | **1759/1759 (100%), 0 / 0** | **3282/3724 (88%), 2 / 440** | **15/18 (83%), 3 / 0** |
 
 | package | plan | wrong exact target at | site text | target | the run called |
 |---|---|---|---|---|---|
@@ -1052,21 +1054,21 @@ which the engine must not produce.
 | nanostores | base | 164 | 37/164 (23%) | 127 | 38 | MissingSemanticReference 61, DynamicProperty 56, Inflow(EscapedObject) 15, Unknown 15, none recorded 9, Inflow(OutsideValue) 8 |
 | nanostores | refined | 164 | 37/164 (23%) | 127 | 38 | MissingSemanticReference 61, DynamicProperty 56, Inflow(EscapedObject) 15, Unknown 15, none recorded 9, Inflow(OutsideValue) 8 |
 | nanostores | typed | 164 | 37/164 (23%) | 127 | 38 | MissingSemanticReference 61, DynamicProperty 56, UnknownCallee 54, Inflow(EscapedObject) 15, Unknown 15, none recorded 9, Inflow(OutsideValue) 8 |
-| express | base | 466 | 35/466 (8%) | 431 | 16 | DynamicProperty 192, MissingSemanticReference 175, none recorded 51, Unknown 13, CallApplyBind 11, Inflow(InwardThis) 3, UnknownCallee 1 |
-| express | refined | 466 | 35/466 (8%) | 431 | 16 | DynamicProperty 192, MissingSemanticReference 175, none recorded 51, Unknown 13, CallApplyBind 11, Inflow(InwardThis) 3, UnknownCallee 1 |
-| express | typed | 466 | 35/466 (8%) | 431 | 29 | UnknownCallee 272, DynamicProperty 192, MissingSemanticReference 175, none recorded 45, Unknown 13, CallApplyBind 11, Inflow(InwardThis) 3 |
-| immer | base | 575 | 303/575 (53%) | 272 | 28 | MissingSemanticReference 111, DynamicProperty 110, none recorded 33, CallApplyBind 18, Unknown 15, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2, Inflow(InwardThis) 1 |
-| immer | refined | 575 | 303/575 (53%) | 272 | 28 | MissingSemanticReference 111, DynamicProperty 110, none recorded 33, CallApplyBind 18, Unknown 15, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2, Inflow(InwardThis) 1 |
-| immer | typed | 575 | 303/575 (53%) | 272 | 99 | MissingSemanticReference 111, DynamicProperty 110, UnknownCallee 32, none recorded 26, CallApplyBind 18, Unknown 15, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2, Inflow(InwardThis) 1 |
-| js-yaml | base | 709 | 305/709 (43%) | 404 | 20 | DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(EscapedObject) 3, Inflow(OpenResult) 1 |
-| js-yaml | refined | 709 | 305/709 (43%) | 404 | 20 | DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(EscapedObject) 3, Inflow(OpenResult) 1 |
-| js-yaml | typed | 709 | 305/709 (43%) | 404 | 20 | UnknownCallee 228, DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(EscapedObject) 3, Inflow(OpenResult) 1 |
-| acorn | base | 1809 | 201/1809 (11%) | 1608 | 1318 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 434, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
-| acorn | refined | 1809 | 201/1809 (11%) | 1608 | 1318 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 434, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
-| acorn | typed | 1809 | 201/1809 (11%) | 1608 | 1324 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 434, UnknownCallee 181, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
-| node-forge | base | 5283 | 947/5283 (18%) | 4336 | 2377 | DynamicProperty 3152, Inflow(EscapedObject) 1097, MissingSemanticReference 938, Inflow(InwardParameter) 639, Inflow(InwardThis) 615, none recorded 196, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
-| node-forge | refined | 5283 | 947/5283 (18%) | 4336 | 2377 | DynamicProperty 3152, Inflow(EscapedObject) 1097, MissingSemanticReference 938, Inflow(InwardParameter) 639, Inflow(InwardThis) 615, none recorded 196, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
-| node-forge | typed | 5283 | 947/5283 (18%) | 4336 | 2405 | DynamicProperty 3152, Inflow(EscapedObject) 1097, UnknownCallee 1024, MissingSemanticReference 938, Inflow(InwardParameter) 639, Inflow(InwardThis) 615, none recorded 191, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
+| express | base | 466 | 35/466 (8%) | 431 | 86 | DynamicProperty 192, MissingSemanticReference 175, Inflow(InwardThis) 72, none recorded 51, Unknown 13, CallApplyBind 11, Inflow(InwardParameter) 1, UnknownCallee 1 |
+| express | refined | 466 | 35/466 (8%) | 431 | 86 | DynamicProperty 192, MissingSemanticReference 175, Inflow(InwardThis) 72, none recorded 51, Unknown 13, CallApplyBind 11, Inflow(InwardParameter) 1, UnknownCallee 1 |
+| express | typed | 466 | 35/466 (8%) | 431 | 88 | UnknownCallee 224, DynamicProperty 192, MissingSemanticReference 175, Inflow(InwardThis) 72, none recorded 45, Unknown 13, CallApplyBind 11, Inflow(InwardParameter) 1 |
+| immer | base | 575 | 303/575 (53%) | 272 | 40 | MissingSemanticReference 111, DynamicProperty 110, none recorded 33, CallApplyBind 18, Unknown 15, Inflow(InwardThis) 13, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2 |
+| immer | refined | 575 | 303/575 (53%) | 272 | 40 | MissingSemanticReference 111, DynamicProperty 110, none recorded 33, CallApplyBind 18, Unknown 15, Inflow(InwardThis) 13, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2 |
+| immer | typed | 575 | 303/575 (53%) | 272 | 99 | MissingSemanticReference 111, DynamicProperty 110, UnknownCallee 32, none recorded 26, CallApplyBind 18, Unknown 15, Inflow(InwardThis) 13, Inflow(EscapedObject) 6, Inflow(InwardParameter) 4, Inflow(OutsideValue) 2 |
+| js-yaml | base | 709 | 305/709 (43%) | 404 | 20 | DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(InwardThis) 3, Inflow(OpenResult) 1 |
+| js-yaml | refined | 709 | 305/709 (43%) | 404 | 20 | DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(InwardThis) 3, Inflow(OpenResult) 1 |
+| js-yaml | typed | 709 | 305/709 (43%) | 404 | 20 | UnknownCallee 228, DynamicProperty 193, MissingSemanticReference 127, none recorded 55, CallApplyBind 29, Inflow(InwardParameter) 8, Unknown 8, Inflow(InwardThis) 3, Inflow(OpenResult) 1 |
+| acorn | base | 1809 | 201/1809 (11%) | 1608 | 1324 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 440, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
+| acorn | refined | 1809 | 201/1809 (11%) | 1608 | 1324 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 440, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
+| acorn | typed | 1809 | 201/1809 (11%) | 1608 | 1324 | DynamicProperty 1539, Inflow(InwardThis) 861, Inflow(InwardParameter) 440, UnknownCallee 181, MissingSemanticReference 43, none recorded 19, Inflow(OutsideValue) 11, Inflow(EscapedObject) 8, CallApplyBind 6, Unknown 4, DynamicImport 1 |
+| node-forge | base | 5283 | 947/5283 (18%) | 4336 | 2585 | DynamicProperty 3152, Inflow(EscapedObject) 1130, MissingSemanticReference 938, Inflow(InwardParameter) 806, Inflow(InwardThis) 623, none recorded 196, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
+| node-forge | refined | 5283 | 947/5283 (18%) | 4336 | 2585 | DynamicProperty 3152, Inflow(EscapedObject) 1130, MissingSemanticReference 938, Inflow(InwardParameter) 806, Inflow(InwardThis) 623, none recorded 196, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
+| node-forge | typed | 5283 | 947/5283 (18%) | 4336 | 2585 | DynamicProperty 3152, Inflow(EscapedObject) 1130, MissingSemanticReference 938, UnknownCallee 873, Inflow(InwardParameter) 806, Inflow(InwardThis) 623, none recorded 191, Unknown 19, CallApplyBind 15, Inflow(OutsideValue) 7 |
 
 ## Budget events (held-out)
 
@@ -1148,36 +1150,34 @@ names a function. Rows with a status other than `Resolved` or `Ambiguous` claim 
 | nanostores | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 36 |
 | nanostores | typed | exact | DirectReference | Resolved | SetupAware | yes | 22 |
 | nanostores | typed | exact | ImportBinding | Resolved | SetupAware | yes | 14 |
-| express | refined | none | PointsTo | Unresolved | Unknown | no | 395 |
+| express | refined | none | PointsTo | Unresolved | Unknown | no | 465 |
+| express | refined | conservative | PointsTo | Resolved | Conservative | yes | 86 |
 | express | refined | exact | PointsTo | Resolved | Exact | yes | 35 |
-| express | refined | apart | PointsTo | Resolved | Heuristic | yes | 25 |
 | express | refined | exact | DirectReference | Resolved | SetupAware | yes | 24 |
 | express | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 24 |
-| express | refined | conservative | PointsTo | Resolved | Conservative | yes | 16 |
-| express | typed | none | PointsTo | Unresolved | Unknown | no | 395 |
-| express | typed | none | TypeHierarchy | Unresolved | Unknown | no | 272 |
+| express | typed | none | PointsTo | Unresolved | Unknown | no | 465 |
+| express | typed | none | TypeHierarchy | Unresolved | Unknown | no | 224 |
+| express | typed | conservative | PointsTo | Resolved | Conservative | yes | 86 |
 | express | typed | exact | PointsTo | Resolved | Exact | yes | 35 |
-| express | typed | apart | PointsTo | Resolved | Heuristic | yes | 25 |
 | express | typed | exact | DirectReference | Resolved | SetupAware | yes | 24 |
 | express | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 24 |
-| express | typed | conservative | PointsTo | Resolved | Conservative | yes | 16 |
-| express | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 13 |
+| express | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 2 |
 | immer | refined | exact | PointsTo | Resolved | Exact | yes | 303 |
 | immer | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 302 |
-| immer | refined | none | PointsTo | Unresolved | Unknown | no | 267 |
+| immer | refined | none | PointsTo | Unresolved | Unknown | no | 279 |
 | immer | refined | exact | ImportBinding | Resolved | SetupAware | yes | 173 |
 | immer | refined | exact | DirectReference | Resolved | SetupAware | yes | 127 |
-| immer | refined | conservative | PointsTo | Resolved | Conservative | yes | 44 |
+| immer | refined | conservative | PointsTo | Resolved | Conservative | yes | 56 |
 | immer | refined | exact | ConstructorBinding | Resolved | SetupAware | yes | 2 |
 | immer | refined | apart | SummaryAssisted | Resolved | Heuristic | yes | 1 |
 | immer | refined | apart | SyntaxOnly | Resolved | Heuristic | yes | 1 |
 | immer | typed | exact | PointsTo | Resolved | Exact | yes | 303 |
 | immer | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 302 |
-| immer | typed | none | PointsTo | Unresolved | Unknown | no | 267 |
+| immer | typed | none | PointsTo | Unresolved | Unknown | no | 279 |
 | immer | typed | exact | ImportBinding | Resolved | SetupAware | yes | 173 |
 | immer | typed | exact | DirectReference | Resolved | SetupAware | yes | 127 |
-| immer | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 75 |
-| immer | typed | conservative | PointsTo | Resolved | Conservative | yes | 44 |
+| immer | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 63 |
+| immer | typed | conservative | PointsTo | Resolved | Conservative | yes | 56 |
 | immer | typed | none | TypeHierarchy | Unresolved | Unknown | no | 32 |
 | immer | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 2 |
 | immer | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 1 |
@@ -1199,44 +1199,38 @@ names a function. Rows with a status other than `Resolved` or `Ambiguous` claim 
 | js-yaml | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 2 |
 | js-yaml | typed | apart | SyntaxOnly | Resolved | Heuristic | yes | 2 |
 | js-yaml | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 2 |
-| acorn | refined | none | PointsTo | Unresolved | Unknown | no | 2907 |
-| acorn | refined | conservative | PointsTo | Resolved | Conservative | yes | 1458 |
+| acorn | refined | none | PointsTo | Unresolved | Unknown | no | 2913 |
+| acorn | refined | conservative | PointsTo | Resolved | Conservative | yes | 1464 |
 | acorn | refined | exact | PointsTo | Resolved | Exact | yes | 200 |
 | acorn | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 197 |
 | acorn | refined | exact | DirectReference | Resolved | SetupAware | yes | 136 |
 | acorn | refined | exact | ConstructorBinding | Resolved | SetupAware | yes | 61 |
-| acorn | refined | apart | PointsTo | Resolved | Heuristic | yes | 6 |
 | acorn | refined | apart | SummaryAssisted | Resolved | Heuristic | yes | 3 |
 | acorn | refined | apart | SyntaxOnly | Resolved | Heuristic | yes | 3 |
-| acorn | typed | none | PointsTo | Unresolved | Unknown | no | 2907 |
-| acorn | typed | conservative | PointsTo | Resolved | Conservative | yes | 1458 |
+| acorn | typed | none | PointsTo | Unresolved | Unknown | no | 2913 |
+| acorn | typed | conservative | PointsTo | Resolved | Conservative | yes | 1464 |
 | acorn | typed | exact | PointsTo | Resolved | Exact | yes | 200 |
 | acorn | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 197 |
 | acorn | typed | none | TypeHierarchy | Unresolved | Unknown | no | 181 |
 | acorn | typed | exact | DirectReference | Resolved | SetupAware | yes | 136 |
 | acorn | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 61 |
-| acorn | typed | apart | PointsTo | Resolved | Heuristic | yes | 6 |
-| acorn | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 6 |
 | acorn | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 3 |
 | acorn | typed | apart | SyntaxOnly | Resolved | Heuristic | yes | 3 |
-| node-forge | refined | none | PointsTo | Unresolved | Unknown | no | 6482 |
-| node-forge | refined | conservative | PointsTo | Resolved | Conservative | yes | 2900 |
+| node-forge | refined | none | PointsTo | Unresolved | Unknown | no | 6690 |
+| node-forge | refined | conservative | PointsTo | Resolved | Conservative | yes | 3204 |
 | node-forge | refined | exact | PointsTo | Resolved | Exact | yes | 941 |
 | node-forge | refined | exact | SummaryAssisted | Resolved | SetupAware | yes | 664 |
 | node-forge | refined | exact | DirectReference | Resolved | SetupAware | yes | 610 |
-| node-forge | refined | apart | PointsTo | Resolved | Heuristic | yes | 299 |
 | node-forge | refined | exact | ConstructorBinding | Resolved | SetupAware | yes | 54 |
 | node-forge | refined | apart | SummaryAssisted | Resolved | Heuristic | yes | 9 |
 | node-forge | refined | apart | SyntaxOnly | Resolved | Heuristic | yes | 9 |
-| node-forge | typed | none | PointsTo | Unresolved | Unknown | no | 6482 |
-| node-forge | typed | conservative | PointsTo | Resolved | Conservative | yes | 2900 |
-| node-forge | typed | none | TypeHierarchy | Unresolved | Unknown | no | 1024 |
+| node-forge | typed | none | PointsTo | Unresolved | Unknown | no | 6690 |
+| node-forge | typed | conservative | PointsTo | Resolved | Conservative | yes | 3204 |
 | node-forge | typed | exact | PointsTo | Resolved | Exact | yes | 941 |
+| node-forge | typed | none | TypeHierarchy | Unresolved | Unknown | no | 873 |
 | node-forge | typed | exact | SummaryAssisted | Resolved | SetupAware | yes | 664 |
 | node-forge | typed | exact | DirectReference | Resolved | SetupAware | yes | 610 |
-| node-forge | typed | apart | PointsTo | Resolved | Heuristic | yes | 299 |
 | node-forge | typed | exact | ConstructorBinding | Resolved | SetupAware | yes | 54 |
-| node-forge | typed | conservative | TypeHierarchy | Resolved | Conservative | yes | 28 |
 | node-forge | typed | apart | SummaryAssisted | Resolved | Heuristic | yes | 9 |
 | node-forge | typed | apart | SyntaxOnly | Resolved | Heuristic | yes | 9 |
 
@@ -1255,15 +1249,15 @@ the gained sites the run called a polint function from, the only ones recall can
 | nanostores | refined | 0 | 0 | 0 | – |
 | nanostores | typed | 0 | 0 | 0 | – |
 | express | refined | 0 | 0 | 0 | – |
-| express | typed | 13 | 0 | 13 | lib/application.js 13 |
+| express | typed | 2 | 0 | 2 | lib/application.js 2 |
 | immer | refined | 0 | 0 | 0 | – |
-| immer | typed | 71 | 0 | 7 | src/plugins/mapset.ts 41, src/plugins/arrayMethods.ts 9, src/plugins/patches.ts 7 |
+| immer | typed | 59 | 0 | 1 | src/plugins/mapset.ts 29, src/plugins/arrayMethods.ts 9, src/plugins/patches.ts 7 |
 | js-yaml | refined | 0 | 0 | 0 | – |
 | js-yaml | typed | 0 | 0 | 0 | – |
 | acorn | refined | 0 | 0 | 0 | – |
-| acorn | typed | 6 | 0 | 6 | dist/acorn.mjs 6 |
+| acorn | typed | 0 | 0 | 0 | – |
 | node-forge | refined | 0 | 0 | 0 | – |
-| node-forge | typed | 28 | 0 | 15 | lib/util.js 22, lib/jsbn.js 6 |
+| node-forge | typed | 0 | 0 | 0 | – |
 
 ## Exports (against the loaded module's export keys)
 
@@ -1297,11 +1291,15 @@ on its own is left out of both and counted under `load errors`.
 | case cjs-interop/define-property-export | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | – | 0 |
 | case cjs-module-exports/function-with-property | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case cjs-module-exports/object-literal | 0/1 | 0/2 (0%) | – | 0/1 | 0/2 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
+| case class-features/computed-method-this | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
+| case class-features/getter-this | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case class-method/subclass-override | 1/1 | 1/1 (100%) | 1/1 (100%) | 1/1 | 1/1 (100%) | 1/1 (100%) | Named/Resolved 1 | 0 |
 | case computed-key-unknown/escaped-object | 0/1 | 0/2 (0%) | – | 0/1 | 0/2 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case dynamic-import/computed-specifier | 1/1 | 1/1 (100%) | 1/1 (100%) | 1/1 | 1/1 (100%) | 1/1 (100%) | Named/Resolved 1 | 0 |
 | case dynamic-import/literal-specifier | 1/1 | 1/1 (100%) | 1/1 (100%) | 1/1 | 1/1 (100%) | 1/1 (100%) | Named/Resolved 1 | 0 |
+| case esm-namespace/namespace-held-outside | 2/2 | 4/4 (100%) | 4/4 (100%) | 2/2 | 4/4 (100%) | 4/4 (100%) | Named/Resolved 4 | 0 |
 | case esm-namespace/namespace-object | 1/1 | 2/2 (100%) | 2/2 (100%) | 1/1 | 2/2 (100%) | 2/2 (100%) | Named/Resolved 2 | 0 |
+| case esm-namespace/reexported-namespace-member | 1/2 | 3/4 (75%) | 3/3 (100%) | 1/2 | 3/4 (75%) | 3/3 (100%) | Named/Resolved 3, StarReexport/Unresolved 1 | 0 |
 | case esm-namespace/star-and-live-binding | 2/3 | 3/6 (50%) | 3/3 (100%) | 2/3 | 3/6 (50%) | 3/3 (100%) | Named/Resolved 3, StarReexport/Unresolved 2 | 0 |
 | case esm-reexport/named-barrel | 2/3 | 2/4 (50%) | 2/2 (100%) | 3/3 | 4/4 (100%) | 4/4 (100%) | Named/Resolved 2, Namespace/Unresolved 2 | 0 |
 | case esm-reexport/star-and-alias | 2/3 | 2/4 (50%) | 2/2 (100%) | 2/3 | 3/4 (75%) | 3/3 (100%) | Named/Resolved 2, Namespace/Unresolved 1, StarReexport/Unresolved 1 | 0 |
@@ -1323,6 +1321,8 @@ on its own is left out of both and counted under `load errors`.
 | case same-name-member/wrapper-of-static-method | 1/1 | 1/1 (100%) | 1/1 (100%) | 1/1 | 1/1 (100%) | 1/1 (100%) | Named/Resolved 1 | 0 |
 | case sequence-callee/compiled-interop | 0/3 | 0/3 (0%) | – | 3/3 | 3/3 (100%) | 3/3 (100%) | CommonJsExportsProperty/Unsupported 3 | 0 |
 | case sequence-callee/local-sequence | 1/1 | 1/1 (100%) | 1/1 (100%) | 1/1 | 1/1 (100%) | 1/1 (100%) | Named/Resolved 1 | 0 |
+| case this-forms/exports-method-this | 0/1 | 0/2 (0%) | – | 1/1 | 2/2 (100%) | 2/2 (100%) | CommonJsExportsProperty/Unsupported 2 | 0 |
+| case this-forms/module-exports-literal-this | 0/1 | 0/2 (0%) | – | 0/1 | 0/2 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case typed-join/closure-field-assigned | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case typed-join/external-base-emit | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
 | case typed-join/external-base-super-emit | 0/1 | 0/1 (0%) | – | 0/1 | 0/1 (0%) | – | CommonJsModuleExports/Unsupported 1 | 0 |
@@ -1335,33 +1335,33 @@ on its own is left out of both and counted under `load errors`.
 
 ## Cost
 
-The only part of this report that changes between runs. Machine: Linux-6.8.0-151-generic-x86_64-with-glibc2.39, 32 CPUs, commit 0c5fde1a0c95, load average 25.40 / 56.98 / 57.29 at the start and 100.00 / 89.18 / 67.64 at the end (1, 5, 15 minutes).
+The only part of this report that changes between runs. Machine: Linux-6.8.0-151-generic-x86_64-with-glibc2.39, 32 CPUs, commit a75847c6cf1a, load average 108.14 / 139.81 / 136.13 at the start and 83.62 / 114.93 / 135.83 at the end (1, 5, 15 minutes).
 
 `polint check` (release) with the census rule pack, which asks for `Functions`, `CallGraph`, `Symbols`, `References`; median of 3 runs. `analysis` is the in-process cost record (`POLINT_GOLDEN_COST_PATH`), `process` is the whole CLI as `bench_matrix.measure` sees it. Cold has no `.polint/cache`; warm reruns over the cache the cold run left. Stored bytes are `.polint/cache` after a cold run, raw and gzip-compressed. Per MB means per 1,000,000 source bytes. Process peak RSS comes from `wait4`, which on Linux counts the launching Python process's resident size at fork, so no process figure here is below the launcher's peak of 31 MB; the analysis column has no such floor.
 
 | tree | source KB | cold analysis ms (per MB) | cold process ms | warm analysis ms (per MB) | warm process ms | cold peak RSS MB (analysis / process) | warm peak RSS MB | stored bytes per MB (gzip) |
 |---|---|---|---|---|---|---|---|---|
-| constructs (all cases) | 42 | 311 (7357) | 461 | 239 (5654) | 382 | 74 / 74 | 73 / 73 | 102425043 (9711623) |
-| axios | 282 | 1307 (4634) | 1489 | 1145 (4060) | 1328 | 190 / 190 | 188 / 188 | 75929667 (5420359) |
-| zod | 1354 | 8083 (5969) | 8295 | 21108 (15587) | 22188 | 749 / 749 | 748 / 748 | 127851987 (10468000) |
-| commander | 127 | 3126 (24694) | 4364 | 3730 (29465) | 4584 | 102 / 102 | 104 / 104 | 44318353 (3207177) |
-| async | 321 | 8216 (25631) | 8782 | 9032 (28177) | 9810 | 310 / 310 | 301 / 301 | 44513879 (3487603) |
-| chalk | 22 | 593 (27494) | 1214 | 397 (18407) | 843 | 73 / 73 | 73 / 73 | 78789410 (5817647) |
-| dayjs | 7 | 310 (43290) | 667 | 308 (43011) | 663 | 73 / 73 | 73 / 73 | 228136433 (13652283) |
-| underscore | 69 | 842 (12218) | 1255 | 833 (12087) | 1276 | 74 / 74 | 74 / 74 | 91434297 (5881609) |
+| constructs (all cases) | 45 | 677 (14902) | 957 | 537 (11820) | 764 | 73 / 73 | 74 / 74 | 102564517 (9667973) |
+| axios | 282 | 2246 (7964) | 2502 | 1611 (5712) | 1885 | 198 / 198 | 189 / 189 | 75929667 (5420366) |
+| zod | 1354 | 15960 (11786) | 16441 | 16320 (12051) | 16936 | 733 / 733 | 734 / 734 | 127851987 (10468001) |
+| commander | 127 | 1096 (8658) | 1441 | 1406 (11107) | 1791 | 99 / 99 | 98 / 98 | 44318353 (3207177) |
+| async | 321 | 6331 (19750) | 6712 | 5057 (15776) | 5490 | 323 / 323 | 315 / 315 | 44513879 (3487603) |
+| chalk | 22 | 212 (9829) | 486 | 264 (12240) | 570 | 73 / 73 | 74 / 74 | 78789410 (5817647) |
+| dayjs | 7 | 200 (27929) | 436 | 153 (21366) | 404 | 73 / 73 | 74 / 74 | 228136294 (13652144) |
+| underscore | 69 | 550 (7981) | 761 | 399 (5790) | 646 | 74 / 74 | 73 / 73 | 91434297 (5881609) |
 
 Fact dump (no cache, one tree per process; peak RSS is the process figure, with the same floor): the
 base plan is what a `CallGraph` rule pays; the refined plan adds the capabilities that read the raw rows.
 
 | tree | base ms | base peak RSS MB | refined ms | refined peak RSS MB | budget s |
 |---|---|---|---|---|---|
-| axios | 1519 | 202 | 3011 | 320 | none |
-| zod | 7670 | 756 | 9387 | 1205 | 180 |
-| commander | 409 | 109 | 839 | 188 | none |
-| async | 2344 | 413 | 8211 | 1300 | none |
-| chalk | 104 | 51 | 194 | 64 | none |
-| dayjs | 89 | 46 | 195 | 64 | none |
-| underscore | 266 | 74 | 667 | 145 | none |
+| axios | 5689 | 223 | 9366 | 350 | none |
+| zod | 22759 | 763 | 34608 | 1180 | 180 |
+| commander | 1610 | 116 | 2966 | 212 | none |
+| async | 8318 | 429 | 43656 | 1350 | none |
+| chalk | 806 | 55 | 2682 | 72 | none |
+| dayjs | 944 | 49 | 1898 | 66 | none |
+| underscore | 2101 | 82 | 4358 | 159 | none |
 
 ### Stage times
 
@@ -1369,54 +1369,54 @@ Every fact dump runs with `RUST_LOG=polint::kernel::stage=info,polint::points_to
 
 | tree | plan | stage total s | largest stages: s (peak MB) | semantic_graph share |
 |---|---|---|---|---|
-| axios | base | 1.4 | `semantic_graph` 0.3 (176), `symbol_graph` 0.3 (95), `semantic_mir` 0.2 (95) | n/a |
-| axios | refined | 2.7 | `evidence` 0.5 (297), `type_value_alias` 0.4 (221), `symbol_graph` 0.3 (95) | 12% |
-| axios | typed | 4.1 | `ts.types` 1.4 (134), `evidence` 0.6 (313), `semantic_graph` 0.3 (238) | n/a |
-| zod | base | 7.1 | `semantic_graph` 2.2 (647), `symbol_graph` 2.1 (529), `solver` 1.1 (720) | n/a |
-| zod | refined | 8.7 | `symbol_graph` 2.1 (530), `evidence` 1.5 (1139), `semantic_graph` 1.3 (862) | 14% |
-| zod | typed | 10.4 | `ts.types` 2.4 (530), `evidence` 1.5 (1158), `symbol_graph` 1.4 (530) | n/a |
-| commander | base | 0.4 | `semantic_graph` 0.2 (98), `symbol_graph` 0.1 (45), `semantic_mir` 0.0 (46) | n/a |
-| commander | refined | 0.7 | `semantic_graph` 0.1 (145), `abstract_domains` 0.1 (117), `evidence` 0.1 (172) | 20% |
-| commander | typed | 1.4 | `ts.types` 0.6 (85), `semantic_graph` 0.2 (151), `abstract_domains` 0.1 (119) | n/a |
-| async | base | 1.7 | `solver` 0.8 (254), `refined_calls` 0.3 (293), `semantic_graph` 0.3 (144) | n/a |
-| async | refined | 7.0 | `evidence` 3.2 (1239), `data_flow` 1.6 (1239), `solver` 0.7 (341) | 4% |
-| async | typed | 9.2 | `evidence` 3.9 (1261), `data_flow` 2.2 (1261), `solver` 0.8 (340) | n/a |
-| chalk | base | 0.1 | `module_graph` 0.0 (26), `semantic_graph` 0.0 (46), `symbol_graph` 0.0 (33) | n/a |
-| chalk | refined | 0.2 | `cfg` 0.0 (39), `semantic_graph` 0.0 (56), `evidence` 0.0 (60) | 12% |
-| chalk | typed | 0.7 | `ts.types` 0.5 (42), `cfg` 0.0 (41), `semantic_graph` 0.0 (58) | n/a |
-| dayjs | base | 0.1 | `semantic_graph` 0.0 (44), `symbol_graph` 0.0 (32), `cfg` 0.0 (34) | n/a |
-| dayjs | refined | 0.2 | `cfg` 0.0 (39), `evidence` 0.0 (59), `type_value_alias` 0.0 (53) | 10% |
-| dayjs | typed | 0.6 | `ts.types` 0.5 (40), `cfg` 0.0 (39), `evidence` 0.0 (60) | n/a |
-| underscore | base | 0.2 | `symbol_graph` 0.1 (44), `semantic_graph` 0.1 (68), `semantic_mir` 0.0 (44) | n/a |
-| underscore | refined | 0.6 | `evidence` 0.1 (137), `cfg` 0.1 (73), `symbol_graph` 0.1 (45) | 8% |
-| underscore | typed | 1.1 | `ts.types` 0.5 (75), `cfg` 0.1 (73), `evidence` 0.1 (140) | n/a |
-| co | base | 0.0 | `semantic_graph` 0.0 (34), `solver` 0.0 (34), `symbol_graph` 0.0 (27) | n/a |
-| co | refined | 0.0 | `cfg` 0.0 (30), `evidence` 0.0 (39), `semantic_graph` 0.0 (37) | 14% |
-| co | typed | 0.5 | `ts.types` 0.4 (33), `cfg` 0.0 (32), `semantic_graph` 0.0 (38) | n/a |
-| pako | base | 0.4 | `symbol_graph` 0.1 (62), `semantic_graph` 0.1 (93), `semantic_mir` 0.1 (62) | n/a |
-| pako | refined | 1.1 | `abstract_domains` 0.3 (150), `type_value_alias` 0.2 (226), `evidence` 0.2 (226) | 7% |
-| pako | typed | 1.8 | `ts.types` 0.6 (77), `abstract_domains` 0.3 (152), `type_value_alias` 0.2 (227) | n/a |
-| nanostores | base | 0.1 | `semantic_graph` 0.0 (48), `module_graph` 0.0 (26), `symbol_graph` 0.0 (33) | n/a |
-| nanostores | refined | 0.2 | `cfg` 0.0 (41), `module_graph` 0.0 (26), `evidence` 0.0 (65) | 11% |
-| nanostores | typed | 0.6 | `ts.types` 0.5 (43), `cfg` 0.0 (41), `module_graph` 0.0 (26) | n/a |
-| express | base | 0.2 | `semantic_graph` 0.0 (62), `symbol_graph` 0.0 (37), `semantic_mir` 0.0 (37) | n/a |
-| express | refined | 0.3 | `cfg` 0.1 (54), `abstract_domains` 0.1 (75), `evidence` 0.0 (94) | 10% |
-| express | typed | 0.9 | `ts.types` 0.5 (57), `cfg` 0.1 (55), `abstract_domains` 0.1 (76) | n/a |
-| immer | base | 0.3 | `symbol_graph` 0.1 (57), `semantic_graph` 0.1 (79), `semantic_mir` 0.0 (57) | n/a |
-| immer | refined | 0.6 | `symbol_graph` 0.1 (58), `evidence` 0.1 (141), `cfg` 0.1 (74) | 10% |
-| immer | typed | 1.2 | `ts.types` 0.7 (76), `evidence` 0.1 (146), `symbol_graph` 0.1 (58) | n/a |
-| js-yaml | base | 0.4 | `symbol_graph` 0.1 (55), `semantic_graph` 0.1 (100), `semantic_mir` 0.1 (55) | n/a |
-| js-yaml | refined | 0.9 | `abstract_domains` 0.2 (130), `evidence` 0.1 (167), `type_value_alias` 0.1 (167) | 8% |
-| js-yaml | typed | 1.5 | `ts.types` 0.6 (75), `abstract_domains` 0.2 (132), `evidence` 0.1 (173) | n/a |
-| acorn | base | 0.8 | `semantic_graph` 0.2 (162), `symbol_graph` 0.2 (64), `semantic_mir` 0.2 (68) | n/a |
-| acorn | refined | 1.6 | `evidence` 0.4 (303), `type_value_alias` 0.3 (249), `semantic_graph` 0.2 (249) | 12% |
-| acorn | typed | 2.2 | `ts.types` 0.6 (114), `evidence` 0.3 (295), `type_value_alias` 0.3 (266) | n/a |
-| node-forge | base | 2.6 | `semantic_graph` 0.7 (422), `symbol_graph` 0.6 (206), `semantic_mir` 0.4 (206) | n/a |
-| node-forge | refined | 6.1 | `evidence` 1.0 (786), `symbol_graph` 1.0 (206), `semantic_graph` 0.9 (555) | 14% |
-| node-forge | typed | 6.5 | `ts.types` 1.2 (286), `evidence` 1.0 (801), `type_value_alias` 0.8 (547) | n/a |
-| zod, globs alone | base | 20.7 | `semantic_graph` 8.3 (2102), `solver` 3.5 (2537), `symbol_graph` 3.2 (904) | n/a |
-| zod, globs alone | refined | 38.4 | `evidence` 7.9 (3743), `semantic_graph` 7.2 (2782), `type_value_alias` 4.2 (2285) | 19% |
-| zod, globs alone | typed | 102.2 | `evidence` 24.2 (3969), `semantic_graph` 16.4 (2884), `ts.types` 14.6 (1278) | n/a |
+| axios | base | 5.2 | `symbol_graph` 1.4 (97), `semantic_graph` 1.2 (192), `semantic_mir` 0.8 (97) | n/a |
+| axios | refined | 8.0 | `type_value_alias` 1.2 (242), `evidence` 1.2 (327), `semantic_graph` 1.1 (254) | 14% |
+| axios | typed | 28.2 | `ts.types` 9.5 (138), `evidence` 3.4 (343), `type_value_alias` 3.1 (247) | n/a |
+| zod | base | 21.4 | `semantic_graph` 7.8 (642), `symbol_graph` 5.0 (530), `solver` 3.3 (727) | n/a |
+| zod | refined | 32.2 | `semantic_graph` 5.4 (873), `evidence` 5.2 (1116), `type_value_alias` 4.6 (790) | 17% |
+| zod | typed | 48.7 | `ts.types` 13.7 (531), `symbol_graph` 5.9 (531), `semantic_graph` 5.5 (880) | n/a |
+| commander | base | 1.4 | `semantic_graph` 0.3 (103), `symbol_graph` 0.3 (46), `semantic_mir` 0.2 (48) | n/a |
+| commander | refined | 2.6 | `cfg` 0.7 (90), `type_value_alias` 0.4 (148), `semantic_graph` 0.3 (163) | 10% |
+| commander | typed | 6.4 | `ts.types` 2.8 (89), `cfg` 0.7 (84), `type_value_alias` 0.6 (153) | n/a |
+| async | base | 6.3 | `solver` 2.5 (277), `semantic_graph` 1.8 (166), `refined_calls` 1.1 (307) | n/a |
+| async | refined | 38.0 | `evidence` 15.0 (1287), `data_flow` 9.6 (1287), `solver` 5.9 (379) | 5% |
+| async | typed | 47.3 | `evidence` 18.4 (1296), `data_flow` 9.8 (1296), `ts.types` 6.3 (147) | n/a |
+| chalk | base | 0.7 | `semantic_graph` 0.2 (49), `symbol_graph` 0.2 (33), `identity` 0.1 (37) | n/a |
+| chalk | refined | 2.3 | `cfg` 0.5 (40), `evidence` 0.4 (67), `symbol_graph` 0.3 (33) | 9% |
+| chalk | typed | 8.1 | `ts.types` 7.1 (44), `cfg` 0.3 (42), `symbol_graph` 0.2 (35) | n/a |
+| dayjs | base | 0.6 | `solver` 0.2 (46), `semantic_mir` 0.1 (32), `symbol_graph` 0.1 (31) | n/a |
+| dayjs | refined | 1.8 | `cfg` 0.4 (40), `semantic_graph` 0.3 (56), `evidence` 0.3 (62) | 15% |
+| dayjs | typed | 6.9 | `ts.types` 4.9 (42), `type_value_alias` 0.5 (56), `evidence` 0.5 (65) | n/a |
+| underscore | base | 1.8 | `semantic_graph` 0.4 (72), `symbol_graph` 0.4 (44), `semantic_mir` 0.3 (44) | n/a |
+| underscore | refined | 3.8 | `cfg` 0.9 (81), `type_value_alias` 0.8 (128), `symbol_graph` 0.5 (45) | 9% |
+| underscore | typed | 9.4 | `ts.types` 4.7 (83), `evidence` 1.4 (151), `data_flow` 0.8 (148) | n/a |
+| co | base | 0.1 | `semantic_graph` 0.0 (35), `type_value_alias` 0.0 (31), `solver` 0.0 (35) | n/a |
+| co | refined | 0.4 | `abstract_domains` 0.1 (34), `evidence` 0.1 (42), `cfg` 0.1 (32) | 8% |
+| co | typed | 5.0 | `ts.types` 4.6 (33), `evidence` 0.1 (42), `data_flow` 0.0 (41) | n/a |
+| pako | base | 4.3 | `symbol_graph` 1.5 (62), `semantic_graph` 1.1 (98), `cfg` 0.6 (67) | n/a |
+| pako | refined | 6.9 | `type_value_alias` 2.0 (238), `abstract_domains` 1.1 (153), `evidence` 1.0 (238) | 4% |
+| pako | typed | 11.2 | `ts.types` 5.1 (77), `cfg` 1.2 (75), `type_value_alias` 0.9 (244) | n/a |
+| nanostores | base | 0.8 | `symbol_graph` 0.4 (34), `semantic_mir` 0.2 (34), `semantic_graph` 0.1 (50) | n/a |
+| nanostores | refined | 1.2 | `evidence` 0.3 (72), `type_value_alias` 0.2 (58), `semantic_graph` 0.2 (64) | 15% |
+| nanostores | typed | 6.9 | `ts.types` 5.0 (46), `cfg` 0.4 (45), `type_value_alias` 0.4 (59) | n/a |
+| express | base | 1.0 | `semantic_mir` 0.3 (39), `semantic_graph` 0.3 (67), `cfg` 0.2 (44) | n/a |
+| express | refined | 3.4 | `cfg` 0.9 (60), `abstract_domains` 0.6 (80), `semantic_graph` 0.4 (94) | 10% |
+| express | typed | 7.0 | `ts.types` 4.3 (64), `cfg` 0.7 (62), `type_value_alias` 0.4 (98) | n/a |
+| immer | base | 1.9 | `symbol_graph` 0.5 (59), `cfg` 0.5 (59), `solver` 0.3 (94) | n/a |
+| immer | refined | 6.3 | `cfg` 1.1 (82), `semantic_graph` 1.1 (124), `evidence` 0.9 (157) | 17% |
+| immer | typed | 12.9 | `ts.types` 7.4 (84), `cfg` 1.7 (83), `evidence` 0.7 (163) | n/a |
+| js-yaml | base | 2.1 | `semantic_graph` 0.6 (102), `symbol_graph` 0.5 (57), `semantic_mir` 0.4 (57) | n/a |
+| js-yaml | refined | 6.2 | `evidence` 1.4 (185), `type_value_alias` 1.0 (176), `semantic_graph` 1.0 (176) | 16% |
+| js-yaml | typed | 11.7 | `ts.types` 4.5 (80), `abstract_domains` 1.9 (136), `evidence` 1.5 (183) | n/a |
+| acorn | base | 5.0 | `solver` 1.3 (178), `cfg` 1.0 (91), `semantic_mir` 0.7 (68) | n/a |
+| acorn | refined | 10.7 | `type_value_alias` 2.7 (268), `cfg` 2.2 (110), `semantic_graph` 1.0 (268) | 10% |
+| acorn | typed | 12.5 | `ts.types` 4.6 (118), `evidence` 1.7 (328), `type_value_alias` 1.4 (271) | n/a |
+| node-forge | base | 10.0 | `semantic_graph` 2.7 (431), `symbol_graph` 2.4 (206), `semantic_mir` 1.6 (206) | n/a |
+| node-forge | refined | 31.6 | `type_value_alias` 6.5 (554), `semantic_graph` 5.6 (579), `solver` 4.4 (644) | 18% |
+| node-forge | typed | 39.2 | `ts.types` 13.7 (286), `type_value_alias` 4.2 (563), `evidence` 3.3 (803) | n/a |
+| zod, globs alone | base | 97.7 | `semantic_graph` 36.2 (2092), `solver` 28.6 (2625), `semantic_mir` 9.6 (906) | n/a |
+| zod, globs alone | refined | 214.9 | `semantic_graph` 41.9 (2794), `type_value_alias` 36.9 (2339), `data_flow` 33.0 (3563) | 19% |
+| zod, globs alone | typed | 139.4 | `evidence` 31.8 (4042), `ts.types` 20.9 (1278), `semantic_graph` 17.2 (2864) | n/a |
 
 ## Solver
 
@@ -1424,86 +1424,86 @@ Every fact dump logs one `points_to solve` line per solve under `polint::points_
 
 | tree | plan | solve | constraints | calls | variables | objects | slots | copy edges | pops | collapsed | largest set | sets > 64 | sets > 1,024 | ms (input / worklist / result) | RSS growth MB | peak MB | budget |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| axios | base | call graph | 40,597 | 3,776 | 26,381 | 2,229 | 3,986 | 35,843 | 12,843 | 165 | 136 | 3 | 0 | 34 / 14 / 33 | 10 | 192 | WithinBudget |
-| axios | refined | alias | 7,402 | 0 | 7,136 | 2,735 | 227 | 1,211 | 2,728 | 0 | 5 | 0 | 0 | 3 / 0 / 2 | 2 | 168 | WithinBudget |
-| axios | refined | call graph | 40,597 | 3,776 | 26,381 | 2,229 | 3,986 | 35,843 | 12,843 | 165 | 136 | 3 | 0 | 41 / 11 / 21 | 11 | 238 | WithinBudget |
-| axios | typed | alias | 7,402 | 0 | 7,136 | 2,735 | 227 | 1,211 | 2,728 | 0 | 5 | 0 | 0 | 4 / 0 / 4 | 0 | 178 | WithinBudget |
-| axios | typed | call graph | 40,597 | 3,776 | 26,381 | 2,229 | 3,986 | 35,843 | 12,843 | 165 | 136 | 3 | 0 | 36 / 11 / 19 | 11 | 244 | WithinBudget |
-| zod | base | call graph | 166,102 | 10,736 | 129,663 | 10,123 | 43,676 | 396,012 | 83,946 | 3,014 | 1,297 | 6,530 | 1 | 166 / 194 / 280 | 33 | 720 | WithinBudget |
-| zod | refined | alias | 28,036 | 0 | 24,710 | 8,514 | 465 | 2,752 | 8,495 | 0 | 23 | 0 | 0 | 9 / 0 / 8 | 1 | 530 | WithinBudget |
-| zod | refined | call graph | 166,102 | 10,736 | 129,663 | 10,123 | 43,676 | 396,012 | 83,946 | 3,014 | 1,297 | 6,530 | 1 | 101 / 108 / 137 | 32 | 908 | WithinBudget |
-| zod | typed | alias | 28,036 | 0 | 24,710 | 8,514 | 465 | 2,752 | 8,495 | 0 | 23 | 0 | 0 | 17 / 0 / 10 | 8 | 531 | WithinBudget |
-| zod | typed | call graph | 166,102 | 10,736 | 129,663 | 10,123 | 43,676 | 396,012 | 83,946 | 3,014 | 1,297 | 6,530 | 1 | 104 / 103 / 144 | 31 | 926 | WithinBudget |
-| commander | base | call graph | 18,406 | 1,360 | 10,693 | 828 | 1,454 | 16,032 | 5,128 | 130 | 315 | 2 | 0 | 5 / 1 / 3 | 2 | 102 | WithinBudget |
-| commander | refined | alias | 3,755 | 0 | 3,321 | 1,073 | 100 | 500 | 1,062 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 117 | WithinBudget |
-| commander | refined | call graph | 18,406 | 1,360 | 10,693 | 828 | 1,454 | 16,032 | 5,128 | 130 | 315 | 2 | 0 | 5 / 2 / 4 | 1 | 147 | WithinBudget |
-| commander | typed | alias | 3,755 | 0 | 3,321 | 1,073 | 100 | 500 | 1,062 | 0 | 3 | 0 | 0 | 1 / 0 / 1 | 0 | 121 | WithinBudget |
-| commander | typed | call graph | 18,406 | 1,360 | 10,693 | 828 | 1,454 | 16,032 | 5,128 | 130 | 315 | 2 | 0 | 4 / 1 / 4 | 1 | 152 | WithinBudget |
-| async | base | call graph | 25,936 | 2,925 | 26,703 | 1,933 | 9,415 | 305,542 | 59,822 | 1,889 | 253 | 6,186 | 0 | 11 / 287 / 130 | 25 | 168 | WithinBudget |
-| async | refined | alias | 5,996 | 0 | 6,559 | 1,857 | 33 | 1,442 | 1,863 | 0 | 3 | 0 | 0 | 1 / 0 / 1 | 0 | 254 | WithinBudget |
-| async | refined | call graph | 25,936 | 2,925 | 26,703 | 1,933 | 9,415 | 305,542 | 59,822 | 1,889 | 253 | 6,186 | 0 | 6 / 257 / 129 | 0 | 274 | WithinBudget |
-| async | typed | alias | 5,996 | 0 | 6,559 | 1,857 | 33 | 1,442 | 1,863 | 0 | 3 | 0 | 0 | 1 / 0 / 1 | 0 | 258 | WithinBudget |
-| async | typed | call graph | 25,936 | 2,925 | 26,703 | 1,933 | 9,415 | 305,542 | 59,822 | 1,889 | 253 | 6,186 | 0 | 6 / 256 / 132 | 0 | 277 | WithinBudget |
-| chalk | base | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 1 / 0 / 0 | 1 | 48 | WithinBudget |
-| chalk | refined | alias | 577 | 0 | 550 | 203 | 13 | 72 | 199 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 47 | WithinBudget |
-| chalk | refined | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 1 / 0 / 0 | 0 | 57 | WithinBudget |
-| chalk | typed | alias | 577 | 0 | 550 | 203 | 13 | 72 | 199 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 50 | WithinBudget |
-| chalk | typed | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 1 / 0 / 0 | 0 | 59 | WithinBudget |
-| dayjs | base | call graph | 3,564 | 293 | 2,256 | 184 | 390 | 3,144 | 974 | 20 | 82 | 1 | 0 | 0 / 0 / 1 | 0 | 44 | WithinBudget |
-| dayjs | refined | alias | 852 | 0 | 778 | 257 | 31 | 138 | 263 | 0 | 1 | 0 | 0 | 0 / 0 / 0 | 0 | 47 | WithinBudget |
-| dayjs | refined | call graph | 3,564 | 293 | 2,256 | 184 | 390 | 3,144 | 974 | 20 | 82 | 1 | 0 | 0 / 0 / 2 | 0 | 53 | WithinBudget |
-| dayjs | typed | alias | 852 | 0 | 778 | 257 | 31 | 138 | 263 | 0 | 1 | 0 | 0 | 0 / 0 / 0 | 0 | 48 | WithinBudget |
-| dayjs | typed | call graph | 3,564 | 293 | 2,256 | 184 | 390 | 3,144 | 974 | 20 | 82 | 1 | 0 | 0 / 0 / 1 | 0 | 54 | WithinBudget |
-| underscore | base | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,322 | 177 | 227 | 1 | 0 | 2 / 1 / 4 | 1 | 70 | WithinBudget |
-| underscore | refined | alias | 1,631 | 0 | 1,706 | 626 | 49 | 389 | 630 | 0 | 2 | 0 | 0 | 0 / 0 / 0 | 0 | 99 | WithinBudget |
-| underscore | refined | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,322 | 177 | 227 | 1 | 0 | 3 / 1 / 3 | 0 | 118 | WithinBudget |
-| underscore | typed | alias | 1,631 | 0 | 1,706 | 626 | 49 | 389 | 630 | 0 | 2 | 0 | 0 | 0 / 0 / 0 | 0 | 101 | WithinBudget |
-| underscore | typed | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,322 | 177 | 227 | 1 | 0 | 2 / 1 / 8 | 1 | 120 | WithinBudget |
-| co | base | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 250 | 0 | 24 | 0 | 0 | 0 / 0 / 0 | 0 | 34 | WithinBudget |
-| co | refined | alias | 172 | 0 | 171 | 60 | 0 | 14 | 60 | 0 | 1 | 0 | 0 | 0 / 0 / 0 | 0 | 35 | WithinBudget |
-| co | refined | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 250 | 0 | 24 | 0 | 0 | 0 / 0 / 0 | 0 | 37 | WithinBudget |
-| co | typed | alias | 172 | 0 | 171 | 60 | 0 | 14 | 60 | 0 | 1 | 0 | 0 | 0 / 0 / 0 | 0 | 36 | WithinBudget |
-| co | typed | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 250 | 0 | 24 | 0 | 0 | 0 / 0 / 0 | 0 | 38 | WithinBudget |
-| pako | base | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,950 | 5 | 136 | 1 | 0 | 12 / 2 / 2 | 4 | 98 | WithinBudget |
-| pako | refined | alias | 3,262 | 0 | 2,490 | 688 | 21 | 578 | 642 | 1 | 14 | 0 | 0 | 0 / 0 / 0 | 0 | 151 | WithinBudget |
-| pako | refined | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,950 | 5 | 136 | 1 | 0 | 4 / 0 / 2 | 0 | 226 | WithinBudget |
-| pako | typed | alias | 3,262 | 0 | 2,490 | 688 | 21 | 578 | 642 | 1 | 14 | 0 | 0 | 0 / 0 / 0 | 0 | 155 | WithinBudget |
-| pako | typed | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,950 | 5 | 136 | 1 | 0 | 5 / 1 / 2 | 0 | 227 | WithinBudget |
-| nanostores | base | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 1 / 0 / 0 | 1 | 49 | WithinBudget |
-| nanostores | refined | alias | 701 | 0 | 668 | 270 | 14 | 90 | 277 | 0 | 2 | 0 | 0 | 0 / 0 / 0 | 0 | 48 | WithinBudget |
-| nanostores | refined | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 1 / 0 / 0 | 1 | 59 | WithinBudget |
-| nanostores | typed | alias | 701 | 0 | 668 | 270 | 14 | 90 | 277 | 0 | 2 | 0 | 0 | 0 / 0 / 0 | 0 | 49 | WithinBudget |
-| nanostores | typed | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 1 / 0 / 0 | 1 | 60 | WithinBudget |
-| express | base | call graph | 8,042 | 928 | 4,790 | 390 | 345 | 6,044 | 1,321 | 1 | 72 | 1 | 0 | 2 / 0 / 0 | 2 | 65 | WithinBudget |
-| express | refined | alias | 1,910 | 0 | 1,836 | 614 | 61 | 365 | 611 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 76 | WithinBudget |
-| express | refined | call graph | 8,042 | 928 | 4,790 | 390 | 345 | 6,044 | 1,321 | 1 | 72 | 1 | 0 | 1 / 0 / 0 | 0 | 91 | WithinBudget |
-| express | typed | alias | 1,910 | 0 | 1,836 | 614 | 61 | 365 | 611 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 77 | WithinBudget |
-| express | typed | call graph | 8,042 | 928 | 4,790 | 390 | 345 | 6,044 | 1,321 | 1 | 72 | 1 | 0 | 2 / 0 / 1 | 1 | 93 | WithinBudget |
-| immer | base | call graph | 11,482 | 882 | 7,268 | 571 | 898 | 9,536 | 3,148 | 80 | 59 | 0 | 0 | 3 / 0 / 2 | 0 | 80 | WithinBudget |
-| immer | refined | alias | 2,041 | 0 | 1,893 | 727 | 61 | 282 | 721 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 93 | WithinBudget |
-| immer | refined | call graph | 11,482 | 882 | 7,268 | 571 | 898 | 9,536 | 3,148 | 80 | 59 | 0 | 0 | 3 / 1 / 2 | 2 | 115 | WithinBudget |
-| immer | typed | alias | 2,041 | 0 | 1,893 | 727 | 61 | 282 | 721 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 95 | WithinBudget |
-| immer | typed | call graph | 11,482 | 882 | 7,268 | 571 | 898 | 9,536 | 3,148 | 80 | 59 | 0 | 0 | 3 / 0 / 2 | 2 | 119 | WithinBudget |
-| js-yaml | base | call graph | 14,203 | 1,168 | 9,201 | 593 | 1,199 | 12,238 | 3,282 | 39 | 41 | 0 | 0 | 5 / 2 / 2 | 5 | 107 | WithinBudget |
-| js-yaml | refined | alias | 2,956 | 0 | 2,685 | 933 | 92 | 604 | 914 | 0 | 16 | 0 | 0 | 0 / 0 / 1 | 0 | 131 | WithinBudget |
-| js-yaml | refined | call graph | 14,203 | 1,168 | 9,201 | 593 | 1,199 | 12,238 | 3,282 | 39 | 41 | 0 | 0 | 4 / 1 / 2 | 0 | 167 | WithinBudget |
-| js-yaml | typed | alias | 2,956 | 0 | 2,685 | 933 | 92 | 604 | 914 | 0 | 16 | 0 | 0 | 0 / 0 / 0 | 0 | 133 | WithinBudget |
-| js-yaml | typed | call graph | 14,203 | 1,168 | 9,201 | 593 | 1,199 | 12,238 | 3,282 | 39 | 41 | 0 | 0 | 4 / 1 / 2 | 0 | 168 | WithinBudget |
-| acorn | base | call graph | 38,326 | 2,134 | 21,941 | 1,175 | 4,046 | 38,342 | 12,756 | 370 | 489 | 1 | 0 | 14 / 5 / 12 | 7 | 162 | WithinBudget |
-| acorn | refined | alias | 9,798 | 0 | 7,742 | 2,263 | 111 | 1,085 | 2,264 | 2 | 3 | 0 | 0 | 2 / 0 / 1 | 0 | 162 | WithinBudget |
-| acorn | refined | call graph | 38,326 | 2,134 | 21,941 | 1,175 | 4,046 | 38,342 | 12,756 | 370 | 489 | 1 | 0 | 12 / 5 / 15 | 3 | 249 | WithinBudget |
-| acorn | typed | alias | 9,798 | 0 | 7,742 | 2,263 | 111 | 1,085 | 2,264 | 2 | 3 | 0 | 0 | 2 / 0 / 1 | 0 | 168 | WithinBudget |
-| acorn | typed | call graph | 38,326 | 2,134 | 21,941 | 1,175 | 4,046 | 38,342 | 12,756 | 370 | 489 | 1 | 0 | 11 / 4 / 12 | 3 | 266 | WithinBudget |
-| node-forge | base | call graph | 121,814 | 8,563 | 87,179 | 5,385 | 26,352 | 217,463 | 46,079 | 543 | 418 | 2,017 | 0 | 69 / 48 / 65 | 31 | 473 | WithinBudget |
-| node-forge | refined | alias | 28,067 | 0 | 23,831 | 7,229 | 1,371 | 5,248 | 7,194 | 4 | 16 | 0 | 0 | 11 / 0 / 7 | 6 | 353 | WithinBudget |
-| node-forge | refined | call graph | 121,814 | 8,563 | 87,179 | 5,385 | 26,352 | 217,463 | 46,079 | 543 | 418 | 2,017 | 0 | 80 / 51 / 68 | 31 | 630 | WithinBudget |
-| node-forge | typed | alias | 28,067 | 0 | 23,831 | 7,229 | 1,371 | 5,248 | 7,194 | 4 | 16 | 0 | 0 | 18 / 1 / 8 | 5 | 366 | WithinBudget |
-| node-forge | typed | call graph | 121,814 | 8,563 | 87,179 | 5,385 | 26,352 | 217,463 | 46,079 | 543 | 418 | 2,017 | 0 | 73 / 54 / 70 | 34 | 637 | WithinBudget |
-| zod, globs alone | base | call graph | 705,543 | 95,209 | 475,155 | 43,112 | 98,781 | 1,142,503 | 241,993 | 4,017 | 1,420 | 14,719 | 3 | 594 / 606 / 678 | 173 | 2537 | WithinBudget |
-| zod, globs alone | refined | alias | 142,953 | 0 | 132,693 | 60,145 | 2,430 | 8,893 | 60,170 | 1 | 23 | 0 | 0 | 126 / 5 / 98 | 29 | 1490 | WithinBudget |
-| zod, globs alone | refined | call graph | 705,543 | 95,209 | 475,155 | 43,112 | 98,781 | 1,142,503 | 241,993 | 4,017 | 1,420 | 14,719 | 3 | 1097 / 692 / 742 | 175 | 3137 | WithinBudget |
-| zod, globs alone | typed | alias | 142,953 | 0 | 132,693 | 60,145 | 2,430 | 8,893 | 60,170 | 1 | 23 | 0 | 0 | 401 / 17 / 487 | 36 | 1590 | WithinBudget |
-| zod, globs alone | typed | call graph | 705,543 | 95,209 | 475,155 | 43,112 | 98,781 | 1,142,503 | 241,993 | 4,017 | 1,420 | 14,719 | 3 | 1489 / 1610 / 1656 | 173 | 3243 | WithinBudget |
+| axios | base | call graph | 40,604 | 3,775 | 26,394 | 2,229 | 3,992 | 35,835 | 12,836 | 165 | 136 | 3 | 0 | 62 / 31 / 76 | 11 | 211 | WithinBudget |
+| axios | refined | alias | 7,402 | 0 | 7,136 | 2,735 | 227 | 1,211 | 2,728 | 0 | 5 | 0 | 0 | 4 / 0 / 52 | 0 | 174 | WithinBudget |
+| axios | refined | call graph | 40,604 | 3,775 | 26,394 | 2,229 | 3,992 | 35,835 | 12,836 | 165 | 136 | 3 | 0 | 69 / 13 / 50 | 11 | 266 | WithinBudget |
+| axios | typed | alias | 7,402 | 0 | 7,136 | 2,735 | 227 | 1,211 | 2,728 | 0 | 5 | 0 | 0 | 36 / 0 / 33 | 2 | 178 | WithinBudget |
+| axios | typed | call graph | 40,604 | 3,775 | 26,394 | 2,229 | 3,992 | 35,835 | 12,836 | 165 | 136 | 3 | 0 | 84 / 17 / 60 | 11 | 268 | WithinBudget |
+| zod | base | call graph | 160,319 | 9,403 | 136,628 | 10,123 | 50,642 | 468,641 | 93,736 | 3,225 | 1,399 | 7,903 | 1 | 466 / 778 / 904 | 39 | 727 | WithinBudget |
+| zod | refined | alias | 28,036 | 0 | 24,710 | 8,514 | 465 | 2,752 | 8,495 | 0 | 23 | 0 | 0 | 37 / 1 / 191 | 1 | 533 | WithinBudget |
+| zod | refined | call graph | 160,319 | 9,403 | 136,628 | 10,123 | 50,642 | 468,641 | 93,736 | 3,225 | 1,399 | 7,903 | 1 | 251 / 636 / 495 | 17 | 910 | WithinBudget |
+| zod | typed | alias | 28,036 | 0 | 24,710 | 8,514 | 465 | 2,752 | 8,495 | 0 | 23 | 0 | 0 | 23 / 1 / 54 | 8 | 531 | WithinBudget |
+| zod | typed | call graph | 160,319 | 9,403 | 136,628 | 10,123 | 50,642 | 468,641 | 93,736 | 3,225 | 1,399 | 7,903 | 1 | 319 / 874 / 693 | 34 | 925 | WithinBudget |
+| commander | base | call graph | 18,532 | 1,360 | 10,739 | 828 | 1,457 | 16,072 | 5,287 | 130 | 315 | 2 | 0 | 46 / 4 / 30 | 3 | 110 | WithinBudget |
+| commander | refined | alias | 3,755 | 0 | 3,321 | 1,073 | 100 | 500 | 1,062 | 0 | 3 | 0 | 0 | 12 / 0 / 11 | 0 | 126 | WithinBudget |
+| commander | refined | call graph | 18,532 | 1,360 | 10,739 | 828 | 1,457 | 16,072 | 5,287 | 130 | 315 | 2 | 0 | 17 / 4 / 15 | 1 | 165 | WithinBudget |
+| commander | typed | alias | 3,755 | 0 | 3,321 | 1,073 | 100 | 500 | 1,062 | 0 | 3 | 0 | 0 | 3 / 0 / 18 | 0 | 124 | WithinBudget |
+| commander | typed | call graph | 18,532 | 1,360 | 10,739 | 828 | 1,457 | 16,072 | 5,287 | 130 | 315 | 2 | 0 | 28 / 9 / 16 | 0 | 159 | WithinBudget |
+| async | base | call graph | 27,260 | 2,925 | 27,146 | 1,933 | 9,418 | 305,547 | 64,492 | 1,889 | 253 | 6,187 | 0 | 20 / 838 / 360 | 12 | 173 | WithinBudget |
+| async | refined | alias | 5,996 | 0 | 6,559 | 1,857 | 33 | 1,442 | 1,863 | 0 | 3 | 0 | 0 | 2 / 0 / 5 | 0 | 261 | WithinBudget |
+| async | refined | call graph | 27,260 | 2,925 | 27,146 | 1,933 | 9,418 | 305,547 | 64,492 | 1,889 | 253 | 6,187 | 0 | 39 / 3321 / 625 | 0 | 292 | WithinBudget |
+| async | typed | alias | 5,996 | 0 | 6,559 | 1,857 | 33 | 1,442 | 1,863 | 0 | 3 | 0 | 0 | 4 / 0 / 24 | 0 | 265 | WithinBudget |
+| async | typed | call graph | 27,260 | 2,925 | 27,146 | 1,933 | 9,418 | 305,547 | 64,492 | 1,889 | 253 | 6,187 | 0 | 12 / 1156 / 369 | 0 | 291 | WithinBudget |
+| chalk | base | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 4 / 0 / 0 | 1 | 51 | WithinBudget |
+| chalk | refined | alias | 577 | 0 | 550 | 203 | 13 | 72 | 199 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 48 | WithinBudget |
+| chalk | refined | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 3 / 4 / 3 | 0 | 63 | WithinBudget |
+| chalk | typed | alias | 577 | 0 | 550 | 203 | 13 | 72 | 199 | 0 | 3 | 0 | 0 | 0 / 0 / 0 | 0 | 51 | WithinBudget |
+| chalk | typed | call graph | 4,482 | 249 | 2,865 | 374 | 773 | 2,986 | 1,427 | 0 | 90 | 1 | 0 | 7 / 0 / 7 | 0 | 67 | WithinBudget |
+| dayjs | base | call graph | 3,606 | 293 | 2,270 | 184 | 390 | 3,158 | 988 | 20 | 82 | 1 | 0 | 2 / 15 / 44 | 0 | 46 | WithinBudget |
+| dayjs | refined | alias | 852 | 0 | 778 | 257 | 31 | 138 | 263 | 0 | 1 | 0 | 0 | 0 / 0 / 0 | 0 | 48 | WithinBudget |
+| dayjs | refined | call graph | 3,606 | 293 | 2,270 | 184 | 390 | 3,158 | 988 | 20 | 82 | 1 | 0 | 28 / 0 / 33 | 0 | 56 | WithinBudget |
+| dayjs | typed | alias | 852 | 0 | 778 | 257 | 31 | 138 | 263 | 0 | 1 | 0 | 0 | 0 / 0 / 2 | 0 | 49 | WithinBudget |
+| dayjs | typed | call graph | 3,606 | 293 | 2,270 | 184 | 390 | 3,158 | 988 | 20 | 82 | 1 | 0 | 1 / 0 / 4 | 0 | 57 | WithinBudget |
+| underscore | base | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,319 | 177 | 227 | 1 | 0 | 26 / 4 / 65 | 1 | 76 | WithinBudget |
+| underscore | refined | alias | 1,631 | 0 | 1,706 | 626 | 49 | 389 | 630 | 0 | 2 | 0 | 0 | 0 / 0 / 3 | 0 | 107 | WithinBudget |
+| underscore | refined | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,319 | 177 | 227 | 1 | 0 | 6 / 3 / 32 | 1 | 128 | WithinBudget |
+| underscore | typed | alias | 1,631 | 0 | 1,706 | 626 | 49 | 389 | 630 | 0 | 2 | 0 | 0 | 0 / 0 / 26 | 0 | 108 | WithinBudget |
+| underscore | typed | call graph | 9,178 | 689 | 5,750 | 419 | 836 | 10,262 | 3,319 | 177 | 227 | 1 | 0 | 4 / 4 / 30 | 1 | 127 | WithinBudget |
+| co | base | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 286 | 0 | 24 | 0 | 0 | 0 / 0 / 0 | 0 | 35 | WithinBudget |
+| co | refined | alias | 172 | 0 | 171 | 60 | 0 | 14 | 60 | 0 | 1 | 0 | 0 | 0 / 0 / 1 | 0 | 35 | WithinBudget |
+| co | refined | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 286 | 0 | 24 | 0 | 0 | 0 / 0 / 0 | 0 | 40 | WithinBudget |
+| co | typed | alias | 172 | 0 | 171 | 60 | 0 | 14 | 60 | 0 | 1 | 0 | 0 | 0 / 0 / 4 | 0 | 36 | WithinBudget |
+| co | typed | call graph | 1,099 | 100 | 634 | 50 | 54 | 954 | 286 | 0 | 24 | 0 | 0 | 0 / 0 / 2 | 0 | 41 | WithinBudget |
+| pako | base | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,949 | 5 | 136 | 1 | 0 | 160 / 77 / 35 | 4 | 104 | WithinBudget |
+| pako | refined | alias | 3,262 | 0 | 2,490 | 688 | 21 | 578 | 642 | 1 | 14 | 0 | 0 | 1 / 0 / 69 | 0 | 154 | WithinBudget |
+| pako | refined | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,949 | 5 | 136 | 1 | 0 | 35 / 25 / 61 | 0 | 238 | WithinBudget |
+| pako | typed | alias | 3,262 | 0 | 2,490 | 688 | 21 | 578 | 642 | 1 | 14 | 0 | 0 | 1 / 0 / 3 | 0 | 154 | WithinBudget |
+| pako | typed | call graph | 16,113 | 566 | 8,670 | 443 | 1,179 | 12,260 | 2,949 | 5 | 136 | 1 | 0 | 20 / 1 / 30 | 0 | 244 | WithinBudget |
+| nanostores | base | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 2 / 4 / 4 | 1 | 52 | WithinBudget |
+| nanostores | refined | alias | 701 | 0 | 668 | 270 | 14 | 90 | 277 | 0 | 2 | 0 | 0 | 0 / 0 / 1 | 0 | 52 | WithinBudget |
+| nanostores | refined | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 9 / 6 / 1 | 1 | 66 | WithinBudget |
+| nanostores | typed | alias | 701 | 0 | 668 | 270 | 14 | 90 | 277 | 0 | 2 | 0 | 0 | 0 / 0 / 35 | 0 | 52 | WithinBudget |
+| nanostores | typed | call graph | 3,945 | 312 | 2,589 | 325 | 247 | 3,158 | 1,361 | 12 | 31 | 0 | 0 | 12 / 0 / 1 | 0 | 64 | WithinBudget |
+| express | base | call graph | 8,185 | 858 | 4,862 | 394 | 357 | 6,245 | 1,553 | 14 | 72 | 1 | 0 | 12 / 0 / 3 | 2 | 71 | WithinBudget |
+| express | refined | alias | 1,910 | 0 | 1,836 | 614 | 61 | 365 | 611 | 0 | 3 | 0 | 0 | 0 / 0 / 11 | 0 | 81 | WithinBudget |
+| express | refined | call graph | 8,185 | 858 | 4,862 | 394 | 357 | 6,245 | 1,553 | 14 | 72 | 1 | 0 | 23 / 6 / 16 | 0 | 94 | WithinBudget |
+| express | typed | alias | 1,910 | 0 | 1,836 | 614 | 61 | 365 | 611 | 0 | 3 | 0 | 0 | 0 / 0 / 3 | 0 | 84 | WithinBudget |
+| express | typed | call graph | 8,185 | 858 | 4,862 | 394 | 357 | 6,245 | 1,553 | 14 | 72 | 1 | 0 | 22 / 1 / 7 | 0 | 103 | WithinBudget |
+| immer | base | call graph | 11,522 | 882 | 7,283 | 571 | 901 | 9,598 | 3,217 | 80 | 59 | 0 | 0 | 84 / 31 / 18 | 2 | 94 | WithinBudget |
+| immer | refined | alias | 2,041 | 0 | 1,893 | 727 | 61 | 282 | 721 | 0 | 3 | 0 | 0 | 0 / 0 / 2 | 0 | 100 | WithinBudget |
+| immer | refined | call graph | 11,522 | 882 | 7,283 | 571 | 901 | 9,598 | 3,217 | 80 | 59 | 0 | 0 | 78 / 17 / 58 | 2 | 128 | WithinBudget |
+| immer | typed | alias | 2,041 | 0 | 1,893 | 727 | 61 | 282 | 721 | 0 | 3 | 0 | 0 | 1 / 0 / 2 | 0 | 103 | WithinBudget |
+| immer | typed | call graph | 11,522 | 882 | 7,283 | 571 | 901 | 9,598 | 3,217 | 80 | 59 | 0 | 0 | 23 / 2 / 10 | 2 | 133 | WithinBudget |
+| js-yaml | base | call graph | 14,207 | 1,168 | 9,201 | 593 | 1,199 | 12,242 | 3,284 | 39 | 42 | 0 | 0 | 55 / 20 / 31 | 5 | 110 | WithinBudget |
+| js-yaml | refined | alias | 2,956 | 0 | 2,685 | 933 | 92 | 604 | 914 | 0 | 16 | 0 | 0 | 1 / 0 / 1 | 0 | 136 | WithinBudget |
+| js-yaml | refined | call graph | 14,207 | 1,168 | 9,201 | 593 | 1,199 | 12,242 | 3,284 | 39 | 42 | 0 | 0 | 41 / 2 / 20 | 0 | 176 | WithinBudget |
+| js-yaml | typed | alias | 2,956 | 0 | 2,685 | 933 | 92 | 604 | 914 | 0 | 16 | 0 | 0 | 1 / 0 / 26 | 0 | 137 | WithinBudget |
+| js-yaml | typed | call graph | 14,207 | 1,168 | 9,201 | 593 | 1,199 | 12,242 | 3,284 | 39 | 42 | 0 | 0 | 14 / 3 / 10 | 0 | 178 | WithinBudget |
+| acorn | base | call graph | 38,350 | 2,134 | 21,951 | 1,175 | 4,046 | 38,346 | 12,768 | 370 | 489 | 1 | 0 | 225 / 198 / 535 | 10 | 177 | WithinBudget |
+| acorn | refined | alias | 9,798 | 0 | 7,742 | 2,263 | 111 | 1,085 | 2,264 | 2 | 3 | 0 | 0 | 12 / 0 / 13 | 0 | 166 | WithinBudget |
+| acorn | refined | call graph | 38,350 | 2,134 | 21,951 | 1,175 | 4,046 | 38,346 | 12,768 | 370 | 489 | 1 | 0 | 54 / 14 / 109 | 4 | 268 | WithinBudget |
+| acorn | typed | alias | 9,798 | 0 | 7,742 | 2,263 | 111 | 1,085 | 2,264 | 2 | 3 | 0 | 0 | 5 / 0 / 6 | 0 | 171 | WithinBudget |
+| acorn | typed | call graph | 38,350 | 2,134 | 21,951 | 1,175 | 4,046 | 38,346 | 12,768 | 370 | 489 | 1 | 0 | 47 / 84 / 41 | 3 | 271 | WithinBudget |
+| node-forge | base | call graph | 122,028 | 8,563 | 87,264 | 5,385 | 26,352 | 217,523 | 46,952 | 546 | 418 | 2,026 | 0 | 303 / 220 / 399 | 34 | 488 | WithinBudget |
+| node-forge | refined | alias | 28,067 | 0 | 23,831 | 7,229 | 1,371 | 5,248 | 7,194 | 4 | 16 | 0 | 0 | 147 / 8 / 123 | 5 | 356 | WithinBudget |
+| node-forge | refined | call graph | 122,028 | 8,563 | 87,264 | 5,385 | 26,352 | 217,523 | 46,952 | 546 | 418 | 2,026 | 0 | 491 / 949 / 1317 | 31 | 644 | WithinBudget |
+| node-forge | typed | alias | 28,067 | 0 | 23,831 | 7,229 | 1,371 | 5,248 | 7,194 | 4 | 16 | 0 | 0 | 145 / 2 / 67 | 5 | 365 | WithinBudget |
+| node-forge | typed | call graph | 122,028 | 8,563 | 87,264 | 5,385 | 26,352 | 217,523 | 46,952 | 546 | 418 | 2,026 | 0 | 225 / 477 / 1142 | 31 | 649 | WithinBudget |
+| zod, globs alone | base | call graph | 703,535 | 92,208 | 497,521 | 43,112 | 119,839 | 1,486,470 | 272,625 | 4,612 | 1,595 | 17,012 | 5 | 6396 / 10872 / 2603 | 240 | 2625 | WithinBudget |
+| zod, globs alone | refined | alias | 142,953 | 0 | 132,693 | 60,145 | 2,430 | 8,893 | 60,170 | 1 | 23 | 0 | 0 | 719 / 109 / 644 | 30 | 1520 | WithinBudget |
+| zod, globs alone | refined | call graph | 703,535 | 92,208 | 497,521 | 43,112 | 119,839 | 1,486,470 | 272,625 | 4,612 | 1,595 | 17,012 | 5 | 3898 / 10203 / 4204 | 246 | 3245 | WithinBudget |
+| zod, globs alone | typed | alias | 142,953 | 0 | 132,693 | 60,145 | 2,430 | 8,893 | 60,170 | 1 | 23 | 0 | 0 | 364 / 10 / 235 | 37 | 1591 | WithinBudget |
+| zod, globs alone | typed | call graph | 703,535 | 92,208 | 497,521 | 43,112 | 119,839 | 1,486,470 | 272,625 | 4,612 | 1,595 | 17,012 | 5 | 2013 / 3598 / 1926 | 224 | 3308 | WithinBudget |
 
 ## Decisions recorded by this run
 

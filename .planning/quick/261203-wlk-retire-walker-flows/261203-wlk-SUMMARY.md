@@ -43,10 +43,23 @@ Listed in the pull request:
   prototype link for `Object.assign` widened real prototype chains and cost
   one exact `super(...)` edge on commander; the separate link fixed that.
 - The precision of the exact + conservative tier falls on zod (85.4% to
-  43.0%) because 1,500 targets the heuristic tier already held move into the
-  conservative tier, almost all at a few wide sites the driver exercises in
-  part. Precision of the "all" tier, which counted them before, moves by 0.4
+  43.0%) because 1,859 targets the heuristic tier already held move into the
+  conservative tier, 426 of them called by the run and almost all of the
+  rest at a few wide sites the driver exercises in part. Precision of the "all" tier, which counted them before, moves by 0.4
   points.
 - `tests/js-analysis-bench/function-keys.txt` gained the keys of construct
   cases added earlier that the list did not hold yet; the test only checks
   that no committed key disappears.
+
+## Results (`make js-bench-compare` against `0c5fde1a`, TypeScript 5.9.3)
+
+- Tune set, no types: exact 47.5% to 49.6%, exact + conservative 75.0% to
+  89.0%, all 93.3% unchanged. Held-out: exact 32.3% unchanged, exact +
+  conservative 88.1% to 92.4%, all 91.3% to 92.4%.
+- 0 wrong exact targets. No observed edge left exact-complete, exact or
+  exact + conservative on any package or plan.
+- Heuristic edges, no types: tune 49,644 to 46,138 (the rest is async's rest
+  and spread flow), held-out 334 to 4.
+- CPU seconds summed over the 15 fact dumps: 35.1 to 35.0 without types,
+  127.8 to 124.5 with types, measured at load 80 to 140.
+- Full suite: the same 26 failures as `main` on the development host.
