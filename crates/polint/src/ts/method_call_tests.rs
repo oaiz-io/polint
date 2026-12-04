@@ -1123,3 +1123,25 @@ fn a_symbol_keyed_member_leaves_named_fields_closed() {
         "{answer:?}"
     );
 }
+
+/// A field nothing stores on a function, and that no built-in prototype
+/// gives it, is absent: `idle.default` reads undefined. Through the interop
+/// helper, a module whose `module.exports` is the function itself is called
+/// through `{ default: obj }.default` alone, and the call is exact.
+#[test]
+fn a_field_a_function_does_not_have_reads_undefined() {
+    let main = "'use strict';\nvar _idle = _interopRequireDefault(require('./idle.js'));\nfunction _interopRequireDefault(obj) { return obj && obj.__esModule ? obj : { default: obj }; }\nfunction run() { return (0, _idle.default)(); }\nmodule.exports = run;\n";
+    let idle = "'use strict';\nfunction idle() { return 1; }\nmodule.exports = idle;\n";
+    for capabilities in [BASE, REFINED] {
+        let (answer, _) = served_with_apart(
+            &[("main.js", main), ("idle.js", idle)],
+            "(0, _idle.default)()",
+            capabilities,
+        );
+        assert_eq!(
+            answer.exact,
+            BTreeSet::from(["idle".to_string()]),
+            "{answer:?}"
+        );
+    }
+}

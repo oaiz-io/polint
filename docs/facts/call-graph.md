@@ -131,6 +131,13 @@ from being claimed: `(0, _a.default)()` after Babel's interop helper, whose
 other branch reads `default` from `{ default: obj }`, is exact when module
 `a` exports one function there.
 
+A field that nothing stores on a function the package keeps to itself, and
+that is no member of the built-in `Function.prototype` or `Object.prototype`
+(`call`, `bind`, `name`, `toString`, …), is absent and reads `undefined`. This
+rests on code outside the package not adding to the built-in prototypes, as
+the `PrototypeClosed` assumption states. A function outside code can write,
+or one the package writes under a key it cannot name, is read as before.
+
 An exact edge says which callee the call reaches. It does not say the answer
 is complete: whether the call may also reach something else is the call
 site's own state (`polint unknowns` lists the open sites). One kind of exact

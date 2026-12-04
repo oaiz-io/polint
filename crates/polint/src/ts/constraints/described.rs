@@ -278,6 +278,31 @@ struct Load {
 /// The requirement of a [`Load`] any outside instance meets.
 const NO_REQUIREMENT: u32 = u32::MAX;
 
+/// The members a function has from the built-in `Function.prototype` and
+/// `Object.prototype`, and its own built-in fields.
+const FUNCTION_MEMBERS: &[&str] = &[
+    "apply",
+    "arguments",
+    "bind",
+    "call",
+    "caller",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "length",
+    "name",
+    "propertyIsEnumerable",
+    "prototype",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
+
 /// The file of a [`Load`] that reads a field from the outside instances.
 const OUTSIDE_FIELD: usize = usize::MAX;
 
@@ -357,6 +382,9 @@ struct Solve<'a> {
     calls_by_callee: Vec<Vec<Call>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
+    /// By field: whether a function has it without storing it: a member of
+    /// the built-in prototypes, or a field the rows do not name.
+    function_builtin: Vec<bool>,
     slots: HashMap<(Tok, usize), usize>,
     /// By token: the slots of its fields.
     slots_of: Vec<Vec<usize>>,
@@ -455,6 +483,7 @@ impl<'a> Solve<'a> {
             calls_by_callee: Vec::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
+            function_builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
             stored: HashSet::new(),
@@ -543,6 +572,11 @@ impl<'a> Solve<'a> {
         // Internal slots other than the prototype link hold primitives only.
         self.internal
             .push(field.starts_with('$') && field != "$proto");
+        self.function_builtin.push(
+            field
+                .strip_prefix("exact:")
+                .is_none_or(|name| FUNCTION_MEMBERS.contains(&name)),
+        );
         id
     }
 
@@ -1036,8 +1070,12 @@ impl<'a> Solve<'a> {
 
     fn store(&mut self, store: Store, token: Tok) {
         if store.field == self.rewritten {
-            if token != UNKNOWN && token != PRIM {
-                self.rewritten_objects[token as usize] = true;
+            if token != UNKNOWN
+                && token != PRIM
+                && !std::mem::replace(&mut self.rewritten_objects[token as usize], true)
+            {
+                // A walk may have read a field of it as absent.
+                self.chains_changed = true;
             }
             return;
         }
@@ -1260,10 +1298,22 @@ impl<'a> Solve<'a> {
         ) {
             // A field nothing on the chain stores. On an object outside code
             // holds, outside code may have added it; on any other, only the
-            // package can have, through a store the rows do not name.
-            found.unknown = true;
-            found.plain |= !self.outside_writes(token);
-            if matches!(self.tokens[token as usize], Token::Function(..)) {
+            // package can have, through a store the rows do not name. Such a
+            // store marks the object rewritten, and its reads are open for
+            // that already: on a function that is no member of the built-in
+            // `Function.prototype`, the field is absent and reads undefined.
+            let function = matches!(self.tokens[token as usize], Token::Function(..));
+            if function
+                && !self.function_builtin[field]
+                && !self.outside_writes(token)
+                && !self.rewritten_objects[token as usize]
+            {
+                found.prim = true;
+            } else {
+                found.unknown = true;
+                found.plain |= !self.outside_writes(token);
+            }
+            if function {
                 found.escaping.insert(token);
             }
         }
