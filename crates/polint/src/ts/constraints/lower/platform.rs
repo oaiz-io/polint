@@ -1,6 +1,7 @@
 //! Instantiates validated platform operations as value-flow rows.
 
 use super::*;
+use crate::ts::constraints::described::COPIED_FROM;
 use crate::ts::constraints::platform::{Invocation, Method, Operation, embedded};
 
 #[derive(Clone)]
@@ -9,6 +10,10 @@ pub(super) struct BoundValue {
     receiver: FlowVar,
     prefix: Vec<FlowVar>,
 }
+
+/// The property a symbol key stands for between the call and its operation;
+/// no string key names it.
+const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 
 impl Lowerer<'_> {
     fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
@@ -79,6 +84,14 @@ impl Lowerer<'_> {
             .get(1)
             .and_then(Argument::as_expression)
             .and_then(|expression| self.constant_string(expression, 0));
+        // A symbol key is a property of its own, never one a string names.
+        let property = property.or_else(|| {
+            call.arguments
+                .get(1)
+                .and_then(Argument::as_expression)
+                .is_some_and(|expression| self.is_symbol_key(expression))
+                .then(|| SYMBOL_PROPERTY.to_string())
+        });
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let value = self.instantiate(
             selector,
@@ -90,7 +103,7 @@ impl Lowerer<'_> {
             property.as_deref(),
         );
         if spread.is_some() {
-            self.sink(value);
+            self.rewrite(value);
         }
         let expression_at =
             |index: usize| call.arguments.get(index).and_then(Argument::as_expression);
@@ -108,7 +121,7 @@ impl Lowerer<'_> {
             _ => true,
         };
         if !complete_shape {
-            self.sink(value);
+            self.rewrite(value);
         }
         if global.is_none()
             && let Some(name) = member_name
@@ -352,15 +365,14 @@ impl Lowerer<'_> {
             }
             Some(Operation::DefineProperty) => {
                 if let Some(property) = property {
-                    self.define_descriptor(
-                        site,
-                        model,
-                        arg(0),
-                        &format!("exact:{property}"),
-                        arg(2),
-                    );
+                    let field = if property == SYMBOL_PROPERTY {
+                        SYMBOL_KEY.to_string()
+                    } else {
+                        format!("exact:{property}")
+                    };
+                    self.define_descriptor(site, model, arg(0), &field, arg(2));
                 } else {
-                    self.sink(arg(0));
+                    self.rewrite(arg(0));
                     self.sink(arg(2));
                 }
             }
@@ -372,7 +384,7 @@ impl Lowerer<'_> {
                 };
                 let descriptors = self.known_fields(arg(1));
                 if descriptors.is_empty() && arg(1) != FlowVar::Prim {
-                    self.sink(target);
+                    self.rewrite(target);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -469,6 +481,13 @@ impl Lowerer<'_> {
                 self.store(result, "$elements".into(), closure);
             }
             Some(Operation::EventRegister) => {
+                // An emitter emits `newListener` with the event name and the
+                // listener before it adds any listener other than one for
+                // `newListener` itself.
+                if event != Some("newListener") {
+                    let callee = self.load(receiver, "$event:newListener".into());
+                    self.model_invoke(site, model, callee, receiver, vec![arg(0), arg(1)], None);
+                }
                 if let Some(event) = event {
                     self.store(receiver, format!("$event:{event}").into(), arg(1));
                 } else {
@@ -581,7 +600,13 @@ impl Lowerer<'_> {
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
         let fields = self.known_fields(source);
         if fields.is_empty() && source != FlowVar::Prim {
-            self.sink(target);
+            // The rows do not know which fields the source has, so both
+            // objects escape. Every field of the source may be one of the
+            // target from here on: a read of a field of the target is also
+            // answered from the source, beside the unknown value an escaped
+            // object holds.
+            self.store(target, COPIED_FROM.into(), source);
+            self.rewrite(target);
             self.sink(source);
         }
         for (field, values) in fields {
@@ -609,19 +634,21 @@ impl Lowerer<'_> {
         }
         if let Some(getters) = fields.get("exact:get") {
             for &getter in getters {
+                self.store(target, super::accessor_field(true, field), getter);
                 let returned = self.model_invoke(site, model, getter, target, Vec::new(), None);
                 self.store(target, field.into(), returned);
             }
-            self.sink(target);
+            self.rewrite(target);
         }
         if let Some(setters) = fields.get("exact:set") {
             for &setter in setters {
+                self.store(target, super::accessor_field(false, field), setter);
                 self.sink(setter);
             }
-            self.sink(target);
+            self.rewrite(target);
         }
         if fields.is_empty() {
-            self.sink(target);
+            self.rewrite(target);
             self.sink(descriptor);
         }
     }

@@ -47,6 +47,9 @@ bound arguments at calls of the returned function; binding itself does not invok
 the target. Bound values crossing call results or heap slots retain the fallback
 analysis rather than claiming a total bound-function implementation. Collection keys and elements are merged; order,
 callback predicates, promise settlement, and event removal are not simulated.
+Registering a listener (`on`, `once`, `addListener` and their prepend forms)
+calls the receiver's `newListener` listeners with the event name and the
+listener, as an emitter does before it adds a listener for any other event.
 Object field/descriptor operations use syntactically available shapes. Only direct
 literal sources can close copied properties; aliases and partial shapes retain
 an escape guard. Executor settlement extraction follows local binding copies and

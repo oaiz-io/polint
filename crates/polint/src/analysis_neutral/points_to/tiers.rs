@@ -134,8 +134,20 @@ impl Inflow {
 pub struct InflowSet(u8);
 
 impl InflowSet {
+    /// Beside its kinds, the set was reached through a store of the package
+    /// whose base is open: the package itself may have written the place,
+    /// through an alias it got from outside. It is no kind of its own, and
+    /// [`Self::first`] does not report it.
+    pub const THROUGH_OPEN_STORE: Self = Self(1 << Inflow::ALL.len());
+
     pub fn of(inflow: Inflow) -> Self {
         Self(inflow.bit())
+    }
+
+    /// The set with every kind and mark of `other` added.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     pub fn is_empty(self) -> bool {
@@ -178,6 +190,12 @@ pub enum EdgeClaim {
     /// The site may reach this function; values from outside reach its
     /// callee set, so it may reach others too.
     Open(Inflow),
+    /// The site reaches this function as long as the boundary assumptions
+    /// hold: its callee set holds one function, and the only way another
+    /// value reaches it is code outside the package writing a field of an
+    /// object it holds. The site stays open with that inflow, so it claims
+    /// its target and not that the answer is complete.
+    ExactOpen(Vec<Assumption>, Inflow),
 }
 
 #[cfg(test)]

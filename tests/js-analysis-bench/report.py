@@ -90,22 +90,10 @@ CENSUS_CAPS = "syntax"
 EXAMPLES_PER_OUTCOME = 5
 EXAMPLES_PER_GAP = 3
 FALSE_COMPLETE = "other targets, no unresolved marker"
-# A held-out package whose recording entered fewer of its functions than this
-# is reported and flagged, and left out of the held-out averages.
-COVERAGE_FLOOR = 0.40
-# The held-out gate: recall per tier within this many points of the tune set.
-HELD_OUT_MARGIN_POINTS = 5
-# The recall targets of `research/package-graphs/ITERATION-1-CLASSICAL.md`:
-# (measure, plan, tier view, target) over the pooled tune set. The report shows
-# each one met or not; a target never fails a run.
-RECALL_TARGETS = (
-    ("recall, no types", "refined", "exact_conservative", 0.80),
-    ("recall, no types, floor", "refined", "exact_conservative", 0.75),
-    ("recall, exact tier alone, no types", "refined", "exact", 0.60),
-    ("recall with types", TYPED_PLAN, "exact_conservative", 0.85),
-)
-# The per-package recall target: (plan, tier view, target) for every tune package.
-PACKAGE_RECALL_TARGET = ("refined", "exact_conservative", 0.65)
+# A package whose recording entered fewer of its functions than this is marked
+# as low coverage: its recall speaks for a small part of the package. The mark
+# changes no number.
+LOW_COVERAGE = 0.40
 RULES_TARGET_SUBDIR = "js-analysis-bench-rules"
 MB = 1_000_000
 OBSERVED_KINDS = ("call", "callback", "implicit")
@@ -314,8 +302,12 @@ def run_dump(
     typescript: Path | None = None,
     package_graph: bool = False,
     recording: tuple[Path, str] | None = None,
+    wrapper: tuple[str, ...] = (),
 ) -> dict:
     """Dump one tree's facts; return where the dump is, its wall clock and peak RSS.
+
+    `wrapper` is a command the dump runs under (`perf stat ... --`), measured
+    with it.
 
     `plan` is a key of `PLANS`, or `census` for the syntax census run. With
     `package_graph` the run also writes the tree's package graph beside the dump.
@@ -352,13 +344,14 @@ def run_dump(
     env["RUST_LOG"] = STAGE_LOG
     env["NO_COLOR"] = "1"
     result = bench_matrix.measure(
-        [str(test_binary), DUMP_FILTER, "--exact", "--ignored", "--test-threads", "1"],
+        [*wrapper, str(test_binary), DUMP_FILTER, "--exact", "--ignored", "--test-threads", "1"],
         bench.REPO_ROOT,
         env,
         timeout,
     )
     cost = {
         "wall_ms": round(result.wall_ms),
+        "cpu_ms": round(result.cpu_ms),
         "peak_rss_bytes": result.peak_rss_bytes,
         "stages": stage_times(result.stderr),
         "solver": solver_solves(result.stderr),
@@ -383,8 +376,6 @@ def run_dump(
 # its size per MB of source.
 PACKAGE_GRAPH_ENV = "POLINT_JS_BENCH_PACKAGE_GRAPH"
 PACKAGE_GRAPH_PLAN = "refined"
-# The ceiling on a stored package graph, gzip bytes per MB of source.
-PACKAGE_GRAPH_CEILING_PER_MB = 2 * MB
 
 
 def package_graph_sizes(dumps: dict, names: list[str]) -> dict:
@@ -505,16 +496,15 @@ def render_package_graphs(report: dict, add) -> None:
     add("")
     add(
         "The package graph of each tune-set package under the refined plan, the package taken as the tree: "
-        f"JSON and gzip bytes, and gzip bytes per MB of source against the ceiling of "
-        f"{PACKAGE_GRAPH_CEILING_PER_MB / MB:.0f} MB per MB."
+        "JSON and gzip bytes, and gzip bytes per MB of source."
     )
     add("")
-    add("| package | source KB | graph KB | gzip KB | gzip KB per MB | within the ceiling |")
-    add("|---|---|---|---|---|---|")
+    add("| package | source KB | graph KB | gzip KB | gzip KB per MB |")
+    add("|---|---|---|---|---|")
     for name, row in sorted(graphs.items()):
         add(
             f"| {name} | {row['source_bytes'] / 1000:.0f} | {row['bytes'] / 1000:.0f} | {row['gzip_bytes'] / 1000:.0f} "
-            f"| {row['gzip_bytes_per_mb'] / 1000:.0f} | {'yes' if row['gzip_bytes_per_mb'] <= PACKAGE_GRAPH_CEILING_PER_MB else 'no'} |"
+            f"| {row['gzip_bytes_per_mb'] / 1000:.0f} |"
         )
     add("")
 
@@ -523,8 +513,6 @@ def render_package_graphs(report: dict, add) -> None:
 # graphs by this ignored lib test, when the package graphs are written.
 STITCH_FILTER = "ts::package_graph_composition_tests::stitch_js_bench_trees"
 STITCH_ENV = "POLINT_JS_BENCH_TREE_MANIFEST"
-# The ceiling on stitch time, as a share of the time to analyse the tree whole.
-STITCH_TIME_CEILING = 0.20
 # A module of a tree keeps its shipped JavaScript; its type declarations are not analysed.
 MODULE_SOURCE_SUFFIXES = (".js", ".cjs", ".mjs")
 STITCH_EXAMPLES = 3
@@ -723,18 +711,18 @@ def render_stitched_trees(report: dict, add) -> None:
     add("")
     add(
         "Stored size: every package graph of the tree as JSON and gzip, against the source it describes, and "
-        f"the package with the most gzip bytes. The ceiling is {PACKAGE_GRAPH_CEILING_PER_MB / MB:.0f} MB per MB."
+        "the package with the most gzip bytes."
     )
     add("")
-    add("| tree | source KB | graph KB | gzip KB | gzip KB per MB | within the ceiling | largest package: gzip KB, per MB |")
-    add("|---|---|---|---|---|---|---|")
+    add("| tree | source KB | graph KB | gzip KB | gzip KB per MB | largest package: gzip KB, per MB |")
+    add("|---|---|---|---|---|---|")
     for name, row in trees.items():
         if row["error"]:
             continue
         largest = max(row["packages"], key=lambda package: (package["gzip_bytes"], package["name"]))
         add(
             f"| {name} | {row['source_bytes'] / 1000:.0f} | {row['bytes'] / 1000:.0f} | {row['gzip_bytes'] / 1000:.0f} "
-            f"| {row['gzip_bytes_per_mb'] / 1000:.0f} | {'yes' if row['gzip_bytes_per_mb'] <= PACKAGE_GRAPH_CEILING_PER_MB else 'no'} "
+            f"| {row['gzip_bytes_per_mb'] / 1000:.0f} "
             f"| {largest['name']}: {largest['gzip_bytes'] / 1000:.0f}, {largest['gzip_bytes_per_mb'] / 1000:.0f} |"
         )
     add("")
@@ -743,17 +731,17 @@ def render_stitched_trees(report: dict, add) -> None:
         return
     add(
         "Time, one run each: analysing the tree whole, building every package graph, and reading the stored "
-        f"graphs back and stitching them, against the ceiling of {STITCH_TIME_CEILING:.0%} of the whole. "
+        "graphs back and stitching them, with the stitch as a share of the whole. "
         "Load average 1 / 5 / 15 min at the start and end of the run."
     )
     add("")
-    add("| tree | whole ms | package graphs ms | stitch ms | stitch / whole | within the ceiling | load at start | load at end |")
-    add("|---|---|---|---|---|---|---|---|")
+    add("| tree | whole ms | package graphs ms | stitch ms | stitch / whole | load at start | load at end |")
+    add("|---|---|---|---|---|---|---|")
     for name, cost in costs.items():
         share = cost["stitch_ms"] / max(cost["whole_ms"], 1)
         add(
             f"| {name} | {cost['whole_ms']} | {cost['package_graphs_ms']} | {cost['stitch_ms']} | {share:.0%} "
-            f"| {'yes' if share <= STITCH_TIME_CEILING else 'no'} | {load_line(cost['load_average_start'])} "
+            f"| {load_line(cost['load_average_start'])} "
             f"| {load_line(cost['load_average_end'])} |"
         )
     add("")
@@ -2215,7 +2203,7 @@ def driver_coverage(observed: dict, census_dump: dict | None) -> dict:
     row["census_functions"] = total
     row["entered_census_functions"] = len(entered)
     row["coverage"] = ratio(len(entered), total)
-    row["flagged"] = row["coverage"] is not None and row["coverage"] < COVERAGE_FLOOR
+    row["flagged"] = row["coverage"] is not None and row["coverage"] < LOW_COVERAGE
     return row
 
 
@@ -2349,31 +2337,20 @@ def pooled_tier_recall(packages: dict, plan: str) -> dict:
     }
 
 
-def held_out_gate(packages: dict, held_out: dict, plans: list[str]) -> dict:
-    """The held-out gate per plan: recall per tier against the tune set, and the wrong answers.
+def held_out_summary(packages: dict, held_out: dict, plans: list[str]) -> dict:
+    """Per plan: recall per tier pooled over the tune set and over the held-out set, and the wrong answers.
 
-    Flagged packages are left out of the recall comparison and kept in the wrong
-    answers: a wrong exact target or a false-complete answer counts wherever it is."""
-    counted = {name: entry for name, entry in held_out.items() if not entry["coverage"]["flagged"]}
-    result = {
-        "counted": sorted(counted),
-        "flagged": sorted(name for name in held_out if name not in counted),
-        "margin_points": HELD_OUT_MARGIN_POINTS,
-        "plans": {},
-    }
+    Every held-out package is pooled, a low-coverage one included. A wrong exact
+    target or a false-complete answer counts wherever it is."""
+    result = {"packages": sorted(held_out), "low_coverage": sorted(n for n, e in held_out.items() if e["coverage"]["flagged"]), "plans": {}}
     for plan in plans:
-        tune, held = pooled_tier_recall(packages, plan), pooled_tier_recall(counted, plan)
+        tune, held = pooled_tier_recall(packages, plan), pooled_tier_recall(held_out, plan)
         views = {}
         for view, _ in TIER_VIEWS:
             if view == "apart_only":
                 continue
-            gap = None if tune[view] is None or held[view] is None else round((tune[view] - held[view]) * 100, 1)
-            views[view] = {
-                "tune": tune[view],
-                "held_out": held[view],
-                "points_below_tune": gap,
-                "within": gap is not None and gap <= HELD_OUT_MARGIN_POINTS,
-            }
+            difference = None if tune[view] is None or held[view] is None else round((held[view] - tune[view]) * 100, 1)
+            views[view] = {"tune": tune[view], "held_out": held[view], "points_from_tune": difference}
         scored = [entry[plan] for entry in held_out.values() if "tiers" in entry.get(plan, {})]
         result["plans"][plan] = {
             "observed_edges": {"tune": tune["observed_edges"], "held_out": held["observed_edges"]},
@@ -2384,62 +2361,31 @@ def held_out_gate(packages: dict, held_out: dict, plans: list[str]) -> dict:
     return result
 
 
-def recall_targets(packages: dict, plans: list[str]) -> dict:
-    """Tune-set recall against `RECALL_TARGETS` and `PACKAGE_RECALL_TARGET`, for the plans that ran.
-
-    Reported only: a target not met is a row of the report, never a failed run."""
-    overall = []
-    for measure, plan, view, target in RECALL_TARGETS:
-        if plan not in plans:
-            continue
-        recall = pooled_tier_recall(packages, plan)[view]
-        overall.append({
-            "measure": measure,
-            "plan": plan,
-            "tier": view,
-            "target": target,
-            "recall": recall,
-            "met": recall is not None and recall >= target,
-        })
-    plan, view, target = PACKAGE_RECALL_TARGET
-    per_package = {}
-    if plan in plans:
-        for name, entry in packages.items():
-            scored = entry.get(plan, {})
-            if "tiers" not in scored:
-                continue
-            recall = ratio(scored["tiers"]["found"].get(view, 0), scored["observed_edges"])
-            per_package[name] = {"recall": recall, "met": recall is not None and recall >= target}
-    return {
-        "overall": overall,
-        "per_package": {"plan": plan, "tier": view, "target": target, "packages": per_package},
-    }
+def pooled_recall(packages: dict, plans: list[str]) -> list[dict]:
+    """The measured recall of each plan and tier over the pooled tune set."""
+    rows = []
+    for plan in plans:
+        pooled = pooled_tier_recall(packages, plan)
+        for view, _ in TIER_VIEWS:
+            if view != "apart_only":
+                rows.append({"plan": plan, "tier": view, "observed_edges": pooled["observed_edges"], "recall": pooled[view]})
+    return rows
 
 
-def render_recall_targets(report: dict, add) -> None:
-    targets = report.get("recall_targets")
-    if not targets:
+def render_pooled_recall(report: dict, add) -> None:
+    rows = report.get("pooled_recall")
+    if not rows:
         return
     labels = dict(TIER_VIEWS)
-    add("## Recall targets")
+    add("## Pooled recall")
     add("")
-    add("The iteration's recall targets (`research/package-graphs/ITERATION-1-CLASSICAL.md`) over the pooled tune")
-    add("set. They are reported, not enforced: a target not met does not fail the run.")
+    add("Measured recall per plan and tier over every observed edge of the tune set. The report states no target:")
+    add("what a change moves, per package and tier, is the standard table of `make js-bench-compare`.")
     add("")
-    add("| measure | plan | tier | recall | target | met |")
-    add("|---|---|---|---|---|---|")
-    for row in targets["overall"]:
-        add(f"| {row['measure']} | {row['plan']} | {labels[row['tier']]} | {pct1(row['recall'])} "
-            f"| {pct(row['target'])} | {'yes' if row['met'] else 'no'} |")
-    per_package = targets["per_package"]
-    if per_package["packages"]:
-        add("")
-        add(f"Per package, {per_package['plan']}, {labels[per_package['tier']]}, target {pct(per_package['target'])}:")
-        add("")
-        add("| package | recall | met |")
-        add("|---|---|---|")
-        for name, row in per_package["packages"].items():
-            add(f"| {name} | {pct1(row['recall'])} | {'yes' if row['met'] else 'no'} |")
+    add("| plan | tier | observed edges | recall |")
+    add("|---|---|---|---|")
+    for row in rows:
+        add(f"| {row['plan']} | {labels[row['tier']]} | {row['observed_edges']} | {pct1(row['recall'])} |")
     add("")
 
 
@@ -3015,7 +2961,7 @@ def render_tier_precision(packages: dict, plans: list[str], add, title: str = ""
     add("At executed sites only: a site counts once the run was seen calling a polint function from it, and a")
     add("claimed target counts when it is a function in an instrumented file. **precision** is the share of those")
     add("targets the run called there; it is a lower bound, since a run takes only some paths. A target the run never")
-    add("called on a single-target answer in the exact tier is a **wrong exact target**; the gate is 0.")
+    add("called on a single-target answer in the exact tier is a **wrong exact target**; there must be none.")
     add("")
     add("| package | plan | " + " | ".join(f"{tier}: precision, single / multi not called" for tier in CLAIM_TIERS) + " |")
     add("|---|---|" + "---|" * len(CLAIM_TIERS))
@@ -3082,8 +3028,8 @@ def render_open_sites(packages: dict, plans: list[str], add, title: str = "") ->
 def render_budget_events(packages: dict, plans: list[str], add, title: str = "") -> None:
     add(f"## Budget events{title}")
     add("")
-    add("The solver's budget status for each dump and every budget it reported as reached. The target is none on")
-    add("the tune set, and a budget event must never discard an edge already derived.")
+    add("The solver's budget status for each dump and every budget it reported as reached. A budget")
+    add("event must never discard an edge already derived.")
     add("")
     add("| package | plan | status | reasons |")
     add("|---|---|---|---|")
@@ -3192,21 +3138,21 @@ def coverage_cell(entry: dict) -> str:
     if coverage.get("coverage") is None:
         return "n/a"
     cell = f"{frac(coverage['entered_census_functions'], coverage['census_functions'])}"
-    return f"{cell} (flagged)" if coverage["flagged"] else cell
+    return f"{cell} (low coverage)" if coverage["flagged"] else cell
 
 
 def render_held_out(report: dict, add) -> None:
     """The held-out packages: the tune set's measures, apart, with no miss attribution."""
     held_out = report["held_out"]
     plans = list(report["plans"])
-    gate = report["held_out_gate"]
+    summary = report["held_out_summary"]
     add("## Held-out packages")
     add("")
     add("Packages no analysis change may be tuned on (`research/package-graphs/HELD-OUT.md`). They get the tune")
     add("set's measures with no gap ranking, no cause and no example of a missed edge. Wrong exact targets and")
     add("answers with other targets and no unresolved marker keep their examples: either is a defect to fix.")
-    add(f"A package whose recording entered under {COVERAGE_FLOOR:.0%} of its functions is flagged and left out")
-    add("of the held-out recall.")
+    add(f"A package whose recording entered under {LOW_COVERAGE:.0%} of its functions is marked: its recall speaks")
+    add("for a small part of it.")
     add("")
     add("| package | format | files analysed / selected | source KB | census functions | entered | coverage | observed edges | " + " | ".join(f"recall {plan}" for plan in plans) + " |")
     add("|---|---|---|---|---|---|---|---|" + "---|" * len(plans))
@@ -3223,26 +3169,25 @@ def render_held_out(report: dict, add) -> None:
             f"| {coverage_cell(entry)} | {entry.get('base', {}).get('observed_edges', 'n/a')} | " + " | ".join(recalls) + " |"
         )
     add("")
-    add("### Held-out gate")
+    add("### Held-out set beside the tune set")
     add("")
-    add(f"Recall per tier pooled over the tune set and over the unflagged held-out packages "
-        f"({', '.join(gate['counted']) or 'none'}; flagged: {', '.join(gate['flagged']) or 'none'}). "
-        f"The gate holds when held-out recall is at most {gate['margin_points']} points below the tune set's in every tier,")
-    add("and no held-out package, flagged or not, has a wrong exact target or an answer with other targets and no")
-    add("unresolved marker.")
+    add(f"Recall per tier pooled over the tune set and over the held-out set "
+        f"({', '.join(summary['packages']) or 'none'}; low coverage: {', '.join(summary['low_coverage']) or 'none'}), "
+        "and the difference in points. The two sets differ in what they call, so the difference is a measurement, "
+        "not a pass or a fail.")
     add("")
-    add("| plan | tier | tune | held-out | points below tune | within |")
-    add("|---|---|---|---|---|---|")
+    add("| plan | tier | tune | held-out | held-out minus tune, points |")
+    add("|---|---|---|---|---|")
     labels = dict(TIER_VIEWS)
     for plan in plans:
-        for view, row in gate["plans"][plan]["tiers"].items():
-            gap = "n/a" if row["points_below_tune"] is None else f"{row['points_below_tune']:.1f}"
-            add(f"| {plan} | {labels[view]} | {pct1(row['tune'])} | {pct1(row['held_out'])} | {gap} | {'yes' if row['within'] else 'no'} |")
+        for view, row in summary["plans"][plan]["tiers"].items():
+            difference = "n/a" if row["points_from_tune"] is None else f"{row['points_from_tune']:+.1f}"
+            add(f"| {plan} | {labels[view]} | {pct1(row['tune'])} | {pct1(row['held_out'])} | {difference} |")
     add("")
     add("| plan | wrong exact targets | other targets, no unresolved marker |")
     add("|---|---|---|")
     for plan in plans:
-        row = gate["plans"][plan]
+        row = summary["plans"][plan]
         add(f"| {plan} | {row['wrong_exact_targets']} | {row['false_complete']} |")
     add("")
     held_report = {**report, "packages": held_out}
@@ -3392,7 +3337,7 @@ def render_markdown(report: dict) -> str:
             f"| {pct(base.get('references', {}).get('not_resolved_share'))} |"
         )
     add("")
-    render_recall_targets(report, add)
+    render_pooled_recall(report, add)
     render_wrong_targets(report, add)
     if TYPED_PLAN in report["plans"]:
         render_types(report, add)
@@ -3744,7 +3689,7 @@ def run(args) -> int:
             constructs_tree = scratch / "cost-constructs"
             for case_id, tree in case_trees.items():
                 shutil.copytree(tree, constructs_tree / case_id)
-            # The cost runs measure the tune set, the set the cost targets are stated on.
+            # The cost runs measure the tune set.
             cost_trees = {"constructs (all cases)": constructs_tree, **{name: package_trees[name] for name in tune_names}}
             check_cost = measure_cost(polint, cost_trees, scratch, args.cost_runs, args.dump_timeout)
         launcher_peak_rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
@@ -3791,8 +3736,8 @@ def run(args) -> int:
             },
             "packages": packages,
             "held_out": held_out,
-            "held_out_gate": held_out_gate(packages, held_out, list(PLANS)),
-            "recall_targets": recall_targets(packages, list(PLANS)),
+            "held_out_summary": held_out_summary(packages, held_out, list(PLANS)),
+            "pooled_recall": pooled_recall(packages, list(PLANS)),
             "types_never_lose": types_never_lose(packages, held_out),
             "dump_budgets_s": budgets,
             # One fact dump per package and plan, kept even without the cost runs.

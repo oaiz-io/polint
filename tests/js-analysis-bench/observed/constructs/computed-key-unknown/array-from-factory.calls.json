@@ -1,0 +1,47 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 4,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@12..231",
+      "name": "makeConverters"
+    },
+    {
+      "function": "main.js@140..176",
+      "name": "rounded"
+    },
+    {
+      "function": "main.js@326..421",
+      "name": "convert"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@252..269",
+      "syntax": "identifier",
+      "callee": "main.js@12..231",
+      "callee_name": "makeConverters"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@369..398",
+      "syntax": "computed-member",
+      "callee": "main.js@140..176",
+      "callee_name": "rounded"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@427..445",
+      "syntax": "member",
+      "callee": "main.js@326..421",
+      "callee_name": "convert"
+    }
+  ]
+}

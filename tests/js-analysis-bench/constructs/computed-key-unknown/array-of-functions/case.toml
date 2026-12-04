@@ -1,0 +1,3 @@
+construct = "computed-key-unknown"
+held_out = false
+description = "A call selects its callee from an array of known functions by an index computed at run time; every element is a candidate, left open."

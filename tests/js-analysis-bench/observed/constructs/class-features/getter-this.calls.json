@@ -1,0 +1,47 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 3,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@103..159",
+      "name": "count"
+    },
+    {
+      "function": "main.js@163..240",
+      "name": "empty"
+    },
+    {
+      "function": "main.js@34..99",
+      "name": "constructor"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@201..213",
+      "syntax": "member",
+      "callee": "main.js@103..159",
+      "callee_name": "count"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@420..448",
+      "syntax": "member",
+      "callee": "main.js@34..99",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "callback",
+      "site": "main.js@481..508",
+      "syntax": "member",
+      "callee": "main.js@163..240",
+      "callee_name": "empty"
+    }
+  ]
+}

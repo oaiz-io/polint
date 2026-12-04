@@ -31,6 +31,13 @@ After the solve, each site whose callee set it derived gets one claim:
 - **Open**: a value the constraints do not describe reaches the set. Each
   edge is `Conservative`, and the site gets one unresolved row with reason
   `Inflow(kind)` and evidence `solver_open`, `inflow:<kind>`.
+- **Exact and open**: the set holds one function, and the only way another
+  value reaches it is code outside the package writing a field of an object
+  it holds (`escaped_object` and no other kind). The edge is `Exact` and
+  lists `sealed_bindings`, `within_budget`, `export_not_rewritten`,
+  `prototype_closed` and `no_outside_field_write`; the site keeps its
+  unresolved row, so it is exact and not complete. See "When an open site is
+  still exact" below.
 - **Unassigned**: any edge after a budget event, and edges of other solves
   (Go). The set's precision decides: flow-insensitive and locally
   flow-sensitive sets give `Conservative`, summary-projected and heuristic
@@ -55,6 +62,79 @@ several ways reports the first.
 
 A set whose precision is already above locally flow-sensitive when it opens is
 raised to `Heuristic` and records no inflow.
+
+### Objects outside code holds
+
+An object is *escaped* when code the constraints do not describe may hold it.
+Such code may write any field of it, so a value read from one of its fields
+is open with `escaped_object`. Two refinements:
+
+- **An object outside code cannot write.** A module namespace object is
+  written by its module alone: an assignment to one of its fields throws, and
+  it takes no new field and no accessor. The frontend marks it
+  (`ConstraintKind::OutsideReadOnly`); the solve lets what its fields hold
+  escape with it and leaves the fields as the package wrote them. A call
+  through `import * as ns` therefore stays exact and complete when `ns` is
+  re-exported or passed to outside code. A CommonJS exports object is an
+  ordinary object and has no such mark.
+- **The receiver of a method outside code calls.** `this` of a function that
+  reaches outside code holds the receivers outside code may call it on: an
+  outside instance of each constructor whose prototype chain holds the
+  function, and each object outside code holds whose own fields or prototype
+  chain hold it (`exports.a = function () { this.b() }`). An object the
+  package only exports is read through a view that inherits from it, so the
+  method reads the object's fields and the object itself does not become one
+  outside code writes. The functions found this way are conservative
+  candidates at a site that stays open with `inward_this`.
+
+### A callee read from an array by an unfolded index
+
+`o[k](...)` with a key the rows cannot fold reads one element of `o` when `o`
+is an array. The elements are conservative candidates beside the unknown value
+the read gives, and the site stays open. They are read only when every value
+the package itself put into the array is known and the package never writes
+it under an unfolded key; otherwise the array may hold anything and the read
+names no candidate.
+
+### When an open site is still exact
+
+The claim "this call reaches this function unless outside code writes the
+field" needs the unknown value at the site to have that one explanation. Three
+things keep it honest:
+
+- **Where the unknown value came from.** The describe solve records every
+  place it adds an unknown value for another reason: a parameter outside code
+  fills, an import nothing links, the result of unknown code, a field of an
+  unknown object, a prototype chain too tangled to walk. Whatever such a place
+  reaches is open in the plain way (`outside_value`). A variable whose unknown
+  value none of them reaches is projected as a read of a field of an escaped
+  object, so the solve sees `escaped_object` alone.
+- **Writes of the package the rows cannot name.** Where the package writes an
+  object under a computed key, from a source of unknown shape, through an
+  accessor, a decorator or `eval`, the lowering marks the object as rewritten.
+  A read from it, or from an object that inherits or was copied from it, is
+  open in the plain way.
+- **Stores through an open base.** `x.f = v` where `x` may be an alias from
+  outside may write field `f` of any object. The solve opens every slot of
+  `f` with a mark beside the kind, and a set that carries the mark claims
+  nothing exact.
+
+What the assumption covers and the stitch checks: another package of the
+program storing into the field (a second target after the stitch, so the
+claim is gone), and code outside every analysed package doing so. What the
+package itself cannot rule out, and so assumes: outside code handing the
+object to a function of the package that stores under a computed key
+(`function set(o, k, v) { o[k] = v }`). That is outside code writing the
+field through the package's own function; the stitch cannot see which key it
+passes.
+
+A member of a class the rows cannot read by name (an accessor, or a method
+under a computed key that is not a literal) is kept on the class under a field
+no read names, so `this` in it is an instance like in any other method.
+`Object.assign(target, source)` with a source whose fields the rows do not
+know lets both objects escape and links the target to the source: a read of a
+field of the target is also answered from the source. The link is not the
+prototype link, so `super` and prototype lookups do not follow it.
 
 ## Assumptions
 

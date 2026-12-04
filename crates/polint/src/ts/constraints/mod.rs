@@ -15,6 +15,21 @@
 pub(crate) mod described;
 #[cfg(feature = "lang-typescript")]
 mod lower;
+
+/// The field a call reads its callee `o[k]` through when the rows cannot
+/// fold `k`. It stands for the elements of `o` when `o` is an array the
+/// package alone holds and writes by name; it reads nothing otherwise.
+pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
+
+/// The field of an object that holds the functions installed on it under a
+/// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
+/// makes them methods of the object, which receive its receivers as `this`.
+pub(crate) const KEYED_MEMBER: &str = "$keyed";
+
+/// The prefixes of the fields that hold the getter and the setter of a
+/// field: `$get:exact:size` holds the getter of `size`.
+pub(crate) const GETTER_PREFIX: &str = "$get:";
+pub(crate) const SETTER_PREFIX: &str = "$set:";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;
@@ -47,6 +62,9 @@ pub(crate) enum FlowVar {
     This(FlowSpan),
     /// The returned value of the function with this span.
     Return(FlowSpan),
+    /// The elements of the rest parameter of the function with this span:
+    /// the arguments past its positional parameters.
+    Rest(FlowSpan),
     /// A value the rows do not describe.
     Open,
     /// Values that reach code the rows do not describe: they escape.
@@ -133,6 +151,15 @@ pub(crate) struct TsValueFlows {
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,
     pub(crate) functions: Vec<LoweredFunction>,
+    /// The functions with a rest parameter, each with a [`FlowVar::Rest`].
+    pub(crate) rests: Vec<FlowSpan>,
+    /// The variables whose objects the package writes in a way the rows
+    /// cannot name; the rows let them escape as well.
+    pub(crate) rewritten: Vec<FlowVar>,
+    /// The binding of a parameter, with the methods its function calls on
+    /// it unconditionally. An outside instance without each of them is not
+    /// read through it.
+    pub(crate) required: Vec<(FlowVar, Vec<Box<str>>)>,
 }
 
 /// Lowers a file that was not lowered during extraction.

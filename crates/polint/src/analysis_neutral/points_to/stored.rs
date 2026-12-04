@@ -22,6 +22,8 @@ struct StoredInput {
     constraints: Vec<StoredConstraint>,
     calls: Vec<StoredCall>,
     signatures: Vec<StoredSignature>,
+    #[serde(default)]
+    outside_read_only: Vec<ObjectTokenId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +108,7 @@ pub(crate) fn write(
                 ret: signature.ret.as_ref().map(place),
             })
             .collect(),
+        outside_read_only: calls.outside_read_only.iter().copied().collect(),
     };
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     serde_json::to_writer(file, &input)?;
@@ -168,7 +171,14 @@ pub(crate) fn read(
             )
         })
         .collect();
-    Ok((constraints, PointsToCallInputs { calls, signatures }))
+    Ok((
+        constraints,
+        PointsToCallInputs {
+            calls,
+            signatures,
+            outside_read_only: input.outside_read_only.into_iter().collect(),
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -286,6 +296,7 @@ mod tests {
                     ..PointsToSignature::default()
                 },
             )]),
+            outside_read_only: [ObjectTokenId(9)].into(),
         };
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("input.json");

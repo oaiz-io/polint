@@ -1,0 +1,48 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "codec.mjs",
+    "main.mjs"
+  ],
+  "instrumented_functions": 3,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "codec.mjs@106..168",
+      "name": "decode"
+    },
+    {
+      "function": "codec.mjs@33..97",
+      "name": "encode"
+    },
+    {
+      "function": "main.mjs@113..227",
+      "name": "roundTrip"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.mjs@167..200",
+      "syntax": "member",
+      "callee": "codec.mjs@106..168",
+      "callee_name": "decode"
+    },
+    {
+      "kind": "call",
+      "site": "main.mjs@180..199",
+      "syntax": "member",
+      "callee": "codec.mjs@33..97",
+      "callee_name": "encode"
+    },
+    {
+      "kind": "call",
+      "site": "main.mjs@369..381",
+      "syntax": "identifier",
+      "callee": "main.mjs@113..227",
+      "callee_name": "roundTrip"
+    }
+  ]
+}

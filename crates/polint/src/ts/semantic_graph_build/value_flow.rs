@@ -26,7 +26,8 @@ use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::described::{Described, Obj, Token, describe_program};
 use crate::ts::constraints::{
-    FlowCall, FlowRow, FlowSpan, FlowVar, TsValueFlows, lower_ts_source_value_flows,
+    CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER, TsValueFlows,
+    lower_ts_source_value_flows,
 };
 
 use super::{GraphBuilder, TsFileAnalysis};
@@ -308,6 +309,7 @@ impl GraphBuilder {
                 next_place: &mut next_place,
                 pending: &mut pending,
                 rows: 0,
+                held_field: None,
             };
             projection.project(flows, &described[file_index], &results_by_callsite);
             described_sites.extend(flows.calls.iter().map(|call| (file, call.site)));
@@ -352,7 +354,8 @@ impl GraphBuilder {
                 ConstraintKind::FieldStore { .. }
                 | ConstraintKind::ModelEdge { .. }
                 | ConstraintKind::TypeConstraint { .. }
-                | ConstraintKind::Invocation { .. } => true,
+                | ConstraintKind::Invocation { .. }
+                | ConstraintKind::OutsideReadOnly { .. } => true,
             });
         self.inner.push_constraints(interner, constraints);
     }
@@ -394,6 +397,8 @@ struct FileProjection<'b, 'n> {
     next_place: &'b mut u64,
     pending: &'b mut Pending,
     rows: usize,
+    /// The place [`Self::held_field`] made, once it has.
+    held_field: Option<SemanticNodeId>,
 }
 
 impl FileProjection<'_, '_> {
@@ -453,9 +458,29 @@ impl FileProjection<'_, '_> {
                     src: prim,
                 });
             }
+            if flows.rests.contains(&function.span) {
+                let rest = self.signature_node(node, "function_rest", None);
+                self.push(ConstraintKind::CopyEdge {
+                    dst: rest,
+                    src: prim,
+                });
+            }
         }
 
+        // A module namespace object is written by its module alone: outside
+        // code that holds it reads its fields and can write none.
+        let namespace = self.object_place(self.file_index, Obj::Namespace);
+        self.push(ConstraintKind::OutsideReadOnly { object: namespace });
+
         for row in &flows.rows {
+            // A callee read through `o[k]` reaches the graph through
+            // `element_reads` alone, and a function installed under a key the
+            // rows cannot fold is a member the describe solve alone keeps.
+            if matches!(row, FlowRow::Load { field, .. } if field.as_ref() == CALLEE_ELEMENTS)
+                || matches!(row, FlowRow::Store { field, .. } if field.as_ref() == KEYED_MEMBER)
+            {
+                continue;
+            }
             let kind = match row {
                 FlowRow::Copy { dst, src } => ConstraintKind::CopyEdge {
                     dst: self.var(*dst, true),
@@ -491,6 +516,18 @@ impl FileProjection<'_, '_> {
                 src: prototype,
             });
         }
+        for &(row, token) in &described.element_reads {
+            let FlowRow::Load { dst, .. } = &flows.rows[row] else {
+                continue;
+            };
+            let base = self.token_value(token);
+            let dst = self.var(*dst, true);
+            self.push(ConstraintKind::FieldLoad {
+                dst,
+                base,
+                field: "$elements".into(),
+            });
+        }
         for &(row, token) in &described.lookups {
             let FlowRow::Load { dst, field, .. } = &flows.rows[row] else {
                 continue;
@@ -518,7 +555,15 @@ impl FileProjection<'_, '_> {
             }
             let dst = self.var(*var, true);
             if dst != sink {
-                self.push(ConstraintKind::CopyEdge { dst, src: open });
+                // A variable whose unknown value only outside code writing a
+                // field of an object it holds explains is open in that way,
+                // and in no other.
+                let src = if described.open_by_field.contains(var) {
+                    self.held_field()
+                } else {
+                    open
+                };
+                self.push(ConstraintKind::CopyEdge { dst, src });
             }
         }
         for span in &described.escaped_functions {
@@ -582,6 +627,9 @@ impl FileProjection<'_, '_> {
             });
             return;
         }
+        if let Some((base, getters)) = described.accessor_reads.get(&index) {
+            self.accessor_call(index, call, *base, getters);
+        }
         let callee = self.var(call.callee, false);
         let receiver = call.receiver.map(|receiver| self.var(receiver, false));
         let mut arguments = call
@@ -597,10 +645,12 @@ impl FileProjection<'_, '_> {
             let open = self.var(FlowVar::Open, false);
             // The open source must stay unwritten, and Prim must stay closed.
             if callee != open && call.callee != FlowVar::Prim {
-                self.push(ConstraintKind::CopyEdge {
-                    dst: callee,
-                    src: open,
-                });
+                let src = if described.callee_open_by_field.contains(&index) {
+                    self.held_field()
+                } else {
+                    open
+                };
+                self.push(ConstraintKind::CopyEdge { dst: callee, src });
             }
         }
         let real_site = self.nodes.callsite(call.site);
@@ -662,6 +712,39 @@ impl FileProjection<'_, '_> {
             spread_from: call.spread_from,
             result: Some(result),
         });
+    }
+
+    /// The place that is open in one way: it reads a field of an object
+    /// code outside holds, which that code may have written. The object is
+    /// one of this file's own, passed to the unresolved call that takes what
+    /// escapes, and nothing stores the field, so the place holds no value.
+    fn held_field(&mut self) -> SemanticNodeId {
+        if let Some(place) = self.held_field {
+            return place;
+        }
+        let holder = self.place("held#holder".to_string());
+        let object = self.builder.value_flow_place(
+            self.interner,
+            self.next_place,
+            format!("{}#object#held", self.path),
+        );
+        self.push(ConstraintKind::Alloc {
+            dst: holder,
+            object,
+        });
+        let sink = self.var(FlowVar::Sink, true);
+        self.push(ConstraintKind::CopyEdge {
+            dst: sink,
+            src: holder,
+        });
+        let place = self.place("held#field".to_string());
+        self.push(ConstraintKind::FieldLoad {
+            dst: place,
+            base: holder,
+            field: "$held".into(),
+        });
+        self.held_field = Some(place);
+        place
     }
 
     /// The node of a variable. A variable of a function the graph has no node
@@ -729,6 +812,10 @@ impl FileProjection<'_, '_> {
                 Some(function) => self.signature_node(function, "function_return", None),
                 None => self.var(missing, written),
             },
+            FlowVar::Rest(span) => match nodes.function(span) {
+                Some(function) => self.signature_node(function, "function_rest", None),
+                None => self.var(missing, written),
+            },
         };
         self.places.insert((var, written), node);
         node
@@ -748,6 +835,7 @@ impl FileProjection<'_, '_> {
                 format!("{}#{position}", function.key),
             ),
             ("function_this", _) => (NodeKind::FunctionThis(id), function.key.clone()),
+            ("function_rest", _) => (NodeKind::FunctionRest(id), function.key.clone()),
             _ => (NodeKind::FunctionReturn(id), function.key.clone()),
         };
         self.builder.intern_node(
@@ -787,9 +875,65 @@ impl FileProjection<'_, '_> {
                 let src = src.unwrap_or_else(|| self.var(FlowVar::Open, false));
                 self.push(ConstraintKind::CopyEdge { dst: tmp, src });
             }
-            Token::Unknown | Token::Prim => {}
+            // An object as outside code holds it is no value of the graph.
+            Token::Unknown | Token::Prim | Token::Outside(..) => {}
         }
         tmp
+    }
+
+    /// The getters the read of a call's callee runs: each is a target of the
+    /// call, as a model edge, and runs with the object read from as `this`
+    /// at an internal call site, its return being the value read.
+    fn accessor_call(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        base: FlowVar,
+        getters: &BTreeSet<Token>,
+    ) {
+        let source = self.nodes.callsite(call.site);
+        let callee = self.place(format!(
+            "accessor-callee#{}:{}#{index}",
+            call.site.0, call.site.1
+        ));
+        for token in getters {
+            let Token::Function(file, span) = token else {
+                continue;
+            };
+            let Some(function) = self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+            else {
+                continue;
+            };
+            let target = function.node;
+            self.push(ConstraintKind::CopyEdge {
+                dst: callee,
+                src: target,
+            });
+            if let Some(source) = source {
+                self.push(ConstraintKind::ModelEdge {
+                    source,
+                    target,
+                    language: "javascript".into(),
+                    scope: self.path.clone(),
+                    confidence: "conservative".into(),
+                    evidence: vec![
+                        format!("{}accessor", platform::EVIDENCE_PREFIX),
+                        platform::digest_evidence(),
+                    ],
+                });
+            }
+        }
+        let callsite = self.place(format!("accessor#{}:{}#{index}", call.site.0, call.site.1));
+        let receiver = self.var(base, false);
+        let result = self.var(call.callee, true);
+        self.push(ConstraintKind::CallConstraint {
+            callsite,
+            callee: Some(callee),
+            receiver: Some(receiver),
+            arguments: Vec::new(),
+            spread_from: None,
+            result: Some(result),
+        });
     }
 
     fn place(&mut self, local: String) -> SemanticNodeId {

@@ -234,6 +234,8 @@ class RunResult:
     cache_bytes_after: int
     # The whole of stderr, for callers that parse log lines from it.
     stderr: str = ""
+    # User plus system CPU time of the process and the children it waited for.
+    cpu_ms: float = 0.0
 
 
 def measure(
@@ -286,11 +288,13 @@ def measure(
     try:
         _, status, usage = os.wait4(proc.pid, 0)
         peak_rss_kb = usage.ru_maxrss
+        cpu_ms = (usage.ru_utime + usage.ru_stime) * 1000
         returncode = os.waitstatus_to_exitcode(status)
     except ChildProcessError:
         # Already reaped elsewhere; the exit status is still recoverable.
         returncode = proc.wait()
         peak_rss_kb = 0
+        cpu_ms = 0.0
     elapsed_ns = time.monotonic_ns() - started
     watchdog.cancel()
     # Tell Popen the child is gone so it never waits on a reaped pid.
@@ -318,6 +322,7 @@ def measure(
         stderr_tail="\n".join(stderr_text.splitlines()[-8:]),
         cache_bytes_after=0,
         stderr=stderr_text,
+        cpu_ms=cpu_ms,
     )
 
 

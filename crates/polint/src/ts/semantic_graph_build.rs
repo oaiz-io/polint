@@ -47,7 +47,6 @@ use crate::ts::binding::direct::{
 };
 use crate::ts::binding::facts::{TsDirectBindingFact, TsDirectBindingKind, TsDirectBindingStatus};
 use crate::ts::binding::store::TsDirectBindingOutput;
-use crate::ts::callable_flow::TsCallableFlow;
 #[cfg(all(test, feature = "lang-typescript"))]
 use crate::ts::inventory::extract::extract_ts_inventory;
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
@@ -127,7 +126,6 @@ pub(crate) fn build_semantic_graph_with_ts_direct_bindings_and_adaptation_models
         adaptation_models,
         &TsObjectModelOutput::default(),
         None,
-        &[],
         no_additional_projection,
         None,
     )
@@ -151,23 +149,17 @@ pub(crate) fn build_semantic_graph_with_ts_direct_binding_collection_and_adaptat
         adaptation_models,
         ts_direct_bindings.object_model(),
         Some(ts_direct_bindings.analyses.as_slice()),
-        &ts_direct_bindings.callable_flows,
         project_additional_facts,
         excluded_language,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The graph build takes each TS input family and the language the plan leaves out."
-)]
 fn build_semantic_graph_with_inputs<H: AnalysisHost>(
     db: &H,
     ts_direct_bindings: &[TsDirectBindingFact],
     adaptation_models: &AdaptationModelStore,
     object_model: &TsObjectModelOutput,
     ts_analyses: Option<&[TsFileAnalysis]>,
-    callable_flows: &[TsCallableFlow],
     project_additional_facts: fn(
         &H,
         &mut crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
@@ -185,7 +177,6 @@ fn build_semantic_graph_with_inputs<H: AnalysisHost>(
     builder.project_call_edges_and_constraints(db);
     project_additional_facts(db, &mut builder.inner);
     builder.project_ts_direct_bindings(db, ts_direct_bindings);
-    builder.project_ts_callable_flows(db, callable_flows);
     builder.project_ts_object_model(db, object_model);
     builder.project_adaptation_models(interner, adaptation_models);
     builder.project_member_of_edges(db);
@@ -254,7 +245,6 @@ pub(crate) struct TsDirectBindingCollection {
     output: TsDirectBindingOutput,
     analyses: Vec<TsFileAnalysis>,
     object_model: TsObjectModelOutput,
-    callable_flows: Vec<TsCallableFlow>,
 }
 
 impl TsDirectBindingCollection {
@@ -280,7 +270,7 @@ impl TsDirectBindingCollection {
 pub(crate) fn collect_ts_direct_binding_collection(
     db: &(impl AnalysisHost + Sync),
 ) -> TsDirectBindingCollection {
-    let (mut analyses, callable_flows) = collect_ts_file_analyses(db);
+    let mut analyses = collect_ts_file_analyses(db);
     let output = collect_ts_direct_bindings_from_analyses(db, &analyses);
     // The rows are moved out of the per-file analyses, in file order, into the
     // one list the graph build reads and the database then stores. Nothing
@@ -300,7 +290,6 @@ pub(crate) fn collect_ts_direct_binding_collection(
         output,
         analyses,
         object_model,
-        callable_flows,
     }
 }
 
@@ -311,9 +300,7 @@ pub(crate) fn collect_ts_direct_bindings(db: &impl AnalysisHost) -> TsDirectBind
 }
 
 #[cfg(feature = "lang-typescript")]
-fn collect_ts_file_analyses(
-    db: &(impl AnalysisHost + Sync),
-) -> (Vec<TsFileAnalysis>, Vec<TsCallableFlow>) {
+fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalysis> {
     let interner = db.stable_key_interner();
     let files = db
         .files()
@@ -321,32 +308,25 @@ fn collect_ts_file_analyses(
         .filter(|file| file.language.is_ts_family())
         .collect::<Vec<_>>();
     // An Oxc tree cannot cross threads, so each file is analyzed on the thread
-    // that parses it, and the callable-flow passes parse each file again on
-    // the worker that walks it.
-    let analyses = files
+    // that parses it.
+    files
         .par_iter()
         .map(|file| {
             let arena = Allocator::default();
             let parsed = parse_ts_file(&arena, file);
             crate::ts::semantic_graph::analyze_parsed_ts_file(&interner, file, &parsed)
         })
-        .collect();
-    let callable_flows = crate::ts::callable_flow::collect_callable_flows(db);
-    (analyses, callable_flows)
+        .collect()
 }
 
 #[cfg(not(feature = "lang-typescript"))]
-fn collect_ts_file_analyses(
-    db: &(impl AnalysisHost + Sync),
-) -> (Vec<TsFileAnalysis>, Vec<TsCallableFlow>) {
+fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalysis> {
     let interner = db.stable_key_interner();
-    let analyses = db
-        .files()
+    db.files()
         .iter()
         .filter(|file| file.language.is_ts_family())
         .map(|file| crate::ts::semantic_graph::analyze_ts_file(&interner, file))
-        .collect();
-    (analyses, Vec::new())
+        .collect()
 }
 
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
@@ -592,61 +572,6 @@ impl GraphBuilder {
                     TS_DIRECT_BINDING_ORIGIN,
                 );
             }
-        }
-    }
-
-    fn project_ts_callable_flows(&mut self, db: &impl AnalysisHost, flows: &[TsCallableFlow]) {
-        use crate::analysis_neutral::points_to::facts::PointsToPrecision;
-        let interner = db.stable_key_interner();
-        let functions = db
-            .functions()
-            .iter()
-            .filter_map(|function| {
-                let key = function_node_key(db, function);
-                self.node_for_key(&interner, &key)
-                    .map(|node| (function.id, (node, key)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let sites = db
-            .call_sites()
-            .iter()
-            .filter_map(|site| {
-                let key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
-                self.node_for_key(&interner, &key)
-                    .map(|node| (site.id, (node, site)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        for flow in flows {
-            let (Some(&(callsite, site)), Some((target, target_key))) =
-                (sites.get(&flow.site), functions.get(&flow.target_function))
-            else {
-                continue;
-            };
-            let identity = semantic_stable_key(
-                FactFamily::PointsToConstraint,
-                &[
-                    ("site", interner.resolve(site.stable_key).to_string()),
-                    ("target", target_key.clone()),
-                    ("binding", flow.binding.clone()),
-                    ("model", format!("callable_shape:{:?}", flow.kind)),
-                ],
-            )
-            .into_string();
-            self.inner.push_constraint_with_precision(
-                &interner,
-                ConstraintKind::CopyEdge {
-                    dst: callsite,
-                    src: *target,
-                },
-                &identity,
-                PointsToPrecision::Heuristic,
-            );
-            self.inner.push_constraint_with_precision(
-                &interner,
-                ConstraintKind::call_at(callsite),
-                &identity,
-                PointsToPrecision::Heuristic,
-            );
         }
     }
 
@@ -1390,7 +1315,6 @@ mod tests {
             &AdaptationModelStore::default(),
             object_model,
             None,
-            &[],
             no_additional_projection,
             None,
         )

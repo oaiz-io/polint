@@ -124,6 +124,35 @@ Every edge belongs to one tier, read from its precision:
 An answer the engine marks ambiguous is never served as exact: the view
 reports it as `Conservative` whatever its analysis claimed.
 
+A callee that may also be a value that is no function (an object the
+package made, a module's `exports` object) throws on that path and reaches
+nothing there. Such a value does not keep the functions the callee holds
+from being claimed: `(0, _a.default)()` after Babel's interop helper, whose
+other branch reads `default` from `{ default: obj }`, is exact when module
+`a` exports one function there.
+
+A field that nothing stores on a function the package keeps to itself, and
+that is no member of the built-in `Function.prototype` or `Object.prototype`
+(`call`, `bind`, `name`, `toString`, …), is absent and reads `undefined`. This
+rests on code outside the package not adding to the built-in prototypes, as
+the `PrototypeClosed` assumption states. A function outside code can write,
+or one the package writes under a key it cannot name, is read as before.
+
+An exact edge says which callee the call reaches. It does not say the answer
+is complete: whether the call may also reach something else is the call
+site's own state (`polint unknowns` lists the open sites). One kind of exact
+edge sits at an open site by design. In TypeScript and JavaScript, when a call
+reads its callee from a field of an object that code outside the package also
+holds, and the package stores one function in that field, the edge to that
+function is `Exact` under the assumption that outside code does not write the
+field. The site stays open with the reason `Inflow(EscapedObject)`. The claim
+is made per package and checked again when package graphs are stitched: a
+package in the program that writes the field makes the edge `Conservative`.
+It is not made when the package itself may write the field in a way the
+analysis cannot name (a computed key, `Object.assign` from an unknown source,
+a store through a value from outside), or when a value reaches the callee in
+any other way.
+
 `CallEdgePrecision::at_least(minimum)` compares precisions; `Exact` is the
 highest. A walk with `with_min_precision(CallEdgePrecision::SetupAware)` stays
 in the exact tier; `with_min_precision(CallEdgePrecision::Conservative)` adds
@@ -137,7 +166,7 @@ the conservative tier; a walk with no minimum also follows heuristic edges.
 | `TypeHierarchy` | Go dynamic calls whose class-hierarchy answer lists more than 16 candidates, or that neither analysis resolves: one edge to the abstract callee. `Conservative`. |
 | `Syntactic` | Calls resolved from names, imports and declarations: TypeScript and JavaScript calls, and Go calls in files the typed frontend did not load. `SetupAware` when a resolved symbol backs the callee, `Heuristic` when only the name does. A call through an import that loads a package outside the analysed files is `SetupAware` to the import binding; one through an import that is not followed to a declaration in the analysed files (it did not resolve, or it names a different file for each way of loading it) is `Conservative` with the reason `MissingImportResolution`, and its possible targets come from `PointsTo`. |
 | `PointsTo` | TypeScript and JavaScript calls of a function value: a callback, a parameter, a variable, a returned function, an object property or an imported binding. `Exact` when one function reaches the call, `Conservative` when several do. |
-| `Summary` | Calls whose callee a function summary confirms. The edge claims no more than the summary or the call's own answer. |
+| `Summary` | Calls whose callee a function summary confirms. The edge claims no more than the summary or the call's own answer. TypeScript and JavaScript calls have no such edge: their targets come from the other algorithms, and are the same whichever other views a rule asks for. |
 | `Model` | Calls a framework model or a repository model declares, for behaviour the code alone does not show (a framework invoking a handler). A model answer the engine cannot narrow is `Conservative`. |
 
 `TypeHierarchy` edges also come from the TypeScript type checker when the type
@@ -195,7 +224,15 @@ code may hand it in:
 - a field read from a value outside code passes in (a parameter of an
   exported function, say) is also read from every such instance: `cmd.name()`
   lists the `name` method of each class outside code can construct that has
-  or inherits one.
+  or inherits one. When the function calls methods on the parameter
+  unconditionally (in the straight-line statements that open its body, not
+  under `&&`, `||`, `??`, `?:`, an optional chain or a nested function), only
+  the instances whose class has or inherits every one of those methods are
+  read: `option.name(); option.attributeName();` lists the `name` of the
+  classes that also have `attributeName`. Any other value would make one of
+  those calls throw. When no class meets them, the value is none of the
+  package's instances, and the read lists every class with the method, as
+  without the calls.
 
 These edges are `Conservative`, and the site stays open with the inflow that
 reached it (`InwardThis`, `InwardParameter`, `EscapedObject`): outside code may
@@ -204,6 +241,47 @@ are answers at the call site only: a method read from such an instance and
 passed on as a value is not followed further, and a call through `super` is
 not answered this way. A class nothing outside reaches is answered from the
 instances the analysed code creates, as before.
+
+Arguments that no named parameter takes are kept in an array: a rest
+parameter (`function (...args)`), `arguments`, and the arguments a spread
+(`f(...args)`) or `fn.apply(thisArg, arguments)` hands on. A function read
+from that array and called is a candidate of the call in the `Heuristic`
+tier, at an open site: one array holds the trailing arguments of every
+caller, so the answer is a list of possibilities and claims nothing.
+Such a heuristic input weakens only the calls it brings a function to: the
+solve settles without its heuristic inputs first, and a callee set they
+leave as it was keeps the precision it had without them.
+
+A member under a symbol key (`Symbol.iterator`, `Symbol.hasInstance`, or a
+symbol from `Symbol(...)` / `Symbol.for(...)`) is no field a string key
+names: installing one, directly or with `Object.defineProperty`, leaves the
+object's named fields as they were, and a call through one of them keeps its
+answer. A function under a symbol key escapes, since the runtime calls it
+with values of its own.
+
+A function installed on an object under a key the analysis cannot fold
+(`methods.forEach(m => { app[m] = function () { ... } })`) is a method of
+that object: `this` in it holds the object's receivers, as in a method
+stored under a name.
+
+A read that runs a getter calls it. When the callee of a call is read from
+an object that defines a getter for that key (a `get` accessor of a class or
+an object literal, or `Object.defineProperty` / `defineProperties` /
+`Object.create` with a `get` descriptor under a key the analysis can name),
+the call also reaches the getter, as a `Model` edge in the `Conservative`
+tier, and what the getter returns is a value of the callee. A field the
+object holds itself hides a getter further up its prototype chain. Getters
+under a key the analysis cannot name are not followed: any read of the
+object might run them. Reads that are not the callee of a call, and writes
+that run a setter, have no call site of their own, so they have no edge.
+
+A function of the file whose body is a single `return` of its parameters,
+their fields, literals, `&&`, `||`, `??`, `?:` and at most one object
+literal, and whose binding is never written, is answered at each call with
+the value it returns for that call's arguments. Babel's
+`_interopRequireDefault(obj)` is such a function, so `(0, _a.default)()`
+reaches module `a`'s default export and not the default export of every
+module imported through the same helper.
 
 ## Optional use
 

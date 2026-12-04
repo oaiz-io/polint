@@ -14,6 +14,13 @@ use crate::analysis_neutral::summaries::facts::{
     SummaryDomainKind, SummaryFact, SummaryPrecision, SummaryStatus,
 };
 
+/// The call targets a function's call-effects summary confirms, as rows of
+/// their own.
+///
+/// TypeScript and JavaScript sites get none. Their targets come from the
+/// direct tier, the value flow and the type step, which every plan runs: a
+/// summary row there repeats a target another row already names, at no
+/// stronger claim, and the call graph never serves it.
 pub fn derive_summary_assisted_refinements(db: &impl AnalysisHost) -> RefinedCallOutput {
     let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
@@ -45,6 +52,9 @@ pub fn derive_summary_assisted_refinements(db: &impl AnalysisHost) -> RefinedCal
                 .get(&target.site)
                 .copied()
                 .unwrap_or(crate::internal_core::Language::Unknown);
+            if language.is_ts_family() {
+                continue;
+            }
             edges.push(edge_from_summary(
                 db,
                 summary,
@@ -192,6 +202,30 @@ mod tests {
         assert_eq!(output.edges[0].algorithm, CallAlgorithm::SummaryAssisted);
     }
 
+    /// A TypeScript or JavaScript site gets no summary row: every plan
+    /// already names its targets, and the row would repeat one of them.
+    #[test]
+    fn a_typescript_or_javascript_site_gets_no_summary_assisted_edge() {
+        for language in [Language::TypeScript, Language::JavaScript] {
+            let mut db = db_with_call_target_in(
+                CallAlgorithm::DirectReference,
+                CallPrecision::SetupAware,
+                language,
+            );
+            db.replace_summary_facts(SummaryOutput {
+                summaries: vec![summary(
+                    SummaryStatus::Present,
+                    SummaryDomainKind::CallEffects,
+                )],
+                events: Vec::new(),
+            });
+
+            let output = derive_summary_assisted_refinements(&db);
+
+            assert!(output.edges.is_empty(), "{language:?}: {:?}", output.edges);
+        }
+    }
+
     #[test]
     fn missing_or_non_call_summary_does_not_create_guessed_edges() {
         let mut db = db_with_call_target();
@@ -279,10 +313,23 @@ mod tests {
         algorithm: CallAlgorithm,
         precision: CallPrecision,
     ) -> LocalAnalysisDb {
+        db_with_call_target_in(algorithm, precision, Language::Go)
+    }
+
+    fn db_with_call_target_in(
+        algorithm: CallAlgorithm,
+        precision: CallPrecision,
+        language: Language,
+    ) -> LocalAnalysisDb {
         let mut db = LocalAnalysisDb::new();
+        let path = if language == Language::Go {
+            "src/app.go"
+        } else {
+            "src/app.ts"
+        };
         let file = db.add_file(
-            "src/app.ts".into(),
-            "src/app.ts".to_string(),
+            path.into(),
+            path.to_string(),
             "function caller() { callee(); } function callee() {}\n".to_string(),
         );
         let caller = db.push_function(FunctionFact::new(
@@ -290,7 +337,7 @@ mod tests {
             file,
             "caller".to_string(),
             span(),
-            Language::TypeScript,
+            language,
             false,
             true,
             1,
@@ -301,7 +348,7 @@ mod tests {
             file,
             "callee".to_string(),
             span(),
-            Language::TypeScript,
+            language,
             false,
             true,
             1,
@@ -311,7 +358,7 @@ mod tests {
             sites: vec![CallSiteFact {
                 in_throw: false,
                 id: CallSiteId(0),
-                language: Language::TypeScript,
+                language,
                 file,
                 caller,
                 owner_symbol: None,

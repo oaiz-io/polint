@@ -25,6 +25,11 @@ Subcommands:
                    graphs gzipped under baseline/outside/. Explicit, needs
                    docker, never part of `cargo test`; the outputs are
                    committed and `report` scores them without docker.
+  compare          dump every package with this checkout's engine and with a
+                   base revision's, score both with this checkout's scorer, and
+                   print the standard tables: recall, precision and F1 per
+                   package and tier with the change against the base, cost, and
+                   the wrong exact targets, lost edges and heuristic edges.
   report           analyse every construct case and package with polint,
                    score the facts against hand labels and observed calls,
                    measure cost, and write baseline/report.json and
@@ -686,6 +691,28 @@ def main() -> int:
     report_parser.add_argument("--no-types", action="store_true", help="skip the typed plan even with a compiler")
     report_parser.set_defaults(run=run_report)
 
+    compare_parser = commands.add_parser("compare", help="compare this checkout with a base revision; print the standard tables")
+    compare_parser.add_argument(
+        "--base", default="", help="revision to compare against (default: the merge-base of HEAD and origin/main)"
+    )
+    compare_parser.add_argument("--out", default="", help="directory for compare.md and compare.json (default: under the target directory)")
+    compare_parser.add_argument("--runs", type=int, default=3, help="fact dumps per package, plan and engine; the median cost is kept")
+    compare_parser.add_argument("--no-cost", action="store_true", help="leave the cost table out")
+    compare_parser.add_argument("--only", default="", help="comma-separated package names")
+    compare_parser.add_argument("--dump-timeout", type=int, default=600, help="seconds one fact dump may take")
+    compare_parser.add_argument(
+        "--typescript",
+        default="",
+        help="TypeScript package directory for the typed plan (default: $POLINT_TS_TYPESCRIPT)",
+    )
+    compare_parser.add_argument("--no-types", action="store_true", help="skip the typed plan even with a compiler")
+    compare_parser.add_argument(
+        "--refined",
+        action="store_true",
+        help="also compare the refined plan (calls, control_flow and dataflow beside the call graph)",
+    )
+    compare_parser.set_defaults(run=run_compare)
+
     lock_parser = commands.add_parser("lock-test-modules", help="resolve the test manifests to lockfiles")
     lock_parser.add_argument("--only", default="", help="comma-separated package names")
     lock_parser.set_defaults(run=lock_test_modules)
@@ -705,6 +732,12 @@ def run_selftest(_args: argparse.Namespace) -> int:
     import selftest
 
     return selftest.main()
+
+
+def run_compare(args: argparse.Namespace) -> int:
+    import compare
+
+    return compare.run(args)
 
 
 def run_report(args: argparse.Namespace) -> int:

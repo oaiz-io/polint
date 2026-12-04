@@ -549,10 +549,22 @@ fn inherited_field_projection_keeps_an_own_override() {
 }
 
 #[test]
-fn implicit_derived_constructor_arguments_do_not_close_a_default_callback() {
+fn implicit_derived_constructor_arguments_reach_the_parent_in_place() {
     let main = "function fallback() {} function supplied() {} class Base { constructor(callback = fallback) { callback(); } } class Derived extends Base {} new Derived(supplied);";
-    // Forwarding the implicit argument list remains open until element flow
-    // describes it, so the default cannot become a complete answer.
+    // The implicit constructor hands each argument to the parent in its own
+    // position: the supplied callback reaches the call beside the default.
+    assert_eq!(
+        refined_targets_at(&[("main.js", main)], "main.js", "callback()"),
+        set(&["function fallback() {}", "function supplied() {}"])
+    );
+}
+
+#[test]
+fn implicit_derived_constructor_arguments_past_the_forwarded_ones_do_not_close_a_callback() {
+    let main = "function fallback() {} function supplied() {} class Base { constructor(a, b, c, d, e, f, g, h, callback = fallback) { callback(); } } class Derived extends Base {} new Derived(0, 0, 0, 0, 0, 0, 0, 0, supplied);";
+    // An argument past the ones the implicit constructor forwards in place
+    // reaches the parent through its rest array, which never closes the
+    // answer.
     assert!(refined_site_is_open(
         &[("main.js", main)],
         "main.js",

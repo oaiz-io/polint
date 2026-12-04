@@ -14,7 +14,7 @@ Producers today (`crates/polint/src/`):
 | `SetupAware` | the direct tier (`calls/direct.rs:116`: `DirectReference`, `ImportBinding`, `ConstructorBinding`, `StaticMember`, `DirectMember`), summary-assisted edges, solver edges from `FlowInsensitive`/`LocalFlowSensitive` sets (`refined_calls/provider.rs:664`) | **exact** |
 | `Conservative` | every typed edge the type step keeps (`refined_calls/type_assignment.rs`): the checker's targets at a site no other tier answered, and `type_seed` candidates at an open site; an exact edge the checker's declared kind or arity says the call cannot run (`type_mismatch`); framework and extension rows | conservative |
 | `Ambiguous` | a reference that resolves to several symbols (`calls/extract.rs`, `unresolved.rs`) | conservative |
-| `Heuristic` | the walker's rows (`ts/semantic_graph_build.rs:663`, surfacing as solver edges with `Heuristic` sets); the lexical fallback `SyntaxOnly` (`direct.rs:67`) | **apart**: reported as its own column until the producer is gone |
+| `Heuristic` | solver edges read from a set weaker than locally flow-sensitive: today the values a rest parameter or a spread argument carries (`points_to/solver.rs`); the lexical fallback `SyntaxOnly` (`direct.rs:67`). The frontend walker that matched callees by name is removed. | **apart**: reported as its own column until the producers are gone |
 | `Unknown`, `Unsupported` | unresolved rows | no claim |
 
 Note on `SetupAware`: it means "exact given the setup" only.
@@ -145,6 +145,6 @@ constraint is missing or incomplete; "missing" means neither.
 
 Each construct lands with two construct fixtures under
 `tests/js-analysis-bench/constructs/`, one held out, as ITERATION-1 already
-requires. The walker is retired construct by construct: a recogniser goes
-when the construct's fixtures pass without it and the tune-set recall for
-that construct's cause bucket does not drop.
+requires. The frontend walker is removed: every call edge now comes from the
+direct tier, the value flow and its solve, platform and package models, or
+the type step.

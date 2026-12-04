@@ -390,6 +390,25 @@ mod tests {
     }
 
     #[test]
+    fn registering_a_listener_calls_the_new_listener_listeners() {
+        let source = "function watch() {} function handler() {} const emitter = new EventEmitter(); emitter.on('newListener', watch); emitter.on('data', handler);";
+        assert!(
+            edges(source, "emitter.on('data', handler)")
+                .iter()
+                .any(|(target, _)| target == "function watch() {}"),
+            "{:?}",
+            edges(source, "emitter.on('data', handler)")
+        );
+        // The `newListener` event is emitted before the listener is added,
+        // so registering one does not call it.
+        assert!(
+            edges(source, "emitter.on('newListener', watch)")
+                .iter()
+                .all(|(target, _)| target != "function watch() {}")
+        );
+    }
+
+    #[test]
     fn builtin_receivers_do_not_call_same_named_user_functions() {
         let source = "function stringify() {} function cb() {} JSON.stringify({}, cb);";
         assert!(

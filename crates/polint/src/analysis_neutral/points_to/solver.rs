@@ -101,6 +101,9 @@ pub struct SetGrounds {
     /// Some object reached the set through a heap slot, so the set relies on
     /// what the package stores in that field.
     pub through_slot: bool,
+    /// Every way a value from outside may reach the set, with the mark of a
+    /// store through an open base. Empty where `inflow` is `None`.
+    pub inflows: InflowSet,
 }
 
 /// The size of one solve: what went in and how much work it took. Counts
@@ -176,6 +179,9 @@ pub struct PointsToSignature {
 pub struct PointsToCallInputs {
     pub calls: Vec<PointsToCall>,
     pub signatures: BTreeMap<ObjectTokenId, PointsToSignature>,
+    /// Objects no code outside the package can write: outside code that
+    /// holds one reads what its slots hold and writes none of them.
+    pub outside_read_only: BTreeSet<ObjectTokenId>,
 }
 
 pub fn solve_points_to(
@@ -357,6 +363,8 @@ struct Object {
     signature: Option<u32>,
     /// The object's heap slots.
     slots: Vec<u32>,
+    /// No code outside the package can write the object's slots.
+    outside_read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -457,6 +465,31 @@ struct Solver<'a> {
     steps: usize,
     halted: bool,
     budget_reasons: BTreeSet<String>,
+    /// Whether heuristic inputs are held back until the rest of the solve
+    /// settles; see [`Solver::run`].
+    holding: bool,
+    /// The heuristic inputs held back, in the order they arrived.
+    held: Vec<Held>,
+    /// By callee variable of a call: its objects and precision once the
+    /// solve settled without heuristic inputs.
+    settled: HashMap<u32, (Vec<u32>, PointsToPrecision)>,
+}
+
+/// A heuristic input of the solve, held back until the rest settles.
+enum Held {
+    Seed {
+        dst: u32,
+        object: u32,
+    },
+    Copy {
+        src: u32,
+        dst: u32,
+    },
+    Bind {
+        index: usize,
+        src: u32,
+        place: Place,
+    },
 }
 
 impl<'a> Solver<'a> {
@@ -486,6 +519,12 @@ impl<'a> Solver<'a> {
             steps: 0,
             halted: false,
             budget_reasons: BTreeSet::new(),
+            // A depth bound cuts the solve by level; held inputs would
+            // reach their levels late, so a bounded solve takes them as
+            // they come.
+            holding: budget.max_indirection_depth.is_none(),
+            held: Vec::new(),
+            settled: HashMap::new(),
         }
     }
 
@@ -554,6 +593,7 @@ impl<'a> Solver<'a> {
                 identity: Vec::new(),
                 signature: None,
                 slots: Vec::new(),
+                outside_read_only: false,
             });
         }
         for (index, name) in fields.into_iter().enumerate() {
@@ -680,9 +720,18 @@ impl<'a> Solver<'a> {
                 self.objects[*object as usize].signature = Some(index);
             }
         }
+        for object in &inputs.outside_read_only {
+            if let Some(object) = self.object_index.get(object) {
+                self.objects[*object as usize].outside_read_only = true;
+            }
+        }
     }
 
     fn seed(&mut self, dst: u32, object: u32, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Seed { dst, object });
+            return;
+        }
         let seed = &mut self.vars[dst as usize].seed_precision;
         *seed = Some(seed.map_or(precision, |held| held.max(precision)));
         self.enqueue(dst, &[object]);
@@ -712,9 +761,45 @@ impl<'a> Solver<'a> {
         insert_projection(&self.var_ids, &mut self.vars[base as usize].stores, store);
     }
 
+    /// Solves to the least fixed point. Without a depth bound the solve
+    /// first settles without its heuristic inputs, records the set and the
+    /// precision of every callee variable, then adds the heuristic inputs and
+    /// settles again. A callee set the heuristic inputs did not change keeps
+    /// the precision it had without them: they reached it only with objects
+    /// that a stronger input already gave it.
+    fn run(&mut self) {
+        self.run_levels();
+        if !std::mem::take(&mut self.holding) || self.halted {
+            return;
+        }
+        let precisions = self.precisions();
+        for at in 0..self.calls.len() {
+            let callee = self.calls[at].callee;
+            if !self.settled.contains_key(&callee) {
+                let objects = self.set(callee as usize).iter().collect();
+                self.settled
+                    .insert(callee, (objects, precisions[callee as usize]));
+            }
+        }
+        for held in std::mem::take(&mut self.held) {
+            match held {
+                Held::Seed { dst, object } => {
+                    self.seed(dst, object, PointsToPrecision::Heuristic);
+                }
+                Held::Copy { src, dst } => {
+                    self.add_copy_edge(src, dst, PointsToPrecision::Heuristic);
+                }
+                Held::Bind { index, src, place } => {
+                    self.bind(index, src, place, PointsToPrecision::Heuristic);
+                }
+            }
+        }
+        self.run_levels();
+    }
+
     /// Drains the queue level by level until no level is left or the depth
     /// bound is reached.
-    fn run(&mut self) {
+    fn run_levels(&mut self) {
         loop {
             self.drain();
             if self.halted || self.deferred.is_empty() {
@@ -1029,9 +1114,12 @@ impl<'a> Solver<'a> {
 
     /// Connects every call whose callee is `callee` to the functions among
     /// `new` that have a signature: argument to parameter by position,
-    /// receiver to `this`, return to result. A parameter the call fills from
-    /// a spread, and the rest parameter, receive values the solve does not
-    /// model, so they are made heuristic instead of bound.
+    /// receiver to `this`, return to result. An argument past the positional
+    /// parameters fills the rest parameter. An argument from a spread, and
+    /// every later one, may fill any parameter from the spread's position on
+    /// and the rest parameter: it is bound to each of them. Both bindings are
+    /// heuristic: a rest parameter merges the trailing arguments of every
+    /// caller, and a spread does not say which position a value takes.
     fn apply_call_rule(&mut self, callee: u32, new: &[u32]) {
         for call_at in 0..self.vars[callee as usize].calls.len() {
             let index = self.vars[callee as usize].calls[call_at] as usize;
@@ -1045,40 +1133,39 @@ impl<'a> Solver<'a> {
                     call.result,
                 )
             };
-            let passes_arguments = !self.calls[index].arguments.is_empty();
+            let arguments = self.calls[index].arguments.len();
+            // A rest array holds the trailing arguments of every call, and a
+            // spread may fill any position: what they carry is bound, apart
+            // from the claimed tiers, since it merges callers and positions.
+            let spread_precision = PointsToPrecision::Heuristic;
             for object in new {
                 let Some(signature) = self.objects[*object as usize].signature else {
                     continue;
                 };
                 let signature = signature as usize;
+                let rest = self.signatures[signature].rest;
                 for position in 0..bound {
                     let argument = self.calls[index].arguments[position];
                     if let Some(param) = self.signatures[signature].param(position) {
                         self.bind(index, argument, param, precision);
+                    } else if let Some(rest) = rest {
+                        self.bind(index, argument, rest, spread_precision);
                     }
                 }
                 if spread {
-                    let params = &self.signatures[signature].params;
-                    let from = params.partition_point(|(position, _)| *position < bound);
-                    for at in from..params.len() {
-                        let param = self.signatures[signature].params[at].1;
-                        add_edge(
-                            &self.var_ids,
-                            &mut self.vars[callee as usize].dependencies,
-                            param.var,
-                            PointsToPrecision::Heuristic,
-                        );
+                    let from = self.signatures[signature]
+                        .params
+                        .partition_point(|(position, _)| *position < bound);
+                    for position in bound..arguments {
+                        let argument = self.calls[index].arguments[position];
+                        for at in from..self.signatures[signature].params.len() {
+                            let param = self.signatures[signature].params[at].1;
+                            self.bind(index, argument, param, spread_precision);
+                        }
+                        if let Some(rest) = rest {
+                            self.bind(index, argument, rest, spread_precision);
+                        }
                     }
-                }
-                if let Some(rest) = self.signatures[signature].rest
-                    && passes_arguments
-                {
-                    add_edge(
-                        &self.var_ids,
-                        &mut self.vars[callee as usize].dependencies,
-                        rest.var,
-                        PointsToPrecision::Heuristic,
-                    );
                 }
                 if let (Some(receiver), Some(this)) = (receiver, self.signatures[signature].this) {
                     self.bind(index, receiver, this, precision);
@@ -1097,6 +1184,10 @@ impl<'a> Solver<'a> {
     /// Copies `src` into a signature place for a call, and makes the place as
     /// weak and as incomplete as the callee set it was reached through.
     fn bind(&mut self, index: usize, src: u32, place: Place, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Bind { index, src, place });
+            return;
+        }
         let (callee, key) = (self.calls[index].callee, self.calls[index].stable_key);
         add_edge(
             &self.var_ids,
@@ -1112,6 +1203,10 @@ impl<'a> Solver<'a> {
     }
 
     fn add_copy_edge(&mut self, src: u32, dst: u32, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Copy { src, dst });
+            return;
+        }
         if !add_edge(
             &self.var_ids,
             &mut self.vars[src as usize].copies,
@@ -1274,6 +1369,9 @@ impl<'a> Solver<'a> {
     /// escaped object and call an escaped function with anything, so those
     /// slots hold an escaped object's field, the function's parameters and
     /// rest parameter an inward parameter and its `this` an inward `this`.
+    /// An object outside code cannot write is the exception: what its slots
+    /// hold escapes with it, and its slots stay as the package wrote them,
+    /// also where a store goes through an open base.
     /// Openness and escape feed each other until neither grows.
     fn open_variables(&self, precisions: &[PointsToPrecision]) -> Vec<InflowSet> {
         let mut targets = vec![false; self.vars.len()];
@@ -1335,8 +1433,10 @@ impl<'a> Solver<'a> {
                     continue;
                 }
                 let slots = &self.objects[object as usize].slots;
-                let field = InflowSet::of(Inflow::EscapedObject);
-                work.extend(slots.iter().map(|slot| (*slot, field)));
+                if !self.objects[object as usize].outside_read_only {
+                    let field = InflowSet::of(Inflow::EscapedObject);
+                    work.extend(slots.iter().map(|slot| (*slot, field)));
+                }
                 escaping.extend(slots);
                 if let Some(signature) = self.objects[object as usize].signature {
                     let signature = &self.signatures[signature as usize];
@@ -1375,11 +1475,16 @@ impl<'a> Solver<'a> {
                     .chain(&data.dependencies)
                     .map(|(dst, _)| (*dst, added)),
             );
+            // The package's own store may write these slots, through an
+            // alias the open base holds: that is more than outside code
+            // writing them, and the mark says so.
+            let through_store = added.with(InflowSet::THROUGH_OPEN_STORE);
             for store in &data.stores {
                 work.extend(
                     self.slots_by_field[store.field as usize]
                         .iter()
-                        .map(|slot| (*slot, added)),
+                        .filter(|slot| !self.slot_is_outside_read_only(**slot))
+                        .map(|slot| (*slot, through_store)),
                 );
             }
             if opened {
@@ -1391,6 +1496,13 @@ impl<'a> Solver<'a> {
             }
         }
         open
+    }
+
+    /// Whether `slot` is a slot of an object outside code cannot write.
+    fn slot_is_outside_read_only(&self, slot: u32) -> bool {
+        self.vars[slot as usize]
+            .slot
+            .is_some_and(|(object, _)| self.objects[object as usize].outside_read_only)
     }
 
     /// The variables some object reached through a heap slot: the slots, and
@@ -1419,10 +1531,8 @@ impl<'a> Solver<'a> {
                 .any(|object| self.objects[object as usize].signature.is_none())
     }
 
-    /// The arguments of a call that some callee receives in no parameter:
-    /// spread arguments, and arguments at a position its signature does not
-    /// bind. Such a callee can still read them, through its rest parameter or
-    /// `arguments`.
+    /// The arguments of a call that some callee receives in no parameter and
+    /// no rest parameter: it can still read them through `arguments`.
     fn unbound_arguments<'c>(&'c self, call: &'c Call) -> impl Iterator<Item = u32> + 'c {
         let bound = call.bound();
         let callees = self.set(call.callee as usize);
@@ -1430,16 +1540,15 @@ impl<'a> Solver<'a> {
             .iter()
             .enumerate()
             .filter(move |(position, _)| {
-                *position >= bound
-                    || callees.iter().any(|object| {
-                        self.objects[object as usize]
-                            .signature
-                            .is_none_or(|signature| {
-                                self.signatures[signature as usize]
-                                    .param(*position)
-                                    .is_none()
-                            })
-                    })
+                callees.iter().any(|object| {
+                    self.objects[object as usize]
+                        .signature
+                        .is_none_or(|signature| {
+                            let signature = &self.signatures[signature as usize];
+                            signature.rest.is_none()
+                                && (*position >= bound || signature.param(*position).is_none())
+                        })
+                })
             })
             .map(|(_, argument)| *argument)
     }
@@ -1595,6 +1704,11 @@ impl<'a> Solver<'a> {
         let incomplete = self.incomplete_variables();
         let bounded = self.bounded_variables();
         let mut precisions = self.precisions();
+        for (&var, (objects, precision)) in &self.settled {
+            if self.set(var as usize).iter().eq(objects.iter().copied()) {
+                precisions[var as usize] = *precision;
+            }
+        }
         let open = self.open_variables(&precisions);
         let through_slot = self.through_slot_variables();
         let mut grounds = BTreeMap::new();
@@ -1611,6 +1725,7 @@ impl<'a> Solver<'a> {
                     SetGrounds {
                         inflow,
                         through_slot: through_slot[var],
+                        inflows: inflow.map_or_else(InflowSet::default, |_| open[var]),
                     },
                 );
             }

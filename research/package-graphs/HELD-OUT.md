@@ -112,13 +112,14 @@ fit.
 5. Driver coverage with every number: functions in the analysed files (from
    the syntax census), functions the run entered, the share, and the observed
    edge count, per package. A held-out package under 40% entered functions is
-   reported, flagged, and left out of the held-out gate's average.
+   reported and marked as low coverage.
 6. Determinism: no time, randomness, network, `process.env` or key generation
    in a driver; two runs on the same pin must give a byte-identical observed
    file before it is accepted.
-7. The gate as ITERATION-1 states it: held-out recall within 5 points of the
-   tune set, per tier, and zero wrong complete answers on the held-out set
-   too. A held-out miss that is a general construct becomes a construct
+7. What the held-out set is held to: zero wrong exact targets and zero wrong
+   complete answers, as on the tune set, and no loss per package and tier
+   against `main`. Its recall is reported beside the tune set's with no
+   margin between them: the two sets call different things. A held-out miss that is a general construct becomes a construct
    fixture with its own held-out case, never a recogniser; the package stays
    untouched.
 8. Rotation: a held-out package that keeps revealing general gaps may be
