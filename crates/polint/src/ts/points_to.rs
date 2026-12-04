@@ -396,10 +396,13 @@ fn site_claim(
         .get(&set.variable)
         .copied()
         .unwrap_or_default();
-    let callable = set
+    // An object that is no function makes the call throw: it reaches no
+    // function, so the claim is about the functions the set holds.
+    let functions = set
         .objects
         .iter()
-        .all(|object| inputs.callable_objects.contains_key(object));
+        .filter(|object| inputs.callable_objects.contains_key(*object))
+        .collect::<Vec<_>>();
     if let Some(inflow) = grounds.inflow {
         // The package stores one function in the field the callee is read
         // from, and the one way another value reaches the site is code
@@ -409,9 +412,8 @@ fn site_claim(
         // may be such a write by the package itself, so it rules the claim
         // out, as any other kind of inflow does.
         let only_outside_writes = grounds.inflows == InflowSet::of(Inflow::EscapedObject);
-        let one_function = set.objects.len() == 1
-            && callable
-            && set.objects.iter().all(|object| {
+        let one_function = functions.len() == 1
+            && functions.iter().all(|object| {
                 invokes_compatibly(
                     inputs,
                     callsite.callsite_node,
@@ -431,12 +433,12 @@ fn site_claim(
         }
         return EdgeClaim::Open(inflow);
     }
-    if set.precision > PointsToPrecision::LocalFlowSensitive || !callable {
+    if set.precision > PointsToPrecision::LocalFlowSensitive {
         return EdgeClaim::Unassigned;
     }
-    match set.objects.len() {
+    match functions.len() {
         0 => EdgeClaim::Unassigned,
-        1 if !set.objects.iter().all(|object| {
+        1 if !functions.iter().all(|object| {
             invokes_compatibly(
                 inputs,
                 callsite.callsite_node,

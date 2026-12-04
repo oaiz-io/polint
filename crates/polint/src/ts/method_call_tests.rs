@@ -1070,3 +1070,30 @@ fn a_callee_read_through_a_getter_calls_the_getter() {
         .collect::<BTreeSet<_>>();
     assert!(reached.contains("go"), "{answer:?}");
 }
+
+/// Calling an object that is no function throws, so the module object the
+/// interop helper's other branch (`{ default: obj }.default`) puts beside the
+/// export gives the call no callee: the export is the one function it
+/// reaches, and the claim is exact.
+#[test]
+fn a_module_object_beside_a_function_does_not_keep_the_call_from_being_exact() {
+    let files = [
+        ("main.js", INTEROP_DEFAULTS),
+        (
+            "first.js",
+            "function first() { return 1; }\nexports.default = first;\n",
+        ),
+        (
+            "second.js",
+            "function second() { return 2; }\nexports.default = second;\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let (answer, _) = served_with_apart(&files, "(0, _first.default)()", capabilities);
+        assert_eq!(
+            answer.exact,
+            BTreeSet::from(["first".to_string()]),
+            "{answer:?}"
+        );
+    }
+}

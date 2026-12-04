@@ -1865,6 +1865,12 @@ impl<'a> Solve<'a> {
                             pad = Some(pad.map_or(params, |held| held.max(params)));
                         }
                         Token::Prim | Token::Unknown => {}
+                        // Calling an object the package made, or a module
+                        // object, throws: it gives the site no callee.
+                        Token::Object(
+                            _,
+                            Obj::Site(_) | Obj::Exports | Obj::Module | Obj::Namespace,
+                        ) => {}
                         _ => {
                             pad = None;
                             break;

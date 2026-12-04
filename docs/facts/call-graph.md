@@ -124,6 +124,13 @@ Every edge belongs to one tier, read from its precision:
 An answer the engine marks ambiguous is never served as exact: the view
 reports it as `Conservative` whatever its analysis claimed.
 
+A callee that may also be a value that is no function (an object the
+package made, a module's `exports` object) throws on that path and reaches
+nothing there. Such a value does not keep the functions the callee holds
+from being claimed: `(0, _a.default)()` after Babel's interop helper, whose
+other branch reads `default` from `{ default: obj }`, is exact when module
+`a` exports one function there.
+
 An exact edge says which callee the call reaches. It does not say the answer
 is complete: whether the call may also reach something else is the call
 site's own state (`polint unknowns` lists the open sites). One kind of exact
