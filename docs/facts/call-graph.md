@@ -245,6 +245,13 @@ Such a heuristic input weakens only the calls it brings a function to: the
 solve settles without its heuristic inputs first, and a callee set they
 leave as it was keeps the precision it had without them.
 
+A member under a symbol key (`Symbol.iterator`, `Symbol.hasInstance`, or a
+symbol from `Symbol(...)` / `Symbol.for(...)`) is no field a string key
+names: installing one, directly or with `Object.defineProperty`, leaves the
+object's named fields as they were, and a call through one of them keeps its
+answer. A function under a symbol key escapes, since the runtime calls it
+with values of its own.
+
 A function installed on an object under a key the analysis cannot fold
 (`methods.forEach(m => { app[m] = function () { ... } })`) is a method of
 that object: `this` in it holds the object's receivers, as in a method

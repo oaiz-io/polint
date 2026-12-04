@@ -1097,3 +1097,29 @@ fn a_module_object_beside_a_function_does_not_keep_the_call_from_being_exact() {
         );
     }
 }
+
+// Node: `new B({})` runs both initialisers; `{} instanceof A` is false.
+const SYMBOL_KEYED: &str = r#"
+export function make(name, initializer) {
+  function init(inst, def) { initializer(inst, def); }
+  function _(def) { init(this, def); return this; }
+  Object.defineProperty(_, "init", { value: init });
+  Object.defineProperty(_, Symbol.hasInstance, { value: (inst) => inst && inst.name === name });
+  return _;
+}
+export const A = make("A", (inst, def) => {});
+export const B = make("B", (inst, def) => { A.init(inst, def); });
+"#;
+
+/// A member under a symbol key is no field a string names: installing one
+/// leaves the object's named fields as they were, and `A.init` keeps its one
+/// function.
+#[test]
+fn a_symbol_keyed_member_leaves_named_fields_closed() {
+    let answer = served(SYMBOL_KEYED, "A.init(inst, def)");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["init".to_string()]),
+        "{answer:?}"
+    );
+}

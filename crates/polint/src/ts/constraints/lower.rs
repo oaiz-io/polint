@@ -219,6 +219,10 @@ struct Lowerer<'s> {
 /// accessors, and methods under a computed key that is not a literal.
 const UNNAMED_MEMBER: &str = "$member";
 
+/// The field that holds the members of an object under symbol keys. A read
+/// by a string key never finds one.
+const SYMBOL_KEY: &str = "$symbol";
+
 /// The field that holds the getter (or the setter) of `field`: a read of
 /// `field` from an object that has one runs it.
 pub(super) fn accessor_field(getter: bool, field: &str) -> Box<str> {
@@ -357,6 +361,11 @@ impl Lowerer<'_> {
     }
 
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
+        if &*field == SYMBOL_KEY {
+            // The runtime reads symbol-keyed members itself (`instanceof`,
+            // `for…of`) and calls them with values of its own.
+            self.sink(src);
+        }
         self.field_sources
             .entry(base)
             .or_default()
@@ -1454,6 +1463,9 @@ impl Lowerer<'_> {
 
     /// The field a computed key names when it is a literal.
     fn expression_field(&mut self, expression: &Expression<'_>) -> Option<Box<str>> {
+        if self.is_symbol_key(expression) {
+            return Some(SYMBOL_KEY.into());
+        }
         let folded = self.constant_string(expression, 0).or_else(|| {
             match expression.get_inner_expression() {
                 Expression::StringLiteral(literal) => Some(literal.value.to_string()),
@@ -1472,6 +1484,26 @@ impl Lowerer<'_> {
         let value = self.expression(expression);
         self.sink(value);
         None
+    }
+
+    /// Whether `expression` is a symbol: a well-known one (`Symbol.iterator`)
+    /// or one `Symbol(...)` or `Symbol.for(...)` makes. A symbol key never
+    /// names a field a string key names.
+    pub(super) fn is_symbol_key(&mut self, expression: &Expression<'_>) -> bool {
+        let symbol = |lowerer: &mut Self, expression: &Expression<'_>| {
+            matches!(expression.get_inner_expression(), Expression::Identifier(reference)
+                if reference.name == "Symbol" && lowerer.reference_local(reference).is_none())
+        };
+        match expression.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => symbol(self, &member.object),
+            Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+                Expression::StaticMemberExpression(member) => {
+                    member.property.name == "for" && symbol(self, &member.object)
+                }
+                callee => symbol(self, callee),
+            },
+            _ => false,
+        }
     }
 
     fn constant_string(&self, expression: &Expression<'_>, depth: u8) -> Option<String> {

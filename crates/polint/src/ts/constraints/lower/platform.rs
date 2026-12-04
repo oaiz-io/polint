@@ -11,6 +11,10 @@ pub(super) struct BoundValue {
     prefix: Vec<FlowVar>,
 }
 
+/// The property a symbol key stands for between the call and its operation;
+/// no string key names it.
+const SYMBOL_PROPERTY: &str = "\u{0}symbol";
+
 impl Lowerer<'_> {
     fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
         match expression.get_inner_expression() {
@@ -80,6 +84,14 @@ impl Lowerer<'_> {
             .get(1)
             .and_then(Argument::as_expression)
             .and_then(|expression| self.constant_string(expression, 0));
+        // A symbol key is a property of its own, never one a string names.
+        let property = property.or_else(|| {
+            call.arguments
+                .get(1)
+                .and_then(Argument::as_expression)
+                .is_some_and(|expression| self.is_symbol_key(expression))
+                .then(|| SYMBOL_PROPERTY.to_string())
+        });
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let value = self.instantiate(
             selector,
@@ -353,13 +365,12 @@ impl Lowerer<'_> {
             }
             Some(Operation::DefineProperty) => {
                 if let Some(property) = property {
-                    self.define_descriptor(
-                        site,
-                        model,
-                        arg(0),
-                        &format!("exact:{property}"),
-                        arg(2),
-                    );
+                    let field = if property == SYMBOL_PROPERTY {
+                        SYMBOL_KEY.to_string()
+                    } else {
+                        format!("exact:{property}")
+                    };
+                    self.define_descriptor(site, model, arg(0), &field, arg(2));
                 } else {
                     self.rewrite(arg(0));
                     self.sink(arg(2));
