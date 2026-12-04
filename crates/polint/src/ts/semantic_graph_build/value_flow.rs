@@ -627,6 +627,9 @@ impl FileProjection<'_, '_> {
             });
             return;
         }
+        if let Some((base, getters)) = described.accessor_reads.get(&index) {
+            self.accessor_call(index, call, *base, getters);
+        }
         let callee = self.var(call.callee, false);
         let receiver = call.receiver.map(|receiver| self.var(receiver, false));
         let mut arguments = call
@@ -876,6 +879,61 @@ impl FileProjection<'_, '_> {
             Token::Unknown | Token::Prim | Token::Outside(..) => {}
         }
         tmp
+    }
+
+    /// The getters the read of a call's callee runs: each is a target of the
+    /// call, as a model edge, and runs with the object read from as `this`
+    /// at an internal call site, its return being the value read.
+    fn accessor_call(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        base: FlowVar,
+        getters: &BTreeSet<Token>,
+    ) {
+        let source = self.nodes.callsite(call.site);
+        let callee = self.place(format!(
+            "accessor-callee#{}:{}#{index}",
+            call.site.0, call.site.1
+        ));
+        for token in getters {
+            let Token::Function(file, span) = token else {
+                continue;
+            };
+            let Some(function) = self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+            else {
+                continue;
+            };
+            let target = function.node;
+            self.push(ConstraintKind::CopyEdge {
+                dst: callee,
+                src: target,
+            });
+            if let Some(source) = source {
+                self.push(ConstraintKind::ModelEdge {
+                    source,
+                    target,
+                    language: "javascript".into(),
+                    scope: self.path.clone(),
+                    confidence: "conservative".into(),
+                    evidence: vec![
+                        format!("{}accessor", platform::EVIDENCE_PREFIX),
+                        platform::digest_evidence(),
+                    ],
+                });
+            }
+        }
+        let callsite = self.place(format!("accessor#{}:{}#{index}", call.site.0, call.site.1));
+        let receiver = self.var(base, false);
+        let result = self.var(call.callee, true);
+        self.push(ConstraintKind::CallConstraint {
+            callsite,
+            callee: Some(callee),
+            receiver: Some(receiver),
+            arguments: Vec::new(),
+            spread_from: None,
+            result: Some(result),
+        });
     }
 
     fn place(&mut self, local: String) -> SemanticNodeId {

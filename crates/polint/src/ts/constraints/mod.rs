@@ -25,6 +25,11 @@ pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 /// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
 /// makes them methods of the object, which receive its receivers as `this`.
 pub(crate) const KEYED_MEMBER: &str = "$keyed";
+
+/// The prefixes of the fields that hold the getter and the setter of a
+/// field: `$get:exact:size` holds the getter of `size`.
+pub(crate) const GETTER_PREFIX: &str = "$get:";
+pub(crate) const SETTER_PREFIX: &str = "$set:";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;

@@ -74,6 +74,10 @@ pub(crate) struct Described {
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
+    /// Calls (by index) whose callee is read from an object that has a
+    /// getter for the field: the variable read from, and the getters the
+    /// read runs.
+    pub(crate) accessor_reads: BTreeMap<usize, (FlowVar, BTreeSet<Token>)>,
 }
 
 /// Solves every file together. A request is linked only to a lowered file;
@@ -1430,6 +1434,71 @@ impl<'a> Solve<'a> {
         true
     }
 
+    /// The getters a read of the field of load `row` from `base` runs: those
+    /// the objects `base` holds, or an object on their prototype chains,
+    /// keep for the field.
+    fn getters_read(&self, file: usize, row: usize, base: FlowVar) -> BTreeSet<Token> {
+        let mut getters = BTreeSet::new();
+        let FlowRow::Load { field, .. } = &self.files[file].rows[row] else {
+            return getters;
+        };
+        let Some(&getter) = self
+            .fields
+            .get(format!("{}{field}", super::GETTER_PREFIX).as_str())
+        else {
+            return getters;
+        };
+        let functions = |slot: usize, into: &mut BTreeSet<Token>| {
+            into.extend(self.sets[slot].iter().filter_map(|value| {
+                let value = self.tokens[value as usize];
+                matches!(value, Token::Function(..)).then_some(value)
+            }));
+        };
+        let base_file = if matches!(base, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
+            usize::MAX
+        } else {
+            file
+        };
+        let Some(&node) = self.index.get(&(base_file, base)) else {
+            return getters;
+        };
+        let mut seen = BTreeSet::new();
+        let mut frontier: Vec<Tok> = self.sets[node]
+            .iter()
+            .filter(|token| *token != UNKNOWN && *token != PRIM)
+            .collect();
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for token in frontier {
+                if !seen.insert(token) {
+                    continue;
+                }
+                if let Some(&slot) = self.slots.get(&(token, getter)) {
+                    functions(slot, &mut getters);
+                    continue;
+                }
+                // A field the object holds itself hides a getter further up.
+                if self.stored.contains(&(token, self.fields[field.as_ref()])) {
+                    continue;
+                }
+                for link in [self.proto, self.copied] {
+                    if let Some(&link) = self.slots.get(&(token, link)) {
+                        next.extend(
+                            self.sets[link]
+                                .iter()
+                                .filter(|parent| *parent != UNKNOWN && *parent != PRIM),
+                        );
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        getters
+    }
+
     /// Makes the outside instance of each function that outside code can
     /// reach and construct with, and whose `prototype` the program reads:
     /// an escaped object that inherits from what `prototype` holds, and
@@ -1767,6 +1836,16 @@ impl<'a> Solve<'a> {
                     } else {
                         file
                     };
+                if call.model.is_none() {
+                    for &(row, base) in loads_by_dst.get(&call.callee).into_iter().flatten() {
+                        let getters = self.getters_read(file, row, base);
+                        if !getters.is_empty() {
+                            self.descriptions[file]
+                                .accessor_reads
+                                .insert(index, (base, getters));
+                        }
+                    }
+                }
                 let set = &self.sets[self.index[&(callee_file, call.callee)]];
                 if call.model.is_some() {
                     self.descriptions[file].model_targets.insert(

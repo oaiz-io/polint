@@ -243,6 +243,17 @@ A function installed on an object under a key the analysis cannot fold
 that object: `this` in it holds the object's receivers, as in a method
 stored under a name.
 
+A read that runs a getter calls it. When the callee of a call is read from
+an object that defines a getter for that key (a `get` accessor of a class or
+an object literal, or `Object.defineProperty` / `defineProperties` /
+`Object.create` with a `get` descriptor under a key the analysis can name),
+the call also reaches the getter, as a `Model` edge in the `Conservative`
+tier, and what the getter returns is a value of the callee. A field the
+object holds itself hides a getter further up its prototype chain. Getters
+under a key the analysis cannot name are not followed: any read of the
+object might run them. Reads that are not the callee of a call, and writes
+that run a setter, have no call site of their own, so they have no edge.
+
 A function of the file whose body is a single `return` of its parameters,
 their fields, literals, `&&`, `||`, `??`, `?:` and at most one object
 literal, and whose binding is never written, is answered at each call with

@@ -35,8 +35,8 @@ use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
 use super::{
-    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, Invocable,
-    KEYED_MEMBER, LoweredFunction, TsValueFlows,
+    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, GETTER_PREFIX,
+    Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -218,6 +218,16 @@ struct Lowerer<'s> {
 /// The field that holds the members of a class the rows cannot read by name:
 /// accessors, and methods under a computed key that is not a literal.
 const UNNAMED_MEMBER: &str = "$member";
+
+/// The field that holds the getter (or the setter) of `field`: a read of
+/// `field` from an object that has one runs it.
+pub(super) fn accessor_field(getter: bool, field: &str) -> Box<str> {
+    format!(
+        "{}{field}",
+        if getter { GETTER_PREFIX } else { SETTER_PREFIX }
+    )
+    .into()
+}
 
 fn flow_span(span: Span) -> FlowSpan {
     (span.start, span.end)
@@ -691,6 +701,15 @@ impl Lowerer<'_> {
                         {
                             self.store(base, field, function);
                         } else {
+                            if let Some(field) = &field
+                                && matches!(
+                                    method.kind,
+                                    MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                                )
+                            {
+                                let getter = method.kind == MethodDefinitionKind::Get;
+                                self.store(base, accessor_field(getter, field), function);
+                            }
                             // An accessor, or a method under a key the rows
                             // cannot name, runs for whoever reads or calls
                             // it: it escapes with the object that holds it.
@@ -1984,6 +2003,10 @@ impl Lowerer<'_> {
                 }),
                 value => self.expression(value),
             };
+            if let Some(field) = &field {
+                let getter = property.kind == PropertyKind::Get;
+                self.store(instance, accessor_field(getter, field), value);
+            }
             self.sink(value);
             self.rewrite(instance);
             return;

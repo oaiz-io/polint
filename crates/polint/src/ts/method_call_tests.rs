@@ -1029,3 +1029,44 @@ fn a_method_installed_under_a_computed_key_receives_its_objects_receivers() {
         "{answer:?}"
     );
 }
+
+// Node: `useBox(new Box())` and `useDefined()` both return 1.
+const GETTER_CALLEES: &str = r#"
+function impl() { return 1; }
+class Box {
+  get run() { return impl; }
+}
+function useBox(box) { return box.run(); }
+const defined = {};
+Object.defineProperty(defined, "go", { get: function go() { return impl; } });
+function useDefined() { return defined.go(); }
+useBox(new Box());
+module.exports = { Box, useBox, useDefined };
+"#;
+
+/// A read that runs a getter calls it: the call whose callee is read from an
+/// object with a getter for the key reaches the getter, beside what the
+/// getter returns.
+#[test]
+fn a_callee_read_through_a_getter_calls_the_getter() {
+    let answer = served(GETTER_CALLEES, "box.run()");
+    let reached = answer
+        .exact
+        .iter()
+        .chain(&answer.conservative)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert!(reached.contains("impl"), "{answer:?}");
+    assert!(
+        reached.iter().any(|name| name.contains("run")),
+        "{answer:?}"
+    );
+    let answer = served(GETTER_CALLEES, "defined.go()");
+    let reached = answer
+        .exact
+        .iter()
+        .chain(&answer.conservative)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert!(reached.contains("go"), "{answer:?}");
+}

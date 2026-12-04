@@ -623,6 +623,7 @@ impl Lowerer<'_> {
         }
         if let Some(getters) = fields.get("exact:get") {
             for &getter in getters {
+                self.store(target, super::accessor_field(true, field), getter);
                 let returned = self.model_invoke(site, model, getter, target, Vec::new(), None);
                 self.store(target, field.into(), returned);
             }
@@ -630,6 +631,7 @@ impl Lowerer<'_> {
         }
         if let Some(setters) = fields.get("exact:set") {
             for &setter in setters {
+                self.store(target, super::accessor_field(false, field), setter);
                 self.sink(setter);
             }
             self.rewrite(target);
