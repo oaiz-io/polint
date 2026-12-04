@@ -210,7 +210,15 @@ code may hand it in:
 - a field read from a value outside code passes in (a parameter of an
   exported function, say) is also read from every such instance: `cmd.name()`
   lists the `name` method of each class outside code can construct that has
-  or inherits one.
+  or inherits one. When the function calls methods on the parameter
+  unconditionally (in the straight-line statements that open its body, not
+  under `&&`, `||`, `??`, `?:`, an optional chain or a nested function), only
+  the instances whose class has or inherits every one of those methods are
+  read: `option.name(); option.attributeName();` lists the `name` of the
+  classes that also have `attributeName`. Any other value would make one of
+  those calls throw. When no class meets them, the value is none of the
+  package's instances, and the read lists every class with the method, as
+  without the calls.
 
 These edges are `Conservative`, and the site stays open with the inflow that
 reached it (`InwardThis`, `InwardParameter`, `EscapedObject`): outside code may

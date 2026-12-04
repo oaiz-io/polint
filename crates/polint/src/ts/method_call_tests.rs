@@ -895,3 +895,77 @@ fn values_through_a_rest_parameter_and_apply_reach_their_calls_apart() {
         );
     }
 }
+
+// Node: `addOption(new Option("o"))` returns "o:o", and `describe(cmd)` returns
+// "c" for a `Command` and "o" for an `Option` (or "o?" beside a flag check);
+// `report` works with an object of the caller's own that has `flush`.
+const REQUIRED_METHODS: &str = r#"
+class Option {
+  constructor(name) { this.value = name; }
+  name() { return this.value; }
+  attributeName() { return this.value; }
+}
+class Command {
+  constructor(name) { this.value = name; }
+  name() { return this.value; }
+}
+function addOption(option) {
+  const oname = option.name();
+  const attribute = option.attributeName();
+  return oname + ":" + attribute;
+}
+function describe(entry) {
+  if (entry.attributeName) {
+    return entry.name() + "?";
+  }
+  return entry.name();
+}
+function guarded(item, flag) {
+  const name = item.name();
+  return flag && item.attributeName();
+}
+function report(target) {
+  target.flush();
+  return target.name();
+}
+module.exports = { Option, Command, addOption, describe, guarded, report };
+"#;
+
+/// A value outside code passes in that lacks a method the function calls on
+/// the parameter unconditionally would make that call throw: `option.name()`
+/// is answered from the classes that also have `attributeName`. The site
+/// stays open for any other value.
+#[test]
+fn a_parameter_is_read_from_the_classes_with_every_method_called_on_it() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "option.name()"),
+        candidates(&["Option.name"])
+    );
+    assert_eq!(
+        served(REQUIRED_METHODS, "option.attributeName()"),
+        candidates(&["Option.attributeName"])
+    );
+}
+
+/// A method called under a condition, or after a branch, is no requirement.
+#[test]
+fn a_method_called_conditionally_does_not_narrow_a_parameter() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "entry.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+    assert_eq!(
+        served(REQUIRED_METHODS, "item.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+}
+
+/// A requirement no class of the package meets does not explain the value:
+/// the read keeps every class that has the method.
+#[test]
+fn a_requirement_no_class_meets_keeps_every_candidate() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "target.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+}

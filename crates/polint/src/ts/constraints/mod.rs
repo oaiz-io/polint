@@ -146,6 +146,10 @@ pub(crate) struct TsValueFlows {
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
     pub(crate) rewritten: Vec<FlowVar>,
+    /// The binding of a parameter, with the methods its function calls on
+    /// it unconditionally. An outside instance without each of them is not
+    /// read through it.
+    pub(crate) required: Vec<(FlowVar, Vec<Box<str>>)>,
 }
 
 /// Lowers a file that was not lowered during extraction.

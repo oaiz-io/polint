@@ -266,7 +266,13 @@ struct Load {
     /// of a method holds from outside is given by the objects the method is
     /// stored on.
     outside: bool,
+    /// The methods an outside instance needs to be read through this load:
+    /// an index into the requirements, or [`NO_REQUIREMENT`].
+    require: u32,
 }
+
+/// The requirement of a [`Load`] any outside instance meets.
+const NO_REQUIREMENT: u32 = u32::MAX;
 
 /// The file of a [`Load`] that reads a field from the outside instances.
 const OUTSIDE_FIELD: usize = usize::MAX;
@@ -407,10 +413,21 @@ struct Solve<'a> {
     /// outside code writing a field of an object it holds. Every node an
     /// edge reaches from one holds such a value too.
     plain_unknown: Vec<usize>,
-    /// By field: the node that reads it from every outside instance, in the
-    /// order they were made.
-    outside_fields: HashMap<usize, usize>,
-    outside_field_list: Vec<(usize, usize)>,
+    /// By field and requirement: the node that reads the field from every
+    /// outside instance that meets the requirement, in the order they were
+    /// made.
+    outside_fields: HashMap<(usize, u32), usize>,
+    outside_field_list: Vec<(usize, u32, usize)>,
+    /// The fields of the methods each requirement names, and the
+    /// requirements by those fields.
+    requirements: Vec<Vec<usize>>,
+    requirement_ids: HashMap<Vec<usize>, u32>,
+    /// Reads of a field from an outside instance that did not meet the
+    /// requirement when last checked: field, requirement, node, instance.
+    unmet: Vec<(usize, u32, usize, Tok)>,
+    /// The nodes of [`Solve::outside_field`] that read at least one outside
+    /// instance.
+    reading: HashSet<usize>,
     /// Loads, by file and row, of a field from an outside value, which also
     /// read the field from every outside instance.
     outside_reads: HashSet<(usize, usize)>,
@@ -468,6 +485,10 @@ impl<'a> Solve<'a> {
             plain_unknown: Vec::new(),
             outside_fields: HashMap::new(),
             outside_field_list: Vec::new(),
+            requirements: Vec::new(),
+            requirement_ids: HashMap::new(),
+            unmet: Vec::new(),
+            reading: HashSet::new(),
             outside_reads: HashSet::new(),
         };
         solve.sink = solve.var(0, FlowVar::Sink);
@@ -726,6 +747,19 @@ impl<'a> Solve<'a> {
             }
             let mut written = BTreeSet::new();
             let mut read = BTreeSet::new();
+            let mut required = HashMap::<FlowVar, u32>::new();
+            for (binding, methods) in &flows.required {
+                let mut fields: Vec<usize> =
+                    methods.iter().map(|method| self.field(method)).collect();
+                fields.sort_unstable();
+                fields.dedup();
+                let next = self.requirements.len() as u32;
+                let id = *self.requirement_ids.entry(fields.clone()).or_insert(next);
+                if id == next {
+                    self.requirements.push(fields);
+                }
+                required.insert(*binding, id);
+            }
             // Outside code hands a receiver in through a parameter: the
             // parameters, and the bindings a parameter is copied into.
             let mut copies_from = HashMap::<FlowVar, Vec<FlowVar>>::new();
@@ -768,6 +802,7 @@ impl<'a> Solve<'a> {
                         read.insert(*base);
                         let outside =
                             matches!(base, FlowVar::Param(..)) || receivers.contains(base);
+                        let require = required.get(base).copied().unwrap_or(NO_REQUIREMENT);
                         let (dst, base, field) = (
                             self.var(file, *dst),
                             self.var(file, *base),
@@ -779,6 +814,7 @@ impl<'a> Solve<'a> {
                             dst,
                             field,
                             outside,
+                            require,
                         });
                     }
                     FlowRow::Store { base, field, src } => {
@@ -970,7 +1006,7 @@ impl<'a> Solve<'a> {
                 && !self.internal[load.field]
                 && load.field != self.proto
             {
-                let node = self.outside_field(load.field);
+                let node = self.outside_field(load.field, load.require);
                 self.edge(node, load.dst);
                 self.outside_reads.insert((load.file, load.row));
             }
@@ -1277,31 +1313,121 @@ impl<'a> Solve<'a> {
         escaped
     }
 
-    /// The node that reads `field` from every outside instance, now and as
-    /// more are made.
-    fn outside_field(&mut self, field: usize) -> usize {
-        if let Some(&node) = self.outside_fields.get(&field) {
+    /// The node that reads `field` from every outside instance that meets
+    /// `require`, now and as more are made.
+    fn outside_field(&mut self, field: usize, require: u32) -> usize {
+        if let Some(&node) = self.outside_fields.get(&(field, require)) {
             return node;
         }
         let node = self.node(None);
-        self.outside_fields.insert(field, node);
-        self.outside_field_list.push((field, node));
+        self.outside_fields.insert((field, require), node);
+        self.outside_field_list.push((field, require, node));
         for index in 0..self.outside.len() {
             let instance = self.outside[index];
-            self.read_outside(field, node, instance);
+            self.read_outside(field, require, node, instance);
         }
         node
     }
 
-    fn read_outside(&mut self, field: usize, node: usize, instance: Tok) {
+    fn read_outside(&mut self, field: usize, require: u32, node: usize, instance: Tok) {
+        if require != NO_REQUIREMENT && !self.meets(instance, require) {
+            self.unmet.push((field, require, node, instance));
+            return;
+        }
+        self.reading.insert(node);
         let load = Load {
             file: OUTSIDE_FIELD,
             row: usize::MAX,
             dst: node,
             field,
             outside: false,
+            require: NO_REQUIREMENT,
         };
         self.load(load, instance);
+    }
+
+    /// Whether `instance` has each method of `require`: a function the
+    /// package stores in the field on the instance or along its prototype
+    /// chain. A chain through an unknown object, past the depth limit or
+    /// through a cycle may have any.
+    fn meets(&self, instance: Tok, require: u32) -> bool {
+        self.requirements[require as usize]
+            .iter()
+            .all(|&field| self.has_method(instance, field))
+    }
+
+    fn has_method(&self, instance: Tok, field: usize) -> bool {
+        let mut seen = BTreeSet::from([instance]);
+        let mut frontier = vec![instance];
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for token in frontier {
+                if let Some(&slot) = self.slots.get(&(token, field))
+                    && self.sets[slot].iter().any(|value| {
+                        matches!(
+                            self.tokens[value as usize],
+                            Token::Function(..) | Token::Outside(..)
+                        )
+                    })
+                {
+                    return true;
+                }
+                for link in [self.proto, self.copied] {
+                    let Some(&link) = self.slots.get(&(token, link)) else {
+                        continue;
+                    };
+                    for parent in self.sets[link].iter() {
+                        if parent == UNKNOWN {
+                            return true;
+                        }
+                        if parent != PRIM && seen.insert(parent) {
+                            next.push(parent);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            frontier = next;
+        }
+        true
+    }
+
+    /// Reads through the outside instances that have come to meet their
+    /// requirement since last checked; says whether any did.
+    fn meet_requirements(&mut self) -> bool {
+        let unmet = std::mem::take(&mut self.unmet);
+        let mut met = false;
+        for (field, require, node, instance) in unmet {
+            if self.meets(instance, require) {
+                met = true;
+            }
+            self.read_outside(field, require, node, instance);
+        }
+        met
+    }
+
+    /// A requirement no outside instance meets does not explain the value:
+    /// it is no instance of the package's classes, and their fields say
+    /// nothing about it. Such a read reads every outside instance, as it
+    /// does without a requirement. Says whether any read was made.
+    fn read_unexplained(&mut self) -> bool {
+        let unexplained: Vec<(usize, usize, Tok)> = self
+            .unmet
+            .iter()
+            .filter(|(_, _, node, _)| !self.reading.contains(node))
+            .map(|&(field, _, node, instance)| (field, node, instance))
+            .collect();
+        if unexplained.is_empty() {
+            return false;
+        }
+        let reading = &self.reading;
+        self.unmet.retain(|(_, _, node, _)| reading.contains(node));
+        for (field, node, instance) in unexplained {
+            self.read_outside(field, NO_REQUIREMENT, node, instance);
+        }
+        true
     }
 
     /// Makes the outside instance of each function that outside code can
@@ -1335,8 +1461,8 @@ impl<'a> Solve<'a> {
             self.boundary(instance, true);
             self.outside.push(instance);
             for at in 0..self.outside_field_list.len() {
-                let (field, node) = self.outside_field_list[at];
-                self.read_outside(field, node, instance);
+                let (field, require, node) = self.outside_field_list[at];
+                self.read_outside(field, require, node, instance);
             }
             made = true;
         }
@@ -1505,7 +1631,11 @@ impl<'a> Solve<'a> {
                 // from the propagated sets, once they are settled.
                 let constructed = self.construct_outside();
                 let received = self.receive_outside();
-                if !(constructed || received || self.chains_changed) && self.queue.is_empty() {
+                let met = self.meet_requirements();
+                if !(constructed || received || met || self.chains_changed)
+                    && self.queue.is_empty()
+                    && !self.read_unexplained()
+                {
                     break;
                 }
             }

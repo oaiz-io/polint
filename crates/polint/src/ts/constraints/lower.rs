@@ -8,6 +8,7 @@
 //! intrinsics, auto-accessors) stop the walk, and the file is not lowered.
 
 mod platform;
+mod required;
 mod wrappers;
 
 /// The arguments an implicit derived constructor hands to its parent one to
@@ -478,6 +479,17 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Records the methods the function of `params` calls on its
+    /// parameters unconditionally, by the parameters' bindings.
+    fn require(&mut self, params: &FormalParameters<'_>, statements: &[Statement<'_>]) {
+        for (symbol, methods) in required::required_methods(params, statements, self.scoping) {
+            let local = self.local(symbol);
+            self.flows
+                .required
+                .push((local, methods.into_iter().collect()));
+        }
+    }
+
     /// Lowers a function with a body at `span`, the span the frontend gives
     /// its function, and returns its function object. `invocable` says how
     /// its syntactic position lets it be invoked: an async function or a
@@ -516,6 +528,7 @@ impl Lowerer<'_> {
         });
         self.suspended_return(span, function.r#async || function.generator);
         self.bind_params(span, &function.params);
+        self.require(&function.params, &body.statements);
         self.statements(&body.statements);
         self.frames.pop();
         let invocable = Invocable {
@@ -545,6 +558,7 @@ impl Lowerer<'_> {
         });
         self.suspended_return(span, arrow.r#async);
         self.bind_params(span, &arrow.params);
+        self.require(&arrow.params, &arrow.body.statements);
         if arrow.expression {
             if let Some(Statement::ExpressionStatement(statement)) = arrow.body.statements.first() {
                 let value = self.expression(&statement.expression);
