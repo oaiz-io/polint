@@ -458,6 +458,13 @@ impl FileProjection<'_, '_> {
                     src: prim,
                 });
             }
+            if flows.rests.contains(&function.span) {
+                let rest = self.signature_node(node, "function_rest", None);
+                self.push(ConstraintKind::CopyEdge {
+                    dst: rest,
+                    src: prim,
+                });
+            }
         }
 
         // A module namespace object is written by its module alone: outside
@@ -799,6 +806,10 @@ impl FileProjection<'_, '_> {
                 Some(function) => self.signature_node(function, "function_return", None),
                 None => self.var(missing, written),
             },
+            FlowVar::Rest(span) => match nodes.function(span) {
+                Some(function) => self.signature_node(function, "function_rest", None),
+                None => self.var(missing, written),
+            },
         };
         self.places.insert((var, written), node);
         node
@@ -818,6 +829,7 @@ impl FileProjection<'_, '_> {
                 format!("{}#{position}", function.key),
             ),
             ("function_this", _) => (NodeKind::FunctionThis(id), function.key.clone()),
+            ("function_rest", _) => (NodeKind::FunctionRest(id), function.key.clone()),
             _ => (NodeKind::FunctionReturn(id), function.key.clone()),
         };
         self.builder.intern_node(

@@ -52,6 +52,9 @@ pub(crate) enum FlowVar {
     This(FlowSpan),
     /// The returned value of the function with this span.
     Return(FlowSpan),
+    /// The elements of the rest parameter of the function with this span:
+    /// the arguments past its positional parameters.
+    Rest(FlowSpan),
     /// A value the rows do not describe.
     Open,
     /// Values that reach code the rows do not describe: they escape.
@@ -138,6 +141,8 @@ pub(crate) struct TsValueFlows {
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,
     pub(crate) functions: Vec<LoweredFunction>,
+    /// The functions with a rest parameter, each with a [`FlowVar::Rest`].
+    pub(crate) rests: Vec<FlowSpan>,
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
     pub(crate) rewritten: Vec<FlowVar>,

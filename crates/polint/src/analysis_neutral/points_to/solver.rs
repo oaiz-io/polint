@@ -1043,9 +1043,12 @@ impl<'a> Solver<'a> {
 
     /// Connects every call whose callee is `callee` to the functions among
     /// `new` that have a signature: argument to parameter by position,
-    /// receiver to `this`, return to result. A parameter the call fills from
-    /// a spread, and the rest parameter, receive values the solve does not
-    /// model, so they are made heuristic instead of bound.
+    /// receiver to `this`, return to result. An argument past the positional
+    /// parameters fills the rest parameter. An argument from a spread, and
+    /// every later one, may fill any parameter from the spread's position on
+    /// and the rest parameter: it is bound to each of them. Both bindings are
+    /// heuristic: a rest parameter merges the trailing arguments of every
+    /// caller, and a spread does not say which position a value takes.
     fn apply_call_rule(&mut self, callee: u32, new: &[u32]) {
         for call_at in 0..self.vars[callee as usize].calls.len() {
             let index = self.vars[callee as usize].calls[call_at] as usize;
@@ -1059,40 +1062,39 @@ impl<'a> Solver<'a> {
                     call.result,
                 )
             };
-            let passes_arguments = !self.calls[index].arguments.is_empty();
+            let arguments = self.calls[index].arguments.len();
+            // A rest array holds the trailing arguments of every call, and a
+            // spread may fill any position: what they carry is bound, apart
+            // from the claimed tiers, since it merges callers and positions.
+            let spread_precision = PointsToPrecision::Heuristic;
             for object in new {
                 let Some(signature) = self.objects[*object as usize].signature else {
                     continue;
                 };
                 let signature = signature as usize;
+                let rest = self.signatures[signature].rest;
                 for position in 0..bound {
                     let argument = self.calls[index].arguments[position];
                     if let Some(param) = self.signatures[signature].param(position) {
                         self.bind(index, argument, param, precision);
+                    } else if let Some(rest) = rest {
+                        self.bind(index, argument, rest, spread_precision);
                     }
                 }
                 if spread {
-                    let params = &self.signatures[signature].params;
-                    let from = params.partition_point(|(position, _)| *position < bound);
-                    for at in from..params.len() {
-                        let param = self.signatures[signature].params[at].1;
-                        add_edge(
-                            &self.var_ids,
-                            &mut self.vars[callee as usize].dependencies,
-                            param.var,
-                            PointsToPrecision::Heuristic,
-                        );
+                    let from = self.signatures[signature]
+                        .params
+                        .partition_point(|(position, _)| *position < bound);
+                    for position in bound..arguments {
+                        let argument = self.calls[index].arguments[position];
+                        for at in from..self.signatures[signature].params.len() {
+                            let param = self.signatures[signature].params[at].1;
+                            self.bind(index, argument, param, spread_precision);
+                        }
+                        if let Some(rest) = rest {
+                            self.bind(index, argument, rest, spread_precision);
+                        }
                     }
-                }
-                if let Some(rest) = self.signatures[signature].rest
-                    && passes_arguments
-                {
-                    add_edge(
-                        &self.var_ids,
-                        &mut self.vars[callee as usize].dependencies,
-                        rest.var,
-                        PointsToPrecision::Heuristic,
-                    );
                 }
                 if let (Some(receiver), Some(this)) = (receiver, self.signatures[signature].this) {
                     self.bind(index, receiver, this, precision);
@@ -1450,10 +1452,8 @@ impl<'a> Solver<'a> {
                 .any(|object| self.objects[object as usize].signature.is_none())
     }
 
-    /// The arguments of a call that some callee receives in no parameter:
-    /// spread arguments, and arguments at a position its signature does not
-    /// bind. Such a callee can still read them, through its rest parameter or
-    /// `arguments`.
+    /// The arguments of a call that some callee receives in no parameter and
+    /// no rest parameter: it can still read them through `arguments`.
     fn unbound_arguments<'c>(&'c self, call: &'c Call) -> impl Iterator<Item = u32> + 'c {
         let bound = call.bound();
         let callees = self.set(call.callee as usize);
@@ -1461,16 +1461,15 @@ impl<'a> Solver<'a> {
             .iter()
             .enumerate()
             .filter(move |(position, _)| {
-                *position >= bound
-                    || callees.iter().any(|object| {
-                        self.objects[object as usize]
-                            .signature
-                            .is_none_or(|signature| {
-                                self.signatures[signature as usize]
-                                    .param(*position)
-                                    .is_none()
-                            })
-                    })
+                callees.iter().any(|object| {
+                    self.objects[object as usize]
+                        .signature
+                        .is_none_or(|signature| {
+                            let signature = &self.signatures[signature as usize];
+                            signature.rest.is_none()
+                                && (*position >= bound || signature.param(*position).is_none())
+                        })
+                })
             })
             .map(|(_, argument)| *argument)
     }

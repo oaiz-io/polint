@@ -67,6 +67,16 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
 /// [`Served`] at the last call site whose text is `site` in the first of
 /// `files`, analysed with the others beside it.
 fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Served {
+    served_with_apart(files, site, capabilities).0
+}
+
+/// [`Served`] at the site as [`served_in`] finds it, with the functions its
+/// heuristic edges name, apart from the claimed tiers.
+fn served_with_apart(
+    files: &[(&str, &str)],
+    site: &str,
+    capabilities: &[&str],
+) -> (Served, BTreeSet<String>) {
     let temp = tempfile::tempdir().expect("temp dir");
     for (path, text) in files {
         std::fs::write(temp.path().join(path), text).expect("write source");
@@ -118,6 +128,7 @@ fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Serve
         })
         .collect::<BTreeMap<_, _>>();
     let mut answer = Served::default();
+    let mut apart = BTreeSet::new();
     let index = db.call_graph_index();
     for id in 0..u32::try_from(index.edges.len()).expect("few edges") {
         let edge = index.edge(db, id);
@@ -131,7 +142,8 @@ fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Serve
         match edge.precision.tier() {
             ClaimTier::Exact => answer.exact.insert(name),
             ClaimTier::Conservative => answer.conservative.insert(name),
-            _ => false,
+            ClaimTier::Apart => apart.insert(name),
+            ClaimTier::NoClaim => false,
         };
     }
     answer.open = db
@@ -142,7 +154,7 @@ fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Serve
             .unresolved_calls()
             .iter()
             .any(|row| sites.contains(&row.site));
-    answer
+    (answer, apart)
 }
 
 fn candidates(names: &[&str]) -> Served {
@@ -780,4 +792,106 @@ fn an_array_written_under_an_unfolded_index_names_no_candidate() {
         "{answer:?}"
     );
     assert!(answer.open);
+}
+
+const INTEROP_DEFAULTS: &str = r#"
+"use strict";
+function _interopRequireDefault(obj) {
+  return obj && obj.__esModule ? obj : { default: obj };
+}
+var _first = _interopRequireDefault(require("./first"));
+var _second = _interopRequireDefault(require("./second"));
+function run() {
+  (0, _first.default)();
+  return (0, _second.default)();
+}
+module.exports = { run };
+"#;
+
+/// Babel's interop helper returns an object of its own for each import. Each
+/// call of it is answered with its own argument, so `first.default` is not
+/// `second.default`: each call reaches its own module's export only.
+// Node: `run()` returns 2.
+#[test]
+fn each_call_of_a_small_wrapper_returns_its_own_argument() {
+    let files = [
+        ("main.js", INTEROP_DEFAULTS),
+        (
+            "first.js",
+            "function first() { return 1; }\nexports.default = first;\n",
+        ),
+        (
+            "second.js",
+            "function second() { return 2; }\nexports.default = second;\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        for (site, expected) in [
+            ("(0, _first.default)()", "first"),
+            ("(0, _second.default)()", "second"),
+        ] {
+            let (answer, apart) = served_with_apart(&files, site, capabilities);
+            let claimed = answer
+                .exact
+                .iter()
+                .chain(&answer.conservative)
+                .chain(&apart)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(claimed, BTreeSet::from([expected.to_string()]), "{site}");
+        }
+    }
+}
+
+const REST_AND_APPLY: &str = r#"
+function initialParams(fn) {
+  return function (...args) {
+    var callback = args.pop();
+    return fn.call(this, args, callback);
+  };
+}
+function bind(fn, thisArg) {
+  return function wrap() {
+    return fn.apply(thisArg, arguments);
+  };
+}
+function done(err) { return err; }
+function work(args, callback) { return callback(null); }
+function add(a, b) { return a + b; }
+const run = initialParams(work);
+run(1, 2, done);
+const bound = bind(add, null);
+bound(1, 2);
+module.exports = { run, bound };
+"#;
+
+/// A value passed in a rest parameter or through `apply` reaches the call
+/// that uses it, in the heuristic tier: a rest array merges the trailing
+/// arguments of every caller. The site stays open and claims nothing.
+// Node: `run(1, 2, done)` returns null; `bound(1, 2)` returns 3.
+#[test]
+fn values_through_a_rest_parameter_and_apply_reach_their_calls_apart() {
+    for capabilities in [BASE, REFINED] {
+        let (answer, apart) = served_with_apart(
+            &[("main.js", REST_AND_APPLY)],
+            "callback(null)",
+            capabilities,
+        );
+        assert!(answer.exact.is_empty(), "{answer:?}");
+        assert!(
+            apart.contains("done") || answer.conservative.contains("done"),
+            "{answer:?} {apart:?}"
+        );
+        assert!(answer.open);
+        let (answer, apart) = served_with_apart(
+            &[("main.js", REST_AND_APPLY)],
+            "fn.apply(thisArg, arguments)",
+            capabilities,
+        );
+        assert!(answer.exact.is_empty(), "{answer:?}");
+        assert!(
+            apart.contains("add") || answer.conservative.contains("add"),
+            "{answer:?} {apart:?}"
+        );
+    }
 }

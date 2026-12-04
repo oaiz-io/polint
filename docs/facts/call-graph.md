@@ -220,6 +220,21 @@ passed on as a value is not followed further, and a call through `super` is
 not answered this way. A class nothing outside reaches is answered from the
 instances the analysed code creates, as before.
 
+Arguments that no named parameter takes are kept in an array: a rest
+parameter (`function (...args)`), `arguments`, and the arguments a spread
+(`f(...args)`) or `fn.apply(thisArg, arguments)` hands on. A function read
+from that array and called is a candidate of the call in the `Heuristic`
+tier, at an open site: one array holds the trailing arguments of every
+caller, so the answer is a list of possibilities and claims nothing.
+
+A function of the file whose body is a single `return` of its parameters,
+their fields, literals, `&&`, `||`, `??`, `?:` and at most one object
+literal, and whose binding is never written, is answered at each call with
+the value it returns for that call's arguments. Babel's
+`_interopRequireDefault(obj)` is such a function, so `(0, _a.default)()`
+reaches module `a`'s default export and not the default export of every
+module imported through the same helper.
+
 ## Optional use
 
 A rule that can do without the graph requests `Option<CallGraph<'_>>`. When the

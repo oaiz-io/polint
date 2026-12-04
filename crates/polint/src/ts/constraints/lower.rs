@@ -8,6 +8,11 @@
 //! intrinsics, auto-accessors) stop the walk, and the file is not lowered.
 
 mod platform;
+mod wrappers;
+
+/// The arguments an implicit derived constructor hands to its parent one to
+/// one; any past them reach the parent through its rest array.
+const IMPLICIT_FORWARDED: u8 = 8;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,7 +87,20 @@ pub(crate) fn lower_ts_program_value_flows(
         bound_values: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
+        wrappers: BTreeMap::new(),
     };
+    // A direct eval may write a wrapper's binding: such a call is answered
+    // as any other.
+    lowerer.wrappers = wrappers::top_level_wrappers(program, scoping)
+        .into_iter()
+        .filter(|(symbol, _)| {
+            !lowerer
+                .dynamic
+                .bindings()
+                .iter()
+                .any(|written| written.index() as u32 == *symbol)
+        })
+        .collect();
     lowerer.flows.esm = program.body.iter().any(|statement| {
         matches!(
             statement.as_module_declaration(),
@@ -140,6 +158,8 @@ struct Frame {
     params: u8,
     /// Whether `arguments` was read in this function.
     arguments_opened: bool,
+    /// Whether the function has a rest parameter.
+    rest: bool,
     returned_field: Option<&'static str>,
 }
 
@@ -186,6 +206,9 @@ struct Lowerer<'s> {
     bodied: BTreeSet<u32>,
     /// Function declarations without one (`declare`, overload signatures).
     bodiless: BTreeSet<u32>,
+    /// The top-level wrapper functions of the file, by symbol; see
+    /// [`wrappers`].
+    wrappers: BTreeMap<u32, wrappers::Wrapper>,
 }
 
 /// The field that holds the members of a class the rows cannot read by name:
@@ -370,22 +393,39 @@ impl Lowerer<'_> {
     }
 
     /// `arguments` aliases every parameter of the nearest function that binds
-    /// it, and exposes them to whatever reads it.
-    fn arguments(&mut self) -> FlowVar {
+    /// it, and exposes them to whatever reads it: they are open from the
+    /// first read on. Read at `at`, it is an array allocated there whose
+    /// elements are the parameters and the rest place.
+    fn arguments(&mut self, at: Option<FlowSpan>) -> FlowVar {
         let Some(frame) = self.frames.iter_mut().rev().find(|frame| !frame.arrow) else {
             return FlowVar::Open;
         };
-        if frame.arguments_opened {
+        let (span, params, rest) = (frame.span, frame.params, frame.rest);
+        if !std::mem::replace(&mut frame.arguments_opened, true) {
+            for position in 0..params {
+                let param = FlowVar::Param(span, position);
+                self.copy(param, FlowVar::Open);
+                self.sink(param);
+            }
+        }
+        let Some(at) = at else {
             return FlowVar::Open;
-        }
-        frame.arguments_opened = true;
-        let (span, params) = (frame.span, frame.params);
+        };
+        let array = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst: array,
+            object: FlowObject::Site(at),
+        });
         for position in 0..params {
-            let param = FlowVar::Param(span, position);
-            self.copy(param, FlowVar::Open);
-            self.sink(param);
+            self.store(array, "$elements".into(), FlowVar::Param(span, position));
         }
-        FlowVar::Open
+        if rest {
+            self.store(array, "$elements".into(), FlowVar::Rest(span));
+        } else {
+            // Arguments past the parameters reach the function only here.
+            self.store(array, "$elements".into(), FlowVar::Open);
+        }
+        array
     }
 
     // Functions.
@@ -421,7 +461,20 @@ impl Lowerer<'_> {
             }
         }
         if let Some(rest) = &params.rest {
-            self.bind(&rest.rest.argument, FlowVar::Open);
+            // A rest parameter is an array whose elements are the arguments
+            // past the positional ones: every call adds them to the
+            // function's rest place.
+            let array = self.temp();
+            self.flows.rows.push(FlowRow::Alloc {
+                dst: array,
+                object: FlowObject::Site(flow_span(rest.span)),
+            });
+            self.store(array, "$elements".into(), FlowVar::Rest(span));
+            self.flows.rests.push(span);
+            if let Some(frame) = self.frames.last_mut() {
+                frame.rest = true;
+            }
+            self.bind(&rest.rest.argument, array);
         }
     }
 
@@ -452,6 +505,7 @@ impl Lowerer<'_> {
             arrow: false,
             params,
             arguments_opened: false,
+            rest: false,
             returned_field: if function.generator {
                 Some("$elements")
             } else if function.r#async {
@@ -486,6 +540,7 @@ impl Lowerer<'_> {
             arrow: true,
             params,
             arguments_opened: false,
+            rest: false,
             returned_field: arrow.r#async.then_some("$fulfilled"),
         });
         self.suspended_return(span, arrow.r#async);
@@ -545,6 +600,7 @@ impl Lowerer<'_> {
             arrow: false,
             params: 0,
             arguments_opened: false,
+            rest: false,
             returned_field: None,
         });
         lower(self);
@@ -685,22 +741,32 @@ impl Lowerer<'_> {
         }
         if !explicit {
             // The frontend emits a class callable even for an implicit constructor.
+            let derived = class.super_class.is_some();
             self.flows.functions.push(LoweredFunction {
                 span,
-                params: 0,
+                params: if derived { IMPLICIT_FORWARDED } else { 0 },
                 invocable: Invocable::CONSTRUCT,
             });
-            if class.super_class.is_some() {
+            if derived {
+                // The implicit constructor is `constructor(...args) {
+                // super(...args) }`. It hands each argument on in its own
+                // position, so it is lowered as `constructor(a0, .., aN,
+                // ...rest) { super(a0, .., aN, ...rest) }`: the first
+                // arguments reach the parent's parameters one to one, and
+                // only those past them go through the rest array.
+                self.flows.rests.push(span);
                 let callee = self.load(value, "$proto".into());
                 let result = self.temp();
+                let mut arguments: Vec<FlowVar> = (0..IMPLICIT_FORWARDED)
+                    .map(|position| FlowVar::Param(span, position))
+                    .collect();
+                arguments.push(FlowVar::Rest(span));
                 self.flows.calls.push(FlowCall {
                     site: span,
                     callee,
                     receiver: Some(FlowVar::This(span)),
-                    arguments: Vec::new(),
-                    // The implicit constructor forwards its argument list;
-                    // element flow through that list is not described yet.
-                    spread_from: Some(0),
+                    arguments,
+                    spread_from: Some(usize::from(IMPLICIT_FORWARDED)),
                     result,
                     constructs: None,
                     construct: true,
@@ -1398,7 +1464,7 @@ impl Lowerer<'_> {
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
-                    "arguments" => self.arguments(),
+                    "arguments" => self.arguments(Some(flow_span(reference.span))),
                     "module" => FlowVar::Module,
                     "exports" => FlowVar::Exports,
                     _ => FlowVar::Open,
@@ -1743,8 +1809,13 @@ impl Lowerer<'_> {
         let site = flow_span(normalized_call_expression_span(self.source, call));
         self.forward_bound_calls(callee, site, &arguments, spread_from);
         let result = self.temp();
+        let wrapped = if spread_from.is_none() {
+            self.wrapper_result(&call.callee, &arguments, site)
+        } else {
+            None
+        };
         self.flows.calls.push(FlowCall {
-            site: flow_span(normalized_call_expression_span(self.source, call)),
+            site,
             callee,
             receiver,
             arguments,
@@ -1754,7 +1825,9 @@ impl Lowerer<'_> {
             construct: matches!(call.callee.get_inner_expression(), Expression::Super(_)),
             model: None,
         });
-        result
+        // A wrapper's call keeps its edge, and takes its value from its own
+        // arguments rather than from the return every call shares.
+        wrapped.unwrap_or(result)
     }
 
     /// A direct eval: the bindings its code can name are open from the start
@@ -1769,7 +1842,7 @@ impl Lowerer<'_> {
         if self.dynamic.opens_context(call.span) {
             let this = self.this();
             self.rewrite(this);
-            self.arguments();
+            self.arguments(None);
         }
         FlowVar::Open
     }
@@ -2138,15 +2211,32 @@ mod tests {
     }
 
     #[test]
-    fn implicit_derived_constructors_keep_forwarded_arguments_open() {
+    fn implicit_derived_constructors_forward_their_arguments_in_place() {
         let source = "function fallback() {} function supplied() {} class Base { constructor(callback = fallback) { callback(); } } class Derived extends Base {} new Derived(supplied);";
         let flows = lower(source);
-        let described = describe(&flows, |_| true);
-        assert!(
-            !described
-                .named
-                .contains_key(&site_of(&flows, source, "callback()"))
-        );
+        let derived = flows
+            .functions
+            .iter()
+            .find(|function| {
+                &source[function.span.0 as usize..function.span.1 as usize]
+                    == "class Derived extends Base {}"
+            })
+            .expect("the implicit constructor")
+            .span;
+        // `constructor(...args) { super(...args) }`: the first arguments go
+        // to the parent one to one, and the rest place is spread after them.
+        assert!(flows.rests.contains(&derived));
+        let forward = flows
+            .calls
+            .iter()
+            .find(|call| call.site == derived)
+            .expect("the parent call");
+        let mut expected: Vec<FlowVar> = (0..IMPLICIT_FORWARDED)
+            .map(|position| FlowVar::Param(derived, position))
+            .collect();
+        expected.push(FlowVar::Rest(derived));
+        assert_eq!(forward.arguments, expected);
+        assert_eq!(forward.spread_from, Some(usize::from(IMPLICIT_FORWARDED)));
     }
 
     #[test]

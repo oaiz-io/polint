@@ -388,6 +388,8 @@ struct Solve<'a> {
     rewritten_objects: Vec<bool>,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
+    /// Functions with a node that have a rest parameter.
+    rests: HashSet<(u32, FlowSpan)>,
     /// Functions that may have an outside instance, to check once the queue
     /// drains.
     constructors: Vec<Tok>,
@@ -457,6 +459,7 @@ impl<'a> Solve<'a> {
             rewritten: 0,
             rewritten_objects: Vec::new(),
             constructible: HashSet::new(),
+            rests: HashSet::new(),
             constructors: Vec::new(),
             constructed: HashSet::new(),
             outside: Vec::new(),
@@ -697,6 +700,11 @@ impl<'a> Solve<'a> {
             if !flows.lowered {
                 continue;
             }
+            for &span in &flows.rests {
+                if has_node(file, span) {
+                    self.rests.insert((file as u32, span));
+                }
+            }
             for function in &flows.functions {
                 if has_node(file, function.span) {
                     self.functions
@@ -859,6 +867,10 @@ impl<'a> Solve<'a> {
         }
         let this = self.var(file as usize, FlowVar::This(span));
         self.add_unknown(this);
+        if self.rests.contains(&(file, span)) {
+            let rest = self.var(file as usize, FlowVar::Rest(span));
+            self.add_unknown(rest);
+        }
         let ret = self.var(file as usize, FlowVar::Return(span));
         self.edge(ret, boundary);
     }
@@ -1015,19 +1027,29 @@ impl<'a> Solve<'a> {
             None => self.add_unknown(this),
         }
         let bound = call.spread_from.unwrap_or(call.arguments.len());
+        let rest = self
+            .rests
+            .contains(&(file, span))
+            .then(|| self.var(file as usize, FlowVar::Rest(span)));
+        // Past the positional parameters an argument reaches the rest
+        // parameter, or only `arguments`, which lets it escape. An argument
+        // from a spread may fill any parameter from the spread on.
+        let past = rest.unwrap_or(self.sink);
         for (position, &arg) in call.arguments.iter().enumerate() {
-            if position < bound && position < usize::from(params) {
-                let param = self.var(file as usize, FlowVar::Param(span, position as u8));
+            if position < bound {
+                if position < usize::from(params) {
+                    let param = self.var(file as usize, FlowVar::Param(span, position as u8));
+                    self.edge(arg, param);
+                } else {
+                    self.edge(arg, past);
+                }
+                continue;
+            }
+            for at in bound.min(usize::from(params))..usize::from(params) {
+                let param = self.var(file as usize, FlowVar::Param(span, at as u8));
                 self.edge(arg, param);
-            } else {
-                self.edge(arg, self.sink);
             }
-        }
-        if call.spread_from.is_some() {
-            for position in bound.min(usize::from(params))..usize::from(params) {
-                let param = self.var(file as usize, FlowVar::Param(span, position as u8));
-                self.add_unknown(param);
-            }
+            self.edge(arg, past);
         }
         let ret = self.var(file as usize, FlowVar::Return(span));
         self.edge(ret, call.result);
@@ -2203,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn spread_arguments_open_the_parameters_they_may_fill() {
+    fn spread_arguments_bind_their_values_to_the_parameters_they_may_fill() {
         let spread = FlowCall {
             spread_from: Some(0),
             ..call(FlowVar::Local(0), vec![FlowVar::Local(1)])
@@ -2212,7 +2234,19 @@ mod tests {
             &flows(
                 vec![
                     copy(FlowVar::Local(0), FlowVar::Function(F)),
-                    copy(FlowVar::Local(1), FlowVar::Prim),
+                    copy(FlowVar::Local(1), FlowVar::Function(G)),
+                ],
+                vec![spread.clone()],
+            ),
+            |_| true,
+        );
+        assert!(!described.open.contains(&FlowVar::Param(F, 0)));
+        // An element the rows do not describe reaches the parameter as one.
+        let described = describe(
+            &flows(
+                vec![
+                    copy(FlowVar::Local(0), FlowVar::Function(F)),
+                    copy(FlowVar::Local(1), FlowVar::Open),
                 ],
                 vec![spread],
             ),
