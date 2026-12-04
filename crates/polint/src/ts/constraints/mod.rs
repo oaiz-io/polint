@@ -20,6 +20,11 @@ mod lower;
 /// fold `k`. It stands for the elements of `o` when `o` is an array the
 /// package alone holds and writes by name; it reads nothing otherwise.
 pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
+
+/// The field of an object that holds the functions installed on it under a
+/// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
+/// makes them methods of the object, which receive its receivers as `this`.
+pub(crate) const KEYED_MEMBER: &str = "$keyed";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;

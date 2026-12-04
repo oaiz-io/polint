@@ -234,6 +234,14 @@ parameter (`function (...args)`), `arguments`, and the arguments a spread
 from that array and called is a candidate of the call in the `Heuristic`
 tier, at an open site: one array holds the trailing arguments of every
 caller, so the answer is a list of possibilities and claims nothing.
+Such a heuristic input weakens only the calls it brings a function to: the
+solve settles without its heuristic inputs first, and a callee set they
+leave as it was keeps the precision it had without them.
+
+A function installed on an object under a key the analysis cannot fold
+(`methods.forEach(m => { app[m] = function () { ... } })`) is a method of
+that object: `this` in it holds the object's receivers, as in a method
+stored under a name.
 
 A function of the file whose body is a single `return` of its parameters,
 their fields, literals, `&&`, `||`, `??`, `?:` and at most one object

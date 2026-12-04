@@ -465,6 +465,31 @@ struct Solver<'a> {
     steps: usize,
     halted: bool,
     budget_reasons: BTreeSet<String>,
+    /// Whether heuristic inputs are held back until the rest of the solve
+    /// settles; see [`Solver::run`].
+    holding: bool,
+    /// The heuristic inputs held back, in the order they arrived.
+    held: Vec<Held>,
+    /// By callee variable of a call: its objects and precision once the
+    /// solve settled without heuristic inputs.
+    settled: HashMap<u32, (Vec<u32>, PointsToPrecision)>,
+}
+
+/// A heuristic input of the solve, held back until the rest settles.
+enum Held {
+    Seed {
+        dst: u32,
+        object: u32,
+    },
+    Copy {
+        src: u32,
+        dst: u32,
+    },
+    Bind {
+        index: usize,
+        src: u32,
+        place: Place,
+    },
 }
 
 impl<'a> Solver<'a> {
@@ -494,6 +519,12 @@ impl<'a> Solver<'a> {
             steps: 0,
             halted: false,
             budget_reasons: BTreeSet::new(),
+            // A depth bound cuts the solve by level; held inputs would
+            // reach their levels late, so a bounded solve takes them as
+            // they come.
+            holding: budget.max_indirection_depth.is_none(),
+            held: Vec::new(),
+            settled: HashMap::new(),
         }
     }
 
@@ -697,6 +728,10 @@ impl<'a> Solver<'a> {
     }
 
     fn seed(&mut self, dst: u32, object: u32, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Seed { dst, object });
+            return;
+        }
         let seed = &mut self.vars[dst as usize].seed_precision;
         *seed = Some(seed.map_or(precision, |held| held.max(precision)));
         self.enqueue(dst, &[object]);
@@ -726,9 +761,45 @@ impl<'a> Solver<'a> {
         insert_projection(&self.var_ids, &mut self.vars[base as usize].stores, store);
     }
 
+    /// Solves to the least fixed point. Without a depth bound the solve
+    /// first settles without its heuristic inputs, records the set and the
+    /// precision of every callee variable, then adds the heuristic inputs and
+    /// settles again. A callee set the heuristic inputs did not change keeps
+    /// the precision it had without them: they reached it only with objects
+    /// that a stronger input already gave it.
+    fn run(&mut self) {
+        self.run_levels();
+        if !std::mem::take(&mut self.holding) || self.halted {
+            return;
+        }
+        let precisions = self.precisions();
+        for at in 0..self.calls.len() {
+            let callee = self.calls[at].callee;
+            if !self.settled.contains_key(&callee) {
+                let objects = self.set(callee as usize).iter().collect();
+                self.settled
+                    .insert(callee, (objects, precisions[callee as usize]));
+            }
+        }
+        for held in std::mem::take(&mut self.held) {
+            match held {
+                Held::Seed { dst, object } => {
+                    self.seed(dst, object, PointsToPrecision::Heuristic);
+                }
+                Held::Copy { src, dst } => {
+                    self.add_copy_edge(src, dst, PointsToPrecision::Heuristic);
+                }
+                Held::Bind { index, src, place } => {
+                    self.bind(index, src, place, PointsToPrecision::Heuristic);
+                }
+            }
+        }
+        self.run_levels();
+    }
+
     /// Drains the queue level by level until no level is left or the depth
     /// bound is reached.
-    fn run(&mut self) {
+    fn run_levels(&mut self) {
         loop {
             self.drain();
             if self.halted || self.deferred.is_empty() {
@@ -1113,6 +1184,10 @@ impl<'a> Solver<'a> {
     /// Copies `src` into a signature place for a call, and makes the place as
     /// weak and as incomplete as the callee set it was reached through.
     fn bind(&mut self, index: usize, src: u32, place: Place, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Bind { index, src, place });
+            return;
+        }
         let (callee, key) = (self.calls[index].callee, self.calls[index].stable_key);
         add_edge(
             &self.var_ids,
@@ -1128,6 +1203,10 @@ impl<'a> Solver<'a> {
     }
 
     fn add_copy_edge(&mut self, src: u32, dst: u32, precision: PointsToPrecision) {
+        if self.holding && precision == PointsToPrecision::Heuristic {
+            self.held.push(Held::Copy { src, dst });
+            return;
+        }
         if !add_edge(
             &self.var_ids,
             &mut self.vars[src as usize].copies,
@@ -1625,6 +1704,11 @@ impl<'a> Solver<'a> {
         let incomplete = self.incomplete_variables();
         let bounded = self.bounded_variables();
         let mut precisions = self.precisions();
+        for (&var, (objects, precision)) in &self.settled {
+            if self.set(var as usize).iter().eq(objects.iter().copied()) {
+                precisions[var as usize] = *precision;
+            }
+        }
         let open = self.open_variables(&precisions);
         let through_slot = self.through_slot_variables();
         let mut grounds = BTreeMap::new();

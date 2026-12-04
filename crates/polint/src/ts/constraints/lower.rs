@@ -36,7 +36,7 @@ use oxc_span::{GetSpan, Span};
 
 use super::{
     CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, Invocable,
-    LoweredFunction, TsValueFlows,
+    KEYED_MEMBER, LoweredFunction, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -171,9 +171,12 @@ enum Place {
         base: FlowVar,
         field: Box<str>,
     },
-    /// A field whose key the rows do not know, of `base`.
+    /// A field whose key the rows do not know, of `base`. `computed` when
+    /// the key is an expression the rows cannot fold (`o[k]`), rather than
+    /// `__proto__` or a field written through `super`.
     UnknownField {
         base: FlowVar,
+        computed: bool,
     },
     /// A global binding: code the rows do not describe reads it.
     Global,
@@ -1350,9 +1353,19 @@ impl Lowerer<'_> {
         };
         match self.member_field(key) {
             // Writing `__proto__` replaces the prototype.
-            Some(field) if &*field == "exact:__proto__" => Place::UnknownField { base },
+            Some(field) if &*field == "exact:__proto__" => Place::UnknownField {
+                base,
+                computed: false,
+            },
             Some(field) if !matches!(object, Expression::Super(_)) => Place::Field { base, field },
-            _ => Place::UnknownField { base },
+            None if !matches!(object, Expression::Super(_)) => Place::UnknownField {
+                base,
+                computed: true,
+            },
+            _ => Place::UnknownField {
+                base,
+                computed: false,
+            },
         }
     }
 
@@ -1360,7 +1373,7 @@ impl Lowerer<'_> {
         match place {
             Place::Var(var) => *var,
             Place::Field { base, field } => self.load(*base, field.clone()),
-            Place::UnknownField { base } => {
+            Place::UnknownField { base, .. } => {
                 self.sink(*base);
                 FlowVar::Open
             }
@@ -1372,7 +1385,20 @@ impl Lowerer<'_> {
         match place {
             Place::Var(var) => self.copy(*var, value),
             Place::Field { base, field } => self.store(*base, field.clone(), value),
-            Place::UnknownField { base } => {
+            Place::UnknownField { base, computed } => {
+                // A function installed under a key the rows cannot name is
+                // still a method of the object: kept under a field no read
+                // names, it receives the object's receivers as `this`. Other
+                // values under such keys are data the rows let go. The row is
+                // written directly: the field is no shape the platform models
+                // may copy or close.
+                if *computed && matches!(value, FlowVar::Function(_)) {
+                    self.flows.rows.push(FlowRow::Store {
+                        base: *base,
+                        field: KEYED_MEMBER.into(),
+                        src: value,
+                    });
+                }
                 self.rewrite(*base);
                 self.sink(value);
             }

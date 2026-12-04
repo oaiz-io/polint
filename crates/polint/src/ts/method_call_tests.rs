@@ -969,3 +969,63 @@ fn a_requirement_no_class_meets_keeps_every_candidate() {
         candidates(&["Command.name", "Option.name"])
     );
 }
+
+// Node: `run(target)` and `forward(target)` both return 1.
+const SPREAD_OF_THE_SAME_FUNCTION: &str = r#"
+function target() { return 1; }
+function run(fn) { return fn(); }
+function forward(...args) { return run(...args); }
+run(target);
+forward(target);
+module.exports = { run, forward };
+"#;
+
+/// A value a spread hands on is a heuristic input of the solve. When it
+/// brings a callee set only the function a stronger input already gave it,
+/// the set keeps the precision it has without it.
+#[test]
+fn a_spread_that_brings_no_new_function_does_not_weaken_the_call() {
+    for capabilities in [BASE, REFINED] {
+        let (answer, apart) = served_with_apart(
+            &[("main.js", SPREAD_OF_THE_SAME_FUNCTION)],
+            "fn()",
+            capabilities,
+        );
+        let claimed = answer
+            .exact
+            .iter()
+            .chain(&answer.conservative)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            claimed,
+            BTreeSet::from(["target".to_string()]),
+            "{answer:?}"
+        );
+        assert!(apart.is_empty(), "{apart:?}");
+    }
+}
+
+// Node: `app.get("x")` returns "x:set".
+const KEYED_METHODS: &str = r#"
+var app = {};
+app.set = function set(setting) { return setting + ":set"; };
+["get", "post"].forEach(function (method) {
+  app[method] = function (path) {
+    return this.set(path);
+  };
+});
+module.exports = app;
+"#;
+
+/// A function installed under a key the rows cannot fold is a method of the
+/// object: `this` in it holds the object's receivers, so `this.set` is read
+/// from the object.
+#[test]
+fn a_method_installed_under_a_computed_key_receives_its_objects_receivers() {
+    let answer = served(KEYED_METHODS, "this.set(path)");
+    assert!(
+        answer.exact.contains("set") || answer.conservative.contains("set"),
+        "{answer:?}"
+    );
+}

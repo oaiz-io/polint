@@ -26,7 +26,7 @@ use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::described::{Described, Obj, Token, describe_program};
 use crate::ts::constraints::{
-    CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, TsValueFlows,
+    CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER, TsValueFlows,
     lower_ts_source_value_flows,
 };
 
@@ -474,8 +474,11 @@ impl FileProjection<'_, '_> {
 
         for row in &flows.rows {
             // A callee read through `o[k]` reaches the graph through
-            // `element_reads` alone.
-            if matches!(row, FlowRow::Load { field, .. } if field.as_ref() == CALLEE_ELEMENTS) {
+            // `element_reads` alone, and a function installed under a key the
+            // rows cannot fold is a member the describe solve alone keeps.
+            if matches!(row, FlowRow::Load { field, .. } if field.as_ref() == CALLEE_ELEMENTS)
+                || matches!(row, FlowRow::Store { field, .. } if field.as_ref() == KEYED_MEMBER)
+            {
                 continue;
             }
             let kind = match row {
