@@ -470,6 +470,13 @@ impl Lowerer<'_> {
                 self.store(result, "$elements".into(), closure);
             }
             Some(Operation::EventRegister) => {
+                // An emitter emits `newListener` with the event name and the
+                // listener before it adds any listener other than one for
+                // `newListener` itself.
+                if event != Some("newListener") {
+                    let callee = self.load(receiver, "$event:newListener".into());
+                    self.model_invoke(site, model, callee, receiver, vec![arg(0), arg(1)], None);
+                }
                 if let Some(event) = event {
                     self.store(receiver, format!("$event:{event}").into(), arg(1));
                 } else {
