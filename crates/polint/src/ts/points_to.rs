@@ -163,13 +163,59 @@ impl TsPointsToInputs {
         }
 
         let constraints = db.semantic_constraints().to_vec();
-        Self {
+        let mut inputs = Self {
             invocations: invocations(&constraints),
             outside_read_only: read_only_objects(&constraints),
             constraints,
             callable_objects,
             callsites,
             signatures,
+        };
+        inputs.add_copies(|node| node_key_by_id.get(&node).copied());
+        inputs
+    }
+
+    /// Makes each [`ConstraintKind::FunctionCopy`] a callable object of the
+    /// function it copies, with the copy's own signature. `key` gives the
+    /// stable key of a node.
+    pub(crate) fn add_copies(&mut self, key: impl Fn(SemanticNodeId) -> Option<StableKeyId>) {
+        let mut copies = Vec::new();
+        for constraint in &self.constraints {
+            let ConstraintKind::FunctionCopy {
+                copy,
+                function,
+                params,
+                rest,
+                this,
+                ret,
+            } = &constraint.kind
+            else {
+                continue;
+            };
+            let Some(&target) = self.callable_objects.get(&object_for_node(*function)) else {
+                continue;
+            };
+            let place = |node: SemanticNodeId| {
+                Some(SignaturePlace {
+                    var: var_for_node(node),
+                    stable_key: key(node)?,
+                })
+            };
+            let signature = PointsToSignature {
+                params: params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, param)| Some((position, place(*param)?)))
+                    .collect(),
+                rest: rest.and_then(place),
+                this: place(*this),
+                ret: place(*ret),
+            };
+            copies.push((object_for_node(*copy), target, signature));
+        }
+        for (object, target, signature) in copies {
+            self.callable_objects.insert(object, target);
+            self.signatures.insert(object, signature);
         }
     }
 }
@@ -398,11 +444,13 @@ fn site_claim(
         .unwrap_or_default();
     // An object that is no function makes the call throw: it reaches no
     // function, so the claim is about the functions the set holds.
+    // The copies of one function are that function.
     let functions = set
         .objects
         .iter()
-        .filter(|object| inputs.callable_objects.contains_key(*object))
-        .collect::<Vec<_>>();
+        .filter_map(|object| inputs.callable_objects.get(object))
+        .map(|(target, _)| *target)
+        .collect::<std::collections::BTreeSet<_>>();
     if let Some(inflow) = grounds.inflow {
         // The package stores one function in the field the callee is read
         // from, and the one way another value reaches the site is code
@@ -413,13 +461,9 @@ fn site_claim(
         // out, as any other kind of inflow does.
         let only_outside_writes = grounds.inflows == InflowSet::of(Inflow::EscapedObject);
         let one_function = functions.len() == 1
-            && functions.iter().all(|object| {
-                invokes_compatibly(
-                    inputs,
-                    callsite.callsite_node,
-                    inputs.callable_objects[object].0,
-                )
-            });
+            && functions
+                .iter()
+                .all(|target| invokes_compatibly(inputs, callsite.callsite_node, *target));
         if only_outside_writes && one_function {
             let mut assumptions = vec![
                 Assumption::SealedBindings,
@@ -438,13 +482,9 @@ fn site_claim(
     }
     match functions.len() {
         0 => EdgeClaim::Unassigned,
-        1 if !functions.iter().all(|object| {
-            invokes_compatibly(
-                inputs,
-                callsite.callsite_node,
-                inputs.callable_objects[object].0,
-            )
-        }) =>
+        1 if !functions
+            .iter()
+            .all(|target| invokes_compatibly(inputs, callsite.callsite_node, *target)) =>
         {
             EdgeClaim::Unassigned
         }
@@ -535,6 +575,10 @@ fn project_constraints(
 ) -> Vec<PointsToConstraintFact> {
     let mut projected = Vec::new();
     for (&object, &(node, node_stable_key)) in &inputs.callable_objects {
+        // A copy holds its own object; see `ConstraintKind::FunctionCopy`.
+        if object != object_for_node(node) {
+            continue;
+        }
         projected.push((
             node_stable_key,
             "callable_object",
@@ -622,11 +666,23 @@ fn project_constraints(
                     },
                 ));
             }
+            ConstraintKind::FunctionCopy { copy, .. } => {
+                projected.push((
+                    constraint.stable_key,
+                    "function_copy",
+                    PointsToPrecision::FlowInsensitive,
+                    PointsToConstraintKind::AddressOf {
+                        dst: var_for_node(*copy),
+                        object: object_for_node(*copy),
+                    },
+                ));
+            }
             ConstraintKind::CallConstraint { .. }
             | ConstraintKind::ModelEdge { .. }
             | ConstraintKind::TypeConstraint { .. }
             | ConstraintKind::Invocation { .. }
-            | ConstraintKind::OutsideReadOnly { .. } => {}
+            | ConstraintKind::OutsideReadOnly { .. }
+            | ConstraintKind::CopyCall { .. } => {}
         }
     }
 
@@ -677,6 +733,20 @@ fn project_constraints(
 /// The calls that pass values in or read a result, for the solver's call rule.
 /// A call that only names its callee adds nothing the constraints do not.
 fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
+    let mut copies = BTreeMap::<SemanticNodeId, Vec<(ObjectTokenId, ObjectTokenId)>>::new();
+    for constraint in &inputs.constraints {
+        if let ConstraintKind::CopyCall {
+            callsite,
+            function,
+            copy,
+        } = constraint.kind
+        {
+            copies
+                .entry(callsite)
+                .or_default()
+                .push((object_for_node(function), object_for_node(copy)));
+        }
+    }
     let calls = inputs
         .constraints
         .iter()
@@ -700,6 +770,7 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
                     spread_from: *spread_from,
                     result: result.map(var_for_node),
                     precision: constraint.precision,
+                    copies: copies.get(callsite).cloned().unwrap_or_default(),
                 })
             }
             _ => None,

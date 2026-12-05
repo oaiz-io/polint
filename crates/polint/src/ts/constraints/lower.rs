@@ -7,6 +7,7 @@
 //! (`with`, a direct `eval`) and syntax the walker does not know (JSX, V8
 //! intrinsics, auto-accessors) stop the walk, and the file is not lowered.
 
+mod factories;
 mod platform;
 mod required;
 mod wrappers;
@@ -31,12 +32,12 @@ use oxc_ast::ast::{
     TSModuleReference, TaggedTemplateExpression, UnaryOperator, UpdateExpression,
     VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
+use oxc_semantic::{AstNodes, ScopeId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
 use super::{
-    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, GETTER_PREFIX,
-    Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX, TsValueFlows,
+    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, FunctionExtent,
+    GETTER_PREFIX, Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -89,6 +90,7 @@ pub(crate) fn lower_ts_program_value_flows(
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
         wrappers: BTreeMap::new(),
+        extents: Vec::new(),
     };
     // A direct eval may write a wrapper's binding: such a call is answered
     // as any other.
@@ -213,6 +215,8 @@ struct Lowerer<'s> {
     /// The top-level wrapper functions of the file, by symbol; see
     /// [`wrappers`].
     wrappers: BTreeMap<u32, wrappers::Wrapper>,
+    /// The extent of every function and arrow lowered, with its scope.
+    extents: Vec<(FunctionExtent, ScopeId)>,
 }
 
 /// The field that holds the members of a class the rows cannot read by name:
@@ -270,6 +274,11 @@ impl Lowerer<'_> {
             self.store(FlowVar::Namespace, "exact:default".into(), exported);
             self.store(FlowVar::Namespace, "$proto".into(), exported);
         }
+        // The body's rows move down by the preamble's.
+        let shift = preamble.len();
+        for (extent, _) in &mut self.extents {
+            extent.rows = extent.rows.start + shift..extent.rows.end + shift;
+        }
         preamble.append(&mut self.flows.rows);
         self.flows.rows = preamble;
         let bodiless = std::mem::take(&mut self.bodiless);
@@ -280,8 +289,48 @@ impl Lowerer<'_> {
         if self.aborted {
             return TsValueFlows::default();
         }
+        self.flows.temps = self.next_temp;
+        self.flows.factories = factories::factories(&self.flows, &self.extents, self.scoping);
         self.flows.lowered = true;
         self.flows
+    }
+
+    /// Where the lists of the file stand: the start or the end of an extent.
+    fn mark(&self) -> FunctionExtent {
+        let flows = &self.flows;
+        FunctionExtent {
+            span: (0, 0),
+            rows: flows.rows.len()..flows.rows.len(),
+            calls: flows.calls.len()..flows.calls.len(),
+            functions: flows.functions.len()..flows.functions.len(),
+            rests: flows.rests.len()..flows.rests.len(),
+            required: flows.required.len()..flows.required.len(),
+            rewritten: flows.rewritten.len()..flows.rewritten.len(),
+            temps: self.next_temp..self.next_temp,
+            locals: Vec::new(),
+        }
+    }
+
+    /// Records the extent of the function at `span`, lowered since `start`.
+    fn close_extent(&mut self, span: FlowSpan, scope: Option<ScopeId>, start: FunctionExtent) {
+        let Some(scope) = scope else {
+            return;
+        };
+        let end = self.mark();
+        self.extents.push((
+            FunctionExtent {
+                span,
+                rows: start.rows.start..end.rows.end,
+                calls: start.calls.start..end.calls.end,
+                functions: start.functions.start..end.functions.end,
+                rests: start.rests.start..end.rests.end,
+                required: start.required.start..end.required.end,
+                rewritten: start.rewritten.start..end.rewritten.end,
+                temps: start.temps.start..end.temps.end,
+                locals: Vec::new(),
+            },
+            scope,
+        ));
     }
 
     fn abort(&mut self) -> FlowVar {
@@ -524,6 +573,7 @@ impl Lowerer<'_> {
             return FlowVar::Open;
         };
         let span = flow_span(span);
+        let start = self.mark();
         if function.r#type == FunctionType::FunctionExpression
             && let Some(local) = self.binding_local(
                 function
@@ -562,6 +612,11 @@ impl Lowerer<'_> {
             params,
             invocable,
         });
+        // A class constructor has the class's span, which its members' code
+        // shares: it is no extent of its own.
+        if invocable != Invocable::CONSTRUCT {
+            self.close_extent(span, function.scope_id.get(), start);
+        }
         FlowVar::Function(span)
     }
 
@@ -570,6 +625,7 @@ impl Lowerer<'_> {
             return FlowVar::Open;
         };
         let span = flow_span(arrow.span);
+        let start = self.mark();
         self.frames.push(Frame {
             span,
             arrow: true,
@@ -595,6 +651,7 @@ impl Lowerer<'_> {
             params,
             invocable: Invocable::CALL,
         });
+        self.close_extent(span, arrow.scope_id.get(), start);
         FlowVar::Function(span)
     }
 
@@ -2369,6 +2426,7 @@ mod tests {
             let refs = files.iter().collect::<Vec<_>>();
             let described = describe_program(
                 &refs,
+                &[],
                 |_, _| true,
                 |file, request| match files[file].requests[request as usize].specifier.as_ref() {
                     "./lib" => Some(0),

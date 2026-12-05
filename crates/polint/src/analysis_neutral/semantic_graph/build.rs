@@ -185,7 +185,7 @@ impl SemanticGraphBuilder {
     }
 
     /// Node IDs are indices into the builder's insertion-ordered table.
-    fn node_key_for(&self, id: SemanticNodeId) -> StableKeyId {
+    pub(crate) fn node_key_for(&self, id: SemanticNodeId) -> StableKeyId {
         self.nodes[id.0 as usize].stable_key
     }
 
@@ -201,6 +201,11 @@ impl SemanticGraphBuilder {
     /// The constraints projected so far, in projection order.
     pub(crate) fn constraints(&self) -> &[ConstraintFact] {
         &self.constraints
+    }
+
+    /// The constraints projected so far, to rewrite in place.
+    pub(crate) fn constraints_mut(&mut self) -> &mut Vec<ConstraintFact> {
+        &mut self.constraints
     }
 
     /// Keeps only the constraints `keep` accepts: a later projection that

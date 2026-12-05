@@ -21,10 +21,13 @@ use crate::analysis_neutral::ids::{PlaceId, SemanticNodeId};
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::PointsToPrecision;
 use crate::analysis_neutral::semantic_graph::build::{function_node_key, node_key_from_identity};
-use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
+use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
-use crate::ts::constraints::described::{Described, Obj, Token, describe_program};
+use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
+use crate::ts::constraints::described::{
+    Described, Obj, Token, describe_or_copy, describe_program,
+};
 use crate::ts::constraints::{
     CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER, TsValueFlows,
     lower_ts_source_value_flows,
@@ -39,14 +42,35 @@ struct FunctionNode<'a> {
     key: String,
 }
 
+/// A copy of a function made for one call site: the place that holds the
+/// copy's object, the function's node, and the identity its signature places
+/// derive from.
+struct CopyNode {
+    node: SemanticNodeId,
+    function: SemanticNodeId,
+    key: String,
+}
+
 /// The graph nodes of one file, by location.
 #[derive(Default)]
 struct FileNodes<'a> {
     functions: BTreeMap<FlowSpan, Vec<FunctionNode<'a>>>,
     callsites: BTreeMap<FlowSpan, Vec<SemanticNodeId>>,
+    /// By the span that names the copy.
+    copies: BTreeMap<FlowSpan, CopyNode>,
 }
 
 impl<'a> FileNodes<'a> {
+    /// The place holding the function value at `span`: the function's node,
+    /// or the place of a copy.
+    fn value(&self, span: FlowSpan) -> Option<SemanticNodeId> {
+        if is_copy(span) {
+            self.copies.get(&span).map(|copy| copy.node)
+        } else {
+            self.function(span).map(|function| function.node)
+        }
+    }
+
     /// The function with this span, when exactly one node has it.
     fn function(&self, span: FlowSpan) -> Option<&FunctionNode<'a>> {
         match self.functions.get(&span).map(Vec::as_slice) {
@@ -75,6 +99,8 @@ struct Pending {
     /// Return places of lowered functions: the rows describe every value they
     /// return, so the earlier summary of the returns is removed.
     returns: BTreeSet<SemanticNodeId>,
+    /// Call sites in a factory that copies share; see `FileProjection::call`.
+    shared: BTreeSet<SemanticNodeId>,
 }
 
 impl GraphBuilder {
@@ -243,12 +269,64 @@ impl GraphBuilder {
                     .unzip::<_, _, Vec<_>, Vec<_>>()
             })
             .unzip();
+        let request_target =
+            |file: usize, request: u32| requests[file].get(request as usize).copied().flatten();
+        // Factories are copied for each call site the solve finds them called
+        // from, and the program is solved again with the copies.
         let flow_refs = flows.iter().map(|(_, flows)| *flows).collect::<Vec<_>>();
-        let described = describe_program(
+        // A package's graph knows the calls of its own files alone, so only
+        // those run copies: the program then answers as the stitch of its
+        // packages' graphs.
+        let copying = describe_or_copy(
             &flow_refs,
             |file, span| nodes[&file_ids[file]].function(span).is_some(),
-            |file, request| requests[file].get(request as usize).copied().flatten(),
+            request_target,
+            |mut reaching| {
+                reaching.retain(|reach| packages[reach.file] == packages[reach.factory_file]);
+                let copied = copy_factories(&flow_refs, &reaching);
+                copied.any().then_some(copied)
+            },
         );
+        let (described_alone, copied) = match copying {
+            Ok(described) => (Some(described), Copied::none(flow_refs.len())),
+            Err(copied) => (None, copied),
+        };
+        let flows = flows
+            .iter()
+            .zip(&copied.flows)
+            .map(|(&(file, original), copy)| (file, copy.as_ref().unwrap_or(original)))
+            .collect::<Vec<_>>();
+        let mut next_place = self.inner.next_place_id();
+        for (index, &(file, file_flows)) in flows.iter().enumerate() {
+            for (&copy, original) in &file_flows.copied_functions {
+                let Some(function) = nodes
+                    .get(&file)
+                    .and_then(|file_nodes| file_nodes.function(*original))
+                    .map(|function| function.node)
+                else {
+                    continue;
+                };
+                let key = format!("{}#copy#{}:{}", file_paths[index], copy.0, copy.1);
+                let node = self.value_flow_place(interner, &mut next_place, key.clone());
+                nodes.entry(file).or_default().copies.insert(
+                    copy,
+                    CopyNode {
+                        node,
+                        function,
+                        key,
+                    },
+                );
+            }
+        }
+        let flow_refs = flows.iter().map(|(_, flows)| *flows).collect::<Vec<_>>();
+        let described = described_alone.unwrap_or_else(|| {
+            describe_program(
+                &flow_refs,
+                &copied.substitutions,
+                |file, span| nodes[&file_ids[file]].value(span).is_some(),
+                request_target,
+            )
+        });
         let earlier_callees = self
             .inner
             .constraints()
@@ -277,7 +355,6 @@ impl GraphBuilder {
             }
         }
 
-        let mut next_place = self.inner.next_place_id();
         let mut pending = Pending::default();
         let mut described_sites = BTreeSet::<(FileId, FlowSpan)>::new();
         let max_params = flows
@@ -304,6 +381,7 @@ impl GraphBuilder {
                 file_index,
                 requests: &requests[file_index],
                 links: &links[file_index],
+                substitutions: &copied.substitutions[file_index],
                 earlier_callees: &earlier_callees,
                 places: BTreeMap::new(),
                 next_place: &mut next_place,
@@ -339,7 +417,86 @@ impl GraphBuilder {
             constraints,
             named,
             returns,
+            shared,
         } = pending;
+        // At a site copies share, the earlier calls bind at a place of their
+        // own as well: it holds what the earlier projections wrote into the
+        // site, and the calls name their callees at the site still.
+        let mut places = BTreeMap::new();
+        let mut added = Vec::new();
+        let mut moved = Vec::new();
+        for (at, constraint) in self.inner.constraints().iter().enumerate() {
+            let key = || interner.resolve(constraint.stable_key).to_string();
+            match &constraint.kind {
+                ConstraintKind::CopyEdge { dst, .. }
+                | ConstraintKind::Alloc { dst, .. }
+                | ConstraintKind::FieldLoad { dst, .. }
+                    if shared.contains(dst) && !named.contains(dst) =>
+                {
+                    added.push((at, *dst, key()));
+                }
+                ConstraintKind::CallConstraint {
+                    callsite,
+                    receiver,
+                    arguments,
+                    result,
+                    ..
+                } if shared.contains(callsite)
+                    && !named.contains(callsite)
+                    && (receiver.is_some() || !arguments.is_empty() || result.is_some()) =>
+                {
+                    moved.push((at, *callsite, key()));
+                }
+                _ => {}
+            }
+        }
+        let mut place_of = |builder: &mut Self, site: SemanticNodeId| {
+            *places.entry(site).or_insert_with(|| {
+                let key = interner
+                    .resolve(builder.inner.node_key_for(site))
+                    .to_string();
+                builder.value_flow_place(interner, &mut next_place, format!("shared#{key}"))
+            })
+        };
+        let mut extra = Vec::with_capacity(added.len() + moved.len());
+        for (at, site, key) in added {
+            let place = place_of(self, site);
+            let mut fact = self.inner.constraints()[at].clone();
+            match &mut fact.kind {
+                ConstraintKind::CopyEdge { dst, .. }
+                | ConstraintKind::Alloc { dst, .. }
+                | ConstraintKind::FieldLoad { dst, .. } => *dst = place,
+                _ => continue,
+            }
+            fact.stable_key = interner.intern(format!("{key}#shared"));
+            extra.push(fact);
+        }
+        for (at, site, key) in moved {
+            let place = place_of(self, site);
+            let fact = &mut self.inner.constraints_mut()[at];
+            let ConstraintKind::CallConstraint {
+                callsite, callee, ..
+            } = &mut fact.kind
+            else {
+                continue;
+            };
+            *callsite = place;
+            if let Some(callee) = *callee {
+                extra.push(ConstraintFact {
+                    kind: ConstraintKind::CallConstraint {
+                        callsite: site,
+                        callee: Some(callee),
+                        receiver: None,
+                        arguments: Vec::new(),
+                        spread_from: None,
+                        result: None,
+                    },
+                    stable_key: interner.intern(format!("{key}#site")),
+                    ..fact.clone()
+                });
+            }
+        }
+        self.inner.constraints_mut().extend(extra);
         self.inner
             .retain_constraints(|constraint| match &constraint.kind {
                 ConstraintKind::CopyEdge { dst, .. } => {
@@ -355,7 +512,9 @@ impl GraphBuilder {
                 | ConstraintKind::ModelEdge { .. }
                 | ConstraintKind::TypeConstraint { .. }
                 | ConstraintKind::Invocation { .. }
-                | ConstraintKind::OutsideReadOnly { .. } => true,
+                | ConstraintKind::OutsideReadOnly { .. }
+                | ConstraintKind::FunctionCopy { .. }
+                | ConstraintKind::CopyCall { .. } => true,
             });
         self.inner.push_constraints(interner, constraints);
     }
@@ -388,6 +547,8 @@ struct FileProjection<'b, 'n> {
     file_paths: &'n [String],
     file_index: usize,
     requests: &'n [Option<usize>],
+    /// The copies the calls of the file run.
+    substitutions: &'n Substitutions,
     /// The files each request is linked to beside its open value: the file
     /// of another package it names, or every file it may load where no one
     /// file is its target.
@@ -432,6 +593,10 @@ impl FileProjection<'_, '_> {
         // A parameter no call fills, the `this` of a plain call and a
         // function that falls off its end are `undefined`.
         for function in &flows.functions {
+            if is_copy(function.span) {
+                self.copy_function(flows, function.span, function.params);
+                continue;
+            }
             let Some(node) = nodes.function(function.span) else {
                 continue;
             };
@@ -505,13 +670,13 @@ impl FileProjection<'_, '_> {
         }
 
         for &span in &described.prototypes {
-            let Some(function) = nodes.function(span) else {
+            let Some(function) = nodes.value(span) else {
                 continue;
             };
             let prototype =
                 self.token_value(Token::Object(self.file_index as u32, Obj::Prototype(span)));
             self.push(ConstraintKind::FieldStore {
-                base: function.node,
+                base: function,
                 field: "exact:prototype".into(),
                 src: prototype,
             });
@@ -541,8 +706,26 @@ impl FileProjection<'_, '_> {
             });
         }
 
+        // The sites a copy calls from: every call there binds its own values
+        // to its own callees.
+        let shared = flows
+            .first_copied_call
+            .map(|first| {
+                flows.calls[first..]
+                    .iter()
+                    .map(|call| call.site)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         for (index, call) in flows.calls.iter().enumerate() {
-            self.call(index, call, described, results_by_callsite);
+            let copied = flows.first_copied_call.is_some_and(|first| index >= first);
+            self.call(
+                index,
+                call,
+                (copied, shared.contains(&call.site)),
+                described,
+                results_by_callsite,
+            );
         }
 
         let open = self.var(FlowVar::Open, false);
@@ -567,8 +750,7 @@ impl FileProjection<'_, '_> {
             }
         }
         for span in &described.escaped_functions {
-            if let Some(function) = nodes.function(*span) {
-                let src = function.node;
+            if let Some(src) = nodes.value(*span) {
                 self.push(ConstraintKind::CopyEdge { dst: sink, src });
             }
         }
@@ -582,6 +764,7 @@ impl FileProjection<'_, '_> {
         &mut self,
         index: usize,
         call: &FlowCall,
+        (in_copy, shared): (bool, bool),
         described: &Described,
         results_by_callsite: &BTreeMap<SemanticNodeId, Vec<SemanticNodeId>>,
     ) {
@@ -589,12 +772,11 @@ impl FileProjection<'_, '_> {
             if let Some(source) = self.nodes.callsite(call.site) {
                 for token in described.model_targets.get(&index).into_iter().flatten() {
                     if let Token::Function(file, span) = token
-                        && let Some(function) =
-                            self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+                        && let Some(target) = self.function_target(*file, *span)
                     {
                         self.push(ConstraintKind::ModelEdge {
                             source,
-                            target: function.node,
+                            target,
                             language: "javascript".into(),
                             scope: self.path.clone(),
                             confidence: "conservative".into(),
@@ -675,10 +857,8 @@ impl FileProjection<'_, '_> {
                 // value of the graph: outside code holds it.
                 for token in tokens {
                     if let Token::Function(file, span) = token
-                        && let Some(function) =
-                            self.all_nodes[&self.file_ids[*file as usize]].function(*span)
+                        && let Some(src) = self.function_value(*file, *span)
                     {
-                        let src = function.node;
                         self.push(ConstraintKind::CopyEdge { dst: callee, src });
                     }
                 }
@@ -688,6 +868,9 @@ impl FileProjection<'_, '_> {
             // A parameter the call leaves out is `undefined`.
             let prim = self.var(FlowVar::Prim, false);
             arguments.resize(arguments.len().max(usize::from(params)), prim);
+        }
+        if shared && let Some(real_site) = real_site {
+            self.pending.shared.insert(real_site);
         }
         let callsite = match site {
             Some(site) => {
@@ -700,9 +883,41 @@ impl FileProjection<'_, '_> {
                         src: result,
                     });
                 }
-                site
+                if shared {
+                    // The site's callees are those of every copy of the
+                    // function around it, and of the function itself. Each
+                    // call names its callees there, and binds its own values
+                    // to its own callees at a place of its own.
+                    self.push(ConstraintKind::CallConstraint {
+                        callsite: site,
+                        callee: Some(callee),
+                        receiver: None,
+                        arguments: Vec::new(),
+                        spread_from: None,
+                        result: None,
+                    });
+                    self.place(format!("call#{}:{}#{index}", call.site.0, call.site.1))
+                } else {
+                    site
+                }
             }
-            None => self.place(format!("call#{}:{}#{index}", call.site.0, call.site.1)),
+            None => {
+                // Where the earlier answer stays at the site, the function's
+                // own body reads the result through the earlier constraints
+                // of the site. A copy has no such constraints: its call reads
+                // the site's earlier results itself.
+                if let Some(real_site) = real_site
+                    && in_copy
+                {
+                    for &earlier in results_by_callsite.get(&real_site).into_iter().flatten() {
+                        self.push(ConstraintKind::CopyEdge {
+                            dst: result,
+                            src: earlier,
+                        });
+                    }
+                }
+                self.place(format!("call#{}:{}#{index}", call.site.0, call.site.1))
+            }
         };
         self.push(ConstraintKind::CallConstraint {
             callsite,
@@ -712,6 +927,76 @@ impl FileProjection<'_, '_> {
             spread_from: call.spread_from,
             result: Some(result),
         });
+        for substitution in self.substitutions.get(&call.site).into_iter().flatten() {
+            let file_nodes = &self.all_nodes[&self.file_ids[substitution.file as usize]];
+            if let (Some(function), Some(copy)) = (
+                file_nodes.function(substitution.function),
+                file_nodes.copies.get(&substitution.copy),
+            ) {
+                self.push(ConstraintKind::CopyCall {
+                    callsite,
+                    function: function.node,
+                    copy: copy.node,
+                });
+            }
+        }
+    }
+
+    /// The place holding the function value of `file` at `span`.
+    fn function_value(&self, file: u32, span: FlowSpan) -> Option<SemanticNodeId> {
+        self.all_nodes[&self.file_ids[file as usize]].value(span)
+    }
+
+    /// The function a call of the value of `file` at `span` runs: the
+    /// function itself, or the one a copy was made of.
+    fn function_target(&self, file: u32, span: FlowSpan) -> Option<SemanticNodeId> {
+        let nodes = &self.all_nodes[&self.file_ids[file as usize]];
+        if is_copy(span) {
+            nodes.copies.get(&span).map(|copy| copy.function)
+        } else {
+            nodes.function(span).map(|function| function.node)
+        }
+    }
+
+    /// The constraints of a copy of a function: the copy is a callable
+    /// object of the function with places of its own, and, as for any
+    /// function, a parameter no call fills, the `this` of a plain call and
+    /// a function that falls off its end are `undefined`.
+    fn copy_function(&mut self, flows: &TsValueFlows, span: FlowSpan, params: u8) {
+        let Some(copy) = self.nodes.copies.get(&span) else {
+            return;
+        };
+        let (node, function) = (copy.node, copy.function);
+        let prim = self.var(FlowVar::Prim, false);
+        let params = (0..params)
+            .map(|position| self.var(FlowVar::Param(span, position), true))
+            .collect::<Vec<_>>();
+        let rest = flows
+            .rests
+            .contains(&span)
+            .then(|| self.var(FlowVar::Rest(span), true));
+        let this = self.var(FlowVar::This(span), true);
+        let ret = self.var(FlowVar::Return(span), true);
+        for &dst in params.iter().chain(&rest).chain([&this, &ret]) {
+            self.push(ConstraintKind::CopyEdge { dst, src: prim });
+        }
+        self.push(ConstraintKind::FunctionCopy {
+            copy: node,
+            function,
+            params,
+            rest,
+            this,
+            ret,
+        });
+    }
+
+    /// A parameter, `this`, rest or return place of a copy.
+    fn copy_signature(&mut self, span: FlowSpan, kind: &str) -> Option<SemanticNodeId> {
+        let key = self.nodes.copies.get(&span)?.key.clone();
+        Some(
+            self.builder
+                .value_flow_place(self.interner, self.next_place, format!("{key}#{kind}")),
+        )
     }
 
     /// The place that is open in one way: it reads a field of an object
@@ -796,6 +1081,27 @@ impl FileProjection<'_, '_> {
             FlowVar::Open => self.place("open".to_string()),
             FlowVar::Sink => self.place("sink".to_string()),
             FlowVar::Prim => self.place("prim".to_string()),
+            FlowVar::Function(span) if is_copy(span) => match nodes.value(span) {
+                Some(node) => node,
+                None => self.var(missing, written),
+            },
+            FlowVar::Param(span, position) if is_copy(span) => {
+                match self.copy_signature(span, &format!("param#{position}")) {
+                    Some(node) => node,
+                    None => self.var(missing, written),
+                }
+            }
+            FlowVar::This(span) | FlowVar::Return(span) | FlowVar::Rest(span) if is_copy(span) => {
+                let kind = match var {
+                    FlowVar::This(_) => "this",
+                    FlowVar::Return(_) => "return",
+                    _ => "rest",
+                };
+                match self.copy_signature(span, kind) {
+                    Some(node) => node,
+                    None => self.var(missing, written),
+                }
+            }
             FlowVar::Function(span) => match nodes.function(span) {
                 Some(function) => function.node,
                 None => self.var(missing, written),
@@ -869,9 +1175,7 @@ impl FileProjection<'_, '_> {
                 self.push(ConstraintKind::Alloc { dst: tmp, object });
             }
             Token::Function(file, span) => {
-                let src = self.all_nodes[&self.file_ids[file as usize]]
-                    .function(span)
-                    .map(|function| function.node);
+                let src = self.function_value(file, span);
                 let src = src.unwrap_or_else(|| self.var(FlowVar::Open, false));
                 self.push(ConstraintKind::CopyEdge { dst: tmp, src });
             }
@@ -900,14 +1204,15 @@ impl FileProjection<'_, '_> {
             let Token::Function(file, span) = token else {
                 continue;
             };
-            let Some(function) = self.all_nodes[&self.file_ids[*file as usize]].function(*span)
-            else {
+            let (Some(value), Some(target)) = (
+                self.function_value(*file, *span),
+                self.function_target(*file, *span),
+            ) else {
                 continue;
             };
-            let target = function.node;
             self.push(ConstraintKind::CopyEdge {
                 dst: callee,
-                src: target,
+                src: value,
             });
             if let Some(source) = source {
                 self.push(ConstraintKind::ModelEdge {

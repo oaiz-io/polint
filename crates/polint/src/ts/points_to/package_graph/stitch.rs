@@ -326,6 +326,7 @@ pub(crate) fn stitch(
             );
         }
     }
+    inputs.add_copies(|node| Some(key_of(node)));
     inputs.callsites.sort_by_key(|site| site.callsite_node);
 
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());

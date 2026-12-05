@@ -12,6 +12,7 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+use super::copies::{Reaching, Substitutions};
 use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,20 +83,90 @@ pub(crate) struct Described {
 
 /// Solves every file together. A request is linked only to a lowered file;
 /// imports whose target cannot be lowered remain unknown.
+/// A call that reaches the function of a [`super::copies::Substitution`]
+/// runs its copy instead.
 pub(crate) fn describe_program(
     files: &[&TsValueFlows],
+    substitutions: &[Substitutions],
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
-    let mut solve = Solve::new(files);
+    let mut solve = Solve::new(files, substitutions);
     solve.seed(has_node, request_target);
     solve.run();
     solve.finish()
 }
 
+/// Describes the program as [`describe_program`] does without copies, unless
+/// `copy` makes copies of the factories (see [`TsValueFlows::factories`]) for
+/// the call sites found to reach them; it then returns what `copy` made, and
+/// the program is to be described again with the copies.
+///
+/// The sites are found once the values have propagated through copies,
+/// fields and calls, before any prototype walk: a site found only through a
+/// prototype chain runs the factory itself, as every call did before. A
+/// call a platform model makes is none.
+pub(crate) fn describe_or_copy<T>(
+    files: &[&TsValueFlows],
+    has_node: impl Fn(usize, FlowSpan) -> bool,
+    request_target: impl Fn(usize, u32) -> Option<usize>,
+    copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
+) -> Result<Vec<Described>, T> {
+    let mut solve = Solve::new(files, &[]);
+    solve.seed(has_node, request_target);
+    let factories = files
+        .iter()
+        .enumerate()
+        .flat_map(|(file, flows)| {
+            flows
+                .factories
+                .iter()
+                .map(move |extent| Token::Function(file as u32, extent.span))
+        })
+        .filter_map(|token| solve.tokens.binary_search(&token).ok())
+        .map(|rank| rank as Tok)
+        .collect::<HashSet<_>>();
+    if !factories.is_empty() {
+        solve.propagate();
+        let mut reaching = BTreeSet::new();
+        for (file, flows) in files.iter().enumerate() {
+            if !flows.lowered {
+                continue;
+            }
+            for call in &flows.calls {
+                if call.model.is_some()
+                    || matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim)
+                {
+                    continue;
+                }
+                let Some(&node) = solve.index.get(&(file, call.callee)) else {
+                    continue;
+                };
+                for token in solve.sets[node].iter() {
+                    if factories.contains(&token)
+                        && let Token::Function(factory_file, factory) = solve.tokens[token as usize]
+                    {
+                        reaching.insert(Reaching {
+                            file,
+                            site: call.site,
+                            factory_file: factory_file as usize,
+                            factory,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(copies) = copy(reaching.into_iter().collect()) {
+            return Err(copies);
+        }
+    }
+    solve.run();
+    Ok(solve.finish())
+}
+
 #[cfg(test)]
 pub(crate) fn describe(flows: &TsValueFlows, has_node: impl Fn(FlowSpan) -> bool) -> Described {
-    describe_program(&[flows], |_, span| has_node(span), |_, _| None)
+    describe_program(&[flows], &[], |_, span| has_node(span), |_, _| None)
         .pop()
         .unwrap_or_default()
 }
@@ -362,10 +433,14 @@ struct Call {
     receiver: Option<usize>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
+    /// The functions the call runs a copy of, each with its copy.
+    copies: Vec<(Tok, Tok)>,
 }
 
 struct Solve<'a> {
     files: &'a [&'a TsValueFlows],
+    /// By file; empty when no copies were made.
+    substitutions: &'a [Substitutions],
     functions: HashMap<(u32, FlowSpan), u8>,
     /// Every token the program can hold, ascending. A token's number is its
     /// position here.
@@ -466,9 +541,10 @@ struct Solve<'a> {
 }
 
 impl<'a> Solve<'a> {
-    fn new(files: &'a [&'a TsValueFlows]) -> Self {
+    fn new(files: &'a [&'a TsValueFlows], substitutions: &'a [Substitutions]) -> Self {
         let mut solve = Self {
             files,
+            substitutions,
             functions: HashMap::new(),
             tokens: Vec::new(),
             index: HashMap::new(),
@@ -882,7 +958,35 @@ impl<'a> Solve<'a> {
                 read.extend(call.receiver);
                 read.extend(call.arguments.iter().copied());
                 let callee = self.var(file, call.callee);
+                let copies = if call.model.is_some() {
+                    Vec::new()
+                } else {
+                    self.substitutions
+                        .get(file)
+                        .and_then(|substitutions| substitutions.get(&call.site))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|substitution| {
+                            let function = self
+                                .tokens
+                                .binary_search(&Token::Function(
+                                    substitution.file,
+                                    substitution.function,
+                                ))
+                                .ok()?;
+                            let copy = self
+                                .tokens
+                                .binary_search(&Token::Function(
+                                    substitution.file,
+                                    substitution.copy,
+                                ))
+                                .ok()?;
+                            Some((function as Tok, copy as Tok))
+                        })
+                        .collect()
+                };
                 let call = Call {
+                    copies,
                     result: self.var(file, call.result),
                     receiver: call.receiver.map(|var| self.var(file, var)),
                     arguments: call
@@ -1089,6 +1193,11 @@ impl<'a> Solve<'a> {
     }
 
     fn call(&mut self, call: &Call, token: Tok) {
+        let token = call
+            .copies
+            .iter()
+            .find(|(function, _)| *function == token)
+            .map_or(token, |(_, copy)| *copy);
         let Token::Function(file, span) = self.tokens[token as usize] else {
             if token != PRIM {
                 for &src in call.receiver.iter().chain(&call.arguments) {
@@ -1873,6 +1982,7 @@ impl<'a> Solve<'a> {
             // at the site stands.
             let mut open = BTreeMap::<usize, BTreeSet<Token>>::new();
             let mut unnamed = BTreeSet::<FlowSpan>::new();
+            let mut empty = BTreeSet::<FlowSpan>::new();
             let mut loads_by_dst = HashMap::<FlowVar, Vec<(usize, FlowVar)>>::new();
             for (row, flow) in flows.rows.iter().enumerate() {
                 if let FlowRow::Load { dst, base, .. } = flow {
@@ -1905,6 +2015,13 @@ impl<'a> Solve<'a> {
                             .collect(),
                     );
                     sites.insert(call.site, None);
+                    continue;
+                }
+                // A callee that holds nothing never runs: the call adds
+                // nothing to its site. A site whose calls all hold nothing
+                // stays unnamed.
+                if set.is_empty() {
+                    empty.insert(call.site);
                     continue;
                 }
                 let mut pad = None::<u8>;
@@ -1949,6 +2066,9 @@ impl<'a> Solve<'a> {
                         unnamed.insert(call.site);
                     }
                 }
+            }
+            for site in empty {
+                sites.entry(site).or_insert(None);
             }
             let named = sites
                 .into_iter()

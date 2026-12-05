@@ -1533,3 +1533,54 @@ fn stitch_js_bench_trees() {
         std::fs::write(out.join("answers.json"), text).expect("write answers");
     }
 }
+
+/// A dependency with a factory it calls twice itself, which the program
+/// calls too. The dependency's own calls run copies of the factory, in its
+/// graph and in the whole program alike; the program's call runs the factory
+/// itself, as code outside the dependency does. The stitch answers as the
+/// whole program, and each copy's closure calls its own function with its
+/// own arguments.
+#[test]
+fn copies_of_a_factory_stitch_as_the_whole_program() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app"}"#);
+    write(
+        "main.js",
+        "var lib = require(\"copylib\");\nfunction mine() { return 3; }\nlib.wrap(mine)(1);\nlib.run();\n",
+    );
+    write(
+        "node_modules/copylib/package.json",
+        r#"{"name":"copylib","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        "node_modules/copylib/index.js",
+        "function wrap(fn) { return function wrapped(value) { return fn(value); }; }\n\
+         function one() { return 1; }\nfunction two() { return 2; }\n\
+         var useOne = wrap(function takeOne(first) { return first(); });\n\
+         var useTwo = wrap(function takeTwo(second) { return second(); });\n\
+         function run() { return useOne(one) + useTwo(two); }\n\
+         module.exports = { wrap: wrap, run: run };\n",
+    );
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert_eq!(stitched, whole);
+    // `first()` reaches `one` alone. Outside code may call `wrap` itself, so
+    // the site stays open.
+    assert!(
+        whole
+            .values()
+            .any(|answer| answer.targets.len() == 1 && answer.targets[0].ends_with("#one")),
+        "{whole:?}"
+    );
+    assert!(
+        !whole.values().any(|answer| answer.targets.len() == 2
+            && answer.targets.iter().any(|target| target.ends_with("#one"))
+            && answer.targets.iter().any(|target| target.ends_with("#two"))),
+        "{whole:?}"
+    );
+}

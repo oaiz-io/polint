@@ -283,6 +283,24 @@ the value it returns for that call's arguments. Babel's
 reaches module `a`'s default export and not the default export of every
 module imported through the same helper.
 
+A function that makes closures over its own bindings and returns or stores
+them (`function wrap(fn) { return function () { return fn(); }; }`, or a
+class factory such as `function make(init) { function C() { init(this); }
+return C; }`) is a *factory*. When the package calls a factory from two or
+more call sites of its own, each of those sites runs a copy of it, and each
+closure a copy makes keeps what that one call passed: `wrap(a)()` reaches
+`a` alone, and an instance of `make(initA)` holds what `initA` stores alone.
+A copy is no new function: an edge to a closure a copy made names the
+closure's function, and a site in a factory still answers with what every
+copy reaches there. The factory keeps its own body for every other call,
+from outside code or through `call`, `apply` and the platform models.
+Copies are keyed by call site alone: a call inside a copied factory runs
+one copy for every copy of the factory around it. Only the outermost
+factories are copied, and only while the copies add no more than half the
+package's rows, taking first the factories called from the most sites. A call
+from another package runs the factory itself, so a program answers as the
+stitch of its packages' graphs.
+
 ## Optional use
 
 A rule that can do without the graph requests `Option<CallGraph<'_>>`. When the

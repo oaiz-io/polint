@@ -154,6 +154,9 @@ pub struct PointsToCall {
     pub spread_from: Option<usize>,
     pub result: Option<PtVarId>,
     pub precision: PointsToPrecision,
+    /// Function objects the call runs a copy of: where its callee holds the
+    /// first, it binds the signature of the second.
+    pub copies: Vec<(ObjectTokenId, ObjectTokenId)>,
 }
 
 /// One place of a function's signature.
@@ -410,6 +413,8 @@ struct Call {
     spread_from: Option<usize>,
     result: Option<u32>,
     precision: PointsToPrecision,
+    /// By object: the function objects whose copy the call runs, with the copy.
+    copies: Vec<(u32, u32)>,
 }
 
 impl Call {
@@ -689,6 +694,16 @@ impl<'a> Solver<'a> {
                 result
             });
             self.vars[callee as usize].calls.push(index as u32);
+            let copies = call
+                .copies
+                .iter()
+                .filter_map(|(function, copy)| {
+                    Some((
+                        *self.object_index.get(function)?,
+                        *self.object_index.get(copy)?,
+                    ))
+                })
+                .collect();
             self.calls.push(Call {
                 stable_key: key,
                 callee,
@@ -697,6 +712,7 @@ impl<'a> Solver<'a> {
                 spread_from: call.spread_from,
                 result,
                 precision: call.precision,
+                copies,
             });
         }
         for (object, signature) in &inputs.signatures {
@@ -1139,6 +1155,11 @@ impl<'a> Solver<'a> {
             // from the claimed tiers, since it merges callers and positions.
             let spread_precision = PointsToPrecision::Heuristic;
             for object in new {
+                let object = self.calls[index]
+                    .copies
+                    .iter()
+                    .find(|(function, _)| function == object)
+                    .map_or(object, |(_, copy)| copy);
                 let Some(signature) = self.objects[*object as usize].signature else {
                     continue;
                 };

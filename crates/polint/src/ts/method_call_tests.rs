@@ -1145,3 +1145,92 @@ fn a_field_a_function_does_not_have_reads_undefined() {
         );
     }
 }
+
+const CLOSURE_PER_CALL: &str = r#"
+function wrap(fn) { return function (value) { return fn(value); }; }
+function a() { return 1; }
+function b() { return 2; }
+const useA = wrap(function useFirst(first) { return first(); });
+const useB = wrap(function useSecond(second) { return second(); });
+useA(a); useB(b);
+"#;
+
+/// A closure keeps what the call that made it passed: each call of `wrap`
+/// makes a function of its own, which calls its own `fn`, so the value
+/// `useA` is called with reaches `useFirst` alone.
+// Node: `useA(a)` calls `useFirst` and `a`, `useB(b)` calls `useSecond` and `b`.
+#[test]
+fn a_closure_answers_with_the_values_of_the_call_that_made_it() {
+    let answer = served(CLOSURE_PER_CALL, "first()");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["a".to_string()]),
+        "{answer:?}"
+    );
+    let answer = served(CLOSURE_PER_CALL, "second()");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["b".to_string()]),
+        "{answer:?}"
+    );
+}
+
+const CLASS_FACTORY: &str = r#"
+function make(name, initializer) {
+  function init(inst, def) { initializer(inst, def); }
+  function _(def) { init(this, def); }
+  _.init = init;
+  return _;
+}
+const A = make("A", (inst, def) => { inst.run = function runA() { return 1; }; });
+const B = make("B", (inst, def) => { A.init(inst, def); inst.check = function checkB() { return 2; }; });
+function useA(def) { const a = new A(def); return a.run(); }
+function useB(def) { const b = new B(def); return b.check(); }
+useA({}); useB({});
+"#;
+
+/// Each class a factory makes has its own initializer and constructor: an
+/// instance of `A` holds what `A`'s initializer stores alone. `B` runs
+/// `A.init` on its instances too, so they also hold `runA`.
+// Node: `useA({})` calls `runA`, `useB({})` calls `checkB`.
+#[test]
+fn each_class_a_factory_makes_keeps_its_own_initializer() {
+    let answer = served(CLASS_FACTORY, "a.run()");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["runA".to_string()]),
+        "{answer:?}"
+    );
+    let answer = served(CLASS_FACTORY, "b.check()");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["checkB".to_string()]),
+        "{answer:?}"
+    );
+    // The initializer site still reaches every initializer some class runs.
+    let answer = served(CLASS_FACTORY, "initializer(inst, def)");
+    assert_eq!(
+        answer.exact.len() + answer.conservative.len(),
+        2,
+        "{answer:?}"
+    );
+}
+
+const EXPORTED_FACTORY: &str = r#"
+export function invoke(fn) { return function () { return fn(); }; }
+function a() { return 1; }
+const callA = invoke(a);
+export function run() { return callA(); }
+"#;
+
+/// A factory outside code can call keeps its own body for those calls: a
+/// call in a closure it makes stays open, beside what the package's own
+/// calls pass.
+// Node: `run()` calls `a`; `invoke(() => 3)()` calls the arrow.
+#[test]
+fn a_factory_outside_code_calls_keeps_its_calls_open() {
+    let answer = served(EXPORTED_FACTORY, "fn()");
+    assert!(answer.open, "{answer:?}");
+    assert!(answer.exact.is_empty(), "{answer:?}");
+    assert!(answer.conservative.contains("a"), "{answer:?}");
+}
