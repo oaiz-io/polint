@@ -3,7 +3,7 @@
 //! This module owns the frontend-specific projection from semantic-graph constraints
 //! to Andersen constraints and the derived indirect-call edges.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::analysis_neutral::AnalysisHost;
 
@@ -19,9 +19,9 @@ use crate::analysis_neutral::points_to::solver::{
     PointsToCall, PointsToCallInputs, PointsToSignature, PointsToSolveResult, SignaturePlace,
     solve_points_to_logged,
 };
-use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim};
+use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim, Inflow, InflowSet};
 use crate::analysis_neutral::semantic_graph::constraints::{
-    ConstraintFact, ConstraintKind, Invocable, invocations,
+    ConstraintFact, ConstraintKind, Invocable, invocations, outside_read_only,
 };
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::analysis_neutral::solver::budget::{BudgetStatus, SolverBudget};
@@ -50,6 +50,9 @@ pub struct TsPointsToInputs {
     /// How each function can be invoked, and how each call site invokes, by
     /// node; see [`invocations`].
     invocations: BTreeMap<SemanticNodeId, Invocable>,
+    /// The objects no code outside the package can write; see
+    /// [`outside_read_only`].
+    outside_read_only: BTreeSet<ObjectTokenId>,
 }
 
 impl TsPointsToInputs {
@@ -162,12 +165,22 @@ impl TsPointsToInputs {
         let constraints = db.semantic_constraints().to_vec();
         Self {
             invocations: invocations(&constraints),
+            outside_read_only: read_only_objects(&constraints),
             constraints,
             callable_objects,
             callsites,
             signatures,
         }
     }
+}
+
+/// The object tokens of the objects `constraints` mark as ones no code
+/// outside the package can write.
+fn read_only_objects(constraints: &[ConstraintFact]) -> BTreeSet<ObjectTokenId> {
+    outside_read_only(constraints)
+        .into_iter()
+        .map(object_for_node)
+        .collect()
 }
 
 /// Whether the site invokes `target` in a way the target accepts. A site or a
@@ -362,8 +375,10 @@ fn solve_ts_points_to_with_output(
 ///
 /// The same site holding several functions is complete: it reaches some of
 /// them and nothing else. A site values from outside can reach is open, with
-/// the most specific way they reach it. Any other site claims nothing beyond
-/// its precision.
+/// the most specific way they reach it. An open site still claims its one
+/// function exactly when the only way in is a field of an object outside code
+/// holds: the claim then rests on outside code not writing that field, and
+/// the site stays open. Any other site claims nothing beyond its precision.
 fn site_claim(
     inputs: &TsPointsToInputs,
     points_to: &PointsToSolveResult,
@@ -381,19 +396,49 @@ fn site_claim(
         .get(&set.variable)
         .copied()
         .unwrap_or_default();
-    if let Some(inflow) = grounds.inflow {
-        return EdgeClaim::Open(inflow);
-    }
-    let callable = set
+    // An object that is no function makes the call throw: it reaches no
+    // function, so the claim is about the functions the set holds.
+    let functions = set
         .objects
         .iter()
-        .all(|object| inputs.callable_objects.contains_key(object));
-    if set.precision > PointsToPrecision::LocalFlowSensitive || !callable {
+        .filter(|object| inputs.callable_objects.contains_key(*object))
+        .collect::<Vec<_>>();
+    if let Some(inflow) = grounds.inflow {
+        // The package stores one function in the field the callee is read
+        // from, and the one way another value reaches the site is code
+        // outside writing that field, or an export or a prototype the read
+        // goes through. Under the assumption that it does not, the site
+        // reaches the function. A store of the package through an open base
+        // may be such a write by the package itself, so it rules the claim
+        // out, as any other kind of inflow does.
+        let only_outside_writes = grounds.inflows == InflowSet::of(Inflow::EscapedObject);
+        let one_function = functions.len() == 1
+            && functions.iter().all(|object| {
+                invokes_compatibly(
+                    inputs,
+                    callsite.callsite_node,
+                    inputs.callable_objects[object].0,
+                )
+            });
+        if only_outside_writes && one_function {
+            let mut assumptions = vec![
+                Assumption::SealedBindings,
+                Assumption::WithinBudget,
+                Assumption::ExportNotRewritten,
+                Assumption::PrototypeClosed,
+                Assumption::NoOutsideFieldWrite,
+            ];
+            assumptions.sort();
+            return EdgeClaim::ExactOpen(assumptions, inflow);
+        }
+        return EdgeClaim::Open(inflow);
+    }
+    if set.precision > PointsToPrecision::LocalFlowSensitive {
         return EdgeClaim::Unassigned;
     }
-    match set.objects.len() {
+    match functions.len() {
         0 => EdgeClaim::Unassigned,
-        1 if !set.objects.iter().all(|object| {
+        1 if !functions.iter().all(|object| {
             invokes_compatibly(
                 inputs,
                 callsite.callsite_node,
@@ -580,7 +625,8 @@ fn project_constraints(
             ConstraintKind::CallConstraint { .. }
             | ConstraintKind::ModelEdge { .. }
             | ConstraintKind::TypeConstraint { .. }
-            | ConstraintKind::Invocation { .. } => {}
+            | ConstraintKind::Invocation { .. }
+            | ConstraintKind::OutsideReadOnly { .. } => {}
         }
     }
 
@@ -645,7 +691,7 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
                 ..
             } if receiver.is_some() || !arguments.is_empty() || result.is_some() => {
                 // The callsite's set is the site's callees: the callee place
-                // copies into it, and so do the walker and the object model.
+                // copies into it, and so does the object model.
                 Some(PointsToCall {
                     stable_key: constraint.stable_key,
                     callee: var_for_node(*callsite),
@@ -662,6 +708,7 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
     PointsToCallInputs {
         calls,
         signatures: inputs.signatures.clone(),
+        outside_read_only: inputs.outside_read_only.clone(),
     }
 }
 
@@ -764,6 +811,7 @@ mod tests {
                 .collect(),
             signatures: BTreeMap::new(),
             invocations: BTreeMap::new(),
+            outside_read_only: BTreeSet::new(),
         };
         let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
         assert_eq!(budget_status(&result.points_to), BudgetStatus::WithinBudget);

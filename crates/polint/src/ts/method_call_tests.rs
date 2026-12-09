@@ -1,10 +1,12 @@
-//! Method calls on instances outside code constructs.
+//! Method calls on receivers outside code holds.
 //!
 //! A class or constructor function the package lets outside code reach is
 //! constructed there too. `this` of its methods and the values outside code
 //! passes in may be such an instance, so the methods it has or inherits are
 //! the call's candidates: conservative edges at a site that stays open, never
-//! an exact claim. Each program runs in Node as its comment says.
+//! an exact claim. The same holds for an object the package exports: outside
+//! code calls its methods on it, so `this` in them reads the object's
+//! fields. Each program runs in Node as its comment says.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -59,8 +61,27 @@ fn served(source: &str, site: &str) -> Served {
 
 /// [`Served`] at the last call site whose text is `site` in `main.js`.
 fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
+    served_in(&[("main.js", source)], site, capabilities)
+}
+
+/// [`Served`] at the last call site whose text is `site` in the first of
+/// `files`, analysed with the others beside it.
+fn served_in(files: &[(&str, &str)], site: &str, capabilities: &[&str]) -> Served {
+    served_with_apart(files, site, capabilities).0
+}
+
+/// [`Served`] at the site as [`served_in`] finds it, with the functions its
+/// heuristic edges name, apart from the claimed tiers.
+fn served_with_apart(
+    files: &[(&str, &str)],
+    site: &str,
+    capabilities: &[&str],
+) -> (Served, BTreeSet<String>) {
     let temp = tempfile::tempdir().expect("temp dir");
-    std::fs::write(temp.path().join("main.js"), source).expect("write source");
+    for (path, text) in files {
+        std::fs::write(temp.path().join(path), text).expect("write source");
+    }
+    let (main, source) = files[0];
     let start = u32::try_from(source.rfind(site).expect("the site is in the source"))
         .expect("small source");
     let end = start + u32::try_from(site.len()).expect("small site");
@@ -69,7 +90,7 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
     let file = db
         .files()
         .iter()
-        .find(|file| file.relative_path == "main.js")
+        .find(|file| file.relative_path == main)
         .expect("the file is analysed")
         .id;
     let sites = db
@@ -86,7 +107,15 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
         .functions()
         .iter()
         .map(|function| {
-            let text = &source[function.span.start_byte as usize..];
+            let text = files
+                .iter()
+                .find(|(path, _)| {
+                    db.files()
+                        .iter()
+                        .any(|file| file.id == function.file && file.relative_path == *path)
+                })
+                .map_or("", |(_, text)| *text);
+            let text = &text[function.span.start_byte as usize..];
             let declared = text
                 .strip_prefix("function ")
                 .map(|rest| rest.split(['(', ' ']).next().unwrap_or_default())
@@ -99,6 +128,7 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
         })
         .collect::<BTreeMap<_, _>>();
     let mut answer = Served::default();
+    let mut apart = BTreeSet::new();
     let index = db.call_graph_index();
     for id in 0..u32::try_from(index.edges.len()).expect("few edges") {
         let edge = index.edge(db, id);
@@ -112,7 +142,8 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
         match edge.precision.tier() {
             ClaimTier::Exact => answer.exact.insert(name),
             ClaimTier::Conservative => answer.conservative.insert(name),
-            _ => false,
+            ClaimTier::Apart => apart.insert(name),
+            ClaimTier::NoClaim => false,
         };
     }
     answer.open = db
@@ -123,7 +154,7 @@ fn served_with(source: &str, site: &str, capabilities: &[&str]) -> Served {
             .unresolved_calls()
             .iter()
             .any(|row| sites.contains(&row.site));
-    answer
+    (answer, apart)
 }
 
 fn candidates(names: &[&str]) -> Served {
@@ -390,4 +421,727 @@ fn cyclic_prototypes_on_exported_constructors_terminate_and_stay_open() {
     let pong = served(PROTOTYPE_CYCLE, "this.ping()");
     assert!(pong.exact.is_empty());
     assert!(pong.open);
+}
+
+const EXPORTS_OBJECT: &str = r#"
+exports.set = function set(key, value) {
+  return [key, value];
+};
+exports.enable = function enable(key) {
+  return this.set(key, true);
+};
+exports.set("ready", false);
+"#;
+
+// Node: `Reflect.apply(require("./main").enable, require("./main"), ["k"])`
+// returns ["k", true].
+#[test]
+fn this_in_a_function_on_the_exports_object_reads_the_objects_fields() {
+    assert_eq!(
+        served(EXPORTS_OBJECT, "this.set(key, true)"),
+        candidates(&["set"])
+    );
+}
+
+/// Outside code holds the exports object to call its methods on it. That
+/// does not make the object one outside code writes: a call the package
+/// makes through it keeps its exact answer.
+#[test]
+fn an_exported_object_used_as_a_receiver_keeps_its_exact_answers() {
+    let answer = served(EXPORTS_OBJECT, r#"exports.set("ready", false)"#);
+    assert_eq!(answer.exact, BTreeSet::from(["set".to_string()]));
+    assert!(answer.conservative.is_empty());
+}
+
+const EXPORTED_LITERAL: &str = r#"
+const values = new Map();
+module.exports = {
+  read: function read(key) {
+    return values.get(key);
+  },
+  has: function has(key) {
+    return this.read(key) !== undefined;
+  },
+};
+"#;
+
+// Node: `Reflect.apply(require("./main").has, require("./main"), ["k"])`
+// returns false.
+#[test]
+fn this_in_a_method_of_an_exported_object_literal_reads_its_siblings() {
+    assert_eq!(
+        served(EXPORTED_LITERAL, "this.read(key)"),
+        candidates(&["read"])
+    );
+}
+
+const UNNAMED_MEMBERS: &str = r#"
+class Bag {
+  constructor(items) {
+    this.items = items;
+  }
+  list() {
+    return this.items.slice();
+  }
+  count() {
+    return this.items.length;
+  }
+  [Symbol.iterator]() {
+    return this.list()[Symbol.iterator]();
+  }
+  get empty() {
+    return this.count() === 0;
+  }
+}
+module.exports = { Bag };
+"#;
+
+// Node: `[...Reflect.construct(Bag, [[1, 2]])]` is [1, 2], and
+// `Reflect.construct(Bag, [[]]).empty` is true.
+#[test]
+fn this_in_an_accessor_or_a_computed_method_is_an_instance_of_the_class() {
+    assert_eq!(
+        served(UNNAMED_MEMBERS, "this.list()"),
+        candidates(&["Bag.list"])
+    );
+    assert_eq!(
+        served(UNNAMED_MEMBERS, "this.count()"),
+        candidates(&["Bag.count"])
+    );
+}
+
+const ASSIGNED_FROM_UNKNOWN_SHAPE: &str = r#"
+const proto = require("./proto");
+function make() {
+  const app = {};
+  Object.assign(app, proto);
+  return app;
+}
+make().handle();
+module.exports = make;
+"#;
+
+// Node: `require("./main")().handle()` returns 1.
+#[test]
+fn a_field_object_assign_copies_from_another_module_is_a_candidate() {
+    let files = [
+        ("main.js", ASSIGNED_FROM_UNKNOWN_SHAPE),
+        (
+            "proto.js",
+            "exports.handle = function handle() { return 1; };\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        assert_eq!(
+            served_in(&files, "make().handle()", capabilities),
+            candidates(&["handle"])
+        );
+    }
+}
+
+const NAMESPACE_HELD_OUTSIDE: &str = r#"
+import * as core from "./core.mjs";
+export * as core from "./core.mjs";
+export const registry = { core };
+export function build(name) {
+  return core.make(name);
+}
+Reflect.ownKeys(core);
+"#;
+
+/// Outside code holds a namespace object it cannot write: a member call
+/// through it reaches the one exported function, and the site is complete.
+#[test]
+fn a_member_call_through_a_namespace_object_outside_code_holds_is_exact_and_complete() {
+    let files = [
+        ("main.mjs", NAMESPACE_HELD_OUTSIDE),
+        (
+            "core.mjs",
+            "export function make(name) { return { name }; }\nexport function other() {}\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let answer = served_in(&files, "core.make(name)", capabilities);
+        assert_eq!(answer.exact, BTreeSet::from(["make".to_string()]));
+        assert!(answer.conservative.is_empty());
+        assert!(!answer.open, "the site is left open");
+    }
+}
+
+/// A CommonJS exports object is one outside code can write, so a member
+/// call through it stays open once outside code holds the object.
+#[test]
+fn a_member_call_through_an_exports_object_outside_code_holds_stays_open() {
+    let files = [
+        (
+            "main.js",
+            "const core = require(\"./core\");\nmodule.exports = function build(name) {\n  return core.make(name);\n};\nReflect.ownKeys(core);\n",
+        ),
+        (
+            "core.js",
+            "exports.make = function make(name) { return { name }; };\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let answer = served_in(&files, "core.make(name)", capabilities);
+        assert!(answer.open, "the site is complete");
+    }
+}
+
+const HELD_OBJECT: &str = r#"
+const api = {
+  step: function step() { return 1; },
+  skip: function skip() { return 0; },
+};
+function run() {
+  return api.step();
+}
+module.exports = { api, run };
+Reflect.ownKeys(api);
+"#;
+
+/// The package stores one function in a field of an object outside code
+/// holds. The call reaches it unless outside code writes the field: the edge
+/// is exact, and the site stays open to say so.
+// Node: `require("./main").run()` returns 1.
+#[test]
+fn a_call_through_a_field_only_outside_code_could_rewrite_is_exact_and_open() {
+    let answer = served(HELD_OBJECT, "api.step()");
+    assert_eq!(answer.exact, BTreeSet::from(["step".to_string()]));
+    assert!(answer.conservative.is_empty());
+    assert!(answer.open, "the site claims a complete answer");
+}
+
+const HELD_OBJECT_REWRITTEN: &str = r#"
+const hooks = {
+  done: function first() { return 1; },
+};
+function replace() {
+  hooks.done = function second() { return 2; };
+}
+function finish() {
+  return hooks.done();
+}
+module.exports = { hooks, finish, replace };
+Reflect.ownKeys(hooks);
+"#;
+
+/// A field the package itself writes twice holds two functions: both are
+/// candidates and neither is exact.
+// Node: `finish()` returns 1, and 2 after `replace()`.
+#[test]
+fn a_field_the_package_writes_twice_is_never_exact() {
+    assert_eq!(
+        served(HELD_OBJECT_REWRITTEN, "hooks.done()"),
+        candidates(&["first", "second"])
+    );
+}
+
+const HELD_OBJECT_WRITTEN_THROUGH_AN_ALIAS: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function patch(target) {
+  target.step = function patched() { return 2; };
+}
+function run() {
+  return api.step();
+}
+module.exports = { api, run, patch };
+Reflect.ownKeys(api);
+"#;
+
+/// A function of the package writes the same field through a parameter,
+/// which outside code may fill with the held object. The package may have
+/// written the field itself, so the call claims no exact target.
+// Node: `patch(require("./main").api)` makes `run()` return 2.
+#[test]
+fn a_field_the_package_may_write_through_an_alias_is_not_exact() {
+    let answer = served(HELD_OBJECT_WRITTEN_THROUGH_AN_ALIAS, "api.step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.conservative.contains("step"));
+    assert!(answer.open);
+}
+
+const CALLEE_FROM_A_PARAMETER_OR_A_FIELD: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function run(override) {
+  const step = override || api.step;
+  return step();
+}
+module.exports = { api, run };
+Reflect.ownKeys(api);
+"#;
+
+/// A value outside code passes in reaches the callee beside the field: the
+/// assumption about the field does not cover it, so nothing is exact.
+// Node: `run(() => 2)` returns 2.
+#[test]
+fn a_callee_a_parameter_may_also_fill_is_not_exact() {
+    let answer = served(CALLEE_FROM_A_PARAMETER_OR_A_FIELD, "step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.open);
+}
+
+const HELD_OBJECT_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"
+const api = {
+  step: function step() { return 1; },
+};
+function install(name) {
+  api[name] = function installed() { return 2; };
+}
+function run() {
+  return api.step();
+}
+module.exports = { api, run, install };
+Reflect.ownKeys(api);
+"#;
+
+/// The package writes the object under a key the analysis cannot name. The
+/// field the call reads may hold what the package put there, which the
+/// assumption about outside code does not cover: nothing is exact.
+// Node: `install("step")` makes `run()` return 2.
+#[test]
+fn a_field_the_package_may_write_under_a_computed_key_is_not_exact() {
+    let answer = served(HELD_OBJECT_WRITTEN_UNDER_A_COMPUTED_KEY, "api.step()");
+    assert!(
+        answer.exact.is_empty(),
+        "the call claims {:?}",
+        answer.exact
+    );
+    assert!(answer.conservative.contains("step"));
+    assert!(answer.open);
+}
+
+const ARRAY_OF_FUNCTIONS: &str = r#"
+function low(value) { return value - 1; }
+function high(value) { return value + 1; }
+const handlers = [low, high];
+function pick(level, value) {
+  return handlers[level](value);
+}
+module.exports = { pick };
+"#;
+
+/// A callee selected from an array of known functions by an index the
+/// analysis cannot fold is one of the elements: each is a candidate, and the
+/// site stays open.
+// Node: `pick(0, 5)` returns 4 and `pick(1, 5)` returns 6.
+#[test]
+fn a_callee_read_from_an_array_of_known_functions_has_its_elements_as_candidates() {
+    assert_eq!(
+        served(ARRAY_OF_FUNCTIONS, "handlers[level](value)"),
+        candidates(&["low", "high"])
+    );
+}
+
+const ARRAY_WITH_AN_UNKNOWN_ELEMENT: &str = r#"
+function low(value) { return value - 1; }
+function register(extra) {
+  const handlers = [low, extra];
+  return (level, value) => handlers[level](value);
+}
+module.exports = { register };
+"#;
+
+/// An array that also holds a value from outside may hold anything: the read
+/// names no candidate, and the site stays open.
+// Node: `register((v) => v * 2)(1, 5)` returns 10.
+#[test]
+fn an_array_holding_an_unknown_element_names_no_candidate() {
+    let answer = served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)");
+    assert!(
+        answer.exact.is_empty() && answer.conservative.is_empty(),
+        "{answer:?}"
+    );
+    assert!(answer.open);
+}
+
+const ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"
+function low(value) { return value - 1; }
+function high(value) { return value + 1; }
+const handlers = [low];
+function install(at, handler) {
+  handlers[at] = handler;
+}
+function pick(level, value) {
+  return handlers[level](value);
+}
+install(1, high);
+module.exports = { pick, install };
+"#;
+
+/// An array the package writes under an index the analysis cannot fold may
+/// hold anything: the read names no candidate.
+// Node: `install(2, (v) => 0)` makes `pick(2, 5)` return 0.
+#[test]
+fn an_array_written_under_an_unfolded_index_names_no_candidate() {
+    let answer = served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)");
+    assert!(
+        answer.exact.is_empty() && answer.conservative.is_empty(),
+        "{answer:?}"
+    );
+    assert!(answer.open);
+}
+
+const INTEROP_DEFAULTS: &str = r#"
+"use strict";
+function _interopRequireDefault(obj) {
+  return obj && obj.__esModule ? obj : { default: obj };
+}
+var _first = _interopRequireDefault(require("./first"));
+var _second = _interopRequireDefault(require("./second"));
+function run() {
+  (0, _first.default)();
+  return (0, _second.default)();
+}
+module.exports = { run };
+"#;
+
+/// Babel's interop helper returns an object of its own for each import. Each
+/// call of it is answered with its own argument, so `first.default` is not
+/// `second.default`: each call reaches its own module's export only.
+// Node: `run()` returns 2.
+#[test]
+fn each_call_of_a_small_wrapper_returns_its_own_argument() {
+    let files = [
+        ("main.js", INTEROP_DEFAULTS),
+        (
+            "first.js",
+            "function first() { return 1; }\nexports.default = first;\n",
+        ),
+        (
+            "second.js",
+            "function second() { return 2; }\nexports.default = second;\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        for (site, expected) in [
+            ("(0, _first.default)()", "first"),
+            ("(0, _second.default)()", "second"),
+        ] {
+            let (answer, apart) = served_with_apart(&files, site, capabilities);
+            let claimed = answer
+                .exact
+                .iter()
+                .chain(&answer.conservative)
+                .chain(&apart)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(claimed, BTreeSet::from([expected.to_string()]), "{site}");
+        }
+    }
+}
+
+const REST_AND_APPLY: &str = r#"
+function initialParams(fn) {
+  return function (...args) {
+    var callback = args.pop();
+    return fn.call(this, args, callback);
+  };
+}
+function bind(fn, thisArg) {
+  return function wrap() {
+    return fn.apply(thisArg, arguments);
+  };
+}
+function done(err) { return err; }
+function work(args, callback) { return callback(null); }
+function add(a, b) { return a + b; }
+const run = initialParams(work);
+run(1, 2, done);
+const bound = bind(add, null);
+bound(1, 2);
+module.exports = { run, bound };
+"#;
+
+/// A value passed in a rest parameter or through `apply` reaches the call
+/// that uses it, in the heuristic tier: a rest array merges the trailing
+/// arguments of every caller. The site stays open and claims nothing.
+// Node: `run(1, 2, done)` returns null; `bound(1, 2)` returns 3.
+#[test]
+fn values_through_a_rest_parameter_and_apply_reach_their_calls_apart() {
+    for capabilities in [BASE, REFINED] {
+        let (answer, apart) = served_with_apart(
+            &[("main.js", REST_AND_APPLY)],
+            "callback(null)",
+            capabilities,
+        );
+        assert!(answer.exact.is_empty(), "{answer:?}");
+        assert!(
+            apart.contains("done") || answer.conservative.contains("done"),
+            "{answer:?} {apart:?}"
+        );
+        assert!(answer.open);
+        let (answer, apart) = served_with_apart(
+            &[("main.js", REST_AND_APPLY)],
+            "fn.apply(thisArg, arguments)",
+            capabilities,
+        );
+        assert!(answer.exact.is_empty(), "{answer:?}");
+        assert!(
+            apart.contains("add") || answer.conservative.contains("add"),
+            "{answer:?} {apart:?}"
+        );
+    }
+}
+
+// Node: `addOption(new Option("o"))` returns "o:o", and `describe(cmd)` returns
+// "c" for a `Command` and "o" for an `Option` (or "o?" beside a flag check);
+// `report` works with an object of the caller's own that has `flush`.
+const REQUIRED_METHODS: &str = r#"
+class Option {
+  constructor(name) { this.value = name; }
+  name() { return this.value; }
+  attributeName() { return this.value; }
+}
+class Command {
+  constructor(name) { this.value = name; }
+  name() { return this.value; }
+}
+function addOption(option) {
+  const oname = option.name();
+  const attribute = option.attributeName();
+  return oname + ":" + attribute;
+}
+function describe(entry) {
+  if (entry.attributeName) {
+    return entry.name() + "?";
+  }
+  return entry.name();
+}
+function guarded(item, flag) {
+  const name = item.name();
+  return flag && item.attributeName();
+}
+function report(target) {
+  target.flush();
+  return target.name();
+}
+module.exports = { Option, Command, addOption, describe, guarded, report };
+"#;
+
+/// A value outside code passes in that lacks a method the function calls on
+/// the parameter unconditionally would make that call throw: `option.name()`
+/// is answered from the classes that also have `attributeName`. The site
+/// stays open for any other value.
+#[test]
+fn a_parameter_is_read_from_the_classes_with_every_method_called_on_it() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "option.name()"),
+        candidates(&["Option.name"])
+    );
+    assert_eq!(
+        served(REQUIRED_METHODS, "option.attributeName()"),
+        candidates(&["Option.attributeName"])
+    );
+}
+
+/// A method called under a condition, or after a branch, is no requirement.
+#[test]
+fn a_method_called_conditionally_does_not_narrow_a_parameter() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "entry.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+    assert_eq!(
+        served(REQUIRED_METHODS, "item.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+}
+
+/// A requirement no class of the package meets does not explain the value:
+/// the read keeps every class that has the method.
+#[test]
+fn a_requirement_no_class_meets_keeps_every_candidate() {
+    assert_eq!(
+        served(REQUIRED_METHODS, "target.name()"),
+        candidates(&["Command.name", "Option.name"])
+    );
+}
+
+// Node: `run(target)` and `forward(target)` both return 1.
+const SPREAD_OF_THE_SAME_FUNCTION: &str = r#"
+function target() { return 1; }
+function run(fn) { return fn(); }
+function forward(...args) { return run(...args); }
+run(target);
+forward(target);
+module.exports = { run, forward };
+"#;
+
+/// A value a spread hands on is a heuristic input of the solve. When it
+/// brings a callee set only the function a stronger input already gave it,
+/// the set keeps the precision it has without it.
+#[test]
+fn a_spread_that_brings_no_new_function_does_not_weaken_the_call() {
+    for capabilities in [BASE, REFINED] {
+        let (answer, apart) = served_with_apart(
+            &[("main.js", SPREAD_OF_THE_SAME_FUNCTION)],
+            "fn()",
+            capabilities,
+        );
+        let claimed = answer
+            .exact
+            .iter()
+            .chain(&answer.conservative)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            claimed,
+            BTreeSet::from(["target".to_string()]),
+            "{answer:?}"
+        );
+        assert!(apart.is_empty(), "{apart:?}");
+    }
+}
+
+// Node: `app.get("x")` returns "x:set".
+const KEYED_METHODS: &str = r#"
+var app = {};
+app.set = function set(setting) { return setting + ":set"; };
+["get", "post"].forEach(function (method) {
+  app[method] = function (path) {
+    return this.set(path);
+  };
+});
+module.exports = app;
+"#;
+
+/// A function installed under a key the rows cannot fold is a method of the
+/// object: `this` in it holds the object's receivers, so `this.set` is read
+/// from the object.
+#[test]
+fn a_method_installed_under_a_computed_key_receives_its_objects_receivers() {
+    let answer = served(KEYED_METHODS, "this.set(path)");
+    assert!(
+        answer.exact.contains("set") || answer.conservative.contains("set"),
+        "{answer:?}"
+    );
+}
+
+// Node: `useBox(new Box())` and `useDefined()` both return 1.
+const GETTER_CALLEES: &str = r#"
+function impl() { return 1; }
+class Box {
+  get run() { return impl; }
+}
+function useBox(box) { return box.run(); }
+const defined = {};
+Object.defineProperty(defined, "go", { get: function go() { return impl; } });
+function useDefined() { return defined.go(); }
+useBox(new Box());
+module.exports = { Box, useBox, useDefined };
+"#;
+
+/// A read that runs a getter calls it: the call whose callee is read from an
+/// object with a getter for the key reaches the getter, beside what the
+/// getter returns.
+#[test]
+fn a_callee_read_through_a_getter_calls_the_getter() {
+    let answer = served(GETTER_CALLEES, "box.run()");
+    let reached = answer
+        .exact
+        .iter()
+        .chain(&answer.conservative)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert!(reached.contains("impl"), "{answer:?}");
+    assert!(
+        reached.iter().any(|name| name.contains("run")),
+        "{answer:?}"
+    );
+    let answer = served(GETTER_CALLEES, "defined.go()");
+    let reached = answer
+        .exact
+        .iter()
+        .chain(&answer.conservative)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert!(reached.contains("go"), "{answer:?}");
+}
+
+/// Calling an object that is no function throws, so the module object the
+/// interop helper's other branch (`{ default: obj }.default`) puts beside the
+/// export gives the call no callee: the export is the one function it
+/// reaches, and the claim is exact.
+#[test]
+fn a_module_object_beside_a_function_does_not_keep_the_call_from_being_exact() {
+    let files = [
+        ("main.js", INTEROP_DEFAULTS),
+        (
+            "first.js",
+            "function first() { return 1; }\nexports.default = first;\n",
+        ),
+        (
+            "second.js",
+            "function second() { return 2; }\nexports.default = second;\n",
+        ),
+    ];
+    for capabilities in [BASE, REFINED] {
+        let (answer, _) = served_with_apart(&files, "(0, _first.default)()", capabilities);
+        assert_eq!(
+            answer.exact,
+            BTreeSet::from(["first".to_string()]),
+            "{answer:?}"
+        );
+    }
+}
+
+// Node: `new B({})` runs both initialisers; `{} instanceof A` is false.
+const SYMBOL_KEYED: &str = r#"
+export function make(name, initializer) {
+  function init(inst, def) { initializer(inst, def); }
+  function _(def) { init(this, def); return this; }
+  Object.defineProperty(_, "init", { value: init });
+  Object.defineProperty(_, Symbol.hasInstance, { value: (inst) => inst && inst.name === name });
+  return _;
+}
+export const A = make("A", (inst, def) => {});
+export const B = make("B", (inst, def) => { A.init(inst, def); });
+"#;
+
+/// A member under a symbol key is no field a string names: installing one
+/// leaves the object's named fields as they were, and `A.init` keeps its one
+/// function.
+#[test]
+fn a_symbol_keyed_member_leaves_named_fields_closed() {
+    let answer = served(SYMBOL_KEYED, "A.init(inst, def)");
+    assert_eq!(
+        answer.exact,
+        BTreeSet::from(["init".to_string()]),
+        "{answer:?}"
+    );
+}
+
+/// A field nothing stores on a function, and that no built-in prototype
+/// gives it, is absent: `idle.default` reads undefined. Through the interop
+/// helper, a module whose `module.exports` is the function itself is called
+/// through `{ default: obj }.default` alone, and the call is exact.
+#[test]
+fn a_field_a_function_does_not_have_reads_undefined() {
+    let main = "'use strict';\nvar _idle = _interopRequireDefault(require('./idle.js'));\nfunction _interopRequireDefault(obj) { return obj && obj.__esModule ? obj : { default: obj }; }\nfunction run() { return (0, _idle.default)(); }\nmodule.exports = run;\n";
+    let idle = "'use strict';\nfunction idle() { return 1; }\nmodule.exports = idle;\n";
+    for capabilities in [BASE, REFINED] {
+        let (answer, _) = served_with_apart(
+            &[("main.js", main), ("idle.js", idle)],
+            "(0, _idle.default)()",
+            capabilities,
+        );
+        assert_eq!(
+            answer.exact,
+            BTreeSet::from(["idle".to_string()]),
+            "{answer:?}"
+        );
+    }
 }

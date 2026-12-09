@@ -308,6 +308,13 @@ Exit: that test. Nothing more of stages 2 to 5 is built in this iteration.
 
 ## Success criteria and targets
 
+> Revised 2026-12-03 by the owner: there are no gates and no fixed % targets.
+> The numbers in the "Target" columns below are the plan as it was written and
+> are no longer aims or checks. What holds is: 0 wrong exact targets, nothing
+> goes down per package and per tier, and no tuning on the held-out set.
+> [TARGETS.md](TARGETS.md) gives the measured numbers, and
+> `make js-bench-compare` reports a change.
+
 Tune set: the seven packages above. The held-out set is the eight packages
 of [HELD-OUT.md](HELD-OUT.md). "No types" is today's `refined` plan. Every
 target below was checked against the diagnosis and the measured baselines
@@ -318,7 +325,7 @@ and why; the tables here are the result.
 
 | Measure | v0.5.3 | Target |
 |---|---|---|
-| Recall, exact plus conservative, no types | 47.5% | 80% overall, 75% floor; reported in the bench's `## Recall targets`, not a check that fails a run |
+| Recall, exact plus conservative, no types | 47.5% | 80% overall, 75% floor |
 | Recall per package, no types | 0% to 60% | every package at least 65% |
 | Recall, exact tier alone, no types | 44.5% (base) | 60% |
 | Recall with types | 61.4% | 85% |

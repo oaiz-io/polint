@@ -1,0 +1,3 @@
+construct = "class-features"
+held_out = false
+description = "A class method under a computed key that is not a literal calls another method through `this`; only outside code constructs the class and calls the method."

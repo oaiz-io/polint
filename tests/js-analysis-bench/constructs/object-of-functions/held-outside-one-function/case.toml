@@ -1,0 +1,3 @@
+construct = "object-of-functions"
+held_out = false
+description = "An object of functions that outside code holds: the package stores one function in the field it calls, so the call reaches it unless outside code writes the field."

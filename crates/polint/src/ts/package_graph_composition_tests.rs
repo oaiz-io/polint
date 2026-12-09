@@ -332,6 +332,150 @@ fn stitched_package_graphs_answer_as_the_whole_program() {
     assert_eq!(stitched, whole);
 }
 
+/// A dependency whose module calls through a namespace object it also
+/// re-exports and hands to code outside. Nothing can write a namespace
+/// object, so the call is exact in the package's own graph, and the stitch
+/// with a program that imports the namespace answers as the whole program.
+#[test]
+fn a_call_through_a_namespace_object_outside_code_holds_stitches_as_the_whole_program() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app","type":"module"}"#);
+    write(
+        "main.mjs",
+        "import { build, core } from \"nslib\";\nbuild(\"a\");\ncore.other();\n",
+    );
+    write(
+        "node_modules/nslib/package.json",
+        r#"{"name":"nslib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/nslib/index.mjs",
+        "import * as core from \"./core.mjs\";\nexport * as core from \"./core.mjs\";\n\
+         export function build(name) {\n  return core.make(name);\n}\nReflect.ownKeys(core);\n",
+    );
+    write(
+        "node_modules/nslib/core.mjs",
+        "export function make(name) { return { name }; }\nexport function other() {}\n",
+    );
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert_eq!(stitched, whole);
+    let through_namespace = whole
+        .values()
+        .find(|answer| {
+            answer
+                .targets
+                .iter()
+                .any(|target| target.ends_with("#make"))
+        })
+        .expect("the call through the namespace object has a target");
+    assert_eq!(through_namespace.targets.len(), 1);
+    assert!(
+        through_namespace.claim.contains("Exact("),
+        "the call claims {}",
+        through_namespace.claim
+    );
+}
+
+/// The functions the answers name at the call whose targets include one
+/// ending in `#<function>`, with the claim of that call.
+fn answer_reaching<'a>(
+    answers: &'a BTreeMap<String, PortableAnswer>,
+    function: &str,
+) -> &'a PortableAnswer {
+    let suffix = format!("#{function}");
+    answers
+        .values()
+        .find(|answer| {
+            answer
+                .targets
+                .iter()
+                .any(|target| target.ends_with(&suffix))
+        })
+        .unwrap_or_else(|| panic!("no call reaches {function}: {answers:?}"))
+}
+
+/// A dependency exports an object, hands it to outside code and calls one of
+/// its fields, where it stores one function. Alone, its graph claims that
+/// function exactly, under the assumption that no other package writes the
+/// field. `writes_field` adds a program that does write it.
+fn stage_exported_field(root: &Path, writes_field: bool) {
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app"}"#);
+    let patch = if writes_field {
+        "function patched() { return 2; }\nlib.api.step = patched;\n"
+    } else {
+        ""
+    };
+    write(
+        "main.js",
+        &format!("var lib = require(\"fieldlib\");\n{patch}lib.run();\n"),
+    );
+    write(
+        "node_modules/fieldlib/package.json",
+        r#"{"name":"fieldlib","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        "node_modules/fieldlib/index.js",
+        "function step() { return 1; }\nvar api = { step: step };\n\
+         function run() {\n  return api.step();\n}\n\
+         module.exports = { api: api, run: run };\nReflect.ownKeys(api);\n",
+    );
+}
+
+/// The claim of a package graph alone does not carry over: the stitch solves
+/// the union again, so the exact claim that assumed no other package writes
+/// the exported field is checked against the packages it is stitched with.
+/// With a program that only calls the dependency, the claim stands. With one
+/// that writes the field, the call has two candidates and claims neither.
+#[test]
+fn an_exact_claim_that_assumes_no_outside_field_write_is_checked_at_the_stitch() {
+    let alone = tempfile::tempdir().expect("tempdir");
+    stage_exported_field(alone.path(), false);
+    let whole = whole_program_answers(alone.path());
+    let stitched = stitched_answers(alone.path()).expect("stitch the package graphs");
+    assert_eq!(stitched, whole);
+    let call = answer_reaching(&stitched, "step");
+    assert_eq!(call.targets.len(), 1);
+    assert!(
+        call.claim.contains("ExactOpen(") && call.claim.contains("NoOutsideFieldWrite"),
+        "the call claims {}",
+        call.claim
+    );
+
+    let written = tempfile::tempdir().expect("tempdir");
+    stage_exported_field(written.path(), true);
+    let whole = whole_program_answers(written.path());
+    let stitched = stitched_answers(written.path()).expect("stitch the package graphs");
+    assert_eq!(stitched, whole);
+    let call = answer_reaching(&stitched, "step");
+    assert_eq!(
+        call.targets.len(),
+        2,
+        "the write of the other package is a second candidate: {call:?}"
+    );
+    assert!(
+        call.targets
+            .iter()
+            .any(|target| target.ends_with("#patched")),
+        "{call:?}"
+    );
+    assert!(
+        !call.claim.contains("Exact"),
+        "the call still claims {}",
+        call.claim
+    );
+}
+
 /// Two installs of one package, `dual` at the top and another version of it
 /// under `outer`, are two packages: each import reaches the install Node
 /// resolves from its file, and the stitch of their graphs answers as the

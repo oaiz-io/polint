@@ -375,6 +375,56 @@ mod solver_projection_tests {
         assert!(output.edges[0].assumptions.is_empty());
     }
 
+    /// An exact claim at a site that stays open gives an exact edge with its
+    /// assumptions and the row that says the site is open.
+    #[test]
+    fn an_exact_claim_at_an_open_site_keeps_the_open_row() {
+        let assumptions = vec![
+            Assumption::SealedBindings,
+            Assumption::WithinBudget,
+            Assumption::ExportNotRewritten,
+            Assumption::PrototypeClosed,
+            Assumption::NoOutsideFieldWrite,
+        ];
+        let output = derive_solver_refinements(&db_with_claimed_solver_edge(EdgeClaim::ExactOpen(
+            assumptions.clone(),
+            Inflow::EscapedObject,
+        )));
+
+        assert_eq!(output.edges.len(), 2);
+        let resolved = output
+            .edges
+            .iter()
+            .find(|edge| edge.status == CallTargetStatus::Resolved)
+            .expect("the derived edge is kept");
+        assert_eq!(resolved.precision, CallPrecision::Exact);
+        assert_eq!(resolved.assumptions, assumptions);
+        let open = output
+            .edges
+            .iter()
+            .find(|edge| edge.status == CallTargetStatus::Unresolved)
+            .expect("the site keeps its open row");
+        assert_eq!(
+            open.reason,
+            Some(UnresolvedCallReason::Inflow(Inflow::EscapedObject))
+        );
+
+        let output = derive_solver_refinements(&db_with_claimed_solver_edge(EdgeClaim::ExactOpen(
+            Vec::new(),
+            Inflow::EscapedObject,
+        )));
+        let resolved = output
+            .edges
+            .iter()
+            .find(|edge| edge.status == CallTargetStatus::Resolved)
+            .expect("the derived edge is kept");
+        assert_eq!(
+            resolved.precision,
+            CallPrecision::Conservative,
+            "an exact claim without assumptions is not trusted"
+        );
+    }
+
     #[test]
     fn an_open_site_says_how_outside_values_reach_it() {
         let output = derive_solver_refinements(&db_with_claimed_solver_edge(EdgeClaim::Open(

@@ -1,0 +1,3 @@
+construct = "esm-namespace"
+held_out = true
+description = "A namespace object stored on an exported object and passed to an unmodelled call: member calls through the import still reach the exported functions."

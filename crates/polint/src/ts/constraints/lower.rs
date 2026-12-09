@@ -8,6 +8,12 @@
 //! intrinsics, auto-accessors) stop the walk, and the file is not lowered.
 
 mod platform;
+mod required;
+mod wrappers;
+
+/// The arguments an implicit derived constructor hands to its parent one to
+/// one; any past them reach the parent through its rest array.
+const IMPLICIT_FORWARDED: u8 = 8;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,8 +35,8 @@ use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
 use super::{
-    FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, Invocable, LoweredFunction,
-    TsValueFlows,
+    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, GETTER_PREFIX,
+    Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -82,7 +88,20 @@ pub(crate) fn lower_ts_program_value_flows(
         bound_values: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
+        wrappers: BTreeMap::new(),
     };
+    // A direct eval may write a wrapper's binding: such a call is answered
+    // as any other.
+    lowerer.wrappers = wrappers::top_level_wrappers(program, scoping)
+        .into_iter()
+        .filter(|(symbol, _)| {
+            !lowerer
+                .dynamic
+                .bindings()
+                .iter()
+                .any(|written| written.index() as u32 == *symbol)
+        })
+        .collect();
     lowerer.flows.esm = program.body.iter().any(|statement| {
         matches!(
             statement.as_module_declaration(),
@@ -114,7 +133,7 @@ pub(crate) fn lower_ts_program_value_flows(
     if lowerer.dynamic.opens_wrapper() && !lowerer.aborted {
         for wrapper in [FlowVar::Module, FlowVar::Exports] {
             lowerer.copy(wrapper, FlowVar::Open);
-            lowerer.sink(wrapper);
+            lowerer.rewrite(wrapper);
         }
     }
     let written = lowerer.dynamic.bindings().clone();
@@ -125,7 +144,7 @@ pub(crate) fn lower_ts_program_value_flows(
             if written.contains(symbol) {
                 lowerer.copy(local, FlowVar::Open);
             }
-            lowerer.sink(local);
+            lowerer.rewrite(local);
         }
     }
     lowerer.statements(&program.body);
@@ -140,6 +159,8 @@ struct Frame {
     params: u8,
     /// Whether `arguments` was read in this function.
     arguments_opened: bool,
+    /// Whether the function has a rest parameter.
+    rest: bool,
     returned_field: Option<&'static str>,
 }
 
@@ -150,9 +171,12 @@ enum Place {
         base: FlowVar,
         field: Box<str>,
     },
-    /// A field whose key the rows do not know, of `base`.
+    /// A field whose key the rows do not know, of `base`. `computed` when
+    /// the key is an expression the rows cannot fold (`o[k]`), rather than
+    /// `__proto__` or a field written through `super`.
     UnknownField {
         base: FlowVar,
+        computed: bool,
     },
     /// A global binding: code the rows do not describe reads it.
     Global,
@@ -186,6 +210,27 @@ struct Lowerer<'s> {
     bodied: BTreeSet<u32>,
     /// Function declarations without one (`declare`, overload signatures).
     bodiless: BTreeSet<u32>,
+    /// The top-level wrapper functions of the file, by symbol; see
+    /// [`wrappers`].
+    wrappers: BTreeMap<u32, wrappers::Wrapper>,
+}
+
+/// The field that holds the members of a class the rows cannot read by name:
+/// accessors, and methods under a computed key that is not a literal.
+const UNNAMED_MEMBER: &str = "$member";
+
+/// The field that holds the members of an object under symbol keys. A read
+/// by a string key never finds one.
+const SYMBOL_KEY: &str = "$symbol";
+
+/// The field that holds the getter (or the setter) of `field`: a read of
+/// `field` from an object that has one runs it.
+pub(super) fn accessor_field(getter: bool, field: &str) -> Box<str> {
+    format!(
+        "{}{field}",
+        if getter { GETTER_PREFIX } else { SETTER_PREFIX }
+    )
+    .into()
 }
 
 fn flow_span(span: Span) -> FlowSpan {
@@ -287,6 +332,18 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Lets `object` escape because the package writes it in a way the rows
+    /// cannot name: under a computed key, from a source of unknown shape,
+    /// through an accessor or a decorator. The objects it holds are recorded
+    /// as rewritten, so that an unknown value in one of their fields is not
+    /// taken for something only outside code could have put there.
+    fn rewrite(&mut self, object: FlowVar) {
+        if !matches!(object, FlowVar::Prim | FlowVar::Open | FlowVar::Sink) {
+            self.flows.rewritten.push(object);
+        }
+        self.sink(object);
+    }
+
     fn join(&mut self, left: FlowVar, right: FlowVar) -> FlowVar {
         if left == right {
             return left;
@@ -304,6 +361,11 @@ impl Lowerer<'_> {
     }
 
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
+        if &*field == SYMBOL_KEY {
+            // The runtime reads symbol-keyed members itself (`instanceof`,
+            // `for…of`) and calls them with values of its own.
+            self.sink(src);
+        }
         self.field_sources
             .entry(base)
             .or_default()
@@ -354,22 +416,39 @@ impl Lowerer<'_> {
     }
 
     /// `arguments` aliases every parameter of the nearest function that binds
-    /// it, and exposes them to whatever reads it.
-    fn arguments(&mut self) -> FlowVar {
+    /// it, and exposes them to whatever reads it: they are open from the
+    /// first read on. Read at `at`, it is an array allocated there whose
+    /// elements are the parameters and the rest place.
+    fn arguments(&mut self, at: Option<FlowSpan>) -> FlowVar {
         let Some(frame) = self.frames.iter_mut().rev().find(|frame| !frame.arrow) else {
             return FlowVar::Open;
         };
-        if frame.arguments_opened {
+        let (span, params, rest) = (frame.span, frame.params, frame.rest);
+        if !std::mem::replace(&mut frame.arguments_opened, true) {
+            for position in 0..params {
+                let param = FlowVar::Param(span, position);
+                self.copy(param, FlowVar::Open);
+                self.sink(param);
+            }
+        }
+        let Some(at) = at else {
             return FlowVar::Open;
-        }
-        frame.arguments_opened = true;
-        let (span, params) = (frame.span, frame.params);
+        };
+        let array = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst: array,
+            object: FlowObject::Site(at),
+        });
         for position in 0..params {
-            let param = FlowVar::Param(span, position);
-            self.copy(param, FlowVar::Open);
-            self.sink(param);
+            self.store(array, "$elements".into(), FlowVar::Param(span, position));
         }
-        FlowVar::Open
+        if rest {
+            self.store(array, "$elements".into(), FlowVar::Rest(span));
+        } else {
+            // Arguments past the parameters reach the function only here.
+            self.store(array, "$elements".into(), FlowVar::Open);
+        }
+        array
     }
 
     // Functions.
@@ -405,7 +484,31 @@ impl Lowerer<'_> {
             }
         }
         if let Some(rest) = &params.rest {
-            self.bind(&rest.rest.argument, FlowVar::Open);
+            // A rest parameter is an array whose elements are the arguments
+            // past the positional ones: every call adds them to the
+            // function's rest place.
+            let array = self.temp();
+            self.flows.rows.push(FlowRow::Alloc {
+                dst: array,
+                object: FlowObject::Site(flow_span(rest.span)),
+            });
+            self.store(array, "$elements".into(), FlowVar::Rest(span));
+            self.flows.rests.push(span);
+            if let Some(frame) = self.frames.last_mut() {
+                frame.rest = true;
+            }
+            self.bind(&rest.rest.argument, array);
+        }
+    }
+
+    /// Records the methods the function of `params` calls on its
+    /// parameters unconditionally, by the parameters' bindings.
+    fn require(&mut self, params: &FormalParameters<'_>, statements: &[Statement<'_>]) {
+        for (symbol, methods) in required::required_methods(params, statements, self.scoping) {
+            let local = self.local(symbol);
+            self.flows
+                .required
+                .push((local, methods.into_iter().collect()));
         }
     }
 
@@ -436,6 +539,7 @@ impl Lowerer<'_> {
             arrow: false,
             params,
             arguments_opened: false,
+            rest: false,
             returned_field: if function.generator {
                 Some("$elements")
             } else if function.r#async {
@@ -446,6 +550,7 @@ impl Lowerer<'_> {
         });
         self.suspended_return(span, function.r#async || function.generator);
         self.bind_params(span, &function.params);
+        self.require(&function.params, &body.statements);
         self.statements(&body.statements);
         self.frames.pop();
         let invocable = Invocable {
@@ -470,10 +575,12 @@ impl Lowerer<'_> {
             arrow: true,
             params,
             arguments_opened: false,
+            rest: false,
             returned_field: arrow.r#async.then_some("$fulfilled"),
         });
         self.suspended_return(span, arrow.r#async);
         self.bind_params(span, &arrow.params);
+        self.require(&arrow.params, &arrow.body.statements);
         if arrow.expression {
             if let Some(Statement::ExpressionStatement(statement)) = arrow.body.statements.first() {
                 let value = self.expression(&statement.expression);
@@ -529,6 +636,7 @@ impl Lowerer<'_> {
             arrow: false,
             params: 0,
             arguments_opened: false,
+            rest: false,
             returned_field: None,
         });
         lower(self);
@@ -565,7 +673,7 @@ impl Lowerer<'_> {
         for decorator in &class.decorators {
             let decorator = self.expression(&decorator.expression);
             self.sink(decorator);
-            self.sink(value);
+            self.rewrite(value);
         }
         self.classes.push(ClassFrame {
             constructor: value,
@@ -602,15 +710,31 @@ impl Lowerer<'_> {
                         {
                             self.store(base, field, function);
                         } else {
+                            if let Some(field) = &field
+                                && matches!(
+                                    method.kind,
+                                    MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                                )
+                            {
+                                let getter = method.kind == MethodDefinitionKind::Get;
+                                self.store(base, accessor_field(getter, field), function);
+                            }
+                            // An accessor, or a method under a key the rows
+                            // cannot name, runs for whoever reads or calls
+                            // it: it escapes with the object that holds it.
+                            // It is still a member of that object, so it is
+                            // kept there under a field no read names, and
+                            // `this` in it is an instance like in any method.
+                            self.store(base, UNNAMED_MEMBER.into(), function);
                             self.sink(function);
-                            self.sink(base);
+                            self.rewrite(base);
                         }
                     }
                     for decorator in &method.decorators {
                         let decorator = self.expression(&decorator.expression);
                         self.sink(decorator);
                         self.sink(function);
-                        self.sink(base);
+                        self.rewrite(base);
                     }
                 }
                 ClassElement::PropertyDefinition(property) => {
@@ -634,7 +758,7 @@ impl Lowerer<'_> {
                             if let Some(field) = field {
                                 lowerer.store(this, field, init);
                             } else {
-                                lowerer.sink(this);
+                                lowerer.rewrite(this);
                                 lowerer.sink(init);
                             }
                         });
@@ -644,7 +768,7 @@ impl Lowerer<'_> {
                     for decorator in &property.decorators {
                         let decorator = self.expression(&decorator.expression);
                         self.sink(decorator);
-                        self.sink(this);
+                        self.rewrite(this);
                     }
                 }
                 ClassElement::StaticBlock(block) => {
@@ -662,22 +786,32 @@ impl Lowerer<'_> {
         }
         if !explicit {
             // The frontend emits a class callable even for an implicit constructor.
+            let derived = class.super_class.is_some();
             self.flows.functions.push(LoweredFunction {
                 span,
-                params: 0,
+                params: if derived { IMPLICIT_FORWARDED } else { 0 },
                 invocable: Invocable::CONSTRUCT,
             });
-            if class.super_class.is_some() {
+            if derived {
+                // The implicit constructor is `constructor(...args) {
+                // super(...args) }`. It hands each argument on in its own
+                // position, so it is lowered as `constructor(a0, .., aN,
+                // ...rest) { super(a0, .., aN, ...rest) }`: the first
+                // arguments reach the parent's parameters one to one, and
+                // only those past them go through the rest array.
+                self.flows.rests.push(span);
                 let callee = self.load(value, "$proto".into());
                 let result = self.temp();
+                let mut arguments: Vec<FlowVar> = (0..IMPLICIT_FORWARDED)
+                    .map(|position| FlowVar::Param(span, position))
+                    .collect();
+                arguments.push(FlowVar::Rest(span));
                 self.flows.calls.push(FlowCall {
                     site: span,
                     callee,
                     receiver: Some(FlowVar::This(span)),
-                    arguments: Vec::new(),
-                    // The implicit constructor forwards its argument list;
-                    // element flow through that list is not described yet.
-                    spread_from: Some(0),
+                    arguments,
+                    spread_from: Some(usize::from(IMPLICIT_FORWARDED)),
                     result,
                     constructs: None,
                     construct: true,
@@ -1247,9 +1381,19 @@ impl Lowerer<'_> {
         };
         match self.member_field(key) {
             // Writing `__proto__` replaces the prototype.
-            Some(field) if &*field == "exact:__proto__" => Place::UnknownField { base },
+            Some(field) if &*field == "exact:__proto__" => Place::UnknownField {
+                base,
+                computed: false,
+            },
             Some(field) if !matches!(object, Expression::Super(_)) => Place::Field { base, field },
-            _ => Place::UnknownField { base },
+            None if !matches!(object, Expression::Super(_)) => Place::UnknownField {
+                base,
+                computed: true,
+            },
+            _ => Place::UnknownField {
+                base,
+                computed: false,
+            },
         }
     }
 
@@ -1257,7 +1401,7 @@ impl Lowerer<'_> {
         match place {
             Place::Var(var) => *var,
             Place::Field { base, field } => self.load(*base, field.clone()),
-            Place::UnknownField { base } => {
+            Place::UnknownField { base, .. } => {
                 self.sink(*base);
                 FlowVar::Open
             }
@@ -1269,8 +1413,21 @@ impl Lowerer<'_> {
         match place {
             Place::Var(var) => self.copy(*var, value),
             Place::Field { base, field } => self.store(*base, field.clone(), value),
-            Place::UnknownField { base } => {
-                self.sink(*base);
+            Place::UnknownField { base, computed } => {
+                // A function installed under a key the rows cannot name is
+                // still a method of the object: kept under a field no read
+                // names, it receives the object's receivers as `this`. Other
+                // values under such keys are data the rows let go. The row is
+                // written directly: the field is no shape the platform models
+                // may copy or close.
+                if *computed && matches!(value, FlowVar::Function(_)) {
+                    self.flows.rows.push(FlowRow::Store {
+                        base: *base,
+                        field: KEYED_MEMBER.into(),
+                        src: value,
+                    });
+                }
+                self.rewrite(*base);
                 self.sink(value);
             }
             Place::Global => self.sink(value),
@@ -1306,6 +1463,9 @@ impl Lowerer<'_> {
 
     /// The field a computed key names when it is a literal.
     fn expression_field(&mut self, expression: &Expression<'_>) -> Option<Box<str>> {
+        if self.is_symbol_key(expression) {
+            return Some(SYMBOL_KEY.into());
+        }
         let folded = self.constant_string(expression, 0).or_else(|| {
             match expression.get_inner_expression() {
                 Expression::StringLiteral(literal) => Some(literal.value.to_string()),
@@ -1324,6 +1484,26 @@ impl Lowerer<'_> {
         let value = self.expression(expression);
         self.sink(value);
         None
+    }
+
+    /// Whether `expression` is a symbol: a well-known one (`Symbol.iterator`)
+    /// or one `Symbol(...)` or `Symbol.for(...)` makes. A symbol key never
+    /// names a field a string key names.
+    pub(super) fn is_symbol_key(&mut self, expression: &Expression<'_>) -> bool {
+        let symbol = |lowerer: &mut Self, expression: &Expression<'_>| {
+            matches!(expression.get_inner_expression(), Expression::Identifier(reference)
+                if reference.name == "Symbol" && lowerer.reference_local(reference).is_none())
+        };
+        match expression.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => symbol(self, &member.object),
+            Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+                Expression::StaticMemberExpression(member) => {
+                    member.property.name == "for" && symbol(self, &member.object)
+                }
+                callee => symbol(self, callee),
+            },
+            _ => false,
+        }
     }
 
     fn constant_string(&self, expression: &Expression<'_>, depth: u8) -> Option<String> {
@@ -1375,7 +1555,7 @@ impl Lowerer<'_> {
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
-                    "arguments" => self.arguments(),
+                    "arguments" => self.arguments(Some(flow_span(reference.span))),
                     "module" => FlowVar::Module,
                     "exports" => FlowVar::Exports,
                     _ => FlowVar::Open,
@@ -1569,6 +1749,16 @@ impl Lowerer<'_> {
         }
     }
 
+    /// The callee `o[k]` of a call, with a key the rows cannot fold. It is
+    /// one of the elements when `o` is an array and any field otherwise, so
+    /// the elements are candidates beside an unknown value (see
+    /// [`CALLEE_ELEMENTS`]). Reading `o` lets nothing escape: the call passes
+    /// `o` as the receiver, and an unknown callee lets it escape there.
+    fn unknown_field_read(&mut self, base: FlowVar) -> FlowVar {
+        let elements = self.load(base, CALLEE_ELEMENTS.into());
+        self.join(elements, FlowVar::Open)
+    }
+
     fn binary(&mut self, binary: &BinaryExpression<'_>) -> FlowVar {
         let left = self.expression(&binary.left);
         let right = self.expression(&binary.right);
@@ -1664,10 +1854,7 @@ impl Lowerer<'_> {
         };
         let function = match self.member_field(key) {
             Some(field) => self.load(base, field),
-            None => {
-                self.sink(base);
-                FlowVar::Open
-            }
+            None => self.unknown_field_read(base),
         };
         (function, Some(receiver))
     }
@@ -1713,8 +1900,13 @@ impl Lowerer<'_> {
         let site = flow_span(normalized_call_expression_span(self.source, call));
         self.forward_bound_calls(callee, site, &arguments, spread_from);
         let result = self.temp();
+        let wrapped = if spread_from.is_none() {
+            self.wrapper_result(&call.callee, &arguments, site)
+        } else {
+            None
+        };
         self.flows.calls.push(FlowCall {
-            site: flow_span(normalized_call_expression_span(self.source, call)),
+            site,
             callee,
             receiver,
             arguments,
@@ -1724,7 +1916,9 @@ impl Lowerer<'_> {
             construct: matches!(call.callee.get_inner_expression(), Expression::Super(_)),
             model: None,
         });
-        result
+        // A wrapper's call keeps its edge, and takes its value from its own
+        // arguments rather than from the return every call shares.
+        wrapped.unwrap_or(result)
     }
 
     /// A direct eval: the bindings its code can name are open from the start
@@ -1738,8 +1932,8 @@ impl Lowerer<'_> {
         }
         if self.dynamic.opens_context(call.span) {
             let this = self.this();
-            self.sink(this);
-            self.arguments();
+            self.rewrite(this);
+            self.arguments(None);
         }
         FlowVar::Open
     }
@@ -1821,7 +2015,7 @@ impl Lowerer<'_> {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     let value = self.expression(&spread.argument);
                     self.sink(value);
-                    self.sink(instance);
+                    self.rewrite(instance);
                 }
                 ObjectPropertyKind::ObjectProperty(property) => {
                     self.object_property(instance, property);
@@ -1841,8 +2035,12 @@ impl Lowerer<'_> {
                 }),
                 value => self.expression(value),
             };
+            if let Some(field) = &field {
+                let getter = property.kind == PropertyKind::Get;
+                self.store(instance, accessor_field(getter, field), value);
+            }
             self.sink(value);
-            self.sink(instance);
+            self.rewrite(instance);
             return;
         }
         let value = match &property.value {
@@ -1863,7 +2061,7 @@ impl Lowerer<'_> {
         match field {
             Some(field) if !sets_prototype => self.store(instance, field, value),
             _ => {
-                self.sink(instance);
+                self.rewrite(instance);
                 self.sink(value);
             }
         }
@@ -2108,15 +2306,32 @@ mod tests {
     }
 
     #[test]
-    fn implicit_derived_constructors_keep_forwarded_arguments_open() {
+    fn implicit_derived_constructors_forward_their_arguments_in_place() {
         let source = "function fallback() {} function supplied() {} class Base { constructor(callback = fallback) { callback(); } } class Derived extends Base {} new Derived(supplied);";
         let flows = lower(source);
-        let described = describe(&flows, |_| true);
-        assert!(
-            !described
-                .named
-                .contains_key(&site_of(&flows, source, "callback()"))
-        );
+        let derived = flows
+            .functions
+            .iter()
+            .find(|function| {
+                &source[function.span.0 as usize..function.span.1 as usize]
+                    == "class Derived extends Base {}"
+            })
+            .expect("the implicit constructor")
+            .span;
+        // `constructor(...args) { super(...args) }`: the first arguments go
+        // to the parent one to one, and the rest place is spread after them.
+        assert!(flows.rests.contains(&derived));
+        let forward = flows
+            .calls
+            .iter()
+            .find(|call| call.site == derived)
+            .expect("the parent call");
+        let mut expected: Vec<FlowVar> = (0..IMPLICIT_FORWARDED)
+            .map(|position| FlowVar::Param(derived, position))
+            .collect();
+        expected.push(FlowVar::Rest(derived));
+        assert_eq!(forward.arguments, expected);
+        assert_eq!(forward.spread_from, Some(usize::from(IMPLICIT_FORWARDED)));
     }
 
     #[test]
@@ -2183,9 +2398,30 @@ mod tests {
                 .named
                 .contains_key(&site_of(&flows, source, "api.run()"))
         );
+        // Outside code holds the object and may write the field: the rows
+        // still name the one function the package stores there, and the
+        // callee is open in that way alone.
         let source = "const api = {run() {}}; unknown(api); api.run();";
         let flows = lower(source);
         let described = describe(&flows, |_| true);
+        let call = flows
+            .calls
+            .iter()
+            .position(|call| call.site == site_of(&flows, source, "api.run()"))
+            .expect("the call is lowered");
+        assert!(described.callee_open_by_field.contains(&call));
+        assert!(
+            described
+                .named
+                .contains_key(&site_of(&flows, source, "api.run()"))
+        );
+        // The package writes the object under a key the rows cannot name:
+        // the field may hold what the package put there, so the callee is
+        // not described.
+        let source = "const api = {run() {}}; api[key] = other; api.run();";
+        let flows = lower(source);
+        let described = describe(&flows, |_| true);
+        assert!(described.callee_open_by_field.is_empty());
         assert!(
             !described
                 .named
