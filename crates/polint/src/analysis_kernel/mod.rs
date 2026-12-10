@@ -60,6 +60,7 @@ fn requested_trigger_capabilities(plan: &AnalysisPlan) -> std::collections::BTre
         "calls",
         "control_flow",
         "dataflow",
+        "evidence",
         "call_graph",
         "go_types",
         "routes",
@@ -79,11 +80,12 @@ pub(crate) const SCOPE_RULE_ID: &str = "polint/scope";
 
 /// Capabilities whose analysis crosses file boundaries, so requesting one loads
 /// every discovered file regardless of any rule's `files` list.
-const CROSS_FILE_CAPABILITIES: [&str; 10] = [
+const CROSS_FILE_CAPABILITIES: [&str; 11] = [
     "calls",
     "call_graph",
     "control_flow",
     "dataflow",
+    "evidence",
     "go_types",
     "module_graph",
     "references",
@@ -552,6 +554,7 @@ impl CallCacheState {
             upstream_digests,
             identity.as_deref(),
             &input.loaded.root,
+            !db.skip_in_memory_digests(),
         ) else {
             return Self::Inactive;
         };
@@ -775,7 +778,7 @@ impl AnalysisKernel {
     }
 
     pub(crate) fn run(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, false)
+        Self::run_with(input, false, false)
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run
@@ -786,10 +789,21 @@ impl AnalysisKernel {
     /// [`AnalysisDb::defer_syntax_fact_metadata`]), and the go.syntax identity
     /// is the adapter's native digest rather than the canonical projection.
     pub(crate) fn run_for_rule_check(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true)
+        Self::run_with(input, true, false)
     }
 
-    fn run_with(input: KernelInput<'_>, rule_check: bool) -> anyhow::Result<KernelOutput> {
+    #[cfg(test)]
+    fn run_for_rule_check_without_validation_for_test(
+        input: KernelInput<'_>,
+    ) -> anyhow::Result<KernelOutput> {
+        Self::run_with(input, true, true)
+    }
+
+    fn run_with(
+        input: KernelInput<'_>,
+        rule_check: bool,
+        skip_validation_for_test: bool,
+    ) -> anyhow::Result<KernelOutput> {
         let requested_capabilities = requested_trigger_capabilities(input.plan);
         let run_cross_file_analysis = requested_capabilities.iter().any(|capability| {
             matches!(
@@ -801,6 +815,7 @@ impl AnalysisKernel {
                     | "calls"
                     | "control_flow"
                     | "dataflow"
+                    | "evidence"
                     | "call_graph"
                     | "go_types"
                     | "routes"
@@ -848,6 +863,22 @@ impl AnalysisKernel {
             input.plan.digest(),
             Self::provider_manifests(),
         );
+        let validate_fact_metadata =
+            !skip_validation_for_test && validation::fact_metadata_validation_enabled();
+        let has_present_extensions = input_snapshot
+            .extensions
+            .iter()
+            .any(|component| component.status != crate::analysis_api::InputComponentStatus::Absent);
+        // Rule checks read typed fact tables, not deep `FactMeta` rows or
+        // `InMemoryDerived` provider output digests. Keep them eager whenever
+        // validation, the semantic store, or local extensions need them.
+        if rule_check
+            && !validate_fact_metadata
+            && !input.cache.semantic_store_enabled()
+            && !has_present_extensions
+        {
+            db.enable_deep_rule_check_fast_path();
+        }
         let mut diagnostics = load_diagnostics;
         diagnostics.extend(scope_diagnostics);
         let mut provider_outputs = Vec::new();
@@ -885,7 +916,7 @@ impl AnalysisKernel {
             )?;
         tracing::info!(target: "polint::kernel", "phase: metrics + derived done");
 
-        let validation_downgrades = if validation::fact_metadata_validation_enabled() {
+        let validation_downgrades = if validate_fact_metadata {
             // Validation reads every metadata row. A run that deferred syntax
             // metadata validates a copy with the rows recorded and returns the
             // database a release build returns, so a reader of deferred
@@ -1153,7 +1184,8 @@ impl AnalysisKernel {
             "symbols" | "references" => &["polint.symbol_graph"],
             "calls" | "control_flow" | "cfg" | "call_graph" => &["polint.refined_calls"],
             "go_types" | "routes" => &["polint.go.semantic"],
-            "dataflow" => &["polint.evidence"],
+            "dataflow" => &["polint.data_flow"],
+            "evidence" => &["polint.evidence"],
             "file_metrics" | "function_metrics" | "complexity_metrics" => &["polint.metrics"],
             _ => &[],
         };
@@ -2087,7 +2119,7 @@ mod tests {
         .expect("write TypeScript source");
         let loaded = load_config(temp.path()).expect("default config loads");
         let cache = Cache::new("", false);
-        let plan = AnalysisPlan::from_capability_names_for_test(&["dataflow"]);
+        let plan = AnalysisPlan::from_capability_names_for_test(&["dataflow", "evidence"]);
 
         let output = AnalysisKernel::run(KernelInput {
             loaded: &loaded,
@@ -3059,8 +3091,8 @@ mod tests {
             1
         );
         assert!(
-            !calls.db.cfg_functions().is_empty(),
-            "a calls plan still lowers the CFG"
+            calls.db.cfg_functions().is_empty(),
+            "a TypeScript calls plan skips CFG lowering when no rule reads control or data flow"
         );
         assert!(calls.db.cfg_reachability().is_empty());
         assert!(calls.db.cfg_dominators().is_empty());
@@ -3068,8 +3100,165 @@ mod tests {
         assert!(calls.db.cfg_control_dependence().is_empty());
 
         let control_flow = run("control_flow");
+        assert!(!control_flow.db.cfg_functions().is_empty());
         assert!(!control_flow.db.cfg_reachability().is_empty());
         assert!(!control_flow.db.cfg_postdominators().is_empty());
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn evidence_provider_is_demand_only_and_skipped_for_dataflow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("app.ts"),
+            "export function source() { return 'secret'; }\nexport function sink(v: string) { return v; }\nexport function run() { return sink(source()); }\n",
+        )
+        .expect("write ts");
+        let loaded = load_config(temp.path()).expect("default config loads");
+        let cache = Cache::new("", false);
+
+        let dataflow_plan = AnalysisPlan::from_capability_names_for_test(&["dataflow"]);
+        let dataflow = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &dataflow_plan,
+            parallel: false,
+        })
+        .expect("dataflow kernel run");
+        assert_eq!(
+            provider_output(&dataflow, "polint.data_flow")
+                .cache_stats
+                .recomputes,
+            1
+        );
+        assert_eq!(
+            provider_output(&dataflow, "polint.evidence")
+                .cache_stats
+                .recomputes,
+            0
+        );
+        assert!(dataflow.db.evidence_nodes().is_empty());
+
+        let evidence_plan = AnalysisPlan::from_capability_names_for_test(&["evidence"]);
+        let evidence = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &evidence_plan,
+            parallel: false,
+        })
+        .expect("evidence kernel run");
+        assert_eq!(
+            provider_output(&evidence, "polint.data_flow")
+                .cache_stats
+                .recomputes,
+            1
+        );
+        assert_eq!(
+            provider_output(&evidence, "polint.evidence")
+                .cache_stats
+                .recomputes,
+            1
+        );
+        assert!(!evidence.db.evidence_nodes().is_empty());
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn deep_rule_check_fast_path_matches_eager_facts_for_calls_and_dataflow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("app.ts"),
+            "export function helper(x: string) { return x; }\nexport function run(input: string) { const fnRef = helper; if (input) { return fnRef(input); } return helper('fallback'); }\n",
+        )
+        .expect("write ts");
+        let loaded = load_config(temp.path()).expect("default config loads");
+        let cache = Cache::new("", false);
+
+        for capabilities in [
+            &["call_graph"][..],
+            &["control_flow"][..],
+            &["dataflow"][..],
+        ] {
+            let plan = AnalysisPlan::from_capability_names_for_test(capabilities);
+            let eager = AnalysisKernel::run(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            })
+            .expect("eager run");
+            let fast =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &cache,
+                    config_digest: "config",
+                    rule_digest: "rules",
+                    plan: &plan,
+                    parallel: false,
+                })
+                .expect("fast-path run");
+
+            assert_eq!(
+                fast.db.call_sites().len(),
+                eager.db.call_sites().len(),
+                "call_sites mismatch for {capabilities:?}"
+            );
+            assert_eq!(
+                fast.db.call_targets().len(),
+                eager.db.call_targets().len(),
+                "call_targets mismatch for {capabilities:?}"
+            );
+            let refined_keys = |output: &KernelOutput| -> Vec<(String, String)> {
+                output
+                    .db
+                    .refined_call_edges()
+                    .iter()
+                    .map(|edge| {
+                        (
+                            output.db.resolve_stable_key(edge.stable_key).to_string(),
+                            format!("{:?}:{:?}", edge.tier, edge.status),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                refined_keys(&fast),
+                refined_keys(&eager),
+                "refined_call_edges mismatch for {capabilities:?}"
+            );
+            let df_node_keys = |output: &KernelOutput| -> Vec<String> {
+                output
+                    .db
+                    .data_flow_nodes()
+                    .iter()
+                    .map(|node| output.db.resolve_stable_key(node.stable_key).to_string())
+                    .collect()
+            };
+            assert_eq!(
+                df_node_keys(&fast),
+                df_node_keys(&eager),
+                "data_flow_nodes mismatch for {capabilities:?}"
+            );
+            let df_edge_keys = |output: &KernelOutput| -> Vec<String> {
+                output
+                    .db
+                    .data_flow_edges()
+                    .iter()
+                    .map(|edge| output.db.resolve_stable_key(edge.stable_key).to_string())
+                    .collect()
+            };
+            assert_eq!(
+                df_edge_keys(&fast),
+                df_edge_keys(&eager),
+                "data_flow_edges mismatch for {capabilities:?}"
+            );
+        }
     }
 
     #[test]

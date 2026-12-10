@@ -26,6 +26,7 @@ pub struct CfgProviderOutput {
     pub execution: ProviderExecution,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn derive_cfg_with_cache_stats(
     db: &mut (impl AnalysisHost + Sync),
     input_snapshot: &InputSnapshot,
@@ -34,6 +35,7 @@ pub fn derive_cfg_with_cache_stats(
     upstream_syntax_output_digests: Vec<Digest>,
     derived_relations: bool,
     lower_go: bool,
+    lower_ts: bool,
 ) -> CfgProviderOutput {
     let mut started = std::time::Instant::now();
     let mut checkpoint = |step: &'static str| {
@@ -42,9 +44,13 @@ pub fn derive_cfg_with_cache_stats(
     };
     let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
-    // A run whose Go calls are answered by the typed call layer, and that asks
-    // for nothing beyond call resolution, reads no Go control flow.
-    let mut output = lower_cfg(db, |body| lower_go || body.language != Language::Go);
+    // Lower each language's CFG only when a downstream consumer reads it:
+    // Go when control/data flow, per-point domains, or untyped Go calls need
+    // it; TS/JS when control/data flow or per-point domains need it.
+    let mut output = lower_cfg(db, |body| match body.language {
+        Language::Go => lower_go,
+        _ => lower_ts,
+    });
     checkpoint("lower_normalize");
     // Reachability, dominance and control dependence are read only by the
     // control-flow queries and the data-flow evidence, so a run that asks for
@@ -56,16 +62,21 @@ pub fn derive_cfg_with_cache_stats(
         (output, None)
     };
     checkpoint("derived_normalize");
-    let output_digest = cfg_output_digest(
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &upstream_syntax_output_digests,
-        derived_relations,
-        lower_go,
-        &output,
-        interner,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        cfg_output_digest(
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &upstream_syntax_output_digests,
+            derived_relations,
+            lower_go,
+            lower_ts,
+            &output,
+            interner,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();
@@ -182,6 +193,7 @@ fn cfg_output_digest(
     upstream_syntax_output_digests: &[Digest],
     derived_relations: bool,
     lower_go: bool,
+    lower_ts: bool,
     output: &CfgOutput,
     interner: &crate::internal_core::StableKeyInterner,
 ) -> Digest {
@@ -191,6 +203,7 @@ fn cfg_output_digest(
         if derived_relations { "true" } else { "false" },
     );
     digest.field("lower_go", if lower_go { "true" } else { "false" });
+    digest.field("lower_ts", if lower_ts { "true" } else { "false" });
     digest.part("provider_id");
     digest.part(manifest.id);
     digest.part("provider_version");

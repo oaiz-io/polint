@@ -54,15 +54,19 @@ pub(crate) fn derive_semantic_mir_with_cache_stats(
         interner,
     );
     checkpoint("merge");
-    let output_digest = semantic_mir_output_digest(
-        manifest,
-        input_snapshot,
-        &module_topology_output_digest,
-        &symbol_graph_output_digest,
-        &upstream_syntax_output_digests,
-        &output,
-        interner,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        semantic_mir_output_digest(
+            manifest,
+            input_snapshot,
+            &module_topology_output_digest,
+            &symbol_graph_output_digest,
+            &upstream_syntax_output_digests,
+            &output,
+            interner,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

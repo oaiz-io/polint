@@ -676,28 +676,20 @@ pub fn node_from_place(
         call_site: None,
         model: None,
         span: None,
-        stable_key: db
-            .metadata_for(crate::analysis_api::FactRef::new(
-                FactFamily::Place,
-                place.id.0,
-            ))
-            .map(|metadata| {
-                stable_key_from_parts(
-                    interner,
-                    FactFamily::DataFlowNode,
-                    &[(
-                        "place",
-                        db.resolve_stable_key(metadata.stable_key).to_string(),
-                    )],
-                )
-            })
-            .unwrap_or_else(|| {
-                stable_key_from_parts(
-                    interner,
-                    FactFamily::DataFlowNode,
-                    &[("place_id", place.id.0.to_string())],
-                )
-            }),
+        stable_key: {
+            let place_key = db
+                .metadata_for(crate::analysis_api::FactRef::new(
+                    FactFamily::Place,
+                    place.id.0,
+                ))
+                .map(|metadata| metadata.stable_key)
+                .unwrap_or(place.stable_key);
+            stable_key_from_parts(
+                interner,
+                FactFamily::DataFlowNode,
+                &[("place", db.resolve_stable_key(place_key).to_string())],
+            )
+        },
     }
 }
 

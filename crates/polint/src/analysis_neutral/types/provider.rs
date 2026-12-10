@@ -115,7 +115,9 @@ pub fn derive_type_value_alias_with_go_points_to(
         TypeValueAliasOutput::default()
     };
     checkpoint("go_facts");
-    let ts_js_output = super::ts_js::derive_ts_js_type_value_alias(db, copies_only);
+    let emit_ts_types = !db.skip_in_memory_digests();
+    let ts_js_output =
+        super::ts_js::derive_ts_js_type_value_alias_raw(db, copies_only, emit_ts_types);
     checkpoint("ts_js_facts");
     output.types.types.extend(ts_js_output.types.types);
     output.types.narrowed.extend(ts_js_output.types.narrowed);
@@ -171,28 +173,34 @@ pub fn derive_type_value_alias_with_go_points_to(
         alias_output
             .answers
             .extend(std::mem::take(&mut output.aliases.answers));
-        output.points_to = points_to_output;
-        output.aliases = alias_output;
-        output = output.normalized(interner);
+        // `types`, `values`, and `access_paths` are already normalized above
+        // and unchanged by points-to/alias derivation; normalize only the newly
+        // produced relations.
+        output.points_to = points_to_output.normalized(interner);
+        output.aliases = alias_output.normalized(interner);
     }
     checkpoint("normalize");
-    let output_digest = type_value_alias_output_digest(
-        db,
-        manifest,
-        input_snapshot,
-        go_points_to,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &abstract_domains_output_digest,
-        &direct_summaries_output_digest,
-        &entrypoints_output_digest,
-        &extensions_output_digest,
-        &symbol_graph_output_digest,
-        &module_topology_output_digest,
-        &upstream_syntax_output_digests,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Ok(Digest::skipped_in_memory_output(manifest.id))
+    } else {
+        type_value_alias_output_digest(
+            db,
+            manifest,
+            input_snapshot,
+            go_points_to,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &abstract_domains_output_digest,
+            &direct_summaries_output_digest,
+            &entrypoints_output_digest,
+            &extensions_output_digest,
+            &symbol_graph_output_digest,
+            &module_topology_output_digest,
+            &upstream_syntax_output_digests,
+            &output,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();
@@ -390,22 +398,42 @@ fn extend_component_parts(parts: &mut Vec<String>, prefix: &str, components: &[I
 
 struct DigestKeys<'a, H: AnalysisHost + ?Sized> {
     db: &'a H,
-    type_sets: std::collections::BTreeMap<crate::analysis_neutral::ids::TypeSetId, String>,
-    values: std::collections::BTreeMap<crate::analysis_neutral::ids::ValueFactId, String>,
-    abstract_values:
-        std::collections::BTreeMap<crate::analysis_neutral::ids::AbstractValueId, String>,
-    allocations:
-        std::collections::BTreeMap<crate::analysis_neutral::ids::AllocationTokenId, String>,
-    access_paths: std::collections::BTreeMap<crate::analysis_neutral::ids::AccessPathId, String>,
-    points_to_variables: std::collections::BTreeMap<crate::analysis_neutral::ids::PtVarId, String>,
+    files: foldhash::HashMap<crate::internal_core::FileId, ()>,
+    functions:
+        foldhash::HashMap<crate::internal_core::FunctionId, &'a crate::analysis_api::FunctionFact>,
+    body_owner_by_function:
+        foldhash::HashMap<crate::internal_core::FunctionId, crate::internal_core::StableKeyId>,
+    symbols: foldhash::HashMap<crate::internal_core::SymbolId, crate::internal_core::StableKeyId>,
+    mir_bodies: foldhash::HashMap<
+        crate::analysis_neutral::ids::MirBodyId,
+        crate::internal_core::StableKeyId,
+    >,
+    mir_places:
+        foldhash::HashMap<crate::analysis_neutral::ids::PlaceId, crate::internal_core::StableKeyId>,
+    mir_operations:
+        foldhash::HashMap<crate::analysis_neutral::ids::MirOpId, crate::internal_core::StableKeyId>,
+    cfg_blocks: foldhash::HashMap<
+        crate::analysis_neutral::cfg::ids::BasicBlockId,
+        crate::internal_core::StableKeyId,
+    >,
+    call_sites: foldhash::HashMap<
+        crate::analysis_neutral::ids::CallSiteId,
+        crate::internal_core::StableKeyId,
+    >,
+    type_sets: foldhash::HashMap<crate::analysis_neutral::ids::TypeSetId, String>,
+    values: foldhash::HashMap<crate::analysis_neutral::ids::ValueFactId, String>,
+    abstract_values: foldhash::HashMap<crate::analysis_neutral::ids::AbstractValueId, String>,
+    allocations: foldhash::HashMap<crate::analysis_neutral::ids::AllocationTokenId, String>,
+    access_paths: foldhash::HashMap<crate::analysis_neutral::ids::AccessPathId, String>,
+    points_to_variables: foldhash::HashMap<crate::analysis_neutral::ids::PtVarId, String>,
 }
 
 impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
     fn new(db: &'a H, output: &TypeValueAliasOutput) -> Self {
         let stable_key = |key| db.resolve_stable_key(key).to_string();
-        let mut type_sets = std::collections::BTreeMap::new();
-        let mut abstract_values = std::collections::BTreeMap::new();
-        let mut points_to_fragments = std::collections::BTreeMap::new();
+        let mut type_sets = foldhash::HashMap::default();
+        let mut abstract_values = foldhash::HashMap::default();
+        let mut points_to_fragments = foldhash::HashMap::default();
         for row in &output.types.types {
             type_sets
                 .entry(row.type_set)
@@ -433,8 +461,52 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
             .into_iter()
             .map(|(variable, fragments)| (variable, semantic_relation_identity(&fragments)))
             .collect();
+        let files = db.files().iter().map(|file| (file.id, ())).collect();
+        let mut functions = foldhash::HashMap::default();
+        for function in db.functions() {
+            functions.entry(function.id).or_insert(function);
+        }
+        let mut body_owner_by_function = foldhash::HashMap::default();
+        let mut mir_bodies = foldhash::HashMap::default();
+        for body in db.mir_bodies() {
+            body_owner_by_function
+                .entry(body.function)
+                .or_insert(body.owner_stable_key);
+            mir_bodies.entry(body.id).or_insert(body.stable_key);
+        }
+        let mut symbols = foldhash::HashMap::default();
+        for symbol in db.symbols() {
+            symbols.entry(symbol.id).or_insert(symbol.stable_key);
+        }
+        let mut mir_places = foldhash::HashMap::default();
+        for place in db.mir_places() {
+            mir_places.entry(place.id).or_insert(place.stable_key);
+        }
+        let mut mir_operations = foldhash::HashMap::default();
+        for operation in db.mir_operations() {
+            mir_operations
+                .entry(operation.id)
+                .or_insert(operation.stable_key);
+        }
+        let mut cfg_blocks = foldhash::HashMap::default();
+        for block in db.cfg_blocks() {
+            cfg_blocks.entry(block.id).or_insert(block.stable_key);
+        }
+        let mut call_sites = foldhash::HashMap::default();
+        for site in db.call_sites() {
+            call_sites.entry(site.id).or_insert(site.stable_key);
+        }
         Self {
             db,
+            files,
+            functions,
+            body_owner_by_function,
+            symbols,
+            mir_bodies,
+            mir_places,
+            mir_operations,
+            cfg_blocks,
+            call_sites,
             type_sets,
             values: output
                 .values
@@ -486,10 +558,8 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         {
             return Ok(key);
         }
-        self.db
-            .files()
-            .iter()
-            .any(|file| file.id == id)
+        self.files
+            .contains_key(&id)
             .then(|| self.db.path_for(id).replace('\\', "/"))
             .ok_or_else(|| self.dangling("file", id))
     }
@@ -498,14 +568,13 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         if let Some(key) = self.relation_metadata(crate::analysis_api::FactFamily::Function, id.0) {
             return Ok(key);
         }
-        if let Some(body) = self.db.mir_bodies().iter().find(|body| body.function == id) {
-            return Ok(self.stable_key(body.owner_stable_key));
+        if let Some(&owner_key) = self.body_owner_by_function.get(&id) {
+            return Ok(self.stable_key(owner_key));
         }
         let function = self
-            .db
-            .functions()
-            .iter()
-            .find(|function| function.id == id)
+            .functions
+            .get(&id)
+            .copied()
             .ok_or_else(|| self.dangling("function", id))?;
         stable_json_payload(
             "function_identity",
@@ -526,11 +595,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         if let Some(key) = self.relation_metadata(crate::analysis_api::FactFamily::Symbol, id.0) {
             return Ok(key);
         }
-        self.db
-            .symbols()
-            .iter()
-            .find(|symbol| symbol.id == id)
-            .map(|symbol| self.stable_key(symbol.stable_key))
+        self.symbols
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("symbol", id))
     }
 
@@ -538,11 +606,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         if let Some(key) = self.relation_metadata(crate::analysis_api::FactFamily::MirBody, id.0) {
             return Ok(key);
         }
-        self.db
-            .mir_bodies()
-            .iter()
-            .find(|body| body.id == id)
-            .map(|body| self.stable_key(body.stable_key))
+        self.mir_bodies
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("mir_body", id))
     }
 
@@ -550,11 +617,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         if let Some(key) = self.relation_metadata(crate::analysis_api::FactFamily::Place, id.0) {
             return Ok(key);
         }
-        self.db
-            .mir_places()
-            .iter()
-            .find(|place| place.id == id)
-            .map(|place| self.stable_key(place.stable_key))
+        self.mir_places
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("place", id))
     }
 
@@ -564,11 +630,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         {
             return Ok(key);
         }
-        self.db
-            .mir_operations()
-            .iter()
-            .find(|operation| operation.id == id)
-            .map(|operation| self.stable_key(operation.stable_key))
+        self.mir_operations
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("mir_operation", id))
     }
 
@@ -580,11 +645,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         {
             return Ok(key);
         }
-        self.db
-            .cfg_blocks()
-            .iter()
-            .find(|block| block.id == id)
-            .map(|block| self.stable_key(block.stable_key))
+        self.cfg_blocks
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("cfg_block", id))
     }
 
@@ -592,11 +656,10 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
         if let Some(key) = self.relation_metadata(crate::analysis_api::FactFamily::CallSite, id.0) {
             return Ok(key);
         }
-        self.db
-            .call_sites()
-            .iter()
-            .find(|site| site.id == id)
-            .map(|site| self.stable_key(site.stable_key))
+        self.call_sites
+            .get(&id)
+            .copied()
+            .map(|key| self.stable_key(key))
             .ok_or_else(|| self.dangling("call_site", id))
     }
 
@@ -667,7 +730,7 @@ impl<'a, H: AnalysisHost + ?Sized> DigestKeys<'a, H> {
 }
 
 fn record_points_to_variable_fragments(
-    fragments: &mut std::collections::BTreeMap<
+    fragments: &mut foldhash::HashMap<
         crate::analysis_neutral::ids::PtVarId,
         std::collections::BTreeSet<String>,
     >,

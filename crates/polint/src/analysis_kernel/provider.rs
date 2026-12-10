@@ -319,6 +319,7 @@ impl Provider for CfgProvider {
         let ctx = CtxHandle::from_ctx(ctx);
         let derived_relations = control_or_data_flow_requested(&ctx.plan, ctx.db);
         let lower_go = go_control_flow_requested(&ctx.plan, ctx.db);
+        let lower_ts = derived_relations || ctx.plan.requests_per_point_domain_facts();
         let derivation = crate::analysis::cfg::provider::derive_cfg_with_cache_stats(
             ctx.db,
             &ctx.input_snapshot,
@@ -330,6 +331,7 @@ impl Provider for CfgProvider {
             ],
             derived_relations,
             lower_go,
+            lower_ts,
         );
         ProviderRunResult {
             counts: Default::default(),
@@ -610,29 +612,33 @@ impl Provider for DirectSummariesProvider {
         diagnostics.extend(scc_closure.diagnostics.clone());
         ctx.scc_closure = Some(scc_closure);
 
-        let final_direct_summaries_output = crate::analysis::summaries::store::SummaryOutput {
-            summaries: ctx.db.summary_facts().to_vec(),
-            events: ctx.db.summary_events().to_vec(),
+        let output_digest = if ctx.db.skip_in_memory_digests() {
+            Digest::skipped_in_memory_output(self.manifest().id)
+        } else {
+            let final_direct_summaries_output = crate::analysis::summaries::store::SummaryOutput {
+                summaries: ctx.db.summary_facts().to_vec(),
+                events: ctx.db.summary_events().to_vec(),
+            };
+            let go_ts = [
+                ctx.dependency_digest("polint.go.syntax"),
+                ctx.dependency_digest("polint.ts.syntax"),
+            ];
+            let interner = ctx.db.stable_key_interner();
+            crate::analysis::summaries::provider::direct_summaries_output_digest(
+                self.manifest(),
+                &ctx.input_snapshot,
+                &ctx.dependency_digest("polint.semantic_mir"),
+                &ctx.dependency_digest("polint.cfg"),
+                &ctx.dependency_digest("polint.calls"),
+                &ctx.dependency_digest("polint.abstract_domains"),
+                &ctx.dependency_digest("polint.symbol_graph"),
+                &ctx.dependency_digest("polint.module_topology"),
+                &go_ts,
+                &interner,
+                &crate::analysis::summaries::provider::callable_stable_key_map(ctx.db),
+                &final_direct_summaries_output,
+            )
         };
-        let go_ts = [
-            ctx.dependency_digest("polint.go.syntax"),
-            ctx.dependency_digest("polint.ts.syntax"),
-        ];
-        let interner = ctx.db.stable_key_interner();
-        let output_digest = crate::analysis::summaries::provider::direct_summaries_output_digest(
-            self.manifest(),
-            &ctx.input_snapshot,
-            &ctx.dependency_digest("polint.semantic_mir"),
-            &ctx.dependency_digest("polint.cfg"),
-            &ctx.dependency_digest("polint.calls"),
-            &ctx.dependency_digest("polint.abstract_domains"),
-            &ctx.dependency_digest("polint.symbol_graph"),
-            &ctx.dependency_digest("polint.module_topology"),
-            &go_ts,
-            &interner,
-            &crate::analysis::summaries::provider::callable_stable_key_map(ctx.db),
-            &final_direct_summaries_output,
-        );
         ProviderRunResult {
             counts: Default::default(),
             diagnostics,
@@ -743,25 +749,29 @@ fn skipped_summaries(
 ) -> ProviderRunResult {
     let empty = crate::analysis::summaries::store::SummaryOutput::default();
     ctx.db.replace_summary_facts(empty.clone());
-    let go_ts = [
-        ctx.dependency_digest("polint.go.syntax"),
-        ctx.dependency_digest("polint.ts.syntax"),
-    ];
-    let interner = ctx.db.stable_key_interner();
-    let output_digest = crate::analysis::summaries::provider::direct_summaries_output_digest(
-        manifest,
-        &ctx.input_snapshot,
-        &ctx.dependency_digest("polint.semantic_mir"),
-        &ctx.dependency_digest("polint.cfg"),
-        &ctx.dependency_digest("polint.calls"),
-        &ctx.dependency_digest("polint.abstract_domains"),
-        &ctx.dependency_digest("polint.symbol_graph"),
-        &ctx.dependency_digest("polint.module_topology"),
-        &go_ts,
-        &interner,
-        &crate::analysis::summaries::provider::callable_stable_key_map(ctx.db),
-        &empty,
-    );
+    let output_digest = if ctx.db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        let go_ts = [
+            ctx.dependency_digest("polint.go.syntax"),
+            ctx.dependency_digest("polint.ts.syntax"),
+        ];
+        let interner = ctx.db.stable_key_interner();
+        crate::analysis::summaries::provider::direct_summaries_output_digest(
+            manifest,
+            &ctx.input_snapshot,
+            &ctx.dependency_digest("polint.semantic_mir"),
+            &ctx.dependency_digest("polint.cfg"),
+            &ctx.dependency_digest("polint.calls"),
+            &ctx.dependency_digest("polint.abstract_domains"),
+            &ctx.dependency_digest("polint.symbol_graph"),
+            &ctx.dependency_digest("polint.module_topology"),
+            &go_ts,
+            &interner,
+            &crate::analysis::summaries::provider::callable_stable_key_map(ctx.db),
+            &empty,
+        )
+    };
     ProviderRunResult {
         counts: Default::default(),
         diagnostics: Vec::new(),
@@ -1200,7 +1210,7 @@ pub(crate) fn graph_data_flow_requested(
     plan: &crate::analysis_plan::AnalysisPlan,
     db: &AnalysisDb,
 ) -> bool {
-    plan.requests_capability("dataflow")
+    (plan.requests_capability("dataflow") || plan.requests_capability("evidence"))
         && db
             .files()
             .iter()
@@ -1287,7 +1297,13 @@ const DEEP_PROVIDER_SEEDS: &[&str] = &[
     "polint.solver",
 ];
 
-const DEEP_TRIGGER_CAPABILITIES: &[&str] = &["calls", "control_flow", "dataflow", "call_graph"];
+const DEEP_TRIGGER_CAPABILITIES: &[&str] = &[
+    "calls",
+    "control_flow",
+    "dataflow",
+    "evidence",
+    "call_graph",
+];
 
 /// Provider set enabled by the historical boolean pipeline gates for `requested`.
 pub(crate) fn providers_enabled_by_boolean_gates(
@@ -1325,6 +1341,9 @@ pub(crate) fn providers_enabled_by_boolean_gates(
         ]);
     }
     if requested.contains("dataflow") {
+        enabled.insert("polint.data_flow");
+    }
+    if requested.contains("evidence") {
         enabled.extend(["polint.data_flow", "polint.evidence"]);
     }
     if requested.contains("go_types") || requested.contains("routes") {
@@ -1346,9 +1365,20 @@ fn seed_providers_for_capability(capability: &str) -> &'static [&'static str] {
                 "polint.refined_calls",
                 "polint.solver",
                 "polint.data_flow",
-                "polint.evidence",
             ];
             DATAFLOW_SEEDS
+        }
+        "evidence" => {
+            const EVIDENCE_SEEDS: &[&str] = &[
+                "polint.calls",
+                "polint.direct_summaries",
+                "polint.reachability",
+                "polint.refined_calls",
+                "polint.solver",
+                "polint.data_flow",
+                "polint.evidence",
+            ];
+            EVIDENCE_SEEDS
         }
         "file_metrics" | "function_metrics" | "complexity_metrics" => &["polint.metrics"],
         "go_types" | "routes" => &["polint.go.semantic"],

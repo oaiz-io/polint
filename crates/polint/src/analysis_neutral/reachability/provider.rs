@@ -75,21 +75,25 @@ pub fn derive_reachability_with_cache_stats(
     // Resolve every dense relation before certifying the output. Missing relations
     // must not be collapsed to placeholder strings because that would produce a
     // cacheable digest for facts the provider cannot validate or store honestly.
-    let output_digest = match reachability_output_digest(
-        db,
-        manifest,
-        input_snapshot,
-        &calls_output_digest,
-        &entrypoints_output_digest,
-        &identity_output_digest,
-        &symbol_output_digest,
-        &module_topology_output_digest,
-        &storable,
-        &unresolved_stable_keys,
-    ) {
-        Ok(digest) => digest,
-        Err(error) => {
-            return provider_validation_failure(diagnostics, cache_stats, error.to_string());
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        match reachability_output_digest(
+            db,
+            manifest,
+            input_snapshot,
+            &calls_output_digest,
+            &entrypoints_output_digest,
+            &identity_output_digest,
+            &symbol_output_digest,
+            &module_topology_output_digest,
+            &storable,
+            &unresolved_stable_keys,
+        ) {
+            Ok(digest) => digest,
+            Err(error) => {
+                return provider_validation_failure(diagnostics, cache_stats, error.to_string());
+            }
         }
     };
 

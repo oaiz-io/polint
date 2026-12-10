@@ -68,21 +68,25 @@ pub fn derive_evidence_with_cache_stats(
     let interner = db.stable_key_interner();
     let output = output.normalized(&interner);
     record("normalize");
-    let output_digest = evidence_output_digest(
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &refined_calls_output_digest,
-        &direct_summaries_output_digest,
-        &type_value_alias_output_digest,
-        &entrypoints_output_digest,
-        &extensions_output_digest,
-        &data_flow_output_digest,
-        &output,
-        &interner,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        evidence_output_digest(
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &refined_calls_output_digest,
+            &direct_summaries_output_digest,
+            &type_value_alias_output_digest,
+            &entrypoints_output_digest,
+            &extensions_output_digest,
+            &data_flow_output_digest,
+            &output,
+            &interner,
+        )
+    };
     record("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

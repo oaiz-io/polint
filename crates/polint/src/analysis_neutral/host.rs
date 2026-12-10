@@ -558,6 +558,12 @@ pub trait AnalysisHost: FactDatabase {
         self.fact_meta().get(fact_ref)
     }
 
+    /// Whether in-memory derived providers may skip hashing their full output
+    /// tables because no downstream cache or report reads their output digests.
+    fn skip_in_memory_digests(&self) -> bool {
+        false
+    }
+
     fn replace_data_flow_facts(&mut self, output: DataFlowOutput) -> Result<(), AnalysisError> {
         let interner = self.stable_key_interner();
         *store_mut::<DataFlowStore>(self, DATA_FLOW_STORE_FAMILY) =

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use foldhash::{HashMap, HashSet};
 
 use crate::analysis_api::SemanticImportKind;
 use crate::analysis_api::SourceFile;
@@ -37,79 +37,140 @@ pub fn derive_ts_js_type_value_alias(
     copies_only: bool,
 ) -> TypeValueAliasOutput {
     let interner_handle = db.stable_key_interner();
+    derive_ts_js_type_value_alias_raw(db, copies_only, true).normalized(&interner_handle)
+}
+
+/// Unnormalized TS/JS type/value/alias extraction for `types::provider`, which
+/// merges Go + TS/JS outputs and normalizes once.
+pub(super) fn derive_ts_js_type_value_alias_raw(
+    db: &impl AnalysisHost,
+    copies_only: bool,
+    emit_types: bool,
+) -> TypeValueAliasOutput {
+    let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
-    let body_by_id = db
-        .mir_bodies()
-        .iter()
-        .map(|body| (body.id, body))
-        .collect::<BTreeMap<_, _>>();
-    let body_by_function = db
-        .mir_bodies()
-        .iter()
-        .map(|body| ((body.file, body.function), body))
-        .collect::<BTreeMap<_, _>>();
-    let place_by_id = db
+    let body_by_id: HashMap<_, _> = db.mir_bodies().iter().map(|body| (body.id, body)).collect();
+    let place_by_id: HashMap<_, _> = db
         .mir_places()
         .iter()
         .map(|place| (place.id, place))
-        .collect::<BTreeMap<_, _>>();
+        .collect();
+    let file_by_id: HashMap<_, _> = db.files().iter().map(|file| (file.id, file)).collect();
     if copies_only {
-        let file_by_id = db.files().iter().map(|file| (file.id, file)).collect();
         let mut values = Vec::new();
-        let mut allocations = Vec::new();
-        for operation in db.mir_operations().iter().filter(|operation| {
-            body_by_id
-                .get(&operation.body)
-                .is_some_and(|body| body.language.is_ts_family())
-                && matches!(
-                    operation.kind,
-                    MirOperationKind::Bind {
-                        value: MirValue::Place(_),
-                        ..
-                    } | MirOperationKind::Assign {
-                        value: MirValue::Place(_),
-                        ..
-                    } | MirOperationKind::Write {
-                        value: MirValue::Place(_),
-                        ..
-                    } | MirOperationKind::Call { .. }
-                )
-        }) {
-            collect_values_for_operation(
-                interner,
-                operation,
-                &body_by_id,
-                &place_by_id,
-                &file_by_id,
-                &mut values,
-                &mut allocations,
-            );
+        for operation in db.mir_operations() {
+            let Some(body) = body_by_id.get(&operation.body).copied() else {
+                continue;
+            };
+            if !body.language.is_ts_family() {
+                continue;
+            }
+            match &operation.kind {
+                MirOperationKind::Bind {
+                    place,
+                    value: MirValue::Place(place_ref),
+                }
+                | MirOperationKind::Assign {
+                    place,
+                    value: MirValue::Place(place_ref),
+                    ..
+                }
+                | MirOperationKind::Write {
+                    place,
+                    value: MirValue::Place(place_ref),
+                } => {
+                    let source = file_by_id
+                        .get(&operation.span.file)
+                        .and_then(|file| source_text(file.source.as_ref(), &operation.span));
+                    if source_implies_non_place_ref(source) {
+                        continue;
+                    }
+                    values.push(ValueFact {
+                        id: ValueFactId(values.len() as u64),
+                        subject: ValueSubject::Place(*place),
+                        value: AbstractValueId(values.len() as u64),
+                        kind: ValueKind::PlaceRef(*place_ref),
+                        language: body.language,
+                        file: Some(operation.span.file),
+                        function: Some(body.function),
+                        body: Some(operation.body),
+                        precision: ValuePrecision::SetupAware,
+                        status: ValueStatus::Present,
+                        provenance: ValueProvenance::Native,
+                        stable_key: stable_key(
+                            interner,
+                            FactFamily::Value,
+                            [
+                                ("language", "ts-js".to_string()),
+                                (
+                                    "operation",
+                                    interner.resolve(operation.stable_key).to_string(),
+                                ),
+                                ("role", "assigned_value".to_string()),
+                            ],
+                        ),
+                    });
+                }
+                MirOperationKind::Call { return_place, .. } => {
+                    values.push(ValueFact {
+                        id: ValueFactId(values.len() as u64),
+                        subject: ValueSubject::Place(*return_place),
+                        value: AbstractValueId(values.len() as u64),
+                        kind: ValueKind::CallReturn(*return_place),
+                        language: body.language,
+                        file: Some(operation.span.file),
+                        function: place_by_id
+                            .get(return_place)
+                            .and_then(|place| place.function)
+                            .or(Some(body.function)),
+                        body: Some(operation.body),
+                        precision: ValuePrecision::Conservative,
+                        status: ValueStatus::Unknown,
+                        provenance: ValueProvenance::Native,
+                        stable_key: stable_key(
+                            interner,
+                            FactFamily::Value,
+                            [
+                                ("language", "ts-js".to_string()),
+                                (
+                                    "operation",
+                                    interner.resolve(operation.stable_key).to_string(),
+                                ),
+                                ("kind", "call_return".to_string()),
+                            ],
+                        ),
+                    });
+                }
+                _ => {}
+            }
         }
-        values.retain(|fact| {
-            matches!(fact.subject, ValueSubject::Place(_))
-                && matches!(fact.kind, ValueKind::PlaceRef(_) | ValueKind::CallReturn(_))
-        });
         return TypeValueAliasOutput {
             values: ValueOutput {
                 values,
                 allocations: Vec::new(),
             },
             ..TypeValueAliasOutput::default()
-        }
-        .normalized(interner);
+        };
     }
-    let ts_places_by_function = ts_places_by_function(&place_by_id);
-    let file_by_id = db
-        .files()
+    let body_by_function: HashMap<_, _> = db
+        .mir_bodies()
         .iter()
-        .map(|file| (file.id, file))
-        .collect::<BTreeMap<_, _>>();
+        .map(|body| ((body.file, body.function), body))
+        .collect();
+    let ts_places_by_function = if emit_types {
+        ts_places_by_function(db)
+    } else {
+        HashMap::default()
+    };
     let root_place_by_key = root_place_by_key(db);
-    let place_types = db
-        .mir_place_types()
-        .iter()
-        .map(|fact| (fact.place, &fact.ty))
-        .collect::<BTreeMap<_, _>>();
+    let place_types: HashMap<_, _> = if emit_types {
+        db.mir_place_types()
+            .iter()
+            .map(|fact| (fact.place, &fact.ty))
+            .collect()
+    } else {
+        HashMap::default()
+    };
 
     let mut types = Vec::new();
     let mut narrowed = Vec::new();
@@ -123,13 +184,15 @@ pub fn derive_ts_js_type_value_alias(
         .filter(|place| place.language.is_ts_family())
     {
         let body = body_for_place(place, &body_by_id, &body_by_function);
-        types.push(type_fact_for_place(
-            interner,
-            types.len() as u64,
-            place,
-            body,
-            place_types.get(&place.id).copied(),
-        ));
+        if emit_types {
+            types.push(type_fact_for_place(
+                interner,
+                types.len() as u64,
+                place,
+                body,
+                place_types.get(&place.id).copied(),
+            ));
+        }
         access_paths.push(access_path_for_place(
             interner,
             access_paths.len() as u64,
@@ -155,15 +218,17 @@ pub fn derive_ts_js_type_value_alias(
             &mut values,
             &mut allocations,
         );
-        collect_narrowing_for_operation(
-            interner,
-            operation,
-            &body_by_id,
-            &ts_places_by_function,
-            &file_by_id,
-            &mut types,
-            &mut narrowed,
-        );
+        if emit_types {
+            collect_narrowing_for_operation(
+                interner,
+                operation,
+                &body_by_id,
+                &ts_places_by_function,
+                &file_by_id,
+                &mut types,
+                &mut narrowed,
+            );
+        }
     }
 
     for unsupported in db
@@ -175,30 +240,34 @@ pub fn derive_ts_js_type_value_alias(
             .body
             .and_then(|body| body_by_id.get(&body).copied());
         if unsupported.affected_places.is_empty() {
-            types.push(unsupported_type_fact(
-                interner,
-                types.len() as u64,
-                TypeSubject::Unknown(unsupported.construct.clone()),
-                unsupported,
-                body,
-                None,
-                &unsupported.construct,
-            ));
+            if emit_types {
+                types.push(unsupported_type_fact(
+                    interner,
+                    types.len() as u64,
+                    TypeSubject::Unknown(unsupported.construct.clone()),
+                    unsupported,
+                    body,
+                    None,
+                    &unsupported.construct,
+                ));
+            }
         } else {
             for place in &unsupported.affected_places {
                 let Some(place_fact) = place_by_id.get(place) else {
                     continue;
                 };
                 let subject_identity = interner.resolve(place_fact.stable_key);
-                types.push(unsupported_type_fact(
-                    interner,
-                    types.len() as u64,
-                    TypeSubject::Place(*place),
-                    unsupported,
-                    body,
-                    Some(*place),
-                    &subject_identity,
-                ));
+                if emit_types {
+                    types.push(unsupported_type_fact(
+                        interner,
+                        types.len() as u64,
+                        TypeSubject::Place(*place),
+                        unsupported,
+                        body,
+                        Some(*place),
+                        &subject_identity,
+                    ));
+                }
                 values.push(unsupported_value_fact(
                     interner,
                     values.len() as u64,
@@ -220,13 +289,24 @@ pub fn derive_ts_js_type_value_alias(
         access_paths: AccessPathOutput { access_paths },
         ..TypeValueAliasOutput::default()
     }
-    .normalized(interner)
+}
+
+fn source_implies_non_place_ref(source: Option<&str>) -> bool {
+    let Some(source) = source.map(str::trim) else {
+        return false;
+    };
+    source.contains("=>")
+        || source.contains("function")
+        || source.contains("class ")
+        || (source.contains('=')
+            && ((source.contains('{') && source.contains('}'))
+                || (source.contains('[') && source.contains(']'))))
 }
 
 fn body_for_place<'db>(
     place: &PlaceFact,
-    body_by_id: &BTreeMap<crate::analysis_neutral::ids::MirBodyId, &'db MirBody>,
-    body_by_function: &BTreeMap<(FileId, FunctionId), &'db MirBody>,
+    body_by_id: &HashMap<crate::analysis_neutral::ids::MirBodyId, &'db MirBody>,
+    body_by_function: &HashMap<(FileId, FunctionId), &'db MirBody>,
 ) -> Option<&'db MirBody> {
     place
         .root
@@ -346,7 +426,7 @@ fn access_path_for_place(
     id: u64,
     place: &PlaceFact,
     body: Option<&MirBody>,
-    root_place_by_key: &BTreeMap<RootPlaceKey, PlaceId>,
+    root_place_by_key: &HashMap<RootPlaceKey, PlaceId>,
 ) -> AccessPathFact {
     let projections = place
         .projections
@@ -380,7 +460,7 @@ fn access_path_for_place(
     }
 }
 
-fn root_place_by_key(db: &impl AnalysisHost) -> BTreeMap<RootPlaceKey, PlaceId> {
+fn root_place_by_key(db: &impl AnalysisHost) -> HashMap<RootPlaceKey, PlaceId> {
     db.mir_places()
         .iter()
         .filter(|place| place.language.is_ts_family() && place.projections.is_empty())
@@ -388,10 +468,7 @@ fn root_place_by_key(db: &impl AnalysisHost) -> BTreeMap<RootPlaceKey, PlaceId> 
         .collect()
 }
 
-fn root_place_id(
-    place: &PlaceFact,
-    root_place_by_key: &BTreeMap<RootPlaceKey, PlaceId>,
-) -> PlaceId {
+fn root_place_id(place: &PlaceFact, root_place_by_key: &HashMap<RootPlaceKey, PlaceId>) -> PlaceId {
     root_place_by_key
         .get(&root_place_key(place))
         .copied()
@@ -422,9 +499,9 @@ fn access_path_projection(projection: &PlaceProjection) -> AccessPathProjection 
 fn collect_values_for_operation(
     interner: &crate::internal_core::StableKeyInterner,
     operation: &MirOperation,
-    body_by_id: &BTreeMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
-    place_by_id: &BTreeMap<PlaceId, &PlaceFact>,
-    file_by_id: &BTreeMap<FileId, &SourceFile>,
+    body_by_id: &HashMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
+    place_by_id: &HashMap<PlaceId, &PlaceFact>,
+    file_by_id: &HashMap<FileId, &SourceFile>,
     values: &mut Vec<ValueFact>,
     allocations: &mut Vec<AllocationTokenFact>,
 ) {
@@ -488,8 +565,8 @@ fn push_value_for_mir_value(
     operation: &MirOperation,
     place: Option<PlaceId>,
     value: &MirValue,
-    body_by_id: &BTreeMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
-    file_by_id: &BTreeMap<FileId, &SourceFile>,
+    body_by_id: &HashMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
+    file_by_id: &HashMap<FileId, &SourceFile>,
     pair: (&mut Vec<ValueFact>, &mut Vec<AllocationTokenFact>),
 ) {
     let (values, allocations) = pair;
@@ -770,7 +847,7 @@ fn push_function_value(
     interner: &crate::internal_core::StableKeyInterner,
     operation: &MirOperation,
     callee: &MirValue,
-    body_by_id: &BTreeMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
+    body_by_id: &HashMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
     values: &mut Vec<ValueFact>,
 ) {
     if !matches!(callee, MirValue::Unknown { .. }) {
@@ -812,7 +889,7 @@ fn collect_module_namespace_values(
 ) {
     let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::default();
     for import in db.semantic_imports().iter().filter(|import| {
         import.language.is_ts_family() && import.kind == SemanticImportKind::StaticNamespace
     }) {
@@ -882,16 +959,17 @@ fn collect_module_namespace_values(
 }
 
 /// TS-family places grouped by their function, each group in place-id order.
-fn ts_places_by_function<'db>(
-    place_by_id: &BTreeMap<PlaceId, &'db PlaceFact>,
-) -> BTreeMap<FunctionId, Vec<&'db PlaceFact>> {
-    let mut grouped = BTreeMap::<FunctionId, Vec<&PlaceFact>>::new();
-    for place in place_by_id.values() {
+fn ts_places_by_function(db: &impl AnalysisHost) -> HashMap<FunctionId, Vec<&PlaceFact>> {
+    let mut grouped = HashMap::<FunctionId, Vec<&PlaceFact>>::default();
+    for place in db.mir_places() {
         if let Some(function) = place.function
             && place.language.is_ts_family()
         {
             grouped.entry(function).or_default().push(place);
         }
+    }
+    for places in grouped.values_mut() {
+        places.sort_by_key(|place| place.id);
     }
     grouped
 }
@@ -899,9 +977,9 @@ fn ts_places_by_function<'db>(
 fn collect_narrowing_for_operation(
     interner: &crate::internal_core::StableKeyInterner,
     operation: &MirOperation,
-    body_by_id: &BTreeMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
-    ts_places_by_function: &BTreeMap<FunctionId, Vec<&PlaceFact>>,
-    file_by_id: &BTreeMap<FileId, &SourceFile>,
+    body_by_id: &HashMap<crate::analysis_neutral::ids::MirBodyId, &MirBody>,
+    ts_places_by_function: &HashMap<FunctionId, Vec<&PlaceFact>>,
+    file_by_id: &HashMap<FileId, &SourceFile>,
     types: &mut Vec<TypeFact>,
     narrowed: &mut Vec<NarrowedTypeFact>,
 ) {

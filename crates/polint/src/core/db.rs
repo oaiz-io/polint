@@ -275,6 +275,13 @@ pub struct AnalysisDb {
     /// their metadata is not recorded yet.
     deferred_metric_metadata: bool,
     defer_syntax_metadata: bool,
+    /// Whether deep in-memory derived providers skip recording per-fact
+    /// [`FactMeta`] rows (only set on rule checks when metadata validation,
+    /// semantic store, and local extensions are inactive).
+    skip_deep_fact_metadata: bool,
+    /// Whether deep in-memory derived providers skip computing full-graph
+    /// `output_digest`s that no downstream cache or report reads.
+    skip_in_memory_digests: bool,
     /// Whether the call facts were restored from the call-resolution cache, in
     /// which case no MIR was materialized: call sites keep the MIR body,
     /// operation and place ids of the run that computed them.
@@ -299,6 +306,8 @@ impl Clone for AnalysisDb {
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
             deferred_metric_metadata: self.deferred_metric_metadata,
             defer_syntax_metadata: self.defer_syntax_metadata,
+            skip_deep_fact_metadata: self.skip_deep_fact_metadata,
+            skip_in_memory_digests: self.skip_in_memory_digests,
             call_facts_without_mir: self.call_facts_without_mir,
             unavailable_capabilities: self.unavailable_capabilities.clone(),
         }
@@ -437,6 +446,8 @@ impl Default for AnalysisDb {
             deferred_syntax_metadata: Vec::new(),
             deferred_metric_metadata: false,
             defer_syntax_metadata: false,
+            skip_deep_fact_metadata: false,
+            skip_in_memory_digests: false,
             call_facts_without_mir: false,
             unavailable_capabilities: BTreeSet::new(),
         }
@@ -1243,8 +1254,11 @@ impl AnalysisDb {
     }
 
     fn refresh_identity_metadata(&mut self) {
-        let interner = self.stable_key_interner();
         self.fact_meta.remove_family(FactFamily::Identity);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
+        let interner = self.stable_key_interner();
         self.record_family_metadata(
             FactFamily::Identity,
             |db| db.identity_records(),
@@ -2165,6 +2179,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::CallSite);
         self.fact_meta.remove_family(FactFamily::CallTarget);
         self.fact_meta.remove_family(FactFamily::UnresolvedCall);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::CallSite,
@@ -2194,6 +2211,9 @@ impl AnalysisDb {
 
     fn refresh_refined_call_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::RefinedCallEdge);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::RefinedCallEdge,
@@ -2213,6 +2233,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::DataFlowEdge);
         self.fact_meta.remove_family(FactFamily::DataFlowModel);
         self.fact_meta.remove_family(FactFamily::DataFlowBudget);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::DataFlowNode,
@@ -2263,6 +2286,9 @@ impl AnalysisDb {
             FactFamily::EvidenceReplayKey,
         ] {
             self.fact_meta.remove_family(family);
+        }
+        if self.skip_deep_fact_metadata {
+            return;
         }
 
         self.record_family_metadata(
@@ -2328,6 +2354,9 @@ impl AnalysisDb {
     fn refresh_abstract_domain_metadata(&mut self, interner: &crate::core::StableKeyInterner) {
         self.fact_meta.remove_family(FactFamily::DomainObservation);
         self.fact_meta.remove_family(FactFamily::DomainEvent);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::DomainObservation,
@@ -2350,6 +2379,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::SummaryMemory);
         self.fact_meta.remove_family(FactFamily::SummaryTito);
         self.fact_meta.remove_family(FactFamily::SummaryEvent);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let summaries = self.summary_facts().to_vec();
         let events = self.summary_events().to_vec();
@@ -2377,6 +2409,9 @@ impl AnalysisDb {
     )]
     fn refresh_extension_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::ExtensionFact);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let facts = self.extension_facts().to_vec();
         for (index, fact) in facts.iter().enumerate() {
@@ -2388,6 +2423,9 @@ impl AnalysisDb {
 
     fn refresh_adaptation_model_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::AdaptationModel);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let facts = self.adaptation_model_facts().to_vec();
         for (index, fact) in facts.iter().enumerate() {
@@ -2407,6 +2445,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::DispatchEdge);
         self.fact_meta
             .remove_family(FactFamily::UnresolvedFramework);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let entrypoints = self.entrypoint_facts().to_vec();
         let trust_boundaries = self.trust_boundary_facts().to_vec();
@@ -2449,6 +2490,9 @@ impl AnalysisDb {
             FactFamily::AliasAnswer,
         ] {
             self.fact_meta.remove_family(family);
+        }
+        if self.skip_deep_fact_metadata {
+            return;
         }
 
         self.record_family_metadata(
@@ -2859,6 +2903,9 @@ impl AnalysisDb {
             .remove_family(FactFamily::CfgControlDependence);
         self.fact_meta
             .remove_family(FactFamily::UnsupportedControlFlow);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::CfgFunction,
@@ -2942,6 +2989,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Place);
         self.fact_meta
             .remove_family(FactFamily::UnsupportedSemantic);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::MirBody,
@@ -4457,6 +4507,19 @@ impl AnalysisDb {
 
     /// Facts whose metadata is deferred and not yet recorded: the restored
     /// syntax facts and the metric facts replaced after them.
+    /// Enables the deep rule-check fast path: deep in-memory derived providers
+    /// skip per-fact `FactMeta` hashing and full-table `output_digest`
+    /// computation when neither validation, the semantic store, nor local
+    /// extensions read them.
+    pub(crate) fn enable_deep_rule_check_fast_path(&mut self) {
+        self.skip_deep_fact_metadata = true;
+        self.skip_in_memory_digests = true;
+    }
+
+    pub(crate) fn skip_in_memory_digests(&self) -> bool {
+        self.skip_in_memory_digests
+    }
+
     pub(crate) fn deferred_syntax_metadata_len(&self) -> usize {
         let metrics = if self.deferred_metric_metadata {
             self.file_metrics().len()
@@ -6358,6 +6421,9 @@ fn option_file_path(db: &AnalysisDb, file: Option<FileId>) -> String {
 impl AnalysisDb {
     fn refresh_reachability_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::Reachability);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let roots = self.reachability_roots().to_vec();
         for root in &roots {
@@ -6417,6 +6483,9 @@ impl AnalysisDb {
 
     fn refresh_solver_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::SolverDerivedEdge);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         self.record_family_metadata(
             FactFamily::SolverDerivedEdge,
@@ -6463,6 +6532,9 @@ impl AnalysisDb {
     fn refresh_semantic_graph_metadata(&mut self) {
         use rayon::prelude::*;
         self.fact_meta.remove_family(FactFamily::SemanticGraph);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let mut stable_keys = self
             .semantic_nodes()
@@ -6579,6 +6651,10 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
     /// that no deferred syntax metadata is read before it is recorded.
     fn metadata_for(&self, fact_ref: FactRef) -> Option<&FactMeta> {
         AnalysisDb::metadata_for(self, fact_ref)
+    }
+
+    fn skip_in_memory_digests(&self) -> bool {
+        self.skip_in_memory_digests
     }
 
     fn replace_summary_facts(&mut self, output: SummaryOutput) {

@@ -78,11 +78,6 @@ fn remap_type_shape_sets(shape: &mut TypeShape, type_set_remap: &BTreeMap<TypeSe
 #[derive(Debug, Clone, Default)]
 pub struct TypeStore {
     output: TypeOutput,
-    by_language: BTreeMap<Language, Vec<usize>>,
-    by_function: BTreeMap<FunctionId, Vec<usize>>,
-    by_place: BTreeMap<PlaceId, Vec<usize>>,
-    by_status: BTreeMap<TypeStatus, Vec<usize>>,
-    by_precision: BTreeMap<TypePrecision, Vec<usize>>,
 }
 
 impl TypeStore {
@@ -91,30 +86,7 @@ impl TypeStore {
     }
 
     pub fn from_normalized_output(output: TypeOutput) -> Self {
-        let mut store = Self {
-            output,
-            ..Self::default()
-        };
-        for (index, row) in store.output.types.iter().enumerate() {
-            store
-                .by_language
-                .entry(row.language)
-                .or_default()
-                .push(index);
-            if let Some(function) = row.function {
-                store.by_function.entry(function).or_default().push(index);
-            }
-            if let Some(place) = row.place {
-                store.by_place.entry(place).or_default().push(index);
-            }
-            store.by_status.entry(row.status).or_default().push(index);
-            store
-                .by_precision
-                .entry(row.precision)
-                .or_default()
-                .push(index);
-        }
-        store
+        Self { output }
     }
 
     pub fn types(&self) -> &[TypeFact] {

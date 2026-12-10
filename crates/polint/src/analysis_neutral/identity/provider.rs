@@ -59,14 +59,18 @@ pub fn derive_identity_with_cache_stats(
     let interner = &interner_handle;
     let output = IdentityProviderOutput { records }.normalized(interner);
     // Step: digest.
-    let output_digest = identity_output_digest(
-        interner,
-        manifest,
-        input_snapshot,
-        &calls_provider_output_digest,
-        &go_semantic_output_digest,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        identity_output_digest(
+            interner,
+            manifest,
+            input_snapshot,
+            &calls_provider_output_digest,
+            &go_semantic_output_digest,
+            &output,
+        )
+    };
 
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

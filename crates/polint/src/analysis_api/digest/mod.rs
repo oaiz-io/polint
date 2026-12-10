@@ -48,6 +48,16 @@ impl Digest {
         Self::from_part_iter(kind, label, parts.iter().copied())
     }
 
+    /// Lightweight placeholder digest for an in-memory derived provider whose
+    /// output is not cached on disk or exposed through a run report.
+    pub fn skipped_in_memory_output(provider_id: &str) -> Self {
+        Self::from_parts(
+            DigestKind::ProviderOutput,
+            provider_id,
+            &["in_memory_derived_skipped"],
+        )
+    }
+
     fn from_part_iter<'a>(
         kind: DigestKind,
         label: &str,

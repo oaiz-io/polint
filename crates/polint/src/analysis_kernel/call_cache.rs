@@ -114,6 +114,7 @@ pub(crate) fn entry_key(
     upstream: &BTreeMap<&'static str, Digest>,
     go_semantic_identity: Option<&str>,
     root: &Path,
+    full_digests: bool,
 ) -> Option<String> {
     let snapshot = serde_json::to_string(input_snapshot).ok()?;
     let mut parts = vec![
@@ -122,6 +123,7 @@ pub(crate) fn entry_key(
         crate::cache::stable_hash(&[snapshot.as_str()]),
         format!("go_semantic={}", go_semantic_identity?),
         format!("models={}", adaptation_models_digest(root)),
+        format!("full_digests={full_digests}"),
     ];
     for provider in KEYED_UPSTREAM {
         parts.push(format!("{provider}={}", upstream.get(provider)?));

@@ -107,23 +107,27 @@ pub(crate) fn derive_solver_with_go_points_to(
     //
     // The TS policy projects the semantic graph into the shared Andersen domain and
     // is the only indirect-call resolver for JavaScript and TypeScript.
-    let constraints = db.semantic_constraints().to_vec();
     let engine = SolverEngine::new(solver_policies(db, &budget, go_points_to), budget);
     checkpoint("policies");
-    let output = engine.run_to_solver_output(interner, &constraints);
+    let constraints = db.semantic_constraints();
+    let output = engine.run_to_solver_output(interner, constraints);
     checkpoint("engine");
 
     // Step: digest over the stored stable KEYS + upstream digests + the budget.
-    let output_digest = solver_output_digest(
-        interner,
-        manifest,
-        input_snapshot,
-        &budget,
-        &semantic_graph_output_digest,
-        &type_value_alias_output_digest,
-        &go_semantic_output_digest,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        solver_output_digest(
+            interner,
+            manifest,
+            input_snapshot,
+            &budget,
+            &semantic_graph_output_digest,
+            &type_value_alias_output_digest,
+            &go_semantic_output_digest,
+            &output,
+        )
+    };
 
     // Step: validate the derived edges + the D-12 cycle-detection check. These are
     // surfaced as diagnostics; the store performs the hard referential rejection.
@@ -131,7 +135,7 @@ pub(crate) fn derive_solver_with_go_points_to(
     let node_ids: BTreeSet<SemanticNodeId> =
         db.semantic_nodes().iter().map(|node| node.id).collect();
     validate_derived_edges(interner, &output.derived_edges, &node_ids, &mut diagnostics);
-    detect_solver_summary_cycle(&constraints, &mut diagnostics);
+    detect_solver_summary_cycle(constraints, &mut diagnostics);
     // Surface budget exhaustion as an honest diagnostic (D-06): when the solver
     // truncated any source's closure under the per-source step budget, the run is
     // flagged rather than presenting a silently-truncated edge set as complete.

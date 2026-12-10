@@ -78,12 +78,6 @@ impl EntrypointOutput {
 #[derive(Debug, Clone, Default)]
 pub struct EntrypointStore {
     output: EntrypointOutput,
-    entrypoints_by_kind: BTreeMap<EntrypointKind, Vec<usize>>,
-    entrypoints_by_file: BTreeMap<FileId, Vec<usize>>,
-    entrypoints_by_framework: BTreeMap<String, Vec<usize>>,
-    trust_boundaries_by_entrypoint_key: BTreeMap<StableKeyId, Vec<usize>>,
-    dispatch_edges_by_entrypoint_key: BTreeMap<String, Vec<usize>>,
-    unresolved_by_reason: BTreeMap<UnresolvedFrameworkReason, Vec<usize>>,
 }
 
 impl EntrypointStore {
@@ -129,55 +123,7 @@ impl EntrypointStore {
             }
         }
 
-        // Build indexes
-        let mut store = Self {
-            output,
-            ..Self::default()
-        };
-
-        for (index, entrypoint) in store.output.entrypoints.iter().enumerate() {
-            store
-                .entrypoints_by_kind
-                .entry(entrypoint.kind)
-                .or_default()
-                .push(index);
-            store
-                .entrypoints_by_file
-                .entry(entrypoint.registration_file)
-                .or_default()
-                .push(index);
-            store
-                .entrypoints_by_framework
-                .entry(entrypoint.framework_id.clone())
-                .or_default()
-                .push(index);
-        }
-
-        for (index, boundary) in store.output.trust_boundaries.iter().enumerate() {
-            store
-                .trust_boundaries_by_entrypoint_key
-                .entry(boundary.entrypoint_stable_key)
-                .or_default()
-                .push(index);
-        }
-
-        for (index, edge) in store.output.dispatch_edges.iter().enumerate() {
-            store
-                .dispatch_edges_by_entrypoint_key
-                .entry(edge.from_source.clone())
-                .or_default()
-                .push(index);
-        }
-
-        for (index, fact) in store.output.unresolved.iter().enumerate() {
-            store
-                .unresolved_by_reason
-                .entry(fact.reason)
-                .or_default()
-                .push(index);
-        }
-
-        Ok(store)
+        Ok(Self { output })
     }
 
     pub fn entrypoints(&self) -> &[EntrypointFact] {
@@ -374,7 +320,8 @@ mod tests {
     }
 
     #[test]
-    fn from_output_builds_deterministic_entrypoint_indexes() {
+    fn from_output_stores_normalized_entrypoint_facts() {
+        let interner = crate::internal_core::test_stable_key_interner();
         let store = EntrypointStore::from_output(
             EntrypointOutput {
                 entrypoints: vec![entrypoint(2, "ep-b"), {
@@ -395,53 +342,40 @@ mod tests {
                     "ur-a",
                 )],
             },
-            &crate::internal_core::test_stable_key_interner(),
+            &interner,
         )
         .expect("entrypoint output should be valid");
 
-        // Entrypoints
         assert_eq!(store.entrypoints().len(), 2);
+        assert_eq!(
+            interner.resolve(store.entrypoints()[0].stable_key).as_ref(),
+            "ep-a"
+        );
+        assert_eq!(store.entrypoints()[0].kind, EntrypointKind::McpTool);
+        assert_eq!(
+            store.entrypoints()[0].registration_file,
+            FileId::from_raw(2)
+        );
+        assert_eq!(store.entrypoints()[0].framework_id, "mcp-sdk");
+        assert_eq!(
+            interner.resolve(store.entrypoints()[1].stable_key).as_ref(),
+            "ep-b"
+        );
+        assert_eq!(store.entrypoints()[1].kind, EntrypointKind::HttpRoute);
+        assert_eq!(
+            store.entrypoints()[1].registration_file,
+            FileId::from_raw(1)
+        );
+        assert_eq!(store.entrypoints()[1].framework_id, "express");
 
-        // Indexes by kind
-        let http = store.entrypoints_by_kind.get(&EntrypointKind::HttpRoute);
-        assert_eq!(http.map(|v| v.len()), Some(1));
-        let mcp = store.entrypoints_by_kind.get(&EntrypointKind::McpTool);
-        assert_eq!(mcp.map(|v| v.len()), Some(1));
-
-        // Indexes by file
-        let file1 = store.entrypoints_by_file.get(&FileId::from_raw(1));
-        assert_eq!(file1.map(|v| v.len()), Some(1));
-        let file2 = store.entrypoints_by_file.get(&FileId::from_raw(2));
-        assert_eq!(file2.map(|v| v.len()), Some(1));
-
-        // Indexes by framework
-        let express = store.entrypoints_by_framework.get("express");
-        assert_eq!(express.map(|v| v.len()), Some(1));
-        let mcp_sdk = store.entrypoints_by_framework.get("mcp-sdk");
-        assert_eq!(mcp_sdk.map(|v| v.len()), Some(1));
-
-        // Trust boundaries
         assert_eq!(store.trust_boundaries().len(), 2);
-        let tb_for_a = store
-            .trust_boundaries_by_entrypoint_key
-            .get(&crate::internal_core::stable_key_for_test("ep-a"));
-        assert_eq!(tb_for_a.map(|v| v.len()), Some(1));
-        let tb_for_b = store
-            .trust_boundaries_by_entrypoint_key
-            .get(&crate::internal_core::stable_key_for_test("ep-b"));
-        assert_eq!(tb_for_b.map(|v| v.len()), Some(1));
-
-        // Dispatch edges
         assert_eq!(store.dispatch_edges().len(), 1);
-        let de_for_a = store.dispatch_edges_by_entrypoint_key.get("ep-a");
-        assert_eq!(de_for_a.map(|v| v.len()), Some(1));
-
-        // Unresolved
+        assert_eq!(store.dispatch_edges()[0].from_source, "ep-a");
         assert_eq!(store.unresolved().len(), 1);
-        let ur_by_reason = store
-            .unresolved_by_reason
-            .get(&UnresolvedFrameworkReason::UnrecognizedPattern);
-        assert_eq!(ur_by_reason.map(|v| v.len()), Some(1));
+        assert_eq!(
+            store.unresolved()[0].reason,
+            UnresolvedFrameworkReason::UnrecognizedPattern
+        );
     }
 
     #[test]
