@@ -1842,6 +1842,140 @@ mod tests {
         );
     }
 
+    fn parity_rules() -> Vec<Rule> {
+        vec![
+            rule(
+                "local/imports",
+                "Imports and control flow",
+                Severity::Warn,
+                Capabilities::new().imports().cfg(),
+            ),
+            rule(
+                "other/optional",
+                "Optional call graph",
+                Severity::Error,
+                Capabilities::new()
+                    .syntax()
+                    .call_graph_optional()
+                    .routes_optional(),
+            ),
+            rule_with_behavior(
+                "local/meta-panic",
+                "Metadata panic",
+                Severity::Warn,
+                Capabilities::new().syntax(),
+                PlanRuleBehavior::MetaPanic,
+            ),
+            rule_with_behavior(
+                "local/capability-panic",
+                "Capability panic",
+                Severity::Error,
+                Capabilities::new().symbols(),
+                PlanRuleBehavior::CapabilitiesPanic,
+            ),
+            rule(
+                "local/references",
+                "References",
+                Severity::Warn,
+                Capabilities::new().references().file_metrics(),
+            ),
+        ]
+    }
+
+    /// A thin-SDK host reports its rules as `HostInfo` entries, which the
+    /// engine reads back from JSON and plans from. Every enabled filter must
+    /// give the same plan inputs, plan and diagnostics as planning the rules
+    /// in-process.
+    #[test]
+    fn host_rule_entries_plan_exactly_like_in_process_rules() {
+        use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
+
+        let rules = parity_rules();
+        let wire = serde_json::to_vec(&HostInfo::collect(&rules, HostExecutionMode::ThinSdk))
+            .expect("encode host info");
+        let host_info: HostInfo = serde_json::from_slice(&wire).expect("decode host info");
+        let options = BTreeMap::from([(
+            "local/references".to_string(),
+            RuleOptions {
+                severity: Some(Severity::Error),
+                ..RuleOptions::default()
+            },
+        )]);
+
+        let filters: Vec<Option<BTreeSet<String>>> = vec![
+            None,
+            Some(BTreeSet::new()),
+            Some(BTreeSet::from(["local/*".to_string()])),
+            Some(BTreeSet::from(["other/optional".to_string()])),
+            Some(BTreeSet::from(["local/capability-panic".to_string()])),
+            Some(BTreeSet::from([
+                "local/imports".to_string(),
+                "local/meta-panic".to_string(),
+            ])),
+        ];
+        for enabled in &filters {
+            let in_process = RulePlanInputs::collect(&rules, enabled.as_ref());
+            let from_host =
+                RulePlanInputs::collect_host_rules(&host_info.entries, enabled.as_ref());
+
+            assert_eq!(
+                format!("{from_host:?}"),
+                format!("{in_process:?}"),
+                "plan inputs for {enabled:?}"
+            );
+            assert_eq!(
+                from_host.diagnostics(),
+                in_process.diagnostics(),
+                "{enabled:?}"
+            );
+            assert_eq!(
+                from_host.exact_rule_ids(),
+                in_process.exact_rule_ids(),
+                "{enabled:?}"
+            );
+            assert_eq!(
+                from_host.rule_digest(&options),
+                in_process.rule_digest(&options),
+                "{enabled:?}"
+            );
+            let plan = AnalysisPlan::from_inputs(&in_process, &options);
+            assert_eq!(
+                AnalysisPlan::from_inputs(&from_host, &options),
+                plan,
+                "{enabled:?}"
+            );
+            let capability_panic_enabled = enabled.as_ref().is_none_or(|filter| {
+                filter
+                    .iter()
+                    .any(|pattern| rule_id_matches(pattern, "local/capability-panic"))
+            });
+            let rule_ids: Vec<String> = from_host
+                .diagnostics()
+                .into_iter()
+                .map(|diagnostic| diagnostic.rule_id)
+                .collect();
+            let mut expected = vec!["internal/unknown".to_string()];
+            if capability_panic_enabled {
+                expected.push("polint/capability".to_string());
+            }
+            assert_eq!(
+                rule_ids, expected,
+                "a metadata panic is reported under every filter; a capability panic only when its rule is enabled ({enabled:?})"
+            );
+        }
+
+        let unfiltered = RulePlanInputs::collect_host_rules(&host_info.entries, None);
+        assert_eq!(
+            unfiltered.exact_rule_ids(),
+            BTreeSet::from([
+                "local/capability-panic".to_string(),
+                "local/imports".to_string(),
+                "local/references".to_string(),
+                "other/optional".to_string(),
+            ])
+        );
+    }
+
     #[test]
     fn analysis_plan_support_view_is_passed_to_rules() {
         let db = crate::core::AnalysisDb::new();
