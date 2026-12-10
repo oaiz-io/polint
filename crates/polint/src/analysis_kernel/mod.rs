@@ -792,7 +792,7 @@ impl AnalysisKernel {
         Self::run_with(input, true, false)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "lang-typescript"))]
     fn run_for_rule_check_without_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
