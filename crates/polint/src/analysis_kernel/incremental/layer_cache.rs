@@ -613,6 +613,7 @@ impl LayerCacheStore {
         };
         let mut evicted_blobs = foldhash::HashSet::<Digest>::default();
         let mut retained_blobs = foldhash::HashSet::<Digest>::default();
+        let mut saw_unreadable_manifest = false;
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(managed_path) = self.managed_existing_file(&path, &manifests_dir) else {
@@ -628,6 +629,7 @@ impl LayerCacheStore {
                 // Evict unreadable or legacy-format manifests so stale cache
                 // files do not accumulate across schema transitions.
                 evict_file(&managed_path);
+                saw_unreadable_manifest = true;
                 continue;
             };
             if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA
@@ -640,10 +642,13 @@ impl LayerCacheStore {
                 retained_blobs.insert(manifest.payload_digest);
             }
         }
+        let blobs_dir = self.blobs_dir();
+        if saw_unreadable_manifest {
+            self.evict_legacy_json_blobs(&blobs_dir);
+        }
         if evicted_blobs.is_empty() {
             return;
         }
-        let blobs_dir = self.blobs_dir();
         for digest in evicted_blobs {
             if retained_blobs.contains(&digest) {
                 continue;
@@ -652,6 +657,25 @@ impl LayerCacheStore {
                 && let Some(managed_blob) = self.managed_existing_file(&blob_path, &blobs_dir)
             {
                 evict_file(&managed_blob);
+            }
+        }
+    }
+
+    /// Blobs of the earlier JSON layout (`<digest>.json`). No manifest this
+    /// layout reads can name them, so they are removed with the manifests that
+    /// did, instead of staying on disk until a manual prune.
+    fn evict_legacy_json_blobs(&self, blobs_dir: &Path) {
+        let Ok(entries) = fs::read_dir(blobs_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(managed) = self.managed_existing_file(&path, blobs_dir)
+            {
+                evict_file(&managed);
             }
         }
     }
@@ -1722,6 +1746,65 @@ mod tests {
         let corrupt_payload: LayerCacheReadOutcome<Payload> = store.read_json(&layer_key);
 
         assert_eq!(corrupt_payload.status, LayerCacheReadStatus::InvalidEvicted);
+    }
+
+    /// A cache written by the earlier JSON layout is cleared on the first
+    /// eviction: its manifests no longer decode, and its `.json` blobs go with
+    /// them, while blobs of the current layout stay.
+    #[test]
+    fn legacy_json_layout_blobs_are_removed_with_their_manifests() {
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+        let key = LayerKey::new(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            "0.1.0",
+            "go-syntax-v1",
+            digest(DigestKind::ProviderParameters, "params"),
+            Digest::absent(DigestKind::GoLifecycle, "none"),
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            vec![digest(DigestKind::SourceText, "source")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let payload = Payload {
+            items: vec!["kept".to_string()],
+        };
+        let manifest = manifest_for_payload(key.clone(), &payload);
+        store.write_json(&manifest, &payload).unwrap();
+        let current_blob = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", manifest.payload_digest.value));
+        let legacy_manifest = store
+            .manifest_path_for_test(&key)
+            .with_file_name("legacy-manifest.json");
+        let legacy_blob = store.blobs_dir_for_test().join("legacy-digest.json");
+        fs::write(
+            &legacy_manifest,
+            br#"{"manifest_schema":"layer-cache-manifest-2"}"#,
+        )
+        .unwrap();
+        fs::write(&legacy_blob, b"[]").unwrap();
+
+        let other_key = LayerKey::new(
+            LayerKind::TsSyntax,
+            "polint.ts.syntax",
+            "0.1.0",
+            "ts-syntax-v1",
+            digest(DigestKind::ProviderParameters, "params-ts"),
+            Digest::absent(DigestKind::TsJsLifecycle, "none"),
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            vec![digest(DigestKind::SourceText, "ts-source")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let _miss: LayerCacheReadOutcome<Payload> = store.read_json(&other_key);
+
+        assert!(!legacy_manifest.exists(), "legacy manifest is evicted");
+        assert!(!legacy_blob.exists(), "legacy blob is evicted with it");
+        assert!(current_blob.exists(), "current-layout blobs stay");
     }
 
     #[test]
