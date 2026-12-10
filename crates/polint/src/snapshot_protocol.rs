@@ -749,7 +749,10 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
     let mut pos = count_end;
     let mut files_meta_bytes: Option<&[u8]> = None;
     let mut source_blob_bytes: &[u8] = &[];
-    let mut other_sections: Vec<(u8, &[u8])> = Vec::with_capacity(section_count);
+    // Each section takes at least its 9-byte header, so the input bounds how
+    // many a well-formed snapshot can hold; a corrupt count reserves no more.
+    let mut other_sections: Vec<(u8, &[u8])> =
+        Vec::with_capacity(section_count.min((bytes.len() - count_end) / 9));
 
     for _ in 0..section_count {
         let sec_hdr_end = pos
@@ -1909,6 +1912,19 @@ mod snapshot_decode_tests {
         });
         let section_start = bytes.len() - stable_keys().len() - 9;
         bytes.truncate(section_start + 5);
+        assert!(decode_error(&bytes).contains("section header truncated"));
+    }
+
+    /// A corrupt section count is an error, not a reservation the process
+    /// cannot make.
+    #[test]
+    fn huge_section_count_without_sections_is_an_error() {
+        let mut bytes = snapshot_layout::build(&Layout {
+            sections: Vec::new(),
+            ..valid_layout()
+        });
+        let count_at = bytes.len() - 4;
+        bytes[count_at..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_error(&bytes).contains("section header truncated"));
     }
 
