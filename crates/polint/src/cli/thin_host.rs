@@ -9,7 +9,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
+#[cfg(target_os = "linux")]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -676,8 +678,12 @@ impl SnapshotTempFile {
 
 impl Drop for SnapshotTempFile {
     fn drop(&mut self) {
-        if let Self::TempFile { path } = self {
-            let _ = fs::remove_file(path);
+        match self {
+            Self::TempFile { path } => {
+                let _ = fs::remove_file(path);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Memfd { .. } => {}
         }
     }
 }

@@ -14616,7 +14616,9 @@ polint = {{ path = "{polint_path}"{features_clause} }}
             &dir.path().join(".polint/rules/src/bin/helper.rs"),
             "fn main() {}\n",
         );
-        #[cfg(unix)]
+        // Linux file systems store names as bytes; macOS and Windows reject a
+        // name that is not valid Unicode.
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt;
             write_file(
@@ -14739,7 +14741,7 @@ fn main() -> ExitCode {
         "thin SDK inspect JSON must match embedded engine byte-for-byte"
     );
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     assert!(
         thin_check.contains("legacy/other"),
         "a file whose name is not UTF-8 is still checked: {thin_check}"

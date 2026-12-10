@@ -960,6 +960,7 @@ fn capability_matrix_changed_files_review_only() {
 /// File and function identities are probed by number or taken from the view
 /// itself, so a rule requests no view besides the one it checks unless the
 /// view's own queries are keyed by function.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 const PARITY_RULES_RS: &str = r#"use std::fmt::Debug;
 use std::process::ExitCode;
 
@@ -1622,6 +1623,7 @@ fn main() -> ExitCode {
 /// Go source added to the matrix Go fixture for the parity run: net/http
 /// routes, a generic instantiation, and an interface implementation, so the
 /// Go type and route views have content to compare.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 const PARITY_GO_SERVER: &str = r#"package main
 
 import (
@@ -1670,6 +1672,7 @@ func serve() {
 /// Every view type that implements the hidden fact-view trait in
 /// `src/sdk/facts.rs`, read from the source so a new view must join the
 /// parity pack.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn sdk_fact_view_types() -> BTreeSet<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sdk/facts.rs");
     let source =
@@ -1695,6 +1698,7 @@ fn sdk_fact_view_types() -> BTreeSet<String> {
     views
 }
 
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn write_parity_workspace(root: &Path) {
     write_file(
         &root.join(".polint.toml"),
@@ -1720,6 +1724,7 @@ paths = [".polint/rules"]
     write_file(&root.join(".polint/rules/src/main.rs"), PARITY_RULES_RS);
 }
 
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn write_parity_manifest(root: &Path, mode: &str, features: &str) {
     let polint_path = repo_root()
         .join("crates/polint")
@@ -1743,6 +1748,7 @@ polint = {{ path = "{polint_path}"{features} }}
     );
 }
 
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn stdout_text(assert: assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stdout.clone())
         .expect("polint stdout should be valid UTF-8")
@@ -1750,6 +1756,7 @@ fn stdout_text(assert: assert_cmd::assert::Assert) -> String {
 
 /// Diagnostics present in one report and not the other, for a readable
 /// failure when two runs differ.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn report_difference(left: &str, right: &str) -> String {
     let parse = |text: &str| -> Vec<serde_json::Value> {
         serde_json::from_str::<serde_json::Value>(text)
@@ -1771,6 +1778,7 @@ fn report_difference(left: &str, right: &str) -> String {
     )
 }
 
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn parity_evidence<'a>(
     report: &'a serde_json::Value,
     rule_id: &str,
@@ -1952,6 +1960,7 @@ fn capability_matrix_thin_sdk_views_match_embedded_engine() {
 
 /// `(rule, evidence)` pairs the parity fixture populates, so the parity check
 /// cannot pass by comparing two empty answers.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 const PARITY_NON_EMPTY: &[(&str, &str)] = &[
     ("parity/SourceFiles", "all"),
     ("parity/Packages", "all"),
