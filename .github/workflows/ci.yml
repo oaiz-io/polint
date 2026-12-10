@@ -75,8 +75,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: thin SDK
+            args: --no-default-features --features sdk
           - name: no languages
-            args: --no-default-features
+            args: --no-default-features --features engine
           - name: Go only
             args: --no-default-features --features lang-go
           - name: TypeScript only

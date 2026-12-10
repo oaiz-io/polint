@@ -680,3 +680,17 @@ pub(crate) fn line_col(source: &str, byte_offset: usize) -> (u32, u32) {
     }
     (line, col)
 }
+
+#[cfg(test)]
+mod rule_config_value_tests {
+    use super::RuleConfigValue;
+
+    /// Rules format their settings for messages; the thin SDK build must keep
+    /// the same `Display` the engine build has.
+    #[test]
+    fn rule_config_values_format_in_every_feature_set() {
+        let value = RuleConfigValue::from("strict");
+        assert_eq!(format!("{value}"), "\"strict\"");
+        assert_eq!(format!("{}", RuleConfigValue::from(3)), "3");
+    }
+}

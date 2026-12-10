@@ -31,7 +31,6 @@ engine = [
     "dep:windows-sys",
     "serde_json/preserve_order",
     "toml/parse",
-    "toml/display",
 ]
 all-languages = ["engine", "lang-go", "lang-typescript"]
 lang-go = ["engine", "dep:tree-sitter"]
@@ -69,7 +68,9 @@ serde_norway = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-toml.workspace = true
+# `display` keeps `Display` on `RuleConfigValue` (`toml::Value`) in every build,
+# so a rule that formats a setting compiles the same with or without the engine.
+toml = { workspace = true, features = ["display"] }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
