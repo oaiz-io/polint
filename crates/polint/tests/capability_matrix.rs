@@ -975,12 +975,27 @@ where
     let mut hash = 0xcbf29ce484222325_u64;
     for item in items {
         count += 1;
-        for byte in format!("{item:?}\n").bytes() {
+        for byte in without_key_handles(&format!("{item:?}\n")).bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
     format!("{count}:{hash:016x}")
+}
+
+/// A `StableKeyId` number is a handle valid within one run (a warm run interns
+/// keys in another order); the key's text, digested through the views'
+/// `stable_key` queries, is its identity.
+fn without_key_handles(text: &str) -> String {
+    const HANDLE: &str = "StableKeyId(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(HANDLE) {
+        out.push_str(&rest[..at + HANDLE.len()]);
+        rest = rest[at + HANDLE.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
 }
 
 fn report(ctx: &mut RuleCtx<'_>, view: &str, parts: Vec<(&str, String)>) {
@@ -1730,11 +1745,16 @@ fn write_parity_manifest(root: &Path, mode: &str, features: &str) {
         .join("crates/polint")
         .to_string_lossy()
         .replace('\\', "/");
+    let manifest = root.join(".polint/rules/Cargo.toml");
+    // Each parity test builds its own host in the shared rules target
+    // directory, so tests running at the same time never rebuild or replace
+    // each other's binary.
+    let suffix = rule_pack_suffix(&manifest);
     write_file(
-        &root.join(".polint/rules/Cargo.toml"),
+        &manifest,
         &format!(
             r#"[package]
-name = "polint-matrix-parity-{mode}"
+name = "polint-matrix-parity-{mode}-{suffix}"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -1748,6 +1768,60 @@ polint = {{ path = "{polint_path}"{features} }}
     );
 }
 
+/// The two ways a parity rule pack links polint: the thin SDK, and the
+/// embedded engine. Each entry is a mode name and its `polint` dependency
+/// options.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+const PARITY_MODES: [(&str, &str); 2] = [
+    ("thin", r#", default-features = false, features = ["sdk"]"#),
+    ("embedded", ""),
+];
+
+/// The ids of the `check` rules in the parity pack.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+fn parity_check_rules() -> Vec<&'static str> {
+    let rules: Vec<&str> = PARITY_RULES_RS
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#[polint::rule(id = \""))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(rules.len() >= 30, "parsed parity rules: {rules:?}");
+    rules
+}
+
+/// `check` arguments for a parity run, optionally limited to one rule, with
+/// the analysis cache on or off.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+fn parity_check_args(only: Option<&str>, cache: bool) -> Vec<&str> {
+    let mut args = vec!["check", "--format", "json", "--fail-on", "none"];
+    if !cache {
+        args.push("--no-cache");
+    }
+    if let Some(rule) = only {
+        args.extend(["--only-rule", rule]);
+    }
+    args
+}
+
+/// One message per run label whose thin output differs from the embedded
+/// output.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+fn parity_mismatches(
+    thin: &BTreeMap<String, String>,
+    embedded: &BTreeMap<String, String>,
+) -> Vec<String> {
+    embedded
+        .iter()
+        .filter(|(label, output)| thin.get(*label) != Some(*output))
+        .map(|(label, output)| {
+            format!(
+                "`{label}` differs\n{}",
+                report_difference(thin.get(label).map_or("", String::as_str), output)
+            )
+        })
+        .collect()
+}
+
 #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn stdout_text(assert: assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stdout.clone())
@@ -1758,6 +1832,15 @@ fn stdout_text(assert: assert_cmd::assert::Assert) -> String {
 /// failure when two runs differ.
 #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 fn report_difference(left: &str, right: &str) -> String {
+    labelled_report_difference(("thin", left), ("embedded", right))
+}
+
+/// Diagnostics present in one named report and not the other.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+fn labelled_report_difference(
+    (left_label, left): (&str, &str),
+    (right_label, right): (&str, &str),
+) -> String {
     let parse = |text: &str| -> Vec<serde_json::Value> {
         serde_json::from_str::<serde_json::Value>(text)
             .ok()
@@ -1772,7 +1855,7 @@ fn report_difference(left: &str, right: &str) -> String {
             .collect::<Vec<_>>()
     };
     format!(
-        "thin only: {:#?}\nembedded only: {:#?}",
+        "{left_label} only: {:#?}\n{right_label} only: {:#?}",
         only(&left, &right),
         only(&right, &left)
     )
@@ -1829,50 +1912,25 @@ fn capability_matrix_thin_sdk_views_match_embedded_engine() {
         eprintln!("skipping the ChangedFiles parity run; git not on PATH");
     }
 
-    let check_rules: Vec<&str> = PARITY_RULES_RS
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("#[polint::rule(id = \""))
-        .filter_map(|rest| rest.split('"').next())
-        .collect();
-    assert!(
-        check_rules.len() >= 30,
-        "parsed parity rules: {check_rules:?}"
-    );
+    let check_rules = parity_check_rules();
 
     let run = |args: &[&str]| -> String {
         stdout_text(polint_cmd().current_dir(root).args(args).assert().success())
     };
-    fn check_args(only: Option<&str>) -> Vec<&str> {
-        let mut args = vec![
-            "check",
-            "--format",
-            "json",
-            "--fail-on",
-            "none",
-            "--no-cache",
-        ];
-        if let Some(rule) = only {
-            args.extend(["--only-rule", rule]);
-        }
-        args
-    }
 
     let mut outputs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
-    for (mode, features) in [
-        ("thin", r#", default-features = false, features = ["sdk"]"#),
-        ("embedded", ""),
-    ] {
+    for (mode, features) in PARITY_MODES {
         write_parity_manifest(root, mode, features);
         let runs = outputs.entry(mode).or_default();
         runs.insert(
             "inspect rule".to_string(),
             run(&["inspect", "rule", "--format", "json"]),
         );
-        runs.insert("check".to_string(), run(&check_args(None)));
+        runs.insert("check".to_string(), run(&parity_check_args(None, false)));
         for rule in &check_rules {
             runs.insert(
                 format!("check --only-rule {rule}"),
-                run(&check_args(Some(rule))),
+                run(&parity_check_args(Some(rule), false)),
             );
         }
         if git {
@@ -1895,16 +1953,7 @@ fn capability_matrix_thin_sdk_views_match_embedded_engine() {
 
     let thin = &outputs["thin"];
     let embedded = &outputs["embedded"];
-    let mismatches: Vec<String> = embedded
-        .iter()
-        .filter(|(label, output)| thin.get(*label) != Some(*output))
-        .map(|(label, output)| {
-            format!(
-                "`{label}` differs\n{}",
-                report_difference(thin.get(label).map_or("", String::as_str), output)
-            )
-        })
-        .collect();
+    let mismatches = parity_mismatches(thin, embedded);
     assert!(
         mismatches.is_empty(),
         "thin SDK output differs from the embedded engine:\n{}",
@@ -1954,6 +2003,139 @@ fn capability_matrix_thin_sdk_views_match_embedded_engine() {
         assert!(
             !value.starts_with("0:"),
             "ChangedFiles is empty: {review:#}"
+        );
+    }
+}
+
+/// The parity holds with the analysis cache on, as users run polint. A warm
+/// run rebuilds the fact database from the cached layers rather than from a
+/// fresh analysis, and a store that is empty or not yet filled when the
+/// engine writes the snapshot drops that section for thin hosts only. Each
+/// mode runs cold, warm, and after an edit that changes Go and TypeScript
+/// facts; every cached run must equal an uncached run of the same sources,
+/// and the thin pack must equal the embedded pack on each. The warm run also
+/// runs each rule alone, so one rule's sections cannot hide another's gaps.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn capability_matrix_thin_sdk_views_match_embedded_engine_warm_and_after_edit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = &temp.path().join("repo");
+    write_parity_workspace(root);
+    let check_rules = parity_check_rules();
+
+    let main_go = root.join("go/main.go");
+    let app_ts = root.join("ts/app.ts");
+    let original_go = fs::read_to_string(&main_go).unwrap();
+    let original_ts = fs::read_to_string(&app_ts).unwrap();
+    // The edits add a guard and a cleanup call, a call graph edge, and a new
+    // function in each language.
+    let edited_go = original_go
+        .replace(
+            "func handler(token string) {\n\tdangerous()",
+            "func handler(token string) {\n\tauthorize()\n\tdangerous()",
+        )
+        .replace("\t_ = tx\n", "\tdefer Rollback()\n\t_ = tx\n")
+        + "\nfunc audit() {\n\tRollback()\n}\n";
+    let edited_ts = original_ts.replace(
+        "  dangerous();\n  writeBalance();",
+        "  authorize();\n  dangerous();\n  writeBalance();\n  Rollback();",
+    ) + "\nexport function audit(): void {\n  Rollback();\n}\n";
+    assert_ne!(edited_go, original_go, "the Go edit must apply");
+    assert_ne!(edited_ts, original_ts, "the TypeScript edit must apply");
+
+    let mut outputs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    let mut cache_mismatches = Vec::new();
+    for (mode, features) in PARITY_MODES {
+        write_file(&main_go, &original_go);
+        write_file(&app_ts, &original_ts);
+        write_parity_manifest(root, mode, features);
+        let cache_dir = temp.path().join(format!("cache-{mode}"));
+        let run = |args: &[&str]| -> String {
+            stdout_text(
+                polint_cmd()
+                    .current_dir(root)
+                    .env("POLINT_CACHE_DIR", &cache_dir)
+                    .args(args)
+                    .assert()
+                    .success(),
+            )
+        };
+        let runs = outputs.entry(mode).or_default();
+
+        let cold = run(&parity_check_args(None, true));
+        let analysis_cache = cache_dir.join("analysis");
+        let cached_entries = fs::read_dir(&analysis_cache)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert!(
+            cached_entries > 0,
+            "{mode}: the cold run wrote no analysis cache to {}",
+            analysis_cache.display()
+        );
+        let warm = run(&parity_check_args(None, true));
+        for rule in &check_rules {
+            runs.insert(
+                format!("warm check --only-rule {rule}"),
+                run(&parity_check_args(Some(rule), true)),
+            );
+        }
+        let uncached = run(&parity_check_args(None, false));
+
+        write_file(&main_go, &edited_go);
+        write_file(&app_ts, &edited_ts);
+        let after_edit = run(&parity_check_args(None, true));
+        let uncached_edited = run(&parity_check_args(None, false));
+        assert_ne!(
+            uncached, uncached_edited,
+            "{mode}: the edits must change the reported facts"
+        );
+
+        for (label, cached, expected) in [
+            ("cold", &cold, &uncached),
+            ("warm", &warm, &uncached),
+            ("after edit", &after_edit, &uncached_edited),
+        ] {
+            if cached != expected {
+                cache_mismatches.push(format!(
+                    "{mode} `{label}` check differs from --no-cache\n{}",
+                    labelled_report_difference(("cached", cached), ("uncached", expected))
+                ));
+            }
+        }
+        runs.insert("cold check".to_string(), cold);
+        runs.insert("warm check".to_string(), warm);
+        runs.insert("after edit check".to_string(), after_edit);
+        runs.insert("uncached edited check".to_string(), uncached_edited);
+    }
+    let thin = &outputs["thin"];
+    let embedded = &outputs["embedded"];
+    let mismatches = parity_mismatches(thin, embedded);
+    assert!(
+        cache_mismatches.is_empty() && mismatches.is_empty(),
+        "cached output differs from uncached output:\n{}\n\n\
+         thin SDK output differs from the embedded engine with the cache on:\n{}",
+        cache_mismatches.join("\n\n"),
+        mismatches.join("\n\n")
+    );
+
+    // The edits reach the views the comparison is about.
+    let before: serde_json::Value = serde_json::from_str(&embedded["warm check"]).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&embedded["after edit check"]).unwrap();
+    for (rule, label) in [
+        ("parity/Functions", "for_file"),
+        ("parity/CallGraph", "edges"),
+        ("parity/Symbols", "all"),
+        ("parity/ControlFlow", "missing_guard"),
+    ] {
+        let value = |report| {
+            parity_evidence(report, rule, label)
+                .unwrap_or_else(|| panic!("{rule} reported no `{label}` evidence"))
+                .to_string()
+        };
+        assert_ne!(
+            value(&before),
+            value(&after),
+            "{rule} `{label}` did not change after the edit"
         );
     }
 }
