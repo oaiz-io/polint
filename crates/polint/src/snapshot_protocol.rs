@@ -1666,9 +1666,11 @@ mod snapshot_encode_tests {
     #[cfg(unix)]
     #[test]
     fn wire_format_is_pinned_to_the_protocol_version() {
-        let mut options = crate::core::RuleOptions::default();
-        options.max = Some(57);
-        options.files = vec!["src/**".to_string()];
+        let mut options = crate::core::RuleOptions {
+            max: Some(57),
+            files: vec!["src/**".to_string()],
+            ..crate::core::RuleOptions::default()
+        };
         options
             .settings
             .insert("enforce".to_string(), toml::Value::Boolean(true));
@@ -1774,6 +1776,9 @@ mod snapshot_encode_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_format_tests;
 
 #[cfg(all(test, not(feature = "engine")))]
 mod snapshot_decode_tests {
