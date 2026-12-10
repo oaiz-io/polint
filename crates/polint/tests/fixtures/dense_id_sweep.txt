@@ -2,7 +2,7 @@
 # Regenerate: POLINT_UPDATE_DENSE_ID_BASELINE=1 cargo test -p polint --test internal_architecture dense_id_sweep --locked
 # Entry: <sha256 of (repo-relative path, enclosing fn/impl item, whitespace-collapsed line)>  <command>  <scope>  <count>
 # dot0: 160 hits, 41 test-only, 119 non-test
-# debug: 746 hits, 402 test-only, 344 non-test
+# debug: 751 hits, 407 test-only, 344 non-test
 # raw: 0 hits, 0 test-only, 0 non-test
 # other-debug: 134 hits, 134 test-only, 0 non-test
 0038500d6decf3dbeb069116d00d773912c3b88e191bbf9f87efeb9a70451dd1  debug  non-test  1
@@ -144,10 +144,12 @@
 1fa72d551812220a007220f53beff0b32c7b89de1ccca255137e60957f07e7d3  dot0  non-test  1
 1ff419afb993a86e1c622b8160185bf02e08b9c3a14463e6dbac8816e17a7ca9  debug  non-test  1
 20611d95e0073f7bc501a64371dae82603d9b1c4d13062e3bf346db055ecbb1a  dot0  non-test  1
+209cff074471f2903f76855ad7bfd2f96595940915a2e7a274c521a0ff022ae1  debug  test  1
 2101c10d0576b23f4f3c75bfb5590f32c435595d70d465065cf7f2c34f5dad52  debug  non-test  1
 21879abf4b81c18288d32c9b0c57248b5436d8f65777a3a4bdab1dfa86427561  debug  test  1
 228257763a288c145d5634bf10803ae8fc5b92a9174e3ab03d12d45c1b17b759  debug  non-test  1
 22989cf606e12794f4ae7cf68bd6ba4f90afc5800d3b6d115cf041fb8bc02d2c  debug  test  1
+232af35dbdca772a382eb491253c5f7da02c1b8193a685b90d9a07e592359da5  debug  test  1
 2346f958ed3b1bd4bb16ae5cb2f4311f868406eeafb463ec755a37e431414061  dot0  non-test  1
 23b7ea7d5b29b19ca8c8e311de27d6cac565ddc02c3a2c6e35a8b5365f9d743d  debug  test  1
 23f5f08ceee18bbdee5cb04a937e3ae7e33bb8b274addac33de811b606130b2c  debug  test  1
@@ -747,6 +749,7 @@ c557a33c1d8937a7be0cc1d32cdc522c4e5a6ac866f5a532ea9660d98fbe4cd9  debug  non-tes
 c5976926e1f1d6e1fa611bb6c0f6bfac174642ec2648ffda86f2cb8c67f7a5a8  debug  non-test  1
 c5ad5fd3c6ea954c0c1169d5fcd21eca6da423f8075d478de165ca5d484bc69f  dot0  non-test  1
 c6716d561e884f1a617a2a8ffdef21a5bfebd4a08c1edce07037afb8048f3e0f  dot0  test  1
+c6bf9991a156f843057db60b644d5c64905e68f7c9bd7fd400f146cd08ecaa19  debug  test  1
 c6f2f72b6a91d6062f52244cf74132334e1a592f7060be21424c53160c1840a0  dot0  test  1
 c774815cc37481084f5bd190e3eef509a5f2463d347caf1ce5684f36005f7dd3  other-debug  test  1
 c7c542549599b5a9284a39e0563d614633222c15860b243d1aff77d93fe72f22  debug  test  1
@@ -792,6 +795,7 @@ d1e3f450c208794bf954e399f594577a147b86dd332c8bd6e949f92bb77a65b1  debug  test  1
 d2071b02439675859b5f37bdd989bfc4cd60ca2d44378fa074cdadc726931fae  debug  test  1
 d27be8778c532a410a7bb469ae7a633541186039a8113a271f4abcaf6997eaac  debug  non-test  1
 d2b4573ccb699d6f6011959beb7742317024cbb82378c0ece71015115a602480  debug  test  1
+d35ada1c836a10d2bd86de3fc1856efa716eca678f55b6b015963ba1d43896c9  debug  test  1
 d3aa07a8ea9bbb599c74fee491b6a5a558ddbb35c8f4786c9e5e7d6c27f40e23  other-debug  test  1
 d3b121ba19ad1b632006a17e0971db994af8f98c086feca542dbb52b93d7827c  debug  non-test  1
 d3e735c341ce21a911024e54401ebd96dd2add662f0bbebdcd7c8d702c4e4358  other-debug  test  1
@@ -889,6 +893,7 @@ e8ebe18e3cde6fea035432287d6c7c57318b465bae655a33ab62792e2bf8e0cb  debug  test  1
 e9b55c466dd79a6912e302b26eadcc6cf3f7f4d5d182ecc2dd2765163a108a85  dot0  test  1
 ea587fc70f203c3f688d9707e73c9cb2f37fd18feca402491600768f447a3368  debug  non-test  1
 ea8da21ecedf85586b362aaf26b2ce988fc3e8ed0840ebd04bab2ecee3829197  other-debug  test  1
+eb2a9c80103bb2d8f1d5f2033fa8761ccfa12d3c4774ca3ac0d8edcbff02ade8  debug  test  1
 eb67ffe7348c28659fb33e82320d7580f6f7c918758eafe6eec4d8f9cd447989  debug  test  1
 ebb6d11d14af870071bde7d29cc6c34fd5f10c2146f5af457935095de90a464d  other-debug  test  1
 ebbfecd14b7156c12357d43773095a97273b82a992c7f49f407bd87a10a8e369  debug  non-test  1
