@@ -68,6 +68,10 @@ thread_local! {
 /// permissive `.polint.toml` semantics where users sometimes write plain prefixes.
 /// The `./` prefix variant is also tried so configs that include or omit a leading
 /// `./` behave identically.
+///
+/// Matching follows `globset` and reads the value's UTF-8 bytes: `?` and a
+/// bracket expression each match one byte, so `src/??.ts` matches `src/é.ts`
+/// and `src/?.ts` does not.
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
     GLOB_CACHE.with_borrow_mut(|cache| {
@@ -111,9 +115,12 @@ enum GlobToken {
     Alternates(Vec<Vec<GlobToken>>),
 }
 
+/// One step of the matching automaton. The automaton reads the value's UTF-8
+/// bytes, as the `(?-u)` byte regex that `globset` builds does: a literal
+/// character is its byte sequence and `?` is one byte of any value.
 #[derive(Debug, Clone)]
 enum NfaInst {
-    Char(char),
+    Byte(u8),
     Any,
     Class(usize),
     Split(usize, usize),
@@ -121,17 +128,59 @@ enum NfaInst {
     Match,
 }
 
+/// The set of bytes a bracket expression accepts.
 #[derive(Debug, Clone)]
-struct CharClass {
-    negated: bool,
-    ranges: Vec<(char, char)>,
+struct ByteClass {
+    bits: [u64; 4],
 }
 
-impl CharClass {
+impl ByteClass {
+    /// Build the byte set `globset` gives a bracket expression. It writes each
+    /// endpoint as its escaped UTF-8 bytes inside one `(?-u)` regex class, so
+    /// a multi-byte character adds each of its bytes, and a range spans from
+    /// the last byte of its low endpoint to the first byte of its high one.
+    /// The parser has already rejected a range whose endpoints are out of
+    /// order, and that rejection leaves the byte span in order as well: a
+    /// continuation byte (at most `0xBF`) is below every leading byte of a
+    /// multi-byte character (at least `0xC2`).
+    fn from_ranges(negated: bool, ranges: &[(char, char)]) -> Self {
+        let mut class = Self { bits: [0; 4] };
+        let mut low_buf = [0; 4];
+        let mut high_buf = [0; 4];
+        for &(low, high) in ranges {
+            let low = low.encode_utf8(&mut low_buf).as_bytes();
+            let high = high.encode_utf8(&mut high_buf).as_bytes();
+            if low == high {
+                for &byte in low {
+                    class.insert(byte);
+                }
+                continue;
+            }
+            let (low_rest, span_low) = low.split_at(low.len() - 1);
+            let (span_high, high_rest) = high.split_at(1);
+            for &byte in low_rest.iter().chain(high_rest) {
+                class.insert(byte);
+            }
+            for byte in span_low[0]..=span_high[0] {
+                class.insert(byte);
+            }
+        }
+        if negated {
+            for word in &mut class.bits {
+                *word = !*word;
+            }
+        }
+        class
+    }
+
     #[inline]
-    fn matches(&self, ch: char) -> bool {
-        let hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
-        if self.negated { !hit } else { hit }
+    fn insert(&mut self, byte: u8) {
+        self.bits[usize::from(byte >> 6)] |= 1 << (byte & 63);
+    }
+
+    #[inline]
+    fn contains(&self, byte: u8) -> bool {
+        self.bits[usize::from(byte >> 6)] & (1 << (byte & 63)) != 0
     }
 }
 
@@ -168,7 +217,7 @@ enum CompiledGlob {
     },
     Nfa {
         insts: Vec<NfaInst>,
-        classes: Vec<CharClass>,
+        classes: Vec<ByteClass>,
     },
 }
 
@@ -719,10 +768,13 @@ fn emit_any_star(insts: &mut Vec<NfaInst>) {
     insts.push(NfaInst::Jump(loop_pc));
 }
 
-fn compile_tokens(tokens: &[GlobToken], insts: &mut Vec<NfaInst>, classes: &mut Vec<CharClass>) {
+fn compile_tokens(tokens: &[GlobToken], insts: &mut Vec<NfaInst>, classes: &mut Vec<ByteClass>) {
     for tok in tokens {
         match tok {
-            GlobToken::Literal(c) => insts.push(NfaInst::Char(*c)),
+            GlobToken::Literal(c) => {
+                let mut buf = [0; 4];
+                insts.extend(c.encode_utf8(&mut buf).bytes().map(NfaInst::Byte));
+            }
             GlobToken::Any => insts.push(NfaInst::Any),
             GlobToken::ZeroOrMore => emit_any_star(insts),
             GlobToken::RecursivePrefix => {
@@ -733,13 +785,13 @@ fn compile_tokens(tokens: &[GlobToken], insts: &mut Vec<NfaInst>, classes: &mut 
                 let b1 = insts.len();
                 let opt_slash = insts.len();
                 insts.push(NfaInst::Split(opt_slash + 1, 0));
-                insts.push(NfaInst::Char('/'));
+                insts.push(NfaInst::Byte(b'/'));
                 let j1 = insts.len();
                 insts.push(NfaInst::Jump(0));
                 // Branch 2: `.*/`
                 let b2 = insts.len();
                 emit_any_star(insts);
-                insts.push(NfaInst::Char('/'));
+                insts.push(NfaInst::Byte(b'/'));
                 let end = insts.len();
                 insts[split_pc] = NfaInst::Split(b1, b2);
                 insts[opt_slash] = NfaInst::Split(opt_slash + 1, end);
@@ -747,26 +799,23 @@ fn compile_tokens(tokens: &[GlobToken], insts: &mut Vec<NfaInst>, classes: &mut 
             }
             GlobToken::RecursiveSuffix => {
                 // `/.*`
-                insts.push(NfaInst::Char('/'));
+                insts.push(NfaInst::Byte(b'/'));
                 emit_any_star(insts);
             }
             GlobToken::RecursiveZeroOrMore => {
                 // `(?:/|/.*/)` == `/` followed by optional `.*/`
-                insts.push(NfaInst::Char('/'));
+                insts.push(NfaInst::Byte(b'/'));
                 let split_pc = insts.len();
                 insts.push(NfaInst::Split(0, 0));
                 let loop_start = insts.len();
                 emit_any_star(insts);
-                insts.push(NfaInst::Char('/'));
+                insts.push(NfaInst::Byte(b'/'));
                 let end = insts.len();
                 insts[split_pc] = NfaInst::Split(end, loop_start);
             }
             GlobToken::Class { negated, ranges } => {
                 let idx = classes.len();
-                classes.push(CharClass {
-                    negated: *negated,
-                    ranges: ranges.clone(),
-                });
+                classes.push(ByteClass::from_ranges(*negated, ranges));
                 insts.push(NfaInst::Class(idx));
             }
             GlobToken::Alternates(alts) => {
@@ -862,7 +911,7 @@ fn next_gen(scratch: &mut MatchScratch, len: usize) -> u32 {
 
 fn run_nfa(
     insts: &[NfaInst],
-    classes: &[CharClass],
+    classes: &[ByteClass],
     value: &str,
     scratch: &mut MatchScratch,
 ) -> bool {
@@ -877,7 +926,7 @@ fn run_nfa(
         gen_id,
     );
 
-    for ch in value.chars() {
+    for byte in value.bytes() {
         if scratch.curr.is_empty() {
             return false;
         }
@@ -886,9 +935,9 @@ fn run_nfa(
         for i in 0..scratch.curr.len() {
             let pc = scratch.curr[i];
             let matched = match insts[pc] {
-                NfaInst::Char(expected) => ch == expected,
+                NfaInst::Byte(expected) => byte == expected,
                 NfaInst::Any => true,
-                NfaInst::Class(idx) => classes[idx].matches(ch),
+                NfaInst::Class(idx) => classes[idx].contains(byte),
                 NfaInst::Match | NfaInst::Split(_, _) | NfaInst::Jump(_) => false,
             };
             if matched {
@@ -1017,9 +1066,66 @@ mod tests {
         assert!(glob_matches("[unclosed", "x[unclosedy"));
     }
 
+    /// Patterns whose answer depends on matching the value's UTF-8 bytes rather
+    /// than its characters, with the answer `globset` gives: `?` and a bracket
+    /// expression each consume one byte, a multi-byte character in a bracket
+    /// expression adds each of its bytes, and a range with a multi-byte endpoint
+    /// spans the bytes between the endpoints' adjacent bytes.
+    const BYTE_SEMANTICS_CASES: &[(&str, &str, bool)] = &[
+        ("?", "é", false),
+        ("??", "é", true),
+        ("??", "aé", false),
+        ("???", "日", true),
+        ("src/?.ts", "src/é.ts", false),
+        ("src/??.ts", "src/é.ts", true),
+        ("日?", "日é", false),
+        ("?{a,é}", "éa", false),
+        ("?", "\n", true),
+        ("[é]", "é", false),
+        ("[é][é]", "é", true),
+        ("[é][é]", "éé", false),
+        ("[!é]", "日", false),
+        ("[!é][!é]", "a日", false),
+        ("[!é][!é][!é]", "日", true),
+        ("[!a][!a]", "é", true),
+        ("[a-é]", "é", false),
+        ("[a-é][a-é]", "é", true),
+        ("*[a-é]", "日", true),
+        ("[é-日]", "é", false),
+        ("[é-日]", "日", false),
+        ("[é-日][é-日]", "é", true),
+    ];
+
+    #[test]
+    fn multi_byte_text_matches_byte_by_byte() {
+        for &(pattern, value, expected) in BYTE_SEMANTICS_CASES {
+            assert_eq!(
+                glob_matches(pattern, value),
+                expected,
+                "pattern {pattern:?} against {value:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn multi_byte_cases_agree_with_the_reference() {
+        for &(pattern, value, expected) in BYTE_SEMANTICS_CASES {
+            assert_eq!(
+                reference_glob_matches(pattern, value),
+                expected,
+                "pattern {pattern:?} against {value:?}"
+            );
+        }
+    }
+
     /// Compile, try the value, try an allocated `./` variant, else substring —
     /// the formulation [`glob_matches`] replaced, kept as an oracle so the memo
     /// and the zero-dep matcher cannot drift from `globset::Glob::new` semantics.
+    ///
+    /// The oracle panics on a pattern that nests about 250 alternations, where
+    /// `globset`'s regex exceeds the regex parser's nesting limit; the matcher
+    /// answers such a pattern, so the generators keep nesting shallow.
     #[cfg(feature = "engine")]
     fn reference_glob_matches(pattern: &str, value: &str) -> bool {
         match globset::Glob::new(pattern)
@@ -1243,5 +1349,63 @@ mod tests {
                 value
             );
         }
+
+        #[test]
+        fn random_patterns_agree_with_the_reference_on_any_text(
+            pattern in glob_text(PATTERN_PIECES, 10),
+            value in glob_text(VALUE_PIECES, 8),
+        ) {
+            prop_assert_eq!(
+                glob_matches(&pattern, &value),
+                reference_glob_matches(&pattern, &value),
+                "pattern {:?} against {:?}",
+                pattern,
+                value
+            );
+        }
+
+        #[test]
+        fn shipped_patterns_agree_with_the_reference_on_any_text(
+            pattern in proptest::sample::select(scope_patterns()),
+            value in glob_text(VALUE_PIECES, 8),
+            corpus in proptest::sample::select(corpus_paths()),
+            splice in glob_text(VALUE_PIECES, 3),
+        ) {
+            let spliced = format!("{splice}{corpus}{splice}");
+            for value in [value.as_str(), spliced.as_str()] {
+                prop_assert_eq!(
+                    glob_matches(&pattern, value),
+                    reference_glob_matches(&pattern, value),
+                    "pattern {:?} against {:?}",
+                    pattern,
+                    value
+                );
+            }
+        }
+    }
+
+    /// Pattern pieces: single characters (multi-byte ones included), the glob
+    /// operators, and composite forms that random concatenation rarely builds.
+    #[cfg(feature = "engine")]
+    const PATTERN_PIECES: &[&str] = &[
+        "a", "b", "/", ".", "é", "日", "\n", "?", "*", "**", "[", "]", "!", "-", "{", "}", ",",
+        "\\", "**/", "/**", "[é]", "[!é]", "[a-é]", "[é-日]", "[!a-b]", "[日a]", "{a,é}", "{é,}",
+        "{,日}",
+    ];
+
+    /// Value pieces: path text including multi-byte characters, a newline and
+    /// the characters that are glob operators in a pattern.
+    #[cfg(feature = "engine")]
+    const VALUE_PIECES: &[&str] = &[
+        "a", "b", "/", ".", "é", "日", "\n", "?", "*", "[", "]", "!", "-", "{", "}", ",", "\\",
+    ];
+
+    #[cfg(feature = "engine")]
+    fn glob_text(
+        pieces: &'static [&'static str],
+        max_pieces: usize,
+    ) -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(pieces), 0..=max_pieces)
+            .prop_map(|pieces| pieces.concat())
     }
 }
