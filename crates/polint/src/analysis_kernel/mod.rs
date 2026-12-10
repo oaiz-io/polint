@@ -3278,6 +3278,33 @@ mod tests {
         }
     }
 
+    /// Fails naming the fact families (each line's first word) that differ.
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    fn assert_same_facts(actual: &[String], expected: &[String], label: &str) {
+        let family = |line: &String| line.split(' ').next().unwrap_or_default().to_string();
+        let differing = actual
+            .iter()
+            .chain(expected)
+            .map(family)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| {
+                let pick = |lines: &[String]| {
+                    lines
+                        .iter()
+                        .filter(|line| &family(line) == name)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                pick(actual) != pick(expected)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            differing.is_empty(),
+            "{label}: facts differ in {differing:?}"
+        );
+    }
+
     /// Release rule checks skip deep metadata hashing and provider output
     /// digests. Across a cold run, a warm run from the layer cache and a run
     /// after an edit, Go and TypeScript facts from that path must equal an
@@ -3341,6 +3368,39 @@ mod tests {
                     .iter()
                     .map(|edge| format!("df-edge {}", key(edge.stable_key))),
             );
+            // Every other family a rule can reach, whole: the fast path may skip
+            // metadata and digests, never facts.
+            macro_rules! whole {
+                ($($family:ident),* $(,)?) => {
+                    $(out.push(format!(concat!(stringify!($family), " {:?}"), db.$family()));)*
+                };
+            }
+            whole!(
+                unresolved_calls,
+                data_flow_models,
+                abstract_domain_observations,
+                abstract_domain_events,
+                summary_facts,
+                summary_events,
+                entrypoint_facts,
+                reachability_roots,
+                go_semantic_functions,
+                go_semantic_callsites,
+                go_semantic_method_sets,
+                go_semantic_routes,
+                type_facts,
+                value_facts,
+                scopes,
+                exports,
+                cfg_functions,
+                cfg_nodes,
+                cfg_blocks,
+                cfg_edges,
+                cfg_reachability,
+                cfg_dominators,
+                cfg_postdominators,
+                cfg_control_dependence,
+            );
             out
         };
         let check = |label: &str| {
@@ -3362,11 +3422,44 @@ mod tests {
                 eager_facts.iter().any(|fact| fact.starts_with("target ")),
                 "{label}: the fixture produces call targets"
             );
-            assert_eq!(facts(&fast), eager_facts, "{label}: fast path facts differ");
+            // TypeScript type facts are not emitted for rule checks: no SDK
+            // view or policy query reads them, and Go refinement reads only
+            // Go places. Every other family must match.
+            let rule_visible = |lines: Vec<String>| {
+                lines
+                    .into_iter()
+                    .filter(|line| !line.starts_with("type_facts "))
+                    .collect::<Vec<_>>()
+            };
+            assert_same_facts(
+                &rule_visible(facts(&fast)),
+                &rule_visible(eager_facts),
+                label,
+            );
         };
 
         check("cold");
         check("warm");
+        // An eager run (as `polint facts` or `unknowns` makes) reading the layer
+        // and call caches the fast path wrote answers as an uncached one.
+        {
+            let loaded = load_config(&repo).expect("default config loads");
+            let input = |cache| KernelInput {
+                loaded: &loaded,
+                cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            };
+            let from_fast_cache = AnalysisKernel::run(input(&cached)).expect("eager cached run");
+            let uncached_eager = AnalysisKernel::run(input(&uncached)).expect("eager run");
+            assert_same_facts(
+                &facts(&from_fast_cache),
+                &facts(&uncached_eager),
+                "an eager run over the fast path's cache",
+            );
+        }
         std::fs::write(
             repo.join("lib.ts"),
             "export function helper(x: string) { return x; }\nexport function other() { return helper('o') + helper('p'); }\nexport function third() { return other(); }\n",
