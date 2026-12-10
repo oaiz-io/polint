@@ -128,6 +128,14 @@ pub(crate) fn fast_to_vec_with_capacity<T: Serialize + ?Sized>(
 
 /// Decodes a `PLF1` positional binary payload produced by
 /// [`fast_to_vec_with_capacity`].
+// The language frontends are the engine-side users of these.
+#[cfg_attr(
+    all(
+        feature = "engine",
+        not(any(feature = "lang-go", feature = "lang-typescript"))
+    ),
+    allow(dead_code)
+)]
 #[inline(never)]
 pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
     if bytes.len() < FAST_MAGIC.len() || bytes[..FAST_MAGIC.len()] != FAST_MAGIC {
@@ -147,14 +155,38 @@ pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Res
     Ok(value)
 }
 
+// The language frontends are the engine-side users of these.
+#[cfg_attr(
+    all(
+        feature = "engine",
+        not(any(feature = "lang-go", feature = "lang-typescript"))
+    ),
+    allow(dead_code)
+)]
 #[cfg(feature = "engine")]
 const CHUNKED_FAST_MAGIC: [u8; 4] = *b"PLFC";
+// The language frontends are the engine-side users of these.
+#[cfg_attr(
+    all(
+        feature = "engine",
+        not(any(feature = "lang-go", feature = "lang-typescript"))
+    ),
+    allow(dead_code)
+)]
 #[cfg(feature = "engine")]
 const CHUNKED_FAST_CHUNKS: usize = 8;
 
 /// Encodes a `PLB1` header and a slice of items partitioned into a deterministic
 /// number of `PLF1` chunks (`PLFC` container). Large slices encode in parallel
 /// across `rayon` workers with deterministic bytes independent of thread count.
+// The language frontends are the engine-side users of these.
+#[cfg_attr(
+    all(
+        feature = "engine",
+        not(any(feature = "lang-go", feature = "lang-typescript"))
+    ),
+    allow(dead_code)
+)]
 #[cfg(feature = "engine")]
 pub(crate) fn encode_chunked_fast_with<H, T, F>(
     header: &H,
@@ -220,6 +252,14 @@ where
 
 /// Decodes a `PLFC` container produced by [`encode_chunked_fast_with`], decoding
 /// `PLF1` chunks in parallel across `rayon` workers.
+// The language frontends are the engine-side users of these.
+#[cfg_attr(
+    all(
+        feature = "engine",
+        not(any(feature = "lang-go", feature = "lang-typescript"))
+    ),
+    allow(dead_code)
+)]
 #[cfg(feature = "engine")]
 pub(crate) fn decode_chunked_fast_with<H, T, F>(
     bytes: &[u8],
