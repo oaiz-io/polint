@@ -1,7 +1,9 @@
 //! Capability matrix: one assertion per (prelude fact view × language).
 //!
 //! Pins that each supported SDK fact view still returns non-empty, well-formed
-//! data for languages that claim support. Distinct from the golden corpus.
+//! data for languages that claim support, and that a thin-SDK rule pack reads
+//! every fact view exactly as a pack linked against the embedded engine does.
+//! Distinct from the golden corpus.
 
 #![cfg(feature = "engine")]
 
@@ -947,3 +949,1044 @@ fn capability_matrix_changed_files_review_only() {
         write_review_probe_repo(temp.path(), &cell.language);
     }
 }
+
+/// Rule pack for the thin-SDK parity run: one rule per public fact view.
+///
+/// Each rule calls every query method of its view and reports, per method, the
+/// number of items returned and an FNV-1a digest of their debug rendering;
+/// policy views report each answer as a diagnostic of its own. A view that a
+/// thin host sees empty, truncated, or joined against a missing section
+/// reports a different count, digest, or answer than the embedded engine.
+/// File and function identities are probed by number or taken from the view
+/// itself, so a rule requests no view besides the one it checks unless the
+/// view's own queries are keyed by function.
+const PARITY_RULES_RS: &str = r#"use std::fmt::Debug;
+use std::process::ExitCode;
+
+use polint::sdk::prelude::*;
+
+fn digest<I>(items: I) -> String
+where
+    I: IntoIterator,
+    I::Item: Debug,
+{
+    let mut count = 0_usize;
+    let mut hash = 0xcbf29ce484222325_u64;
+    for item in items {
+        count += 1;
+        for byte in format!("{item:?}\n").bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{count}:{hash:016x}")
+}
+
+fn report(ctx: &mut RuleCtx<'_>, view: &str, parts: Vec<(&str, String)>) {
+    let mut diagnostic = Diagnostic::info(
+        ctx.rule_id(),
+        "<workspace>",
+        DiagnosticRange::point(1, 1),
+        format!("{view} parity"),
+    );
+    for (label, value) in parts {
+        diagnostic = diagnostic.with_evidence(label, value);
+    }
+    ctx.report(diagnostic);
+}
+
+// Policy answers carry structured evidence whose in-memory key order is a
+// build detail; each answer is reported as its own diagnostic so the run
+// output compares them in their written form.
+fn report_violations(ctx: &mut RuleCtx<'_>, query: &str, violations: &[PolicyViolation]) -> String {
+    for violation in violations {
+        let diagnostic = violation.diagnostic(ctx.rule_id(), format!("{query} violation"));
+        ctx.report(diagnostic);
+    }
+    format!("{}:reported", violations.len())
+}
+
+fn report_results(ctx: &mut RuleCtx<'_>, query: &str, results: &[PolicyResult]) -> String {
+    for result in results {
+        let message = format!("{query} {:?} {:?} {:?}", result.outcome(), result.status(), result.precision());
+        let diagnostic = result.diagnostic(ctx.rule_id(), message.clone()).unwrap_or_else(|| {
+            Diagnostic::info(ctx.rule_id(), result.file(), result.range(), message)
+        });
+        ctx.report(diagnostic);
+    }
+    format!("{}:reported", results.len())
+}
+
+fn report_flows(ctx: &mut RuleCtx<'_>, query: &str, answer: &FlowAnswer) -> String {
+    for flow in &answer.flows {
+        let diagnostic = flow.diagnostic(ctx.rule_id(), format!("{query} flow"));
+        ctx.report(diagnostic.with_evidence("flow", format!("{flow:?}")));
+    }
+    format!("{}:reported", answer.flows.len())
+}
+
+fn file_ids() -> impl Iterator<Item = FileId> {
+    (0..64).map(FileId)
+}
+
+// `SourceFile` caches derived line indexes lazily, so its debug rendering
+// depends on earlier calls; render the public fields instead.
+fn file_key(file: &SourceFile) -> String {
+    format!(
+        "{:?}|{}|{}|{:?}|{}|{}",
+        file.id,
+        file.path.display(),
+        file.relative_path,
+        file.language,
+        file.content_hash,
+        file.source
+    )
+}
+
+const LANGUAGES: [Language; 5] = [
+    Language::Go,
+    Language::TypeScript,
+    Language::Tsx,
+    Language::JavaScript,
+    Language::Jsx,
+];
+
+#[polint::rule(id = "parity/SourceFiles", description = "SourceFiles parity", severity = "info")]
+fn source_files(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+    report(ctx, "SourceFiles", vec![
+        ("all", digest(files.all().iter().map(file_key))),
+        ("iter", digest(files.iter().map(file_key))),
+        ("get", digest(file_ids().map(|id| files.get(id).map(file_key)))),
+        ("language", digest(file_ids().map(|id| files.language(id)))),
+        ("path_for", digest(file_ids().map(|id| files.path_for(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Packages", description = "Packages parity", severity = "info")]
+fn packages(ctx: &mut RuleCtx<'_>, packages: Packages<'_>) -> RuleResult {
+    report(ctx, "Packages", vec![
+        ("all", digest(packages.all())),
+        ("iter", digest(packages.iter())),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Functions", description = "Functions parity", severity = "info")]
+fn functions(ctx: &mut RuleCtx<'_>, functions: Functions<'_>) -> RuleResult {
+    report(ctx, "Functions", vec![
+        ("all", digest(functions.all())),
+        ("iter", digest(functions.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| functions.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/FileMetrics", description = "FileMetrics parity", severity = "info")]
+fn file_metrics(ctx: &mut RuleCtx<'_>, metrics: FileMetrics<'_>) -> RuleResult {
+    report(ctx, "FileMetrics", vec![
+        ("all", digest(metrics.all())),
+        ("iter", digest(metrics.iter())),
+        ("get", digest(file_ids().map(|id| metrics.get(id)))),
+        ("for_language", digest(LANGUAGES.into_iter().flat_map(|language| metrics.for_language(language)))),
+        ("over_line_count", digest(metrics.over_line_count(5))),
+        ("over_byte_count", digest(metrics.over_byte_count(80))),
+        ("over_function_count", digest(metrics.over_function_count(1))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/FunctionMetrics", description = "FunctionMetrics parity", severity = "info")]
+fn function_metrics(ctx: &mut RuleCtx<'_>, metrics: FunctionMetrics<'_>) -> RuleResult {
+    report(ctx, "FunctionMetrics", vec![
+        ("all", digest(metrics.all())),
+        ("iter", digest(metrics.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| metrics.for_file(id)))),
+        ("get", digest(metrics.iter().map(|metric| metrics.get(metric.function)))),
+        ("over_line_count", digest(metrics.over_line_count(3))),
+        ("over_byte_count", digest(metrics.over_byte_count(40))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/ComplexityMetrics", description = "ComplexityMetrics parity", severity = "info")]
+fn complexity_metrics(ctx: &mut RuleCtx<'_>, metrics: ComplexityMetrics<'_>) -> RuleResult {
+    report(ctx, "ComplexityMetrics", vec![
+        ("all", digest(metrics.all())),
+        ("iter", digest(metrics.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| metrics.for_file(id)))),
+        ("get", digest(metrics.iter().map(|metric| metrics.get(metric.function)))),
+        ("over", digest(metrics.over(1))),
+        ("over_complexity", digest(metrics.over_complexity(1))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Imports", description = "Imports parity", severity = "info")]
+fn imports(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    report(ctx, "Imports", vec![
+        ("all", digest(imports.all())),
+        ("iter", digest(imports.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| imports.for_file(id)))),
+        ("edges", digest(imports.edges().map(|(file, import)| (file_key(file), import)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/ResolvedImports", description = "ResolvedImports parity", severity = "info")]
+fn resolved_imports(ctx: &mut RuleCtx<'_>, resolved: ResolvedImports<'_>) -> RuleResult {
+    let mut specifiers = vec!["./util".to_string(), "./widget".to_string(), "log".to_string()];
+    specifiers.push("example.com/capability-matrix/util".to_string());
+    report(ctx, "ResolvedImports", vec![
+        ("all", digest(resolved.all())),
+        ("iter", digest(resolved.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| resolved.for_file(id)))),
+        ("resolved_for_file", digest(file_ids().flat_map(|id| resolved.resolved_for_file(id)))),
+        ("by_specifier", digest(specifiers.iter().flat_map(|specifier| resolved.by_specifier(specifier)))),
+        ("unresolved", digest(resolved.unresolved())),
+        ("dynamic", digest(resolved.dynamic())),
+        ("unsupported", digest(resolved.unsupported())),
+        ("unresolved_for_file", digest(file_ids().flat_map(|id| resolved.unresolved_for_file(id)))),
+        ("for_import", digest(resolved.iter().map(|fact| resolved.for_import(fact.import)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/ModuleGraphFacts", description = "ModuleGraphFacts parity", severity = "info")]
+fn module_graph(ctx: &mut RuleCtx<'_>, graph: ModuleGraphFacts<'_>) -> RuleResult {
+    let mut labels: Vec<&str> = graph.nodes().iter().map(|node| node.label.as_str()).collect();
+    labels.extend(["main", "util", "app"]);
+    let files: Vec<FileId> = file_ids().take(16).collect();
+    report(ctx, "ModuleGraphFacts", vec![
+        ("nodes", digest(graph.nodes())),
+        ("edges", digest(graph.edges())),
+        ("node_for_file", digest(file_ids().map(|id| graph.node_for_file(id)))),
+        ("nodes_for_package", digest(labels.iter().flat_map(|label| graph.nodes_for_package(label)))),
+        ("edges_from_file", digest(file_ids().flat_map(|id| graph.edges_from_file(id)))),
+        ("imports_between", digest(files.iter().flat_map(|from| files.iter().flat_map(move |to| graph.imports_between(*from, *to))))),
+        ("outgoing", digest(graph.nodes().iter().flat_map(|node| graph.outgoing(node.id)))),
+        ("incoming", digest(graph.nodes().iter().flat_map(|node| graph.incoming(node.id)))),
+        ("dependency_status", digest(graph.edges().iter().map(|edge| graph.dependency_status(edge)))),
+        ("reachable_from", digest(graph.nodes().iter().map(|node| graph.reachable_from(node.id)))),
+    ]);
+    Ok(())
+}
+
+const SYMBOL_KINDS: [SymbolKind; 6] = [
+    SymbolKind::Function,
+    SymbolKind::Method,
+    SymbolKind::Class,
+    SymbolKind::Variable,
+    SymbolKind::Constant,
+    SymbolKind::Import,
+];
+
+#[polint::rule(id = "parity/Symbols", description = "Symbols parity", severity = "info")]
+fn symbols(ctx: &mut RuleCtx<'_>, symbols: Symbols<'_>) -> RuleResult {
+    let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    let definitions: Vec<&DefinitionFact> = file_ids().flat_map(|id| symbols.definitions_in_file(id)).collect();
+    report(ctx, "Symbols", vec![
+        ("all", digest(symbols.all())),
+        ("iter", digest(symbols.iter())),
+        ("get", digest(symbols.iter().map(|symbol| symbols.get(symbol.id)))),
+        ("stable_key", digest(symbols.iter().map(|symbol| symbols.stable_key(symbol)))),
+        ("definition_stable_key", digest(definitions.iter().map(|definition| symbols.definition_stable_key(definition)))),
+        ("for_file", digest(file_ids().flat_map(|id| symbols.for_file(id)))),
+        ("by_name", digest(names.iter().flat_map(|name| symbols.by_name(name)))),
+        ("by_kind", digest(SYMBOL_KINDS.into_iter().flat_map(|kind| symbols.by_kind(kind)))),
+        ("exported_by_name", digest(names.iter().flat_map(|name| symbols.exported_by_name(name)))),
+        ("definitions_in_file", digest(&definitions)),
+        ("definition", digest(symbols.iter().map(|symbol| symbols.definition(symbol.id)))),
+        ("definitions", digest(symbols.iter().flat_map(|symbol| symbols.definitions(symbol.id)))),
+        ("exported", digest(symbols.exported())),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/References", description = "References parity", severity = "info")]
+fn references(ctx: &mut RuleCtx<'_>, references: References<'_>) -> RuleResult {
+    let names: Vec<&str> = references.iter().map(|reference| reference.name.as_str()).collect();
+    let targets: Vec<SymbolId> = references.iter().filter_map(|reference| reference.target).collect();
+    report(ctx, "References", vec![
+        ("all", digest(references.all())),
+        ("iter", digest(references.iter())),
+        ("stable_key", digest(references.iter().map(|reference| references.stable_key(reference)))),
+        ("to", digest(targets.iter().flat_map(|target| references.to(*target)))),
+        ("for_file", digest(file_ids().flat_map(|id| references.for_file(id)))),
+        ("unresolved", digest(references.unresolved())),
+        ("ambiguous", digest(references.ambiguous())),
+        ("resolved", digest(references.resolved())),
+        ("by_name", digest(names.iter().flat_map(|name| references.by_name(name)))),
+        ("unresolved_by_name", digest(names.iter().flat_map(|name| references.unresolved_by_name(name)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/ReferencesToSymbols", description = "References to symbols parity", severity = "info")]
+fn references_to_symbols(ctx: &mut RuleCtx<'_>, symbols: Symbols<'_>, references: References<'_>) -> RuleResult {
+    report(ctx, "References", vec![
+        ("to_any", digest(references.to_any(symbols.iter()))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/BranchObligations", description = "BranchObligations parity", severity = "info")]
+fn branches(ctx: &mut RuleCtx<'_>, branches: BranchObligations<'_>) -> RuleResult {
+    report(ctx, "BranchObligations", vec![
+        ("all", digest(branches.all())),
+        ("iter", digest(branches.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| branches.for_file(id)))),
+        ("for_function", digest(branches.iter().filter_map(|branch| branch.function).flat_map(|function| branches.for_function(function)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/GoTests", description = "GoTests parity", severity = "info")]
+fn go_tests(ctx: &mut RuleCtx<'_>, tests: GoTests<'_>) -> RuleResult {
+    report(ctx, "GoTests", vec![
+        ("all", digest(tests.all())),
+        ("iter", digest(tests.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| tests.for_file(id)))),
+        ("related_for_file", digest(file_ids().map(|id| tests.related_for_file(id)))),
+        ("collect_go_tests", digest(file_ids().flat_map(|id| collect_go_tests(tests, id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/GoTypeDecls", description = "GoTypeDecls parity", severity = "info")]
+fn go_type_decls(ctx: &mut RuleCtx<'_>, decls: GoTypeDecls<'_>) -> RuleResult {
+    report(ctx, "GoTypeDecls", vec![
+        ("all", digest(decls.all())),
+        ("iter", digest(decls.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| decls.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/TsComponents", description = "TsComponents parity", severity = "info")]
+fn ts_components(ctx: &mut RuleCtx<'_>, components: TsComponents<'_>) -> RuleResult {
+    report(ctx, "TsComponents", vec![
+        ("all", digest(components.all())),
+        ("iter", digest(components.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| components.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/TsClasses", description = "TsClasses parity", severity = "info")]
+fn ts_classes(ctx: &mut RuleCtx<'_>, classes: TsClasses<'_>) -> RuleResult {
+    report(ctx, "TsClasses", vec![
+        ("all", digest(classes.all())),
+        ("iter", digest(classes.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| classes.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/StringLiterals", description = "StringLiterals parity", severity = "info")]
+fn string_literals(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {
+    report(ctx, "StringLiterals", vec![
+        ("all", digest(literals.all())),
+        ("iter", digest(literals.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| literals.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/JsxAttributes", description = "JsxAttributes parity", severity = "info")]
+fn jsx_attributes(ctx: &mut RuleCtx<'_>, attributes: JsxAttributes<'_>) -> RuleResult {
+    report(ctx, "JsxAttributes", vec![
+        ("all", digest(attributes.all())),
+        ("iter", digest(attributes.iter())),
+        ("for_file", digest(file_ids().flat_map(|id| attributes.for_file(id)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/CoverageFacts", description = "CoverageFacts parity", severity = "info")]
+fn coverage(ctx: &mut RuleCtx<'_>, coverage: CoverageFacts<'_>) -> RuleResult {
+    report(ctx, "CoverageFacts", vec![
+        ("all", digest(coverage.all())),
+        ("iter", digest(coverage.iter())),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Cfg", description = "Cfg parity", severity = "info")]
+fn cfg(ctx: &mut RuleCtx<'_>, _cfg: Cfg<'_>) -> RuleResult {
+    report(ctx, "Cfg", Vec::new());
+    Ok(())
+}
+
+#[polint::rule(id = "parity/TestSuiteMetrics", description = "TestSuiteMetrics parity", severity = "info")]
+fn test_suite_metrics(ctx: &mut RuleCtx<'_>, _metrics: TestSuiteMetrics<'_>) -> RuleResult {
+    report(ctx, "TestSuiteMetrics", Vec::new());
+    Ok(())
+}
+
+#[polint::rule(id = "parity/CallGraph", description = "CallGraph parity", severity = "info")]
+fn call_graph(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>) -> RuleResult {
+    let mut functions = std::collections::BTreeSet::new();
+    for edge in graph.edges() {
+        functions.insert(edge.caller);
+        if let CallGraphCallee::Function(callee) = edge.callee {
+            functions.insert(callee);
+        }
+    }
+    let walk = CallGraphWalk::new(6);
+    let exact = CallGraphWalk::new(6).with_min_precision(CallEdgePrecision::Exact);
+    let reach = |walk: CallGraphWalk| {
+        functions
+            .iter()
+            .map(|root| {
+                let reach = graph.reachable(*root, walk);
+                let reached: Vec<FunctionId> = reach.functions().collect();
+                let externals: Vec<&str> = reach.externals().collect();
+                let paths: Vec<_> = functions.iter().map(|to| reach.path_to(*to)).collect();
+                format!("{reached:?}|{externals:?}|{paths:?}")
+            })
+            .collect::<Vec<_>>()
+    };
+    report(ctx, "CallGraph", vec![
+        ("edges", digest(graph.edges())),
+        ("callees", digest(functions.iter().flat_map(|function| graph.callees(*function)))),
+        ("callers", digest(functions.iter().flat_map(|function| graph.callers(*function)))),
+        ("reachable", digest(reach(walk))),
+        ("reachable_exact", digest(reach(exact))),
+        ("paths", digest(functions.iter().flat_map(|from| functions.iter().map(move |to| graph.paths(*from, *to, walk, 4))))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/GoTypes", description = "GoTypes parity", severity = "info")]
+fn go_types(ctx: &mut RuleCtx<'_>, types: GoTypes<'_>) -> RuleResult {
+    let mut names = std::collections::BTreeSet::new();
+    for field in types.fields() {
+        names.insert(field.owner.to_string());
+        names.insert(field.type_name.to_string());
+    }
+    let mut generics = std::collections::BTreeSet::new();
+    for instantiation in types.instantiations() {
+        generics.insert(instantiation.generic.to_string());
+        names.insert(instantiation.instantiated.to_string());
+    }
+    for name in [
+        "example.com/capability-matrix.Widget",
+        "example.com/capability-matrix.Tx",
+        "example.com/capability-matrix.ledger",
+        "example.com/capability-matrix.Handler",
+        "example.com/capability-matrix.Store",
+    ] {
+        names.insert(name.to_string());
+    }
+    report(ctx, "GoTypes", vec![
+        ("fields", digest(types.fields())),
+        ("fields_of", digest(names.iter().flat_map(|name| types.fields_of(name)))),
+        ("instantiations", digest(types.instantiations())),
+        ("instantiations_of", digest(generics.iter().flat_map(|generic| types.instantiations_of(generic)))),
+        ("method_set", digest(names.iter().map(|name| types.method_set(name)))),
+        ("implements", digest(names.iter().flat_map(|name| types.implements(name)))),
+        ("implementers", digest(names.iter().flat_map(|name| types.implementers(name)))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/GoTypesByFunction", description = "GoTypes by function parity", severity = "info")]
+fn go_types_by_function(ctx: &mut RuleCtx<'_>, functions: Functions<'_>, types: GoTypes<'_>) -> RuleResult {
+    report(ctx, "GoTypes", vec![
+        ("function", digest(functions.iter().map(|function| types.function(function.id)))),
+        ("receiver", digest(functions.iter().map(|function| types.receiver(function.id)))),
+        ("parameters", digest(functions.iter().flat_map(|function| types.parameters(function.id)))),
+    ]);
+    Ok(())
+}
+
+// A route's derived debug rendering includes engine internals; render the
+// public fields.
+fn route_key(route: &Route<'_>) -> String {
+    let handlers: Vec<RouteFunction<'_>> = route.handlers().collect();
+    let middleware: Vec<RouteFunction<'_>> = route.middleware().collect();
+    format!(
+        "{}|{:?}|{}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{handlers:?}|{middleware:?}",
+        route.framework,
+        route.transport,
+        route.method,
+        route.path,
+        route.path_complete,
+        route.registered_path,
+        route.name,
+        route.middleware_complete,
+        route.file,
+        route.span,
+        route.registered_in
+    )
+}
+
+#[polint::rule(id = "parity/Routes", description = "Routes parity", severity = "info")]
+fn routes(ctx: &mut RuleCtx<'_>, routes: Routes<'_>) -> RuleResult {
+    let handlers: std::collections::BTreeSet<FunctionId> = routes
+        .iter()
+        .flat_map(|route| route.handlers().filter_map(|handler| handler.function).collect::<Vec<_>>())
+        .collect();
+    report(ctx, "Routes", vec![
+        ("iter", digest(routes.iter().map(|route| route_key(&route)))),
+        ("http", digest(routes.http().map(|route| route_key(&route)))),
+        ("messages", digest(routes.messages().map(|route| route_key(&route)))),
+        ("handled_by", digest(handlers.iter().flat_map(|handler| routes.handled_by(*handler).map(|route| route_key(&route))))),
+        ("complete", routes.complete().to_string()),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/RoutesServedFrom", description = "Routes served-from parity", severity = "info")]
+fn routes_served_from(ctx: &mut RuleCtx<'_>, functions: Functions<'_>, routes: Routes<'_>) -> RuleResult {
+    report(ctx, "Routes", vec![
+        ("served_from", digest(functions.iter().flat_map(|function| routes.served_from(function.id).map(|route| route_key(&route))))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/OptionalViews", description = "Optional view parity", severity = "info")]
+fn optional_views(
+    ctx: &mut RuleCtx<'_>,
+    graph: Option<CallGraph<'_>>,
+    types: Option<GoTypes<'_>>,
+    routes: Option<Routes<'_>>,
+) -> RuleResult {
+    report(ctx, "OptionalViews", vec![
+        ("call_graph", digest(graph.into_iter().flat_map(|graph| graph.edges()))),
+        ("go_types", digest(types.into_iter().flat_map(|types| types.fields()))),
+        ("routes", digest(routes.into_iter().flat_map(|routes| routes.iter().map(|route| route_key(&route))))),
+    ]);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Events", description = "Events parity", severity = "info")]
+fn events(ctx: &mut RuleCtx<'_>, events: Events<'_>) -> RuleResult {
+    let mut parts = Vec::new();
+    for (label, pattern) in [
+        ("dangerous", EventPattern::call("dangerous")),
+        ("writeBalance", EventPattern::call("writeBalance")),
+        ("log.Println", EventPattern::call("log.Println")),
+        ("console.log", EventPattern::call("console.log")),
+        ("write_field", EventPattern::write_field("Name")),
+    ] {
+        let found = events.matching(pattern);
+        parts.push((label, report_violations(ctx, label, &found)));
+    }
+    report(ctx, "Events", parts);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/Calls", description = "Calls parity", severity = "info")]
+fn calls(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
+    let mut rooted = ReachQuery::new(EventPattern::call("dangerous"));
+    rooted.roots = vec![EventPattern::call("main")];
+    rooted.max_depth = 8;
+    rooted.max_paths = 8;
+    let mut unrooted = ReachQuery::new(EventPattern::call("log.Println"));
+    unrooted.max_depth = 8;
+    unrooted.max_paths = 8;
+    let rooted = calls.forbidden_reachable(rooted);
+    let unrooted = calls.forbidden_reachable(unrooted);
+    let parts = vec![
+        ("rooted", report_violations(ctx, "rooted", &rooted)),
+        ("unrooted", report_violations(ctx, "unrooted", &unrooted)),
+    ];
+    report(ctx, "Calls", parts);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/ControlFlow", description = "ControlFlow parity", severity = "info")]
+fn control_flow(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>) -> RuleResult {
+    let mut guard = GuardQuery::new(EventPattern::call("writeBalance"), GuardPattern::call_any(["authorize"]));
+    guard.max_paths = 8;
+    let mut cleanup = LifecycleQuery::new(EventPattern::call("Begin"), EventPattern::call("Rollback"));
+    cleanup.max_paths = 8;
+    let missing = control.missing_guard(guard.clone());
+    let outcomes = control.guard_outcomes(guard);
+    let unclean = control.missing_cleanup(cleanup);
+    let parts = vec![
+        ("missing_guard", report_violations(ctx, "missing_guard", &missing)),
+        ("guard_outcomes", report_results(ctx, "guard_outcomes", &outcomes)),
+        ("missing_cleanup", report_violations(ctx, "missing_cleanup", &unclean)),
+    ];
+    report(ctx, "ControlFlow", parts);
+    Ok(())
+}
+
+#[polint::rule(id = "parity/DataFlow", description = "DataFlow parity", severity = "info")]
+fn data_flow(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleResult {
+    let mut query = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
+    query.barriers = BarrierPattern::call_any(["redact"]);
+    query.minimum_precision = PolicyPrecision::Heuristic;
+    query.max_paths = 8;
+    let request = FlowSpec::new()
+        .source(FlowSource::model("http_request"))
+        .sink(FlowSink::model("log"));
+    let named = FlowSpec::new()
+        .source(FlowSource::named(["token"]))
+        .sink(FlowSink::call("log.Println"));
+    let forbidden = flow.forbidden(query);
+    let request_answer = flow.flows(&request);
+    let named_answer = flow.flows(&named);
+    let parts = vec![
+        ("forbidden", report_violations(ctx, "forbidden", &forbidden)),
+        ("flows_request", report_flows(ctx, "request", &request_answer)),
+        ("unknowns_request", digest(request_answer.unknowns.iter())),
+        ("flows_named", report_flows(ctx, "named", &named_answer)),
+        ("unknowns_named", digest(named_answer.unknowns.iter())),
+    ];
+    report(ctx, "DataFlow", parts);
+    Ok(())
+}
+
+#[polint::rule(
+    id = "parity/ChangedFiles",
+    description = "ChangedFiles parity",
+    severity = "info",
+    kind = "review"
+)]
+fn changed_files(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {
+    let Some(first) = changes.iter().next() else {
+        return Ok(());
+    };
+    let rendered: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            format!(
+                "{}|{:?}|{:?}|{}|{}|{}|{}|{}",
+                change.path(),
+                change.status(),
+                change.lines(),
+                change.matches_glob("**/*.go"),
+                change.is_added(),
+                change.is_modified(),
+                change.is_deleted(),
+                change.is_renamed()
+            )
+        })
+        .collect();
+    // Anchored on a changed line so review diff-gating keeps it.
+    let line = first.lines().first().map(|(start, _)| *start).unwrap_or(1).max(1);
+    ctx.report(
+        Diagnostic::info(ctx.rule_id(), first.path(), DiagnosticRange::point(line, 1), "ChangedFiles parity")
+            .with_evidence("iter", digest(rendered))
+            .with_evidence("is_empty", changes.is_empty().to_string())
+            .with_evidence("contains_path", changes.contains_path(first.path()).to_string())
+            .with_evidence("matches_glob", changes.matches_glob("**/*.ts").to_string())
+            .with_evidence("lines_for", format!("{:?}", changes.lines_for(first.path()))),
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![
+        source_files(),
+        packages(),
+        functions(),
+        file_metrics(),
+        function_metrics(),
+        complexity_metrics(),
+        imports(),
+        resolved_imports(),
+        module_graph(),
+        symbols(),
+        references(),
+        references_to_symbols(),
+        branches(),
+        go_tests(),
+        go_type_decls(),
+        ts_components(),
+        ts_classes(),
+        string_literals(),
+        jsx_attributes(),
+        coverage(),
+        cfg(),
+        test_suite_metrics(),
+        call_graph(),
+        go_types(),
+        go_types_by_function(),
+        routes(),
+        routes_served_from(),
+        optional_views(),
+        events(),
+        calls(),
+        control_flow(),
+        data_flow(),
+        changed_files(),
+    ])
+}
+"#;
+
+/// Go source added to the matrix Go fixture for the parity run: net/http
+/// routes, a generic instantiation, and an interface implementation, so the
+/// Go type and route views have content to compare.
+const PARITY_GO_SERVER: &str = r#"package main
+
+import (
+	"log"
+	"net/http"
+)
+
+type Store[T any] struct {
+	items []T
+}
+
+func (s *Store[T]) Add(item T) {
+	s.items = append(s.items, item)
+}
+
+type Handler interface {
+	Serve()
+}
+
+type ledger struct {
+	Owner string `json:"owner"`
+}
+
+func (ledger) Serve() {}
+
+func payHandler(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	log.Println(token)
+	writeBalance()
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {}
+
+func serve() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /pay", payHandler)
+	mux.HandleFunc("GET /health", healthHandler)
+	var store Store[string]
+	store.Add("item")
+	var handler Handler = ledger{Owner: "matrix"}
+	handler.Serve()
+	mux.ServeHTTP(nil, nil)
+}
+"#;
+
+/// Every view type that implements the hidden fact-view trait in
+/// `src/sdk/facts.rs`, read from the source so a new view must join the
+/// parity pack.
+fn sdk_fact_view_types() -> BTreeSet<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sdk/facts.rs");
+    let source =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let mut views = BTreeSet::new();
+    for line in source.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("impl_fact_view!(") {
+            let name = rest.split([',', ')']).next().unwrap_or_default();
+            views.insert(name.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("impl<'a> FactView<'a> for ") {
+            let name = rest.split('<').next().unwrap_or_default().trim();
+            // The macro body itself names its `$ty` parameter.
+            if !name.starts_with('$') {
+                views.insert(name.to_string());
+            }
+        }
+    }
+    assert!(
+        views.len() >= 20,
+        "parsed too few fact views from {}: {views:?}",
+        path.display()
+    );
+    views
+}
+
+fn write_parity_workspace(root: &Path) {
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["**/*.go", "**/*.ts", "**/*.tsx"]
+exclude = []
+
+[languages.go]
+include_tests = false
+
+[rules]
+paths = [".polint/rules"]
+"#,
+    );
+    // The rule-pack manifest and its lock file change between the two runs;
+    // keep them out of the changeset `polint review` reports.
+    write_file(&root.join(".gitignore"), ".polint/rules/\n");
+    let fixtures = repo_root().join(FIXTURES_REL);
+    copy_dir(&fixtures.join("go"), &root.join("go"));
+    copy_dir(&fixtures.join("typescript"), &root.join("ts"));
+    write_file(&root.join("go/server.go"), PARITY_GO_SERVER);
+    write_file(&root.join(".polint/rules/src/main.rs"), PARITY_RULES_RS);
+}
+
+fn write_parity_manifest(root: &Path, mode: &str, features: &str) {
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+    write_file(
+        &root.join(".polint/rules/Cargo.toml"),
+        &format!(
+            r#"[package]
+name = "polint-matrix-parity-{mode}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}"{features} }}
+
+[workspace]
+"#
+        ),
+    );
+}
+
+fn stdout_text(assert: assert_cmd::assert::Assert) -> String {
+    String::from_utf8(assert.get_output().stdout.clone())
+        .expect("polint stdout should be valid UTF-8")
+}
+
+/// Diagnostics present in one report and not the other, for a readable
+/// failure when two runs differ.
+fn report_difference(left: &str, right: &str) -> String {
+    let parse = |text: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| value["diagnostics"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    let (left, right) = (parse(left), parse(right));
+    let only = |from: &[serde_json::Value], other: &[serde_json::Value]| {
+        from.iter()
+            .filter(|diagnostic| !other.contains(diagnostic))
+            .map(|diagnostic| diagnostic.to_string())
+            .collect::<Vec<_>>()
+    };
+    format!(
+        "thin only: {:#?}\nembedded only: {:#?}",
+        only(&left, &right),
+        only(&right, &left)
+    )
+}
+
+fn parity_evidence<'a>(
+    report: &'a serde_json::Value,
+    rule_id: &str,
+    label: &str,
+) -> Option<&'a str> {
+    diagnostics_for_rule(report, rule_id)
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(" parity"))
+        })
+        .flat_map(|diagnostic| diagnostic["evidence"].as_array().into_iter().flatten())
+        .find(|item| item["label"] == label)
+        .and_then(|item| item["value"].as_str())
+}
+
+/// A thin-SDK rule pack reads every public fact view from the engine's
+/// snapshot (and its policy queries over the engine connection) and must see
+/// exactly what the same pack sees linked against the embedded engine. Each
+/// rule also runs alone, so the snapshot carries only the sections that one
+/// rule's views request: a section a view needs but does not request shows up
+/// as a different count or digest.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn capability_matrix_thin_sdk_views_match_embedded_engine() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    write_parity_workspace(root);
+
+    let git = review_git_available();
+    let mut base = String::new();
+    if git {
+        review_git_init_identity(root);
+        base = review_git_commit_all(root, "base");
+        let main_go = root.join("go/main.go");
+        let main_source = fs::read_to_string(&main_go).unwrap();
+        write_file(
+            &main_go,
+            &main_source.replace("func Rollback() {}", "func Rollback() {\n\t_ = 1\n}"),
+        );
+        write_file(
+            &root.join("ts/util.ts"),
+            "export function helper(label: string): string {\n  return label.trim();\n}\n",
+        );
+        review_git_commit_all(root, "change");
+    } else {
+        eprintln!("skipping the ChangedFiles parity run; git not on PATH");
+    }
+
+    let check_rules: Vec<&str> = PARITY_RULES_RS
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#[polint::rule(id = \""))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(
+        check_rules.len() >= 30,
+        "parsed parity rules: {check_rules:?}"
+    );
+
+    let run = |args: &[&str]| -> String {
+        stdout_text(polint_cmd().current_dir(root).args(args).assert().success())
+    };
+    fn check_args(only: Option<&str>) -> Vec<&str> {
+        let mut args = vec![
+            "check",
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+            "--no-cache",
+        ];
+        if let Some(rule) = only {
+            args.extend(["--only-rule", rule]);
+        }
+        args
+    }
+
+    let mut outputs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    for (mode, features) in [
+        ("thin", r#", default-features = false, features = ["sdk"]"#),
+        ("embedded", ""),
+    ] {
+        write_parity_manifest(root, mode, features);
+        let runs = outputs.entry(mode).or_default();
+        runs.insert(
+            "inspect rule".to_string(),
+            run(&["inspect", "rule", "--format", "json"]),
+        );
+        runs.insert("check".to_string(), run(&check_args(None)));
+        for rule in &check_rules {
+            runs.insert(
+                format!("check --only-rule {rule}"),
+                run(&check_args(Some(rule))),
+            );
+        }
+        if git {
+            runs.insert(
+                "review".to_string(),
+                run(&[
+                    "review",
+                    &base,
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--no-cache",
+                    "--only-rule",
+                    "parity/ChangedFiles",
+                ]),
+            );
+        }
+    }
+
+    let thin = &outputs["thin"];
+    let embedded = &outputs["embedded"];
+    let mismatches: Vec<String> = embedded
+        .iter()
+        .filter(|(label, output)| thin.get(*label) != Some(*output))
+        .map(|(label, output)| {
+            format!(
+                "`{label}` differs\n{}",
+                report_difference(thin.get(label).map_or("", String::as_str), output)
+            )
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "thin SDK output differs from the embedded engine:\n{}",
+        mismatches.join("\n\n")
+    );
+
+    // Every fact view the SDK can build is requested by some parity rule.
+    let inspect: serde_json::Value = serde_json::from_str(&embedded["inspect rule"]).unwrap();
+    let inspect_text = inspect.to_string();
+    let uncovered: Vec<String> = sdk_fact_view_types()
+        .into_iter()
+        .filter(|view| !inspect_text.contains(&format!("\"view_type\":\"{view}\"")))
+        .collect();
+    assert!(
+        uncovered.is_empty(),
+        "fact views no parity rule requests: {uncovered:?}\n{inspect:#}"
+    );
+
+    // The comparison only means something where the views have content.
+    let report: serde_json::Value = serde_json::from_str(&embedded["check"]).unwrap();
+    let non_empty = |rule: &str, label: &str| {
+        let value = parity_evidence(&report, rule, label)
+            .unwrap_or_else(|| panic!("{rule} reported no `{label}` evidence: {report:#}"));
+        let count: usize = value.split(':').next().unwrap().parse().unwrap();
+        assert!(count > 0, "{rule} `{label}` is empty: {report:#}");
+    };
+    for (rule, label) in PARITY_NON_EMPTY {
+        non_empty(rule, label);
+    }
+    for reserved in [
+        "parity/Cfg",
+        "parity/CoverageFacts",
+        "parity/TestSuiteMetrics",
+    ] {
+        let blocked = diagnostics_for_rule(&report, "polint/capability")
+            .into_iter()
+            .any(|diagnostic| diagnostic_has_evidence(diagnostic, "rule", reserved));
+        assert!(
+            blocked,
+            "{reserved} must be blocked by a capability diagnostic: {report:#}"
+        );
+    }
+    if git {
+        let review: serde_json::Value = serde_json::from_str(&embedded["review"]).unwrap();
+        let value = parity_evidence(&review, "parity/ChangedFiles", "iter")
+            .unwrap_or_else(|| panic!("ChangedFiles reported nothing: {review:#}"));
+        assert!(
+            !value.starts_with("0:"),
+            "ChangedFiles is empty: {review:#}"
+        );
+    }
+}
+
+/// `(rule, evidence)` pairs the parity fixture populates, so the parity check
+/// cannot pass by comparing two empty answers.
+const PARITY_NON_EMPTY: &[(&str, &str)] = &[
+    ("parity/SourceFiles", "all"),
+    ("parity/Packages", "all"),
+    ("parity/Functions", "for_file"),
+    ("parity/FileMetrics", "get"),
+    ("parity/FunctionMetrics", "for_file"),
+    ("parity/ComplexityMetrics", "for_file"),
+    ("parity/Imports", "edges"),
+    ("parity/ResolvedImports", "for_import"),
+    ("parity/ModuleGraphFacts", "edges_from_file"),
+    ("parity/Symbols", "stable_key"),
+    ("parity/Symbols", "definitions"),
+    ("parity/References", "stable_key"),
+    ("parity/ReferencesToSymbols", "to_any"),
+    ("parity/BranchObligations", "for_function"),
+    ("parity/GoTests", "related_for_file"),
+    ("parity/GoTypeDecls", "for_file"),
+    ("parity/TsComponents", "for_file"),
+    ("parity/TsClasses", "for_file"),
+    ("parity/StringLiterals", "for_file"),
+    ("parity/JsxAttributes", "for_file"),
+    ("parity/CallGraph", "callees"),
+    ("parity/GoTypes", "fields_of"),
+    ("parity/GoTypes", "instantiations_of"),
+    ("parity/GoTypes", "implementers"),
+    ("parity/GoTypesByFunction", "parameters"),
+    ("parity/Routes", "handled_by"),
+    ("parity/RoutesServedFrom", "served_from"),
+    ("parity/OptionalViews", "call_graph"),
+    ("parity/OptionalViews", "go_types"),
+    ("parity/OptionalViews", "routes"),
+    ("parity/Events", "dangerous"),
+    ("parity/Calls", "rooted"),
+    ("parity/ControlFlow", "missing_guard"),
+    ("parity/ControlFlow", "missing_cleanup"),
+    ("parity/DataFlow", "forbidden"),
+    ("parity/DataFlow", "flows_request"),
+];
