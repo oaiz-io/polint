@@ -225,12 +225,8 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         POLINT_FAIL_ON: ${{ inputs.fail-on }}
-        POLINT_ACTION_BUILD_CACHE: ${{ steps.cache-inputs.outputs.build-cache }}
       run: |
         set +e
-        if [[ "${POLINT_ACTION_BUILD_CACHE:-}" == "true" && -z "${POLINT_RULES_TARGET_DIR:-}" ]]; then
-          export POLINT_RULES_TARGET_DIR="rules-target"
-        fi
         extra_args=()
         if [[ -n "${POLINT_FAIL_ON}" ]]; then
           extra_args+=(--fail-on "${POLINT_FAIL_ON}")

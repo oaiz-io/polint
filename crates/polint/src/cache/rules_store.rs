@@ -75,9 +75,6 @@ const CACHE_DIR_NAME: &str = "polint";
 /// The store's directory inside polint's cache directory.
 const STORE_DIR_NAME: &str = "store";
 
-/// The shared Cargo target directory inside polint's user cache directory.
-const RULES_TARGET_DIR_NAME: &str = "rules-target";
-
 /// The values of [`POLINT_CACHE_STORE_ENV`] that turn sharing off.
 const OFF_VALUES: [&str; 3] = ["off", "disabled", "none"];
 
@@ -553,39 +550,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     temporary.flush()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
-}
-
-/// The machine-global Cargo target directory for repo-local rule hosts, or
-/// `None` when sharing is turned off or no user cache directory is available.
-pub(crate) fn shared_rules_target_dir_from_env() -> Option<PathBuf> {
-    resolve_shared_rules_target_dir(
-        std::env::var(POLINT_CACHE_STORE_ENV).ok().as_deref(),
-        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
-        std::env::var("LOCALAPPDATA").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )
-}
-
-fn resolve_shared_rules_target_dir(
-    store_override: Option<&str>,
-    xdg_cache_home: Option<&str>,
-    local_app_data: Option<&str>,
-    home: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(value) = store_override {
-        let trimmed = value.trim();
-        if OFF_VALUES
-            .iter()
-            .any(|off| trimmed.eq_ignore_ascii_case(off))
-        {
-            return None;
-        }
-    }
-    Some(
-        platform_cache_dir(xdg_cache_home, local_app_data, home)?
-            .join(CACHE_DIR_NAME)
-            .join(RULES_TARGET_DIR_NAME),
-    )
 }
 
 /// Create `dir` and its parents, private to the invoking user.
@@ -2558,37 +2522,6 @@ mod tests {
             deep_fp, deep_with_config,
             "an existing ancestor .cargo/config.toml must still change the fingerprint"
         );
-    }
-
-    #[test]
-    fn shared_rules_target_dir_follows_platform_cache_and_honors_store_off() {
-        let home = if cfg!(windows) {
-            None
-        } else {
-            Some("/home/dev")
-        };
-        let xdg = if cfg!(target_os = "linux") {
-            Some("/xdg-cache")
-        } else {
-            None
-        };
-        let local = if cfg!(windows) {
-            Some("C:\\Users\\dev\\AppData\\Local")
-        } else {
-            None
-        };
-
-        let resolved = resolve_shared_rules_target_dir(None, xdg, local, home)
-            .expect("shared rules-target dir");
-        assert!(resolved.ends_with(Path::new("polint").join("rules-target")));
-
-        for off in ["off", "OFF", "disabled", "none"] {
-            assert_eq!(
-                resolve_shared_rules_target_dir(Some(off), xdg, local, home),
-                None,
-                "POLINT_CACHE_STORE={off} must disable shared rules-target"
-            );
-        }
     }
 
     #[test]

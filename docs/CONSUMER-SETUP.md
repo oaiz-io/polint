@@ -317,7 +317,7 @@ internals, or eval/debug schemas.
 | `POLINT_TS_TYPES_NODE` | Node executable used for the TS type sidecar. Defaults to `node` on `PATH`. |
 | `POLINT_TS_TYPES_SIDECAR` | Internal/private override pointing at a TS type sidecar script. This is not a rule-authoring SDK surface. |
 | `POLINT_RULES_PROFILE` | Cargo profile used for repo-local rule hosts. Defaults to `release`; set `dev` or `debug` for unoptimized rule-pack development, or any custom Cargo profile name. |
-| `POLINT_RULES_TARGET_DIR` | Optional Cargo target directory for repo-local rule hosts. Locally defaults to the platform user cache directory (`$XDG_CACHE_HOME/polint/rules-target`, `~/Library/Caches/polint/rules-target`, `%LOCALAPPDATA%\polint\rules-target`) so worktrees reuse compiled dependencies; uses `$POLINT_CACHE_DIR/rules-target` when `POLINT_CACHE_DIR`, `POLINT_CACHE_STORE=off`, or `GITHUB_ACTIONS=true` is set. |
+| `POLINT_RULES_TARGET_DIR` | Optional Cargo target directory for repo-local rule hosts. Defaults to `$POLINT_CACHE_DIR/rules-target`. |
 | `POLINT_RULES_TOOLCHAIN` | When set to a non-empty value, forwarded as `RUSTUP_TOOLCHAIN` to every subprocess polint starts for a repo-local rule host (parent `polint check` only). |
 | `NO_COLOR` | Disables ANSI colors when `--color auto`. |
 

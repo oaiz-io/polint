@@ -530,57 +530,63 @@ fn a_check_over_the_rules_target_budget_evicts_only_hosts_nobody_holds() {
     assert!(!host(second.path()).exists());
 }
 
-/// Local checkouts without explicit cache overrides default to one shared
-/// machine-wide `rules-target` directory so a second checkout with an edited
-/// rule reuses dependency artifacts instead of building under its own
-/// `.polint/cache/rules-target`.
+/// Every generated rule pack has the same Cargo package name, so two checkouts
+/// that compiled into one target directory would share Cargo's fingerprints and
+/// output path. A checkout whose rule sources are older than another checkout's
+/// build would then run the other checkout's host. Without explicit target
+/// overrides each checkout builds under its own cache root, so each one runs
+/// its own rules.
 #[test]
-fn local_checkouts_share_machine_wide_rules_target_by_default() {
+fn checkouts_with_identically_named_rule_packs_each_run_their_own_host() {
     let user_cache = tempfile::tempdir().expect("create user cache root");
-    let first = fixture_workspace();
-    let second = fixture_workspace();
+    let passing = fixture_workspace();
+    let failing = fixture_workspace();
+    for workspace in [passing.path(), failing.path()] {
+        write_file(
+            &workspace.join(".polint/rules/Cargo.toml"),
+            "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\n\
+             edition = \"2024\"\n\n[workspace]\n",
+        );
+    }
     write_file(
-        &second.path().join(".polint/rules/src/main.rs"),
-        "fn main() {\n    // edited rule source\n    println!(\"{{\\\"diagnostics\\\":[]}}\");\n}\n",
+        &failing.path().join(".polint/rules/src/main.rs"),
+        "fn main() {\n    eprintln!(\"failing checkout host\");\n    std::process::exit(17);\n}\n",
     );
+    // The failing checkout's sources predate the passing checkout's build, the
+    // order in which a shared target would treat them as already compiled.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for file in ["Cargo.toml", "src/main.rs"] {
+        fs::File::options()
+            .write(true)
+            .open(failing.path().join(".polint/rules").join(file))
+            .and_then(|handle| handle.set_modified(past))
+            .expect("backdate rule source");
+    }
 
-    let expected_shared_target = if cfg!(target_os = "macos") {
-        user_cache.path().join("Library/Caches/polint/rules-target")
-    } else {
-        user_cache.path().join("polint/rules-target")
-    };
-
-    for workspace in [first.path(), second.path()] {
+    let check = |workspace: &Path| {
         let mut command = polint_cmd();
         command
             .current_dir(workspace)
             .env_remove("POLINT_RULES_TARGET_DIR")
             .env_remove("POLINT_CACHE_DIR")
-            .env_remove("POLINT_CACHE_STORE")
             .env_remove("GITHUB_ACTIONS")
+            .env_remove("POLINT_CACHE_STORE")
             .env("XDG_CACHE_HOME", user_cache.path())
             .env("HOME", user_cache.path())
             .args(["check", "--format", "json", "--fail-on", "none"])
             .assert()
-            .success();
+    };
+    check(passing.path()).success();
+    let failed = check(failing.path()).failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("failing checkout host"),
+        "the second checkout must run its own host, got stderr: {stderr}"
+    );
+    for workspace in [passing.path(), failing.path()] {
         assert!(
-            !workspace.join(".polint/cache/rules-target").exists(),
-            "local checkouts should build in the shared rules-target, not per-repo"
+            workspace.join(".polint/cache/rules-target").is_dir(),
+            "each checkout builds its rule host under its own cache root"
         );
     }
-
-    assert!(
-        expected_shared_target
-            .join("debug")
-            .join(static_host_package(first.path()))
-            .is_file(),
-        "first checkout's host should be built in the shared rules-target"
-    );
-    assert!(
-        expected_shared_target
-            .join("debug")
-            .join(static_host_package(second.path()))
-            .is_file(),
-        "second checkout's edited host should also be built in the shared rules-target"
-    );
 }

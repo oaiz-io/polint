@@ -548,14 +548,12 @@ impl BinaryFileCacheBatch {
 #[derive(Debug, Clone)]
 pub(crate) struct CacheLayout {
     root: PathBuf,
-    shared_rules_target_allowed: bool,
 }
 
 impl CacheLayout {
     pub(crate) fn for_repo(repo: impl AsRef<Path>) -> Self {
         Self {
             root: env_path_or_repo_default(repo.as_ref(), POLINT_CACHE_DIR_ENV, ".polint/cache"),
-            shared_rules_target_allowed: true,
         }
     }
 
@@ -563,7 +561,6 @@ impl CacheLayout {
     pub(crate) fn from_root(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
-            shared_rules_target_allowed: false,
         }
     }
 
@@ -577,23 +574,21 @@ impl CacheLayout {
 
     /// Cargo target directory for the repo-local rule host.
     ///
-    /// Local checkouts default to one machine-wide shared `rules-target`
-    /// directory under the platform user cache directory so fresh worktrees and
-    /// rule edits reuse compiled dependency artifacts (`polint` and its parser
-    /// closure) without rebuilding them. Explicit `POLINT_RULES_TARGET_DIR`,
-    /// explicit `POLINT_CACHE_DIR`, `POLINT_CACHE_STORE=off`, and GitHub
-    /// Actions (`GITHUB_ACTIONS=true`) keep the target directory under the
-    /// configured cache root so CI build caching (`action.yml`) and isolated
-    /// checkouts stay self-contained. See
+    /// This holds compiler output rather than source-validated analysis
+    /// artifacts, and the `rules-target` name is part of the published CI
+    /// contract: `action.yml` restores and saves it under a key built from
+    /// build inputs (runner OS/arch, resolved toolchain, compiler flags,
+    /// manifests and lockfiles), separate from the analysis cache, and removes
+    /// every rule package's own output from it before saving so a cached host
+    /// binary never outlives its sources. `POLINT_RULES_TARGET_DIR` moves the
+    /// directory for callers that manage it themselves, and the action skips
+    /// its build cache when that variable moves it out of the cache root. See
     /// `cache_layout_matches_the_github_action_contract`.
     pub(crate) fn rules_target_dir(&self) -> PathBuf {
-        resolve_rules_target_dir(
+        env_path_or_cache_default(
             &self.root,
-            self.shared_rules_target_allowed,
-            std::env::var_os(POLINT_RULES_TARGET_DIR_ENV).as_deref(),
-            std::env::var_os(POLINT_CACHE_DIR_ENV).as_deref(),
-            std::env::var_os("GITHUB_ACTIONS").as_deref(),
-            rules_store::shared_rules_target_dir_from_env(),
+            POLINT_RULES_TARGET_DIR_ENV,
+            Path::new("rules-target"),
         )
     }
 
@@ -676,14 +671,13 @@ impl CacheLayout {
 
     pub(crate) fn clean(&self, selection: CacheCleanSelection) -> Result<CacheCleanReport> {
         let mut report = CacheCleanReport::default();
-        let clean_all = matches!(selection, CacheCleanSelection::All);
         let categories = match selection {
             CacheCleanSelection::All => CacheManagedCategory::ALL.to_vec(),
             CacheCleanSelection::Category(category) => vec![category],
         };
 
         for category in categories {
-            let path = self.category_path_for_bulk_mutation(category, clean_all);
+            let path = self.category_path(category);
             let before = directory_stats(&path)?;
             if fs::symlink_metadata(&path).is_ok() {
                 remove_cache_path(&path)
@@ -703,8 +697,7 @@ impl CacheLayout {
     }
 
     pub(crate) fn prune(&self, options: &CachePruneOptions) -> Result<CachePruneReport> {
-        let prune_all = options.categories.is_empty();
-        let categories = if prune_all {
+        let categories = if options.categories.is_empty() {
             CacheManagedCategory::ALL.to_vec()
         } else {
             options.categories.clone()
@@ -715,7 +708,7 @@ impl CacheLayout {
             ..CachePruneReport::default()
         };
         for category in categories {
-            let category_report = self.prune_category(category, options, prune_all)?;
+            let category_report = self.prune_category(category, options)?;
             report.removed_bytes += category_report.removed_bytes;
             report.removed_files += category_report.removed_files;
             report.categories.push(category_report);
@@ -727,9 +720,8 @@ impl CacheLayout {
         &self,
         category: CacheManagedCategory,
         options: &CachePruneOptions,
-        prune_all: bool,
     ) -> Result<CachePruneCategoryReport> {
-        let path = self.category_path_for_bulk_mutation(category, prune_all);
+        let path = self.category_path(category);
         let before = directory_stats(&path)?;
         let mut candidates = Vec::new();
         collect_cache_files(&path, &mut candidates)?;
@@ -802,51 +794,19 @@ impl CacheLayout {
             CacheManagedCategory::Review => self.review_dir(),
         }
     }
-
-    /// Resolve a category path for bulk `clean`/`prune` without wiping a shared
-    /// machine-global `rules-target` directory unless the caller explicitly
-    /// selected `rules-target`.
-    fn category_path_for_bulk_mutation(
-        &self,
-        category: CacheManagedCategory,
-        bulk_all: bool,
-    ) -> PathBuf {
-        let path = self.category_path(category);
-        if bulk_all
-            && category == CacheManagedCategory::RulesTarget
-            && !path.starts_with(&self.root)
-        {
-            return self.root.join("rules-target");
-        }
-        path
-    }
-}
-
-fn resolve_rules_target_dir(
-    cache_root: &Path,
-    shared_allowed: bool,
-    explicit_target_dir: Option<&std::ffi::OsStr>,
-    explicit_cache_dir: Option<&std::ffi::OsStr>,
-    github_actions: Option<&std::ffi::OsStr>,
-    shared_target_dir: Option<PathBuf>,
-) -> PathBuf {
-    if let Some(path) = explicit_target_dir.filter(|value| !value.is_empty()) {
-        return absolutize_env_path(cache_root, PathBuf::from(path));
-    }
-    let repo_local = cache_root.join("rules-target");
-    if !shared_allowed
-        || explicit_cache_dir.is_some_and(|value| !value.is_empty())
-        || github_actions.is_some_and(|value| value == "true")
-    {
-        return repo_local;
-    }
-    shared_target_dir.unwrap_or(repo_local)
 }
 
 fn env_path_or_repo_default(repo: &Path, env_key: &str, default: &str) -> PathBuf {
     match std::env::var_os(env_key).filter(|value| !value.is_empty()) {
         Some(path) => absolutize_env_path(repo, PathBuf::from(path)),
         None => repo.join(default),
+    }
+}
+
+fn env_path_or_cache_default(cache_root: &Path, env_key: &str, default: &Path) -> PathBuf {
+    match std::env::var_os(env_key).filter(|value| !value.is_empty()) {
+        Some(path) => absolutize_env_path(cache_root, PathBuf::from(path)),
+        None => cache_root.join(default),
     }
 }
 
@@ -1734,80 +1694,6 @@ mod tests {
         assert_eq!(report.removed_files, 1);
         assert!(!layout.analysis_dir().exists());
         assert!(layout.root().join("unmanaged.json").exists());
-    }
-
-    #[test]
-    fn resolve_rules_target_dir_prefers_shared_local_default_and_honors_overrides() {
-        let cache_root = Path::new("/repo/.polint/cache");
-        let shared = PathBuf::from("/home/dev/.cache/polint/rules-target");
-
-        // Local default uses the shared machine-wide rules-target directory.
-        assert_eq!(
-            resolve_rules_target_dir(cache_root, true, None, None, None, Some(shared.clone())),
-            shared
-        );
-
-        // Explicit POLINT_RULES_TARGET_DIR wins over everything.
-        assert_eq!(
-            resolve_rules_target_dir(
-                cache_root,
-                true,
-                Some(std::ffi::OsStr::new("/custom/target")),
-                None,
-                None,
-                Some(shared.clone())
-            ),
-            PathBuf::from("/custom/target")
-        );
-        assert_eq!(
-            resolve_rules_target_dir(
-                cache_root,
-                true,
-                Some(std::ffi::OsStr::new("rules-target")),
-                None,
-                None,
-                Some(shared.clone())
-            ),
-            cache_root.join("rules-target")
-        );
-
-        // Explicit POLINT_CACHE_DIR keeps rules-target under that cache root.
-        assert_eq!(
-            resolve_rules_target_dir(
-                cache_root,
-                true,
-                None,
-                Some(std::ffi::OsStr::new("/tmp/custom-cache")),
-                None,
-                Some(shared.clone())
-            ),
-            cache_root.join("rules-target")
-        );
-
-        // GitHub Actions keeps rules-target under the repo cache root for action.yml.
-        assert_eq!(
-            resolve_rules_target_dir(
-                cache_root,
-                true,
-                None,
-                None,
-                Some(std::ffi::OsStr::new("true")),
-                Some(shared.clone())
-            ),
-            cache_root.join("rules-target")
-        );
-
-        // Sharing disabled (POLINT_CACHE_STORE=off -> shared None) stays repo-local.
-        assert_eq!(
-            resolve_rules_target_dir(cache_root, true, None, None, None, None),
-            cache_root.join("rules-target")
-        );
-
-        // Explicit root layout (CacheLayout::from_root) stays under its root.
-        assert_eq!(
-            resolve_rules_target_dir(cache_root, false, None, None, None, Some(shared)),
-            cache_root.join("rules-target")
-        );
     }
 
     #[test]

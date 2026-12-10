@@ -4741,11 +4741,9 @@ fn local_rule_host_arguments(
 /// obtained: polint's cache root, the cargo target directory polint pins for
 /// repo-local Rust, and the toolchain override when one is set.
 fn apply_local_rule_host_env(command: &mut ProcessCommand, cache_layout: &CacheLayout) {
-    let rules_target_dir = cache_layout.rules_target_dir();
-    let _ = rules_store::create_dir_all_private(&rules_target_dir);
     command
         .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
-        .env("CARGO_TARGET_DIR", rules_target_dir);
+        .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
     crate::jobs::apply_to_command(command);
     if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
         && !toolchain.is_empty()
