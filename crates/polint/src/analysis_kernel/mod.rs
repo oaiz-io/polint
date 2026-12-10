@@ -3278,6 +3278,109 @@ mod tests {
         }
     }
 
+    /// Release rule checks skip deep metadata hashing and provider output
+    /// digests. Across a cold run, a warm run from the layer cache and a run
+    /// after an edit, Go and TypeScript facts from that path must equal an
+    /// eager run with no cache, fact for fact.
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn deep_rule_check_fast_path_matches_eager_facts_cold_warm_and_after_an_edit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        std::fs::write(
+            repo.join("app.ts"),
+            "import { helper } from './lib';\nexport function run(input: string) { const fnRef = helper; if (input) { return fnRef(input); } return helper('fallback'); }\n",
+        )
+        .expect("write app.ts");
+        std::fs::write(
+            repo.join("lib.ts"),
+            "export function helper(x: string) { return x; }\nexport function other() { return helper('o'); }\n",
+        )
+        .expect("write lib.ts");
+        std::fs::write(repo.join("go.mod"), "module example.com/m\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            repo.join("main.go"),
+            "package main\n\nfunc helper(x int) int { return x }\n\nfunc main() {\n\tf := helper\n\t_ = f(1)\n\t_ = helper(2)\n}\n",
+        )
+        .expect("write main.go");
+        let plan = AnalysisPlan::from_capability_names_for_test(&[
+            "call_graph",
+            "control_flow",
+            "dataflow",
+        ]);
+        let cached = Cache::new(temp.path().join("cache"), true);
+        let uncached = Cache::new("", false);
+
+        let facts = |output: &KernelOutput| -> Vec<String> {
+            let db = &output.db;
+            let key = |stable_key| db.resolve_stable_key(stable_key).to_string();
+            let mut out = Vec::new();
+            out.extend(db.call_sites().iter().map(|site| format!("site {site:?}")));
+            out.extend(
+                db.call_targets()
+                    .iter()
+                    .map(|target| format!("target {target:?}")),
+            );
+            out.extend(db.refined_call_edges().iter().map(|edge| {
+                format!(
+                    "refined {} {:?} {:?}",
+                    key(edge.stable_key),
+                    edge.tier,
+                    edge.status
+                )
+            }));
+            out.extend(
+                db.data_flow_nodes()
+                    .iter()
+                    .map(|node| format!("df-node {}", key(node.stable_key))),
+            );
+            out.extend(
+                db.data_flow_edges()
+                    .iter()
+                    .map(|edge| format!("df-edge {}", key(edge.stable_key))),
+            );
+            out
+        };
+        let check = |label: &str| {
+            let loaded = load_config(&repo).expect("default config loads");
+            let input = |cache| KernelInput {
+                loaded: &loaded,
+                cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            };
+            let eager = AnalysisKernel::run_with(input(&uncached), true, false).expect("eager run");
+            let fast =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(input(&cached))
+                    .expect("fast-path run");
+            let eager_facts = facts(&eager);
+            assert!(
+                eager_facts.iter().any(|fact| fact.starts_with("target ")),
+                "{label}: the fixture produces call targets"
+            );
+            assert_eq!(facts(&fast), eager_facts, "{label}: fast path facts differ");
+        };
+
+        check("cold");
+        check("warm");
+        std::fs::write(
+            repo.join("lib.ts"),
+            "export function helper(x: string) { return x; }\nexport function other() { return helper('o') + helper('p'); }\nexport function third() { return other(); }\n",
+        )
+        .expect("edit lib.ts");
+        std::fs::write(
+            repo.join("main.go"),
+            "package main\n\nfunc helper(x int) int { return x }\n\nfunc twice(x int) int { return helper(helper(x)) }\n\nfunc main() {\n\tf := twice\n\t_ = f(1)\n}\n",
+        )
+        .expect("edit main.go");
+        check("edit");
+        check("warm after edit");
+    }
+
     #[test]
     #[ignore = "synthetic performance smoke; run manually with POLINT_SYNTHETIC_FILES=N"]
     fn control_flow_synthetic_refined_pipeline_benchmark() {
