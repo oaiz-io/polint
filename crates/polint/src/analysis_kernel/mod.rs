@@ -3299,9 +3299,40 @@ mod tests {
                 pick(actual) != pick(expected)
             })
             .collect::<Vec<_>>();
+        let pick = |lines: &[String], name: &String| {
+            lines
+                .iter()
+                .filter(|line| &family(line) == name)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first_differences = differing
+            .iter()
+            .map(|name| {
+                let (left, right) = (pick(actual, name), pick(expected, name));
+                let line = |lines: &[String]| lines.join("\n");
+                let (left, right) = (line(&left), line(&right));
+                let at = left
+                    .bytes()
+                    .zip(right.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(left.len().min(right.len()));
+                let window = |text: &str| {
+                    let start = text.floor_char_boundary(at.saturating_sub(120));
+                    let end = text.ceil_char_boundary((at + 240).min(text.len()));
+                    text[start..end].to_string()
+                };
+                format!(
+                    "{name}:\n  actual   …{}\n  expected …{}",
+                    window(&left),
+                    window(&right)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             differing.is_empty(),
-            "{label}: facts differ in {differing:?}"
+            "{label}: facts differ in {differing:?}\n{first_differences}"
         );
     }
 
@@ -3336,6 +3367,12 @@ mod tests {
             "call_graph",
             "control_flow",
             "dataflow",
+            "symbols",
+            "references",
+            "module_graph",
+            "file_metrics",
+            "function_metrics",
+            "complexity_metrics",
         ]);
         let cached = Cache::new(temp.path().join("cache"), true);
         let uncached = Cache::new("", false);
@@ -3375,7 +3412,46 @@ mod tests {
                     $(out.push(format!(concat!(stringify!($family), " {:?}"), db.$family()));)*
                 };
             }
+            // Files by identity: their `Debug` includes caches filled lazily.
+            out.extend(db.files().iter().map(|file| {
+                format!(
+                    "files {} {:?} {}",
+                    file.relative_path, file.language, file.content_hash
+                )
+            }));
+            // A symbol graph restored from the layer cache lists its rows in
+            // another order than a fresh one (as on `main`); compare the rows.
+            macro_rules! rows {
+                ($($family:ident),* $(,)?) => {
+                    $({
+                        let mut rows = db
+                            .$family()
+                            .iter()
+                            .map(|row| format!(concat!(stringify!($family), " {:?}"), row))
+                            .collect::<Vec<_>>();
+                        rows.sort();
+                        out.extend(rows);
+                    })*
+                };
+            }
+            rows!(symbols, definitions, references);
             whole!(
+                packages,
+                functions,
+                go_types,
+                imports,
+                resolved_imports,
+                module_nodes,
+                module_edges,
+                branches,
+                tests,
+                file_metrics,
+                function_metrics,
+                complexity_metrics,
+                ts_components,
+                ts_classes,
+                string_literals,
+                jsx_attributes,
                 unresolved_calls,
                 data_flow_models,
                 abstract_domain_observations,
@@ -3431,6 +3507,16 @@ mod tests {
                     .filter(|line| !line.starts_with("type_facts "))
                     .collect::<Vec<_>>()
             };
+            // With the layer cache off, providers take their uncached branches,
+            // which skip their digests on the fast path too.
+            let fast_uncached =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(input(&uncached))
+                    .expect("fast-path run without a cache");
+            assert_same_facts(
+                &rule_visible(facts(&fast_uncached)),
+                &rule_visible(eager_facts.clone()),
+                &format!("{label} without a cache"),
+            );
             assert_same_facts(
                 &rule_visible(facts(&fast)),
                 &rule_visible(eager_facts),
