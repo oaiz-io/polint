@@ -184,18 +184,13 @@ impl Serialize for StructuredEvidenceV1 {
     where
         S: Serializer,
     {
-        #[cfg(feature = "engine")]
-        {
-            self.value.serialize(serializer)
-        }
-        #[cfg(not(feature = "engine"))]
-        {
-            serialize_evidence_object(&self.value, EvidenceObjectSchema::Root, serializer)
-        }
+        // Schema key order in every build: the thin SDK's JSON maps keep no
+        // insertion order, so the engine and a thin host write the same bytes
+        // only when neither depends on the order a rule built the value in.
+        serialize_evidence_object(&self.value, EvidenceObjectSchema::Root, serializer)
     }
 }
 
-#[cfg(not(feature = "engine"))]
 #[derive(Clone, Copy)]
 enum EvidenceObjectSchema {
     Root,
@@ -210,7 +205,6 @@ enum EvidenceObjectSchema {
     Limits,
 }
 
-#[cfg(not(feature = "engine"))]
 impl EvidenceObjectSchema {
     const fn keys(self) -> &'static [&'static str] {
         match self {
@@ -305,14 +299,12 @@ impl EvidenceObjectSchema {
     }
 }
 
-#[cfg(not(feature = "engine"))]
 struct CanonicalEvidenceNode<'a> {
     value: &'a serde_json::Value,
     schema: EvidenceObjectSchema,
     is_array: bool,
 }
 
-#[cfg(not(feature = "engine"))]
 impl Serialize for CanonicalEvidenceNode<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -338,7 +330,6 @@ impl Serialize for CanonicalEvidenceNode<'_> {
     }
 }
 
-#[cfg(not(feature = "engine"))]
 fn serialize_evidence_object<S>(
     value: &serde_json::Value,
     schema: EvidenceObjectSchema,
@@ -1356,5 +1347,31 @@ mod structured_evidence_tests {
         assert!(json.ends_with(
             r#""total_omitted_regions":0,"rendered_omitted_regions":0,"omitted_regions_truncated":false}}"#
         ));
+
+        // A rule may build the same evidence with its keys in any order; the
+        // engine and a thin host both write the schema order.
+        let reordered = StructuredEvidenceV1::try_from_value(reverse_keys(evidence.as_value()))
+            .expect("reordered evidence stays valid");
+        assert_eq!(
+            serde_json::to_string(&reordered).expect("serializes"),
+            json,
+            "key order of the input never reaches the output"
+        );
+    }
+
+    fn reverse_keys(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(object) => serde_json::Value::Object(
+                object
+                    .iter()
+                    .rev()
+                    .map(|(key, value)| (key.clone(), reverse_keys(value)))
+                    .collect(),
+            ),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(reverse_keys).collect())
+            }
+            other => other.clone(),
+        }
     }
 }
