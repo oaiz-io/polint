@@ -4859,9 +4859,11 @@ fn built_rule_host_binary(
         .collect::<Vec<_>>();
     executables.sort();
     executables.dedup();
+    // A declared `default-run` is the host even when it is the binary cargo
+    // skipped (for example for missing `required-features`): a helper that did
+    // build is never run in its place.
     match (executables.as_slice(), default_run) {
-        ([only], _) => Some(only.clone()),
-        ([_, _, ..], Some(name)) => {
+        (_, Some(name)) => {
             let mut named = executables
                 .iter()
                 .filter(|executable| executable.file_stem().is_some_and(|stem| stem == name));
@@ -4870,6 +4872,7 @@ fn built_rule_host_binary(
                 _ => None,
             }
         }
+        ([only], None) => Some(only.clone()),
         _ => None,
     }
 }
@@ -5188,6 +5191,38 @@ fn sanitize_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+
+    use super::built_rule_host_binary;
+    use std::path::{Path, PathBuf};
+
+    fn artifact(executable: &str) -> String {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": { "kind": ["bin"] },
+            "executable": executable,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_built_host_is_the_declared_default_run_binary() {
+        let target = Path::new("/t");
+        let host = "/t/release/host";
+        let helper = "/t/release/helper";
+        let both = format!("{}\n{}\n", artifact(host), artifact(helper));
+        let helper_only = format!("{}\n", artifact(helper));
+        let pick = |stdout: &str, default_run| {
+            built_rule_host_binary(stdout.as_bytes(), target, "release", default_run)
+        };
+        assert_eq!(pick(&both, Some("host")), Some(PathBuf::from(host)));
+        assert_eq!(pick(&both, None), None, "two binaries and no default-run");
+        assert_eq!(
+            pick(&helper_only, Some("host")),
+            None,
+            "a helper never runs in place of a default-run host cargo did not build"
+        );
+        assert_eq!(pick(&helper_only, None), Some(PathBuf::from(helper)));
+    }
 
     use super::{
         Cli, FactsListReport, LocalRuleHostProfile, explain_derived_edge_provenance,
