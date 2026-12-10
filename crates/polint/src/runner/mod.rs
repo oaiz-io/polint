@@ -524,8 +524,10 @@ fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
+    let rpc = Arc::new(SnapshotRpcClient::stdio());
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read snapshot {}", path.display()))?;
+    release_inherited_snapshot_descriptor(path);
     let (header, data) = decode_snapshot_bytes(&bytes, |header| {
         crate::jobs::install(crate::jobs::JobsSpec::Count(header.jobs_threads.max(1)));
     })
@@ -556,7 +558,6 @@ fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
         .cloned()
         .collect();
 
-    let rpc = Arc::new(SnapshotRpcClient::stdio());
     let db = crate::core::AnalysisDb::from_snapshot_parts(&header, data, Some(Arc::clone(&rpc)));
     let runtime = RuleRuntimeViews::new(
         &header.capability_support,
@@ -583,6 +584,30 @@ fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
     Ok(0)
 }
 
+/// Close the descriptor a snapshot handed over as `/proc/self/fd/<n>` once it
+/// is read, so processes a rule starts do not keep the snapshot alive.
+#[cfg(all(target_os = "linux", not(feature = "engine")))]
+#[allow(unsafe_code)]
+fn release_inherited_snapshot_descriptor(path: &std::path::Path) {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let Some(fd) = path
+        .strip_prefix("/proc/self/fd")
+        .ok()
+        .and_then(|rest| rest.to_str())
+        .and_then(|rest| rest.parse::<RawFd>().ok())
+        .filter(|&fd| fd > 2)
+    else {
+        return;
+    };
+    // SAFETY: the engine passes an inherited descriptor above the standard
+    // streams that nothing in this host has opened or wrapped; the snapshot
+    // was read through a new open of its `/proc` path.
+    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+}
+
+#[cfg(all(not(target_os = "linux"), not(feature = "engine")))]
+fn release_inherited_snapshot_descriptor(_path: &std::path::Path) {}
+
 #[cfg(feature = "engine")]
 fn run_check_command(args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
     crate::golden_cost::run_with_optional_cost(|| check(std::env::current_dir()?, args, rules))
@@ -596,6 +621,7 @@ fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
     let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("polint"));
+    ensure_engine_runs_this_sdk(&polint_bin)?;
     let self_exe =
         std::env::current_exe().context("failed to resolve thin-SDK rule host executable path")?;
     let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -615,6 +641,50 @@ fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(2))
+}
+
+/// Refuse to delegate to an engine that would not run this host: an older
+/// `polint` ignores the delegation and checks the current directory instead,
+/// which reports a pass for rules that never ran.
+#[cfg(not(feature = "engine"))]
+fn ensure_engine_runs_this_sdk(polint_bin: &std::ffi::OsStr) -> Result<()> {
+    use crate::snapshot_protocol::{ENGINE_INFO_SUBCOMMAND, EngineInfo, SNAPSHOT_PROTOCOL_VERSION};
+    let engine = PathBuf::from(polint_bin);
+    let output = std::process::Command::new(polint_bin)
+        .arg(ENGINE_INFO_SUBCOMMAND)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "this rule host uses the thin `polint` SDK (without the embedded engine); \
+                 run `polint check` instead (could not spawn `{}`)",
+                engine.display()
+            )
+        })?;
+    let info = output
+        .status
+        .success()
+        .then(|| serde_json::from_slice::<EngineInfo>(&output.stdout).ok())
+        .flatten();
+    match info {
+        Some(info) if info.runs_this_sdk() => Ok(()),
+        found => bail!(
+            "this rule host was built with the polint {sdk} SDK (thin-SDK snapshot protocol \
+             {protocol}), and `{engine}` {found} cannot run it; install polint {sdk} or set \
+             POLINT_ENGINE_BIN to a matching engine",
+            sdk = env!("CARGO_PKG_VERSION"),
+            protocol = SNAPSHOT_PROTOCOL_VERSION,
+            engine = engine.display(),
+            found = match found {
+                Some(info) => format!(
+                    "(polint {}, protocol {})",
+                    info.version, info.protocol_version
+                ),
+                None => "(a polint without thin-SDK support)".to_string(),
+            },
+        ),
+    }
 }
 
 #[cfg(feature = "engine")]

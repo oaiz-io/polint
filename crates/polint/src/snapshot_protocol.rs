@@ -52,6 +52,50 @@ use crate::sdk::policy::{
 
 pub(crate) const HOST_INFO_MAGIC: &str = "polint-host-info-v1";
 pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 1;
+/// Hidden `polint` subcommand a thin-SDK rule host asks before it delegates a
+/// directly invoked `check`, so it never hands work to an engine that cannot
+/// run it.
+pub(crate) const ENGINE_INFO_SUBCOMMAND: &str = "__polint-engine-info";
+pub(crate) const ENGINE_INFO_MAGIC: &str = "polint-engine-info-v1";
+
+/// What an engine binary reports about the snapshot protocol it speaks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EngineInfo {
+    pub(crate) magic: String,
+    pub(crate) protocol_version: u32,
+    pub(crate) version: String,
+}
+
+impl EngineInfo {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) fn current() -> Self {
+        Self {
+            magic: ENGINE_INFO_MAGIC.to_string(),
+            protocol_version: SNAPSHOT_PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// Whether this engine runs hosts built against this SDK's protocol.
+    #[cfg_attr(feature = "engine", allow(dead_code))]
+    pub(crate) fn runs_this_sdk(&self) -> bool {
+        self.magic == ENGINE_INFO_MAGIC && self.protocol_version == SNAPSHOT_PROTOCOL_VERSION
+    }
+}
+
+/// The fields of a host's [`HostInfo`] that every protocol version keeps, read
+/// before the rest so a host of another protocol is recognised and named
+/// rather than mistaken for a host without one.
+#[cfg(feature = "engine")]
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HostInfoHeader {
+    pub(crate) magic: String,
+    pub(crate) protocol_version: u32,
+    #[serde(default)]
+    pub(crate) sdk_version: String,
+    #[serde(default)]
+    pub(crate) mode: Option<serde_json::Value>,
+}
 const SNAPSHOT_FILE_MAGIC: [u8; 4] = *b"PLSN";
 const FRAME_MAGIC: [u8; 4] = *b"PLI1";
 const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
@@ -289,9 +333,9 @@ mod wire_path {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
-            Ok(PathBuf::from(std::ffi::OsString::from_vec(Vec::<u8>::deserialize(
-                deserializer,
-            )?)))
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(
+                Vec::<u8>::deserialize(deserializer)?,
+            )))
         }
         #[cfg(not(unix))]
         {
@@ -1186,19 +1230,52 @@ pub(crate) fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result
 }
 
 #[cfg(not(feature = "engine"))]
+type RpcTransport = (
+    std::io::BufReader<Box<dyn Read + Send>>,
+    std::io::BufWriter<std::io::Stdout>,
+);
+
+#[cfg(not(feature = "engine"))]
 pub(crate) struct SnapshotRpcClient {
-    transport: std::sync::Mutex<(
-        std::io::BufReader<std::io::Stdin>,
-        std::io::BufWriter<std::io::Stdout>,
-    )>,
+    transport: std::sync::Mutex<RpcTransport>,
+}
+
+#[cfg(all(unix, not(feature = "engine")))]
+#[allow(unsafe_code)]
+fn take_reply_input() -> Box<dyn Read + Send> {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    let Ok(replies) = std::io::stdin().as_fd().try_clone_to_owned() else {
+        return Box::new(std::io::stdin());
+    };
+    // SAFETY: descriptor 0 is this process's standard input; its only other
+    // user is `std::io::stdin()`, which this host does not read after the
+    // replies moved to the private duplicate above. Closing it frees slot 0,
+    // which the next `open` takes, as POSIX gives the lowest free descriptor.
+    drop(unsafe { OwnedFd::from_raw_fd(0) });
+    if let Ok(empty) = std::fs::File::open("/dev/null")
+        && empty.as_raw_fd() == 0
+    {
+        let _ = empty.into_raw_fd();
+    }
+    Box::new(std::fs::File::from(replies))
+}
+
+#[cfg(all(not(unix), not(feature = "engine")))]
+fn take_reply_input() -> Box<dyn Read + Send> {
+    Box::new(std::io::stdin())
 }
 
 #[cfg(not(feature = "engine"))]
 impl SnapshotRpcClient {
+    /// The client over the pipes the engine started this host with. Replies
+    /// arrive on standard input, so on Unix the pipe is moved to a private
+    /// descriptor first and standard input becomes empty: a rule, or a process
+    /// a rule starts, that reads standard input sees end of input instead of
+    /// waiting on, or consuming, the engine's replies.
     pub(crate) fn stdio() -> Self {
         Self {
             transport: std::sync::Mutex::new((
-                std::io::BufReader::new(std::io::stdin()),
+                std::io::BufReader::new(take_reply_input()),
                 std::io::BufWriter::new(std::io::stdout()),
             )),
         }

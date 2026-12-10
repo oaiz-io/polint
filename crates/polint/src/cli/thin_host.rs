@@ -28,8 +28,8 @@ use crate::ignores::apply_ignores;
 use crate::rule_manifest::{InspectRuleReport, RuleManifest, RuleManifestWire};
 use crate::snapshot_protocol::{
     ChildMessage, EngineQueryRequest, EngineQueryResponse, HOST_INFO_MAGIC, HostExecutionMode,
-    HostInfo, HostRuleEntry, SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection, SnapshotHeader,
-    WireRuleOptions, read_frame, timings_from_nanos, timings_to_nanos, write_frame,
+    HostInfo, HostInfoHeader, HostRuleEntry, SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection,
+    SnapshotHeader, WireRuleOptions, read_frame, timings_from_nanos, timings_to_nanos, write_frame,
     write_snapshot_to_writer,
 };
 
@@ -48,18 +48,20 @@ struct CachedHostProbe {
 /// Probes whether `binary` is a thin-SDK rule host, returning its [`HostInfo`]
 /// when it speaks the current snapshot protocol in [`HostExecutionMode::ThinSdk`].
 ///
-/// Static mock binaries and legacy embedded-engine hosts return `Ok(None)` so
-/// callers fall through to direct embedded execution without error.
+/// Static mock binaries and embedded-engine hosts return `Ok(None)` so callers
+/// fall through to direct embedded execution. A thin-SDK host built for another
+/// snapshot protocol is an error naming both versions: this engine cannot run
+/// it, and no other execution path can either.
 pub(super) fn probe_thin_sdk_host(
     root: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
-) -> Option<HostInfo> {
+) -> Result<Option<HostInfo>> {
     let identity = binary_identity(binary);
     if let Some((ref canonical, len, mtime_nanos)) = identity
         && let Some(cached) = read_cached_probe(cache_layout, canonical, len, mtime_nanos)
     {
-        return cached.filter(|info| info.mode == HostExecutionMode::ThinSdk);
+        return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
     }
 
     let mut command = ProcessCommand::new(binary);
@@ -70,9 +72,33 @@ pub(super) fn probe_thin_sdk_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_local_rule_host_env(&mut command, cache_layout);
-    let output = command.output().ok()?;
+    let Ok(output) = command.output() else {
+        return Ok(None);
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
+    }
+
+    if let Ok(header) = serde_json::from_slice::<HostInfoHeader>(&output.stdout)
+        && header.magic == HOST_INFO_MAGIC
+        && header.protocol_version != SNAPSHOT_PROTOCOL_VERSION
+        && header.mode != serde_json::to_value(HostExecutionMode::Embedded).ok()
+    {
+        bail!(
+            "rule host {} was built with the polint {} SDK, which speaks thin-SDK snapshot \
+             protocol {}; this polint {} engine speaks protocol {}. Build the rule pack against \
+             polint {} or install the polint engine matching its SDK",
+            binary.display(),
+            if header.sdk_version.is_empty() {
+                "(unknown)"
+            } else {
+                header.sdk_version.as_str()
+            },
+            header.protocol_version,
+            env!("CARGO_PKG_VERSION"),
+            SNAPSHOT_PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION"),
+        );
     }
 
     let probed = serde_json::from_slice::<HostInfo>(&output.stdout)
@@ -85,7 +111,7 @@ pub(super) fn probe_thin_sdk_host(
         write_cached_probe(cache_layout, canonical, len, mtime_nanos, probed.as_ref());
     }
 
-    probed.filter(|info| info.mode == HostExecutionMode::ThinSdk)
+    Ok(probed.filter(|info| info.mode == HostExecutionMode::ThinSdk))
 }
 
 fn binary_identity(binary: &Path) -> Option<(String, u64, u128)> {

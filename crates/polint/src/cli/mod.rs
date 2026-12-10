@@ -651,6 +651,17 @@ pub(crate) fn run() -> Result<u8> {
         .try_init()
         .ok();
 
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            crate::snapshot_protocol::ENGINE_INFO_SUBCOMMAND,
+        ))
+    {
+        println!(
+            "{}",
+            serde_json::to_string(&crate::snapshot_protocol::EngineInfo::current())?
+        );
+        return Ok(0);
+    }
     let cli = Cli::parse();
     crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
     match cli.command {
@@ -4548,7 +4559,11 @@ fn execute_compiled_rule_host(
     changed_files: Option<&Path>,
     host_args: &[OsString],
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
-    if let Some(host_info) = thin_host::probe_thin_sdk_host(root, binary, cache_layout) {
+    let probed = match thin_host::probe_thin_sdk_host(root, binary, cache_layout) {
+        Ok(probed) => probed,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Some(host_info) = probed {
         return Some(thin_host::run_thin_sdk_rule_host(
             root,
             manifest,
@@ -4794,7 +4809,19 @@ fn build_local_rule_host_binary(
         &output.stdout,
         &cache_layout.rules_target_dir(),
         &LocalRuleHostProfile::from_env().target_subdirectory(),
+        manifest_default_run(manifest).as_deref(),
     ))
+}
+
+/// The `package.default-run` binary name a rule package's manifest declares.
+fn manifest_default_run(manifest: &Path) -> Option<String> {
+    let text = fs::read_to_string(manifest).ok()?;
+    let document = text.parse::<toml::Table>().ok()?;
+    document
+        .get("package")?
+        .get("default-run")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// The one executable a rule-host build produced, or `None` when the build
@@ -4802,13 +4829,14 @@ fn build_local_rule_host_binary(
 ///
 /// A build script is an executable cargo builds and never the host, so only
 /// binary targets are considered, and only those under the profile directory of
-/// the target directory polint pinned. A package declaring several binaries is
-/// one `cargo run` could not have resolved either, so it is refused rather than
-/// guessed at.
+/// the target directory polint pinned. A package declaring several binaries
+/// names its host with `default-run`, as `cargo run` requires; without it the
+/// build is refused rather than guessed at.
 fn built_rule_host_binary(
     stdout: &[u8],
     rules_target_dir: &Path,
     profile_directory: &str,
+    default_run: Option<&str>,
 ) -> Option<PathBuf> {
     let mut executables = std::str::from_utf8(stdout)
         .ok()?
@@ -4831,8 +4859,17 @@ fn built_rule_host_binary(
         .collect::<Vec<_>>();
     executables.sort();
     executables.dedup();
-    match executables.as_slice() {
-        [only] => Some(only.clone()),
+    match (executables.as_slice(), default_run) {
+        ([only], _) => Some(only.clone()),
+        ([_, _, ..], Some(name)) => {
+            let mut named = executables
+                .iter()
+                .filter(|executable| executable.file_stem().is_some_and(|stem| stem == name));
+            match (named.next(), named.next()) {
+                (Some(only), None) => Some(only.clone()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -4979,7 +5016,7 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
     let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
 
     if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(host_info) = thin_host::probe_thin_sdk_host(root, &binary, &cache_layout)
+        && let Some(host_info) = thin_host::probe_thin_sdk_host(root, &binary, &cache_layout)?
     {
         return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
     }

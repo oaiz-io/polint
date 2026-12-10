@@ -14556,7 +14556,13 @@ fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
         .to_string_lossy()
         .replace('\\', "/");
 
-    let run_pack = |features_clause: &str, pkg_suffix: &str| -> (String, String) {
+    // Each pack also carries what a thin host must handle like an embedded
+    // one: a helper binary next to the host named by `default-run`, a rule that
+    // reads standard input before its first engine query, and (on Unix) a
+    // source file whose name is not UTF-8.
+    let run_pack = |features_clause: &str,
+                    pkg_suffix: &str|
+     -> (String, String, tempfile::TempDir, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let target_dir = tempfile::tempdir().unwrap();
         write_file(
@@ -14597,6 +14603,7 @@ name = "polint-thin-sdk-test-{pkg_suffix}"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "polint-thin-sdk-test-{pkg_suffix}"
 
 [dependencies]
 polint = {{ path = "{polint_path}"{features_clause} }}
@@ -14605,6 +14612,20 @@ polint = {{ path = "{polint_path}"{features_clause} }}
 "#
             ),
         );
+        write_file(
+            &dir.path().join(".polint/rules/src/bin/helper.rs"),
+            "fn main() {}\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            write_file(
+                &dir.path()
+                    .join("src")
+                    .join(std::ffi::OsStr::from_bytes(b"caf\xff.ts")),
+                "import { other } from \"legacy/other\";\nexport const value = other;\n",
+            );
+        }
         write_file(
             &dir.path().join(".polint/rules/src/main.rs"),
             r#"
@@ -14623,6 +14644,8 @@ fn thin_import_and_guard(
     call_graph: CallGraph<'_>,
     control_flow: ControlFlow<'_>,
 ) -> RuleResult {
+    let mut byte = [0_u8; 1];
+    let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
     let prefix = ctx
         .options()
         .settings
@@ -14677,12 +14700,13 @@ fn main() -> ExitCode {
                 .assert()
                 .success(),
         );
-        (check_out, inspect_out)
+        (check_out, inspect_out, dir, target_dir)
     };
 
-    let (thin_check, thin_inspect) =
+    let (thin_check, thin_inspect, thin_dir, thin_target) =
         run_pack(r#", default-features = false, features = ["sdk"]"#, "thin");
-    let (embedded_check, embedded_inspect) = run_pack("", "embedded");
+    let (embedded_check, embedded_inspect, _embedded_dir, _embedded_target) =
+        run_pack("", "embedded");
 
     let thin_json: serde_json::Value = serde_json::from_str(&thin_check).unwrap();
     let diagnostics = thin_json["diagnostics"].as_array().unwrap();
@@ -14708,4 +14732,59 @@ fn main() -> ExitCode {
         thin_inspect, embedded_inspect,
         "thin SDK inspect JSON must match embedded engine byte-for-byte"
     );
+
+    #[cfg(unix)]
+    assert!(
+        thin_check.contains("legacy/other"),
+        "a file whose name is not UTF-8 is still checked: {thin_check}"
+    );
+
+    // Run directly, a thin host hands `check` to the installed engine, and only
+    // to one that speaks its protocol.
+    let host = thin_target.path().join("debug").join(format!(
+        "polint-thin-sdk-test-thin{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let direct = |engine: &std::path::Path| {
+        let mut command = assert_cmd::Command::new(&host);
+        command
+            .current_dir(thin_dir.path())
+            .env("POLINT_ENGINE_BIN", engine)
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_PROFILE", "dev")
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ]);
+        command.assert()
+    };
+    let delegated = stdout_string(direct(&assert_cmd::cargo::cargo_bin("polint")).success());
+    assert_eq!(
+        delegated, thin_check,
+        "a directly run thin host reports what `polint check` reports"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // An engine that predates thin-SDK hosts ignores the delegation and
+        // reports a clean run.
+        let old_engine = thin_dir.path().join("old-polint");
+        std::fs::write(
+            &old_engine,
+            "#!/bin/sh\necho '{\"diagnostics\":[]}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = direct(&old_engine).failure();
+        let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains("cannot run it"),
+            "an engine without thin-SDK support is refused, got: {stderr}"
+        );
+    }
 }
