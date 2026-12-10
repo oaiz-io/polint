@@ -75,6 +75,9 @@ const CACHE_DIR_NAME: &str = "polint";
 /// The store's directory inside polint's cache directory.
 const STORE_DIR_NAME: &str = "store";
 
+/// The shared Cargo target directory inside polint's user cache directory.
+const RULES_TARGET_DIR_NAME: &str = "rules-target";
+
 /// The values of [`POLINT_CACHE_STORE_ENV`] that turn sharing off.
 const OFF_VALUES: [&str; 3] = ["off", "disabled", "none"];
 
@@ -161,7 +164,7 @@ pub(crate) struct TargetLock {
 
 impl TargetLock {
     pub(crate) fn acquire(target_dir: &Path) -> Option<Self> {
-        std::fs::create_dir_all(target_dir).ok()?;
+        create_dir_all_private(target_dir).ok()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -552,6 +555,39 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The machine-global Cargo target directory for repo-local rule hosts, or
+/// `None` when sharing is turned off or no user cache directory is available.
+pub(crate) fn shared_rules_target_dir_from_env() -> Option<PathBuf> {
+    resolve_shared_rules_target_dir(
+        std::env::var(POLINT_CACHE_STORE_ENV).ok().as_deref(),
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+fn resolve_shared_rules_target_dir(
+    store_override: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(value) = store_override {
+        let trimmed = value.trim();
+        if OFF_VALUES
+            .iter()
+            .any(|off| trimmed.eq_ignore_ascii_case(off))
+        {
+            return None;
+        }
+    }
+    Some(
+        platform_cache_dir(xdg_cache_home, local_app_data, home)?
+            .join(CACHE_DIR_NAME)
+            .join(RULES_TARGET_DIR_NAME),
+    )
+}
+
 /// Create `dir` and its parents, private to the invoking user.
 ///
 /// polint owns the directories it creates under the store root, so it creates
@@ -560,7 +596,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// runs. A directory that already exists keeps whatever mode it has — that one
 /// is the user's own to choose.
 #[cfg(unix)]
-fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     std::fs::DirBuilder::new()
@@ -570,7 +606,7 @@ fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
@@ -856,15 +892,25 @@ pub(crate) fn build_fingerprint(
     ] {
         digest.line(key, &optional_file_digest(&repo_root.join(relative))?);
     }
-    for (index, config) in
-        cargo_config_files(rule_pkg_dir, repo_root, environment.cargo_home.clone())
-            .iter()
-            .enumerate()
-    {
+    for name in CARGO_CONFIG_NAMES {
+        let path = rule_pkg_dir.join(".cargo").join(name);
         digest.line(
-            &format!("cargo_config_{index:03}"),
-            &optional_file_digest(config)?,
+            &format!("package_cargo_config_{name}"),
+            &optional_file_digest(&path)?,
         );
+    }
+    for (index, (name, config)) in ancestor_cargo_config_files(repo_root)?.iter().enumerate() {
+        digest.line(
+            &format!("ancestor_cargo_config_{index:03}_{name}"),
+            &file_digest(config).ok()?,
+        );
+    }
+    for name in CARGO_CONFIG_NAMES {
+        let value = match &environment.cargo_home {
+            Some(home) => optional_file_digest(&home.join(name))?,
+            None => ABSENT.to_string(),
+        };
+        digest.line(&format!("cargo_home_cargo_config_{name}"), &value);
     }
     for (index, manifest) in ancestor_files(rule_pkg_dir, "Cargo.toml")?
         .iter()
@@ -1059,6 +1105,32 @@ fn package_files(rule_pkg_dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Option<Ve
         }
     }
     Some(out)
+}
+
+/// Existing `.cargo/config*` files from `repo_root` through every ancestor.
+///
+/// Only existing files are included so two checkouts at different directory
+/// depths with no ancestor Cargo configs produce the same fingerprint, while an
+/// unreadable or non-regular entry fails closed.
+fn ancestor_cargo_config_files(repo_root: &Path) -> Option<Vec<(&'static str, PathBuf)>> {
+    let mut files = Vec::new();
+    for ancestor in repo_root.ancestors() {
+        let dot_cargo = ancestor.join(".cargo");
+        for name in CARGO_CONFIG_NAMES {
+            let path = dot_cargo.join(name);
+            match std::fs::metadata(&path) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+                Ok(metadata) if metadata.is_file() => files.push((name, path)),
+                Ok(_) => return None,
+            }
+        }
+    }
+    Some(files)
 }
 
 /// Existing Cargo files from the package directory through every ancestor.
@@ -2457,6 +2529,66 @@ mod tests {
 
         std::fs::remove_file(&binary).expect("remove the host");
         assert_eq!(binary_recorded_by_stamp(&built, &"ab".repeat(32)), None);
+    }
+
+    #[test]
+    fn identical_repos_at_different_directory_depths_share_one_key() {
+        let temp = temp_dir("checkout-depth");
+        let shallow_root = temp.path().join("a/repo");
+        let deep_root = temp.path().join("a/b/c/d/e/repo");
+        let shallow_pkg = rule_package(&shallow_root);
+        let deep_pkg = rule_package(&deep_root);
+        let environment = release_environment();
+
+        let shallow_fp =
+            build_fingerprint(&shallow_root, &shallow_pkg, &environment).expect("shallow fp");
+        let deep_fp = build_fingerprint(&deep_root, &deep_pkg, &environment).expect("deep fp");
+        assert_eq!(
+            shallow_fp, deep_fp,
+            "absent ancestor .cargo/config* files must not depend on directory depth"
+        );
+
+        write(
+            &temp.path().join("a/b/.cargo/config.toml"),
+            "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+        );
+        let deep_with_config =
+            build_fingerprint(&deep_root, &deep_pkg, &environment).expect("deep fp with config");
+        assert_ne!(
+            deep_fp, deep_with_config,
+            "an existing ancestor .cargo/config.toml must still change the fingerprint"
+        );
+    }
+
+    #[test]
+    fn shared_rules_target_dir_follows_platform_cache_and_honors_store_off() {
+        let home = if cfg!(windows) {
+            None
+        } else {
+            Some("/home/dev")
+        };
+        let xdg = if cfg!(target_os = "linux") {
+            Some("/xdg-cache")
+        } else {
+            None
+        };
+        let local = if cfg!(windows) {
+            Some("C:\\Users\\dev\\AppData\\Local")
+        } else {
+            None
+        };
+
+        let resolved = resolve_shared_rules_target_dir(None, xdg, local, home)
+            .expect("shared rules-target dir");
+        assert!(resolved.ends_with(Path::new("polint").join("rules-target")));
+
+        for off in ["off", "OFF", "disabled", "none"] {
+            assert_eq!(
+                resolve_shared_rules_target_dir(Some(off), xdg, local, home),
+                None,
+                "POLINT_CACHE_STORE={off} must disable shared rules-target"
+            );
+        }
     }
 
     #[test]

@@ -85,7 +85,7 @@ impl HostLease {
     pub(crate) fn acquire(target_dir: &Path, manifest: &Path) -> Option<Self> {
         let package = manifest_package_name(manifest)?;
         let dir = target_dir.join(LEASES_DIR_NAME);
-        std::fs::create_dir_all(&dir).ok()?;
+        super::rules_store::create_dir_all_private(&dir).ok()?;
         let path = dir.join(format!("{package}.lock"));
         // An eviction deletes a lease file while it holds the lock exclusively.
         // A file opened just before that deletion is no longer the lease, so the

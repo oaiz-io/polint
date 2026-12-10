@@ -529,3 +529,58 @@ fn a_check_over_the_rules_target_budget_evicts_only_hosts_nobody_holds() {
     assert!(host(first.path()).is_file());
     assert!(!host(second.path()).exists());
 }
+
+/// Local checkouts without explicit cache overrides default to one shared
+/// machine-wide `rules-target` directory so a second checkout with an edited
+/// rule reuses dependency artifacts instead of building under its own
+/// `.polint/cache/rules-target`.
+#[test]
+fn local_checkouts_share_machine_wide_rules_target_by_default() {
+    let user_cache = tempfile::tempdir().expect("create user cache root");
+    let first = fixture_workspace();
+    let second = fixture_workspace();
+    write_file(
+        &second.path().join(".polint/rules/src/main.rs"),
+        "fn main() {\n    // edited rule source\n    println!(\"{{\\\"diagnostics\\\":[]}}\");\n}\n",
+    );
+
+    let expected_shared_target = if cfg!(target_os = "macos") {
+        user_cache.path().join("Library/Caches/polint/rules-target")
+    } else {
+        user_cache.path().join("polint/rules-target")
+    };
+
+    for workspace in [first.path(), second.path()] {
+        let mut command = polint_cmd();
+        command
+            .current_dir(workspace)
+            .env_remove("POLINT_RULES_TARGET_DIR")
+            .env_remove("POLINT_CACHE_DIR")
+            .env_remove("POLINT_CACHE_STORE")
+            .env_remove("GITHUB_ACTIONS")
+            .env("XDG_CACHE_HOME", user_cache.path())
+            .env("HOME", user_cache.path())
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success();
+        assert!(
+            !workspace.join(".polint/cache/rules-target").exists(),
+            "local checkouts should build in the shared rules-target, not per-repo"
+        );
+    }
+
+    assert!(
+        expected_shared_target
+            .join("debug")
+            .join(static_host_package(first.path()))
+            .is_file(),
+        "first checkout's host should be built in the shared rules-target"
+    );
+    assert!(
+        expected_shared_target
+            .join("debug")
+            .join(static_host_package(second.path()))
+            .is_file(),
+        "second checkout's edited host should also be built in the shared rules-target"
+    );
+}

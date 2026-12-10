@@ -46,7 +46,14 @@ polint cache clean
 
 Set `POLINT_CACHE_DIR` to move the whole cache root, or
 `POLINT_RULES_TARGET_DIR` to move only the repo-local rule-host Cargo target
-directory. Repo-local rule hosts run with Cargo's `release` profile by default;
+directory. Locally, when neither `POLINT_RULES_TARGET_DIR` nor
+`POLINT_CACHE_DIR` is set (and `POLINT_CACHE_STORE` is not `off` / `disabled` /
+`none` and `GITHUB_ACTIONS` is not `true`), rule-host builds share one
+machine-wide `rules-target` directory under the platform user cache directory
+(`$XDG_CACHE_HOME/polint/rules-target`, `~/.cache/polint/rules-target`,
+`~/Library/Caches/polint/rules-target`, or `%LOCALAPPDATA%\polint\rules-target`)
+so fresh worktrees and rule edits reuse already-compiled `polint` dependencies.
+Repo-local rule hosts run with Cargo's `release` profile by default;
 set `POLINT_RULES_PROFILE=dev` for faster unoptimized local rule development, or
 to another Cargo profile name to build with `--profile <name>`.
 
