@@ -2739,3 +2739,9 @@ mod deferred_metadata_tests {
         assert_eq!(metadata_rows(&db), metadata_rows(&restore(false)));
     }
 }
+
+#[cfg(test)]
+mod multi_pass_reference;
+
+#[cfg(test)]
+mod single_pass_oracle_tests;

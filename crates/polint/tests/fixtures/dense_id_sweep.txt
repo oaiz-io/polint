@@ -2,7 +2,7 @@
 # Regenerate: POLINT_UPDATE_DENSE_ID_BASELINE=1 cargo test -p polint --test internal_architecture dense_id_sweep --locked
 # Entry: <sha256 of (repo-relative path, enclosing fn/impl item, whitespace-collapsed line)>  <command>  <scope>  <count>
 # dot0: 160 hits, 41 test-only, 119 non-test
-# debug: 757 hits, 413 test-only, 344 non-test
+# debug: 758 hits, 414 test-only, 344 non-test
 # raw: 0 hits, 0 test-only, 0 non-test
 # other-debug: 134 hits, 134 test-only, 0 non-test
 0038500d6decf3dbeb069116d00d773912c3b88e191bbf9f87efeb9a70451dd1  debug  non-test  1
@@ -927,6 +927,7 @@ f1b59db19f756fdcda37746d50b428cbc2e2cd780c9e1fc1c322cda3fd2f3105  other-debug  t
 f1e1d1ff7f59cb0327b3ffd4201fffd04c1b9334ff18ba91164a818fe5324473  debug  non-test  1
 f244661658d7193f175e356b81daf1f8fd43cea0b22a5820adc29aa9fc04c917  dot0  non-test  1
 f26c33fffbd5ef51170f5facf3c71cc85b71ff018bc9a1c2e14813784a6e4a61  debug  non-test  1
+f28131a980bcf71a7cf1cab3685268418a7beb5beb7e2b30cd77c54319f44a22  debug  test  1
 f2e7a1695df32c535650e83ca62544feefcdb720735d6a7568c0190c828b0b46  dot0  non-test  1
 f30d74256371425d726d2812efc729ba73133a9c8573204929c2fe4322213ba9  other-debug  test  1
 f3304b4c1636055b529684736a920603d16e4f4c7ba187144222e8e3536524a2  debug  non-test  1
