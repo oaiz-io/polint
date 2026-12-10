@@ -22,7 +22,7 @@ use super::invalidation::{InvalidationAction, InvalidationPlan};
 use super::keys::{LayerKey, LayerKind, PrecisionTier};
 use crate::cache::stable_hash;
 
-pub(crate) const LAYER_CACHE_MANIFEST_SCHEMA: &str = "polint-layer-cache-manifest-2";
+pub(crate) const LAYER_CACHE_MANIFEST_SCHEMA: &str = "polint-layer-cache-manifest-3";
 // A manifest lists one dependency edge per tracked input, so on a large repo it
 // is naturally large. The ceiling only bounds how much is read from disk; a
 // manifest above it is treated as unreadable and evicted, which silently makes
@@ -110,6 +110,12 @@ fn manifest_dependency_order(left: &DependencyEdge, right: &DependencyEdge) -> s
         right.required_shape,
         &right.from,
     ))
+}
+
+fn is_sorted_and_deduped_manifest_dependencies(dependencies: &[DependencyEdge]) -> bool {
+    dependencies
+        .windows(2)
+        .all(|pair| manifest_dependency_order(&pair[0], &pair[1]) == std::cmp::Ordering::Less)
 }
 
 fn manifest_dependencies_match(left: &mut DependencyEdge, right: &mut DependencyEdge) -> bool {
@@ -219,7 +225,7 @@ impl LayerCacheStore {
     where
         T: Serialize,
     {
-        let payload = serde_json::to_vec(value)?;
+        let payload = crate::bin_codec::to_vec(value)?;
         payload_digest_for_bytes(&payload)
     }
 
@@ -258,7 +264,7 @@ impl LayerCacheStore {
         // does not deserialize the same bytes a second time.
         let mut validated = None;
         let read = self.read_payload_bytes_validated(key, |payload_bytes, manifest| {
-            let Ok(value) = serde_json::from_slice::<T>(payload_bytes) else {
+            let Ok(value) = crate::bin_codec::from_slice::<T>(payload_bytes) else {
                 return false;
             };
             if !validator(&value, manifest) {
@@ -313,24 +319,20 @@ impl LayerCacheStore {
         let Some(manifest_path) = self.managed_existing_file(&manifest_path, &manifests_dir) else {
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::InvalidEvicted);
         };
-        let Ok(raw_manifest) = crate::repo_fs::read_file_to_string_with_limit(
-            &manifest_path,
-            LAYER_CACHE_MANIFEST_MAX_BYTES,
-        ) else {
+        let Ok(raw_manifest) =
+            crate::repo_fs::read_file_with_limit(&manifest_path, LAYER_CACHE_MANIFEST_MAX_BYTES)
+        else {
             evict_file(&manifest_path);
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::Miss);
         };
-        let Ok(mut manifest) = serde_json::from_str::<LayerCacheManifest>(&raw_manifest) else {
+        let Ok(manifest) = crate::bin_codec::from_slice::<LayerCacheManifest>(&raw_manifest) else {
             evict_file(&manifest_path);
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::InvalidEvicted);
         };
-        let mut canonical_dependencies = manifest.dependencies.clone();
-        sort_and_dedup_manifest_dependencies(&mut canonical_dependencies);
-        if canonical_dependencies != manifest.dependencies {
+        if !is_sorted_and_deduped_manifest_dependencies(&manifest.dependencies) {
             evict_file(&manifest_path);
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::InvalidEvicted);
         }
-        manifest.canonicalize_dependency_sources();
         if !self.manifest_metadata_is_supported(&manifest, key) {
             evict_file(&manifest_path);
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::InvalidEvicted);
@@ -386,7 +388,7 @@ impl LayerCacheStore {
         if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
             return Err(anyhow!("unsupported layer cache manifest schema"));
         }
-        let payload = serde_json::to_vec(value)?;
+        let payload = crate::bin_codec::to_vec(value)?;
         let payload_digest = payload_digest_for_bytes(&payload)?;
         if payload_digest != manifest.payload_digest {
             return Err(anyhow!("layer cache payload digest mismatch"));
@@ -458,7 +460,7 @@ impl LayerCacheStore {
         manifest_path: &Path,
         manifest: &LayerCacheManifest,
     ) -> Result<()> {
-        self.write_layer_file_atomic(manifest_path, serde_json::to_vec(manifest)?)
+        self.write_layer_file_atomic(manifest_path, crate::bin_codec::to_vec(manifest)?)
             .with_context(|| {
                 format!("failed to write layer manifest {}", manifest_path.display())
             })?;
@@ -475,7 +477,7 @@ impl LayerCacheStore {
 
     fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
         if is_safe_digest_file_component(&digest.value) {
-            Some(self.blobs_dir().join(format!("{}.json", digest.value)))
+            Some(self.blobs_dir().join(format!("{}.bin", digest.value)))
         } else {
             None
         }
@@ -485,7 +487,7 @@ impl LayerCacheStore {
         let key_json = serde_json::to_string(key)?;
         Ok(self
             .manifests_dir()
-            .join(format!("{}.json", stable_hash(&[&key_json]))))
+            .join(format!("{}.bin", stable_hash(&[&key_json]))))
     }
 
     fn manifest_metadata_is_supported(
@@ -605,25 +607,47 @@ impl LayerCacheStore {
         let Ok(entries) = fs::read_dir(&manifests_dir) else {
             return;
         };
+        let mut evicted_blobs = foldhash::HashSet::<Digest>::default();
+        let mut retained_blobs = foldhash::HashSet::<Digest>::default();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(managed_path) = self.managed_existing_file(&path, &manifests_dir) else {
                 continue;
             };
-            let Ok(raw_manifest) = crate::repo_fs::read_file_to_string_with_limit(
-                &managed_path,
-                LAYER_CACHE_MANIFEST_MAX_BYTES,
-            ) else {
+            let Ok(raw_manifest) =
+                crate::repo_fs::read_file_with_limit(&managed_path, LAYER_CACHE_MANIFEST_MAX_BYTES)
+            else {
                 continue;
             };
-            let Ok(mut manifest) = serde_json::from_str::<LayerCacheManifest>(&raw_manifest) else {
-                continue;
-            };
-            manifest.canonicalize_dependency_sources();
-            if layer_keys_share_identity(&manifest.key, key)
-                && !invalidation_allows_manifest_reuse(&manifest, key)
-            {
+            let Ok(manifest) = crate::bin_codec::from_slice::<LayerCacheManifest>(&raw_manifest)
+            else {
+                // Evict unreadable or legacy-format manifests so stale cache
+                // files do not accumulate across schema transitions.
                 evict_file(&managed_path);
+                continue;
+            };
+            if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA
+                || (layer_keys_share_identity(&manifest.key, key)
+                    && !invalidation_allows_manifest_reuse(&manifest, key))
+            {
+                evicted_blobs.insert(manifest.payload_digest);
+                evict_file(&managed_path);
+            } else {
+                retained_blobs.insert(manifest.payload_digest);
+            }
+        }
+        if evicted_blobs.is_empty() {
+            return;
+        }
+        let blobs_dir = self.blobs_dir();
+        for digest in evicted_blobs {
+            if retained_blobs.contains(&digest) {
+                continue;
+            }
+            if let Some(blob_path) = self.blob_path(&digest)
+                && let Some(managed_blob) = self.managed_existing_file(&blob_path, &blobs_dir)
+            {
+                evict_file(&managed_blob);
             }
         }
     }
@@ -648,7 +672,7 @@ impl LayerCacheStore {
     where
         T: Serialize,
     {
-        self.write_json_bytes_inner(key, manifest, serde_json::to_vec(value)?)
+        self.write_json_bytes_inner(key, manifest, crate::bin_codec::to_vec(value)?)
     }
 
     #[cfg(test)]
@@ -660,7 +684,7 @@ impl LayerCacheStore {
     where
         T: Serialize,
     {
-        self.write_json_bytes_inner(&manifest.key, manifest, serde_json::to_vec(value)?)
+        self.write_json_bytes_inner(&manifest.key, manifest, crate::bin_codec::to_vec(value)?)
     }
 }
 
@@ -677,12 +701,10 @@ impl<T> LayerCacheReadOutcome<T> {
 }
 
 fn payload_digest_for_bytes(payload: &[u8]) -> Result<Digest> {
-    let payload = std::str::from_utf8(payload).context("layer cache payload was not UTF-8")?;
-    Ok(Digest::from_parts(
-        DigestKind::LayerOutput,
-        "layer_cache_payload",
-        &[payload],
-    ))
+    Ok(Digest {
+        kind: DigestKind::LayerOutput,
+        value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
+    })
 }
 
 fn is_safe_digest_file_component(value: &str) -> bool {
@@ -1075,7 +1097,7 @@ mod tests {
         std::fs::create_dir_all(store.manifests_dir()).unwrap();
         std::fs::write(
             store.manifest_path_for_test(layer_key),
-            serde_json::to_vec(manifest).expect("manifest serializes"),
+            crate::bin_codec::to_vec(manifest).expect("manifest serializes"),
         )
         .unwrap();
     }
@@ -1106,7 +1128,7 @@ mod tests {
         assert!(
             store
                 .blobs_dir_for_test()
-                .join(format!("{}.json", manifest.payload_digest.value))
+                .join(format!("{}.bin", manifest.payload_digest.value))
                 .exists()
         );
         assert!(store.manifest_path_for_test(&layer_key).exists());
@@ -1174,7 +1196,7 @@ mod tests {
         let payload_bytes = std::fs::metadata(
             store
                 .blobs_dir_for_test()
-                .join(format!("{}.json", manifest.payload_digest.value)),
+                .join(format!("{}.bin", manifest.payload_digest.value)),
         )
         .expect("payload metadata")
         .len();
@@ -1199,11 +1221,11 @@ mod tests {
         let manifest = manifest_for_payload(key.clone(), &payload);
         store.write_json(&manifest, &payload).unwrap();
         let path = store.manifest_path_for_test(&key);
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let rows = json["dependencies"].as_array_mut().unwrap();
-        rows.push(rows[0].clone());
-        std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let mut raw_manifest: LayerCacheManifest =
+            crate::bin_codec::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let duplicate = raw_manifest.dependencies[0].clone();
+        raw_manifest.dependencies.push(duplicate);
+        std::fs::write(path, crate::bin_codec::to_vec(&raw_manifest).unwrap()).unwrap();
         let read: LayerCacheReadOutcome<Payload> = store.read_json(&key);
         assert_eq!(read.status, LayerCacheReadStatus::InvalidEvicted);
     }
@@ -1221,7 +1243,7 @@ mod tests {
         std::fs::write(
             store
                 .blobs_dir_for_test()
-                .join(format!("{}.json", manifest.payload_digest.value)),
+                .join(format!("{}.bin", manifest.payload_digest.value)),
             "{broken",
         )
         .unwrap();
@@ -1302,7 +1324,7 @@ mod tests {
         let manifest = manifest_for_payload(key(), &payload);
         let json = serde_json::to_value(manifest).expect("manifest should serialize");
 
-        assert_eq!(json["manifest_schema"], "polint-layer-cache-manifest-2");
+        assert_eq!(json["manifest_schema"], LAYER_CACHE_MANIFEST_SCHEMA);
         assert_eq!(json["dependency_index_schema"], "polint-dependency-index-1");
         let dependencies = json["dependencies"]
             .as_array()
@@ -1591,11 +1613,11 @@ mod tests {
         store.write_json(&manifest, &payload).unwrap();
         let blob_path = store
             .blobs_dir_for_test()
-            .join(format!("{}.json", manifest.payload_digest.value));
-        let outside_payload = scratch.path().join("outside-payload.json");
+            .join(format!("{}.bin", manifest.payload_digest.value));
+        let outside_payload = scratch.path().join("outside-payload.bin");
         std::fs::write(
             &outside_payload,
-            serde_json::to_vec(&payload).expect("payload serializes"),
+            crate::bin_codec::to_vec(&payload).expect("payload serializes"),
         )
         .unwrap();
         std::fs::remove_file(&blob_path).unwrap();
@@ -1672,7 +1694,7 @@ mod tests {
         std::fs::write(
             store
                 .blobs_dir_for_test()
-                .join(format!("{}.json", manifest.payload_digest.value)),
+                .join(format!("{}.bin", manifest.payload_digest.value)),
             r#"{"items":"not-a-list"}"#,
         )
         .unwrap();
@@ -1686,7 +1708,7 @@ mod tests {
         std::fs::write(
             store
                 .blobs_dir_for_test()
-                .join(format!("{}.json", manifest.payload_digest.value)),
+                .join(format!("{}.bin", manifest.payload_digest.value)),
             b"\xff\xfe\xfd",
         )
         .unwrap();
@@ -1694,5 +1716,109 @@ mod tests {
         let corrupt_payload: LayerCacheReadOutcome<Payload> = store.read_json(&layer_key);
 
         assert_eq!(corrupt_payload.status, LayerCacheReadStatus::InvalidEvicted);
+    }
+
+    #[test]
+    fn stale_manifest_eviction_deletes_unreferenced_orphan_blobs_and_keeps_shared_blobs() {
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+        let old_key = LayerKey::new(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            "0.1.0",
+            "go-syntax-v1",
+            digest(DigestKind::ProviderParameters, "params-old"),
+            Digest::absent(DigestKind::GoLifecycle, "none"),
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            vec![digest(DigestKind::SourceText, "source-old")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let new_key = LayerKey::new(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            "0.1.0",
+            "go-syntax-v1",
+            digest(DigestKind::ProviderParameters, "params-old"),
+            Digest::absent(DigestKind::GoLifecycle, "none"),
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            vec![digest(DigestKind::SourceText, "source-new")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let other_provider_key = LayerKey::new(
+            LayerKind::TsSyntax,
+            "polint.ts.syntax",
+            "0.1.0",
+            "ts-syntax-v1",
+            digest(DigestKind::ProviderParameters, "params-ts"),
+            Digest::absent(DigestKind::TsJsLifecycle, "none"),
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            vec![digest(DigestKind::SourceText, "ts-source")],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let stale_payload = Payload {
+            items: vec!["stale".to_string()],
+        };
+        let stale_manifest = manifest_for_payload(old_key.clone(), &stale_payload);
+        store.write_json(&stale_manifest, &stale_payload).unwrap();
+        let stale_blob = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", stale_manifest.payload_digest.value));
+        assert!(stale_blob.exists());
+
+        let other_payload = Payload {
+            items: vec!["ts-kept".to_string()],
+        };
+        let other_manifest = manifest_for_payload(other_provider_key.clone(), &other_payload);
+        store.write_json(&other_manifest, &other_payload).unwrap();
+        let other_blob = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", other_manifest.payload_digest.value));
+        assert!(other_blob.exists());
+
+        // Reading a newer key for GoSyntax misses, evicts the stale GoSyntax
+        // manifest AND deletes its now-unreferenced blob while leaving the
+        // TsSyntax manifest and blob untouched.
+        let miss: LayerCacheReadOutcome<Payload> = store.read_json(&new_key);
+        assert_eq!(miss.status, LayerCacheReadStatus::Miss);
+        assert!(!store.manifest_path_for_test(&old_key).exists());
+        assert!(
+            !stale_blob.exists(),
+            "orphan blob should be removed on eviction"
+        );
+        assert!(store.manifest_path_for_test(&other_provider_key).exists());
+        assert!(other_blob.exists(), "unrelated provider blob must stay");
+
+        // When two manifests share the same blob digest, evicting one must keep
+        // the shared blob alive for the remaining manifest.
+        let shared_payload = Payload {
+            items: vec!["shared".to_string()],
+        };
+        let shared_go_manifest = manifest_for_payload(old_key.clone(), &shared_payload);
+        let shared_ts_manifest = manifest_for_payload(other_provider_key, &shared_payload);
+        store
+            .write_json(&shared_go_manifest, &shared_payload)
+            .unwrap();
+        store
+            .write_json(&shared_ts_manifest, &shared_payload)
+            .unwrap();
+        let shared_blob = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", shared_go_manifest.payload_digest.value));
+        assert!(shared_blob.exists());
+
+        let miss_shared: LayerCacheReadOutcome<Payload> = store.read_json(&new_key);
+        assert_eq!(miss_shared.status, LayerCacheReadStatus::Miss);
+        assert!(!store.manifest_path_for_test(&old_key).exists());
+        assert!(
+            shared_blob.exists(),
+            "shared blob still referenced by another manifest must stay"
+        );
     }
 }

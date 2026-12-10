@@ -867,7 +867,7 @@ fn write_symbol_graph_layer_payload(
     stats: &mut CacheStats,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Digest> {
-    let payload_bytes = match serde_json::to_vec(payload) {
+    let payload_bytes = match crate::bin_codec::to_vec(payload) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(cache_write_diagnostic("symbol graph layer", error.into()));

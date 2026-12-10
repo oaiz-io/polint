@@ -162,12 +162,9 @@ impl AnalysisCache for DisabledAnalysisCache {
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
         use crate::analysis_api::digest::DigestKind;
-        let payload = std::str::from_utf8(payload)
-            .map_err(|_| "layer cache payload was not UTF-8".to_string())?;
-        Ok(Digest::from_parts(
-            DigestKind::LayerOutput,
-            "layer_cache_payload",
-            &[payload],
-        ))
+        Ok(Digest {
+            kind: DigestKind::LayerOutput,
+            value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
+        })
     }
 }

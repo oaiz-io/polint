@@ -1626,18 +1626,32 @@ mod tests {
                 assert_eq!(deferred_facts, eager_facts, "{label}: {family}");
             }
             assert!(!eager.db.function_metrics().is_empty(), "{label}");
-            // Every provider outcome but the go.syntax identity, which a rule
-            // check keeps native: nothing it runs reads the canonical one.
+            // Every provider outcome except `polint.go.syntax` (kept native)
+            // and `polint.metrics` (derived directly in memory without
+            // persisting a layer or canonical digest on syntax-level checks).
             let outcomes = |output: &KernelOutput| {
                 output
                     .run_report
                     .provider_outcomes
                     .iter()
-                    .filter(|outcome| outcome.provider_id != "polint.go.syntax")
+                    .filter(|outcome| {
+                        outcome.provider_id != "polint.go.syntax"
+                            && outcome.provider_id != "polint.metrics"
+                    })
                     .cloned()
                     .collect::<Vec<_>>()
             };
             assert_eq!(outcomes(&deferred), outcomes(&eager), "{label}");
+            assert_eq!(
+                deferred
+                    .run_report
+                    .provider_outcomes
+                    .iter()
+                    .find(|outcome| outcome.provider_id == "polint.metrics")
+                    .map(|outcome| outcome.status),
+                Some(ProviderOutcomeStatus::Succeeded),
+                "{label}"
+            );
             // The rows the report prints, less the wall time two runs never share.
             let report_rows = |output: &KernelOutput| {
                 provider_outcome_rows(

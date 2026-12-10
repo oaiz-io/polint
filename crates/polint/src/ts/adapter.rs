@@ -151,7 +151,7 @@ pub fn analyze_files_with_plan_options_and_cache_stats(
     let mut validated_payload: Option<SyntaxLayerPayload> = None;
     let read = {
         let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-            let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+            let Ok(payload) = crate::bin_codec::from_slice::<SyntaxLayerPayload>(bytes) else {
                 return false;
             };
             if !validate_syntax_layer_payload(&payload, digests, TS_SYNTAX_LAYER_SCHEMA, files) {
@@ -424,7 +424,7 @@ fn write_syntax_layer_payload(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Digest> {
     let output_digest = payload.output_digest.clone()?;
-    let payload_bytes = match serde_json::to_vec(payload) {
+    let payload_bytes = match crate::bin_codec::to_vec(payload) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(cache_write_diagnostic(
@@ -4766,7 +4766,7 @@ mod layer_digest_tests {
         let mut validated_digest = None;
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let payload = serde_json::from_slice::<SyntaxLayerPayload>(bytes)
+                let payload = crate::bin_codec::from_slice::<SyntaxLayerPayload>(bytes)
                     .expect("written payload parses");
                 let recorded = payload
                     .output_digest
@@ -4813,23 +4813,23 @@ mod layer_digest_tests {
         .expect("layer cache write records an output digest");
 
         let (_, other) = payload_for("export function other() {}\n");
-        let payload_bytes = serde_json::to_vec(&payload).expect("payload serializes");
+        let payload_bytes = crate::bin_codec::to_vec(&payload).expect("payload serializes");
         let payload_digest = DisabledAnalysisCache
             .payload_digest_for_json_bytes(&payload_bytes)
             .expect("payload digest");
         let blob = cache_root
             .join("layers")
             .join("blobs")
-            .join(format!("{}.json", payload_digest.value));
+            .join(format!("{}.bin", payload_digest.value));
         std::fs::write(
             &blob,
-            serde_json::to_vec(&other).expect("substitute payload serializes"),
+            crate::bin_codec::to_vec(&other).expect("substitute payload serializes"),
         )
         .expect("write substituted blob");
 
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+                let Ok(payload) = crate::bin_codec::from_slice::<SyntaxLayerPayload>(bytes) else {
                     return false;
                 };
                 validate_syntax_layer_payload(&payload, digests, TS_SYNTAX_LAYER_SCHEMA, &files)

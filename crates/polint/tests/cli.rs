@@ -3072,18 +3072,21 @@ fn syntax_layer_manifest_signatures(cache_root: &Path) -> BTreeSet<String> {
 }
 
 fn syntax_layer_manifest_signature(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let provider_id = json.pointer("/key/provider_id")?.as_str()?;
-    if !matches!(provider_id, "polint.go.syntax" | "polint.ts.syntax") {
+    let raw = fs::read(path).ok()?;
+    let lossy = String::from_utf8_lossy(&raw);
+    let provider_id = if lossy.contains("polint.go.syntax") {
+        "polint.go.syntax"
+    } else if lossy.contains("polint.ts.syntax") {
+        "polint.ts.syntax"
+    } else {
         return None;
-    }
-    let output_kind = json.pointer("/output_digest/kind")?.as_str()?;
-    let output_value = json.pointer("/output_digest/value")?.as_str()?;
+    };
     let file_name = path.file_name()?.to_string_lossy();
-    Some(format!(
-        "{provider_id}|{file_name}|{output_kind}:{output_value}"
-    ))
+    let hex = raw
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(format!("{provider_id}|{file_name}|{hex}"))
 }
 
 fn assert_layer_cache_vocabulary_is_internal(public_json: &str) {
@@ -7353,7 +7356,10 @@ fn collect_cache_json_paths(current: &Path, paths: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_cache_json_paths(&path, paths);
-        } else if path.extension().is_some_and(|ext| ext == "json") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "bin")
+        {
             paths.push(path);
         }
     }
@@ -7368,7 +7374,10 @@ fn collect_cache_json_file_names(root: &Path, current: &Path, names: &mut BTreeS
         let path = entry.path();
         if path.is_dir() {
             collect_cache_json_file_names(root, &path, names);
-        } else if path.extension().is_some_and(|ext| ext == "json") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "bin")
+        {
             let relative = path
                 .strip_prefix(root)
                 .unwrap_or_else(|_| panic!("cache path outside root: {}", path.display()));
@@ -12858,8 +12867,8 @@ fn check_cache_writes_fact_metadata() {
     );
 
     assert!(cache_json_count(temp.path()) >= 2);
-    let cache_entry =
-        fs::read_to_string(cache_json_paths(temp.path()).into_iter().next().unwrap()).unwrap();
+    let cache_bytes = fs::read(cache_json_paths(temp.path()).into_iter().next().unwrap()).unwrap();
+    let cache_entry = String::from_utf8_lossy(&cache_bytes);
     assert!(!cache_entry.contains("export function Button"));
     assert!(!cache_entry.contains("package payment"));
 }

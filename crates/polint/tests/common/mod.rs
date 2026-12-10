@@ -126,7 +126,10 @@ fn cache_json_count_in(path: &Path) -> usize {
             let path = entry.path();
             if path.is_dir() {
                 cache_json_count_in(&path)
-            } else if path.extension().is_some_and(|ext| ext == "json") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "bin")
+            {
                 1
             } else {
                 0

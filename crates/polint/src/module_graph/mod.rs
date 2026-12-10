@@ -2583,9 +2583,9 @@ mod tests {
 
         assert_eq!(result.cache_stats.writes, 1);
         let payload_path = first_layer_file(&cache_root, "blobs");
-        let payload_text = fs::read_to_string(payload_path).expect("payload JSON readable");
+        let payload_bytes = fs::read(payload_path).expect("payload binary readable");
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_text).expect("payload is JSON");
+            crate::bin_codec::from_slice(&payload_bytes).expect("payload decodes");
         assert_eq!(payload["schema"], "module-graph-facts-v4");
         for field in [
             "workspace_roots",
@@ -2602,6 +2602,7 @@ mod tests {
                 "{field} should contain normalized topology rows"
             );
         }
+        let payload_text = String::from_utf8_lossy(&payload_bytes);
         assert!(!payload_text.contains(temp.path().to_string_lossy().as_ref()));
         assert!(!payload_text.contains("import React from 'react'"));
     }

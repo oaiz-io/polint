@@ -117,6 +117,85 @@ pub fn derive_requested_metrics(
     })
 }
 
+/// Derive file, function, and complexity metrics directly in memory from the
+/// current database without building a canonical projection or touching the
+/// on-disk metrics layer cache.
+pub fn derive_requested_metrics_direct(db: &(impl AnalysisHost + Sync + ?Sized)) -> MetricsOutput {
+    use rayon::prelude::*;
+
+    let files = db.files();
+    let max_file_id = files
+        .iter()
+        .map(|file| file.id.raw() as usize)
+        .max()
+        .unwrap_or(0);
+    let mut function_counts = vec![0u32; max_file_id.saturating_add(1)];
+    let functions = db.functions();
+    let mut non_synthetic_count = 0usize;
+    for function in functions {
+        if is_synthetic_ts_js_module_function(function) {
+            continue;
+        }
+        non_synthetic_count += 1;
+        let idx = function.file.raw() as usize;
+        if let Some(slot) = function_counts.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    let file_metrics = files
+        .par_iter()
+        .map(|file| {
+            let function_count = function_counts
+                .get(file.id.raw() as usize)
+                .copied()
+                .unwrap_or(0);
+            FileMetricFact::new(
+                file.id,
+                file.language,
+                u32::try_from(file.line_count()).unwrap_or(u32::MAX),
+                u32::try_from(file.non_empty_line_count()).unwrap_or(u32::MAX),
+                u32::try_from(file.byte_count()).unwrap_or(u32::MAX),
+                function_count,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut function_metrics = Vec::with_capacity(non_synthetic_count);
+    let mut complexity_metrics = Vec::with_capacity(non_synthetic_count);
+    for function in functions {
+        if is_synthetic_ts_js_module_function(function) {
+            continue;
+        }
+        function_metrics.push(FunctionMetricFact::new(
+            function.id,
+            function.file,
+            function.name.clone(),
+            function.span.clone(),
+            function.language,
+            span_line_count(&function.span),
+            function
+                .span
+                .end_byte
+                .saturating_sub(function.span.start_byte),
+        ));
+        complexity_metrics.push(ComplexityMetricFact::new(
+            function.id,
+            function.file,
+            function.name.clone(),
+            function.span.clone(),
+            function.language,
+            function.cyclomatic_complexity,
+        ));
+    }
+
+    MetricsOutput {
+        file_metrics,
+        function_metrics,
+        complexity_metrics,
+    }
+}
+
 /// Return source files in stable relative-path order.
 pub fn sorted_files(db: &(impl AnalysisHost + ?Sized)) -> Vec<&SourceFile> {
     let mut files = db.files().iter().collect::<Vec<_>>();

@@ -54,12 +54,12 @@ impl FsAnalysisCache {
 
     fn manifest_path(&self, key: &LayerCacheKeyParts) -> PathBuf {
         self.manifests_dir()
-            .join(format!("{}.json", layer_key_hash(key)))
+            .join(format!("{}.bin", layer_key_hash(key)))
     }
 
     fn blob_path(&self, payload_digest: &Digest) -> PathBuf {
         self.blobs_dir()
-            .join(format!("{}.json", payload_digest.value))
+            .join(format!("{}.bin", payload_digest.value))
     }
 }
 
@@ -135,7 +135,7 @@ impl AnalysisCache for FsAnalysisCache {
             ReadBytes::Ok(bytes) => bytes,
         };
 
-        let Ok(manifest) = serde_json::from_slice::<LayerManifest>(&raw_manifest) else {
+        let Ok(manifest) = crate::bin_codec::from_slice::<LayerManifest>(&raw_manifest) else {
             let _ = fs::remove_file(&manifest_path);
             return LayerCacheReadOutcome {
                 status: LayerCacheReadStatus::InvalidEvicted,
@@ -221,7 +221,8 @@ impl AnalysisCache for FsAnalysisCache {
             output_digest: output_digest.clone(),
             payload_digest: payload_digest.clone(),
         };
-        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
+        let manifest_bytes =
+            crate::bin_codec::to_vec(&manifest).map_err(|error| error.to_string())?;
         let manifest_path = self.manifest_path(key);
         repo_fs::write_file_atomic_no_symlink(&manifest_path, manifest_bytes)
             .map_err(|error| error.to_string())?;
@@ -230,13 +231,10 @@ impl AnalysisCache for FsAnalysisCache {
     }
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
-        let payload = std::str::from_utf8(payload)
-            .map_err(|_| "layer cache payload was not UTF-8".to_string())?;
-        Ok(Digest::from_parts(
-            DigestKind::LayerOutput,
-            "layer_cache_payload",
-            &[payload],
-        ))
+        Ok(Digest {
+            kind: DigestKind::LayerOutput,
+            value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
+        })
     }
 }
 

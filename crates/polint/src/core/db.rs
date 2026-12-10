@@ -4520,6 +4520,10 @@ impl AnalysisDb {
         self.skip_in_memory_digests
     }
 
+    pub(crate) fn is_syntax_metadata_deferred(&self) -> bool {
+        self.defer_syntax_metadata
+    }
+
     pub(crate) fn deferred_syntax_metadata_len(&self) -> usize {
         let metrics = if self.deferred_metric_metadata {
             self.file_metrics().len()
