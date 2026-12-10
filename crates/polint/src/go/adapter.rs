@@ -1721,7 +1721,7 @@ fn stable_call_name(source: &str, node: Node<'_>) -> Option<String> {
     }
     if !raw
         .bytes()
-        .any(|byte| byte.is_ascii_whitespace() || byte >= 0x80)
+        .any(|byte| is_split_whitespace_ascii(byte) || byte >= 0x80)
     {
         if raw.starts_with("func") {
             return None;
@@ -1780,9 +1780,6 @@ fn is_anonymous_struct_table_prefix(
     let Some(type_text) = source.get(composite_start..literal_start) else {
         return false;
     };
-    if !type_text.contains("struct") {
-        return false;
-    }
     let compact = type_text
         .chars()
         .filter(|character| !character.is_whitespace())
@@ -2265,13 +2262,23 @@ fn push_branch_into(
     ));
 }
 
+/// ASCII bytes that `str::split_whitespace` splits on. Unlike
+/// `u8::is_ascii_whitespace`, this includes the vertical tab (`0x0B`), which
+/// Unicode `White_Space` covers.
+fn is_split_whitespace_ascii(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0x0B
+}
+
 fn normalize_branch_condition(condition_text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = condition_text.as_bytes();
-    let needs_normalize = bytes.first().is_some_and(u8::is_ascii_whitespace)
-        || bytes.last().is_some_and(u8::is_ascii_whitespace)
+    let needs_normalize = bytes
+        .first()
+        .copied()
+        .is_some_and(is_split_whitespace_ascii)
+        || bytes.last().copied().is_some_and(is_split_whitespace_ascii)
         || bytes
             .iter()
-            .any(|&b| b >= 0x80 || (b.is_ascii_whitespace() && b != b' '))
+            .any(|&b| b >= 0x80 || (is_split_whitespace_ascii(b) && b != b' '))
         || bytes.windows(2).any(|w| w == b"  ");
     if !needs_normalize {
         return std::borrow::Cow::Borrowed(condition_text);
