@@ -106,7 +106,7 @@ jobs:
         run: |
           tree="$(cargo tree -p polint $FEATURE_ARGS --locked)"
           case "$FEATURE_NAME" in
-            "no languages")
+            "no languages"|"thin SDK")
               ! grep -Eq '(^| )(oxc_|tree-sitter)' <<<"$tree"
               ;;
             "Go only")
@@ -218,6 +218,11 @@ jobs:
 
       - name: cargo test (lib)
         run: cargo test -p polint --lib --all-features --locked
+
+      # Thin-SDK rule hosts receive their snapshot through a private temporary
+      # file on this platform; Linux uses an anonymous memory file instead.
+      - name: cargo test (thin-SDK host end to end)
+        run: cargo test -p polint --all-features --locked --test cli thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte
 
 
   # ── Quality gates consolidated ─────────────────────────────────────────────
