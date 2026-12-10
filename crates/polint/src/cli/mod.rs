@@ -3994,7 +3994,19 @@ fn check_path_pattern(root: &Path, path: &Path) -> String {
     }
 }
 
+fn delegated_host_binary() -> Option<PathBuf> {
+    let raw = std::env::var_os("POLINT_DELEGATED_HOST_BIN")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_file().then_some(path)
+}
+
 fn discover_local_rule_hosts(root: &Path) -> Result<Vec<PathBuf>> {
+    if let Some(binary) = delegated_host_binary() {
+        return Ok(vec![binary]);
+    }
     let config = load_config(root)?;
     let mut manifests = BTreeSet::new();
     for rule_path in &config.config.rules.paths {
@@ -4397,6 +4409,28 @@ fn run_local_rule_host_kind(
     kind: &str,
     changed_files: Option<&Path>,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        let cache_layout = CacheLayout::for_repo(root);
+        let host_args =
+            local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+        if let Some(result) = execute_compiled_rule_host(
+            root,
+            manifest,
+            manifest,
+            &cache_layout,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+            &host_args,
+        ) {
+            return result;
+        }
+        anyhow::bail!(
+            "delegated rule host `{}` could not be executed",
+            manifest.display()
+        );
+    }
     let rules_target_dir = CacheLayout::for_repo(root).rules_target_dir();
     let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
     let result = run_leased_local_rule_host(

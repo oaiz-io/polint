@@ -1661,6 +1661,9 @@ mod tests {
                 .into_iter()
                 .map(|mut row| {
                     row.elapsed_ms = None;
+                    if row.provider_id == "polint.metrics" {
+                        row.cache = None;
+                    }
                     row
                 })
                 .collect::<Vec<_>>()

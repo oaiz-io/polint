@@ -596,10 +596,13 @@ fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
     let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("polint"));
+    let self_exe =
+        std::env::current_exe().context("failed to resolve thin-SDK rule host executable path")?;
     let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let status = std::process::Command::new(&polint_bin)
         .args(&forward_args)
         .env("POLINT_DELEGATED_FROM_HOST", "1")
+        .env("POLINT_DELEGATED_HOST_BIN", &self_exe)
         .status()
         .with_context(|| {
             format!(

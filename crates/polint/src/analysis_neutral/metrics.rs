@@ -56,7 +56,7 @@ pub fn derive_requested_metrics(
         return None;
     }
 
-    let file_metrics = db
+    let mut file_metrics = db
         .files()
         .iter()
         .map(|file| {
@@ -74,7 +74,7 @@ pub fn derive_requested_metrics(
         })
         .collect::<Vec<_>>();
 
-    let function_metrics = db
+    let mut function_metrics = db
         .functions()
         .iter()
         .filter(|function| !is_synthetic_ts_js_module_function(function))
@@ -94,7 +94,7 @@ pub fn derive_requested_metrics(
         })
         .collect::<Vec<_>>();
 
-    let complexity_metrics = db
+    let mut complexity_metrics = db
         .functions()
         .iter()
         .filter(|function| !is_synthetic_ts_js_module_function(function))
@@ -109,6 +109,10 @@ pub fn derive_requested_metrics(
             )
         })
         .collect::<Vec<_>>();
+
+    sort_file_metrics(&mut file_metrics);
+    sort_function_metrics(&mut function_metrics);
+    sort_complexity_metrics(&mut complexity_metrics);
 
     Some(MetricsOutput {
         file_metrics,
@@ -143,7 +147,7 @@ pub fn derive_requested_metrics_direct(db: &(impl AnalysisHost + Sync + ?Sized))
         }
     }
 
-    let file_metrics = files
+    let mut file_metrics = files
         .par_iter()
         .map(|file| {
             let function_count = function_counts
@@ -188,6 +192,10 @@ pub fn derive_requested_metrics_direct(db: &(impl AnalysisHost + Sync + ?Sized))
             function.cyclomatic_complexity,
         ));
     }
+
+    sort_file_metrics(&mut file_metrics);
+    sort_function_metrics(&mut function_metrics);
+    sort_complexity_metrics(&mut complexity_metrics);
 
     MetricsOutput {
         file_metrics,
