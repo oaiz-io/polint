@@ -616,6 +616,15 @@ impl LayerCacheStore {
         let mut saw_unreadable_manifest = false;
         for entry in entries.flatten() {
             let path = entry.path();
+            // Only manifests, of this layout (`.bin`) or the earlier one
+            // (`.json`): a temporary file another process is still writing is
+            // not one, and removing it would lose that process's write.
+            if !path
+                .extension()
+                .is_some_and(|extension| extension == "bin" || extension == "json")
+            {
+                continue;
+            }
             let Some(managed_path) = self.managed_existing_file(&path, &manifests_dir) else {
                 continue;
             };
@@ -1786,6 +1795,8 @@ mod tests {
         )
         .unwrap();
         fs::write(&legacy_blob, b"[]").unwrap();
+        let in_flight = legacy_manifest.with_file_name(".polint-tmp-424242-0");
+        fs::write(&in_flight, b"PLB1 half-written").unwrap();
 
         let other_key = LayerKey::new(
             LayerKind::TsSyntax,
@@ -1803,6 +1814,10 @@ mod tests {
         let _miss: LayerCacheReadOutcome<Payload> = store.read_json(&other_key);
 
         assert!(!legacy_manifest.exists(), "legacy manifest is evicted");
+        assert!(
+            in_flight.exists(),
+            "another writer's temporary file is left for its rename"
+        );
         assert!(!legacy_blob.exists(), "legacy blob is evicted with it");
         assert!(current_blob.exists(), "current-layout blobs stay");
     }
