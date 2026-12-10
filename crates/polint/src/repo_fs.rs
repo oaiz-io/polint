@@ -162,11 +162,24 @@ pub(crate) fn normalize_repo_relative_input(path: impl AsRef<Path>) -> Option<Pa
     Some(normalized)
 }
 
+pub(crate) fn canonical_repo_root(root: &Path) -> Result<PathBuf, RepoFileReadError> {
+    root.canonicalize()
+        .map_err(|_| RepoFileReadError::RootUnavailable)
+}
+
 pub(crate) fn repo_file_path(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<PathBuf, RepoFileReadError> {
-    let target = canonical_repo_target(root, relative_path)?;
+    let canonical_root = canonical_repo_root(root)?;
+    repo_file_path_under_canonical_root(&canonical_root, relative_path)
+}
+
+pub(crate) fn repo_file_path_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> Result<PathBuf, RepoFileReadError> {
+    let target = canonical_repo_target_with_root(canonical_root, relative_path)?;
     let metadata = fs::metadata(&target).map_err(|_| RepoFileReadError::Metadata)?;
     if !metadata.is_file() {
         return Err(RepoFileReadError::NotFile);
@@ -190,6 +203,13 @@ pub(crate) fn repo_file_exists(root: &Path, relative_path: impl AsRef<Path>) -> 
     repo_file_path(root, relative_path).is_ok()
 }
 
+pub(crate) fn repo_file_exists_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> bool {
+    repo_file_path_under_canonical_root(canonical_root, relative_path).is_ok()
+}
+
 pub(crate) fn read_repo_file(
     root: &Path,
     relative_path: impl AsRef<Path>,
@@ -207,6 +227,18 @@ pub(crate) fn read_repo_file_with_limit(
         return read_repo_file(root, relative_path);
     }
     let target = repo_file_path(root, relative_path)?;
+    read_file_with_limit(&target, max_bytes)
+}
+
+pub(crate) fn read_repo_file_with_limit_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, RepoFileReadError> {
+    let target = repo_file_path_under_canonical_root(canonical_root, relative_path)?;
+    if max_bytes == u64::MAX {
+        return fs::read(target).map_err(|_| RepoFileReadError::Read);
+    }
     read_file_with_limit(&target, max_bytes)
 }
 
@@ -248,9 +280,22 @@ pub(crate) fn read_repo_file_to_string_with_limit(
 }
 
 pub(crate) fn repo_relative_existing_path(root: &Path, path: &Path) -> Option<String> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
     let root = root.canonicalize().ok()?;
+    repo_relative_existing_path_under_canonical_root(&root, path)
+}
+
+pub(crate) fn repo_relative_existing_path_under_canonical_root(
+    canonical_root: &Path,
+    path: &Path,
+) -> Option<String> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
     let path = path.canonicalize().ok()?;
-    let relative = path.strip_prefix(root).ok()?;
+    let relative = path.strip_prefix(canonical_root).ok()?;
     normalize_repo_relative(relative.to_string_lossy())
 }
 
@@ -1654,12 +1699,25 @@ fn canonical_repo_target(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<PathBuf, RepoFileReadError> {
+    let canonical_root = canonical_repo_root(root)?;
+    canonical_repo_target_with_root(&canonical_root, relative_path)
+}
+
+fn canonical_repo_target_with_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> Result<PathBuf, RepoFileReadError> {
     let relative_path =
         normalize_repo_relative_input(relative_path).ok_or(RepoFileReadError::AbsolutePath)?;
-    let root = root
-        .canonicalize()
-        .map_err(|_| RepoFileReadError::RootUnavailable)?;
-    let joined = root.join(relative_path);
+    let joined = canonical_root.join(relative_path);
+    // Avoid per-component canonicalize/readlink walks when the candidate entry
+    // does not exist at all; existing entries and symlinks still canonicalize
+    // and check containment against `canonical_root`.
+    if let Err(error) = fs::symlink_metadata(&joined)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(RepoFileReadError::NotFound);
+    }
     let target = joined.canonicalize().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             RepoFileReadError::NotFound
@@ -1667,7 +1725,7 @@ fn canonical_repo_target(
             RepoFileReadError::Metadata
         }
     })?;
-    if !target.starts_with(&root) {
+    if !target.starts_with(canonical_root) {
         return Err(RepoFileReadError::EscapesRepo);
     }
     Ok(target)

@@ -372,7 +372,10 @@ fn collect_directives(db: &AnalysisDb, config: &IgnoreConfig) -> Vec<IgnoreDirec
 }
 
 fn collect_file_directives(file: &SourceFile, config: &IgnoreConfig) -> Vec<IgnoreDirective> {
-    let first_code_line = first_code_line(&file.source);
+    if !file.source.contains(DIRECTIVE_PREFIX) {
+        return Vec::new();
+    }
+    let mut cached_first_code_line: Option<Option<u32>> = None;
     let mut directives = Vec::new();
     for comment in scan_comments(&file.source) {
         for raw in parse_comment_directives(file, &comment) {
@@ -400,10 +403,9 @@ fn collect_file_directives(file: &SourceFile, config: &IgnoreConfig) -> Vec<Igno
                     IgnoreKind::Line => Some(IgnoreTarget::Line(directive.line)),
                     IgnoreKind::NextLine => Some(IgnoreTarget::Line(directive.line + 1)),
                     IgnoreKind::File => {
-                        if first_code_line
-                            .map(|line| directive.line < line)
-                            .unwrap_or(true)
-                        {
+                        let first_code = *cached_first_code_line
+                            .get_or_insert_with(|| first_code_line(&file.source));
+                        if first_code.map(|line| directive.line < line).unwrap_or(true) {
                             Some(IgnoreTarget::File)
                         } else {
                             directive.problem = Some(
@@ -1152,6 +1154,31 @@ const x = "TODO";
         let rendered = render_ignore_report_human(&report, true, true);
         assert_eq!(rendered.matches("1 directives, 1 active").count(), 1);
         assert!(rendered.contains("By rule"));
+    }
+
+    #[test]
+    fn files_without_directive_prefix_skip_comment_scanning_without_changing_directives() {
+        let mut db = AnalysisDb::new();
+        db.add_file(
+            "src/plain.go".into(),
+            "src/plain.go".to_string(),
+            "// regular comment mentioning polint-ignore without a kind\npackage p\nfunc f() {}\n"
+                .to_string(),
+        );
+        db.add_file(
+            "src/has_file_ignore.go".into(),
+            "src/has_file_ignore.go".to_string(),
+            "package p\n// polint-ignore-file local/test -- after code\nfunc f() {}\n".to_string(),
+        );
+        let directives = collect_directives(&db, &IgnoreConfig::default());
+        assert_eq!(directives.len(), 1);
+        assert_eq!(directives[0].file, "src/has_file_ignore.go");
+        assert!(
+            directives[0]
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("before the first code line"))
+        );
     }
 
     #[test]

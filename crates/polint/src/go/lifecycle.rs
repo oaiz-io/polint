@@ -320,8 +320,20 @@ fn normalize_module_root(raw: &str) -> Result<String, GoLifecycleError> {
 fn infer_go_module_roots(root: &Path, files: &[&SourceFile]) -> (Vec<String>, Vec<String>) {
     let mut module_roots = BTreeSet::new();
     let mut files_without_module_root = Vec::new();
+    let canonical_root = crate::repo_fs::canonical_repo_root(root).ok();
+    // Memoize resolved module roots per parent directory so sibling files and
+    // shared ancestor directories probe `go.mod` at most once per directory.
+    let mut dir_cache = foldhash::HashMap::<PathBuf, Option<String>>::default();
+    let mut visited = Vec::new();
     for file in files {
-        if let Some(module_root) = nearest_go_module_root(root, &file.relative_path) {
+        let resolved = nearest_go_module_root_cached(
+            root,
+            canonical_root.as_deref(),
+            &file.relative_path,
+            &mut dir_cache,
+            &mut visited,
+        );
+        if let Some(module_root) = resolved {
             module_roots.insert(module_root);
         } else {
             files_without_module_root.push(file.relative_path.clone());
@@ -333,19 +345,45 @@ fn infer_go_module_roots(root: &Path, files: &[&SourceFile]) -> (Vec<String>, Ve
     )
 }
 
-fn nearest_go_module_root(root: &Path, relative_path: &str) -> Option<String> {
+fn nearest_go_module_root_cached(
+    root: &Path,
+    canonical_root: Option<&Path>,
+    relative_path: &str,
+    dir_cache: &mut foldhash::HashMap<PathBuf, Option<String>>,
+    visited: &mut Vec<PathBuf>,
+) -> Option<String> {
     let file_path = root.join(relative_path);
-    let mut current = file_path.parent()?.to_path_buf();
-    loop {
-        if let Some(module_root) = module_root_relative_path(root, &current)
-            && repo_file_exists(root, module_root_manifest_path(&module_root, "go.mod"))
-        {
-            return Some(module_root);
+    let start_dir = file_path.parent()?;
+    if let Some(cached) = dir_cache.get(start_dir) {
+        return cached.clone();
+    }
+    visited.clear();
+    let mut current = start_dir.to_path_buf();
+    let result = loop {
+        if let Some(cached) = dir_cache.get(&current) {
+            break cached.clone();
+        }
+        visited.push(current.clone());
+        if let Some(module_root) = module_root_relative_path(root, &current) {
+            let manifest = module_root_manifest_path(&module_root, "go.mod");
+            let has_mod = match canonical_root {
+                Some(canonical) => {
+                    crate::repo_fs::repo_file_exists_under_canonical_root(canonical, manifest)
+                }
+                None => repo_file_exists(root, manifest),
+            };
+            if has_mod {
+                break Some(module_root);
+            }
         }
         if current == root || !current.pop() {
-            return None;
+            break None;
         }
+    };
+    for dir in visited.drain(..) {
+        dir_cache.insert(dir, result.clone());
     }
+    result
 }
 
 fn module_root_relative_path(root: &Path, module_root: &Path) -> Option<String> {
@@ -948,6 +986,37 @@ mod derived_lifecycle_defaults {
             vec![
                 "core/app/service.go".to_string(),
                 "core/ports/http.go".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn infer_go_module_roots_memoizes_nested_and_unrooted_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("svc-a/internal/handlers")).expect("mkdir svc-a");
+        std::fs::create_dir_all(root.join("svc-a/internal/store")).expect("mkdir store");
+        std::fs::create_dir_all(root.join("svc-b/pkg")).expect("mkdir svc-b");
+        std::fs::create_dir_all(root.join("orphan/nested")).expect("mkdir orphan");
+        std::fs::write(root.join("svc-a/go.mod"), "module example.com/svc-a\n").expect("go.mod a");
+        std::fs::write(root.join("svc-b/go.mod"), "module example.com/svc-b\n").expect("go.mod b");
+
+        let files = [
+            go_file("svc-a/internal/handlers/a.go"),
+            go_file("svc-a/internal/handlers/b.go"),
+            go_file("svc-a/internal/store/c.go"),
+            go_file("svc-b/pkg/d.go"),
+            go_file("orphan/nested/e.go"),
+            go_file("orphan/nested/f.go"),
+        ];
+        let refs = files.iter().collect::<Vec<_>>();
+        let (roots, unrooted) = infer_go_module_roots(root, &refs);
+        assert_eq!(roots, vec!["svc-a".to_string(), "svc-b".to_string()]);
+        assert_eq!(
+            unrooted,
+            vec![
+                "orphan/nested/e.go".to_string(),
+                "orphan/nested/f.go".to_string(),
             ]
         );
     }

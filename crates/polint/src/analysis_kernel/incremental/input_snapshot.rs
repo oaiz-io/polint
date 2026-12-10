@@ -354,17 +354,22 @@ fn file_digest_component(
     paths.sort();
     paths.dedup();
 
+    let canonical_root = crate::repo_fs::canonical_repo_root(root).ok();
     let mut present_paths = Vec::new();
     let mut digest_parts = Vec::new();
     let mut unreadable = Vec::new();
     let mut unsupported = Vec::new();
     for relative_path in paths {
         let normalized = normalize_relative_path(&relative_path);
-        let contents = match read_repo_file_with_limit(
-            root,
-            &normalized,
-            topology_input_max_bytes(&normalized),
-        ) {
+        let max_bytes = topology_input_max_bytes(&normalized);
+        let contents = match match canonical_root.as_deref() {
+            Some(canonical) => crate::repo_fs::read_repo_file_with_limit_under_canonical_root(
+                canonical,
+                &normalized,
+                max_bytes,
+            ),
+            None => read_repo_file_with_limit(root, &normalized, max_bytes),
+        } {
             Ok(contents) => contents,
             Err(error) if error.is_not_found() => continue,
             Err(error) => {
