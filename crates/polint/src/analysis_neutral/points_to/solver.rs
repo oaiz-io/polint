@@ -1948,10 +1948,11 @@ impl<'a> Solver<'a> {
                 .flatten()
                 .collect()
         };
+        let interned_keys = self.interner.intern_batch(&keys);
         let sets = variables
             .into_iter()
-            .zip(keys)
-            .map(|(var, key)| PointsToSetFact {
+            .zip(interned_keys)
+            .map(|(var, stable_key)| PointsToSetFact {
                 id: PointsToSetId(0),
                 variable: self.var_ids[var],
                 objects: self
@@ -1968,7 +1969,7 @@ impl<'a> Solver<'a> {
                 },
                 precision: precisions[var],
                 budget: budget_status,
-                stable_key: self.interner.intern(key),
+                stable_key,
             })
             .collect();
         let set_sizes = (0..self.vars.len())

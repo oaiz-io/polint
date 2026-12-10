@@ -70,6 +70,19 @@ pub fn derive_data_flow_with_cache_stats(
         checkpoint("models");
     }
     let interner = db.stable_key_interner();
+    let mut cache_stats = CacheStats::default();
+    cache_stats.record_recompute();
+    if let Err(error) = super::store::validate_references(&output, &interner) {
+        return DataFlowProviderOutput {
+            diagnostics: vec![provider_error_diagnostic(error.to_string())],
+            cache_stats,
+            output_digest: None,
+            execution: ProviderExecution::Failed {
+                stage: ProviderFailureStage::Validation,
+                reason: ProviderFailureReason::ValidationRejected,
+            },
+        };
+    }
     output = output.normalized(&interner);
     checkpoint("normalize");
 
@@ -92,10 +105,8 @@ pub fn derive_data_flow_with_cache_stats(
         )
     };
     checkpoint("digest");
-    let mut cache_stats = CacheStats::default();
-    cache_stats.record_recompute();
 
-    match db.replace_data_flow_facts(output) {
+    match db.replace_normalized_data_flow_facts(output) {
         Ok(()) => {
             checkpoint("store_metadata");
             DataFlowProviderOutput {

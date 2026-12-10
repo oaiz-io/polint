@@ -12,6 +12,7 @@ use crate::internal_core::{
     StableKeyInterner, SymbolId,
 };
 use crate::internal_core::{Diagnostic, DiagnosticRange as TextRange};
+use foldhash::{HashMap, HashMapExt};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
@@ -26,11 +27,14 @@ pub struct SymbolGraphOutput {
 pub struct SymbolGraphBuilder {
     interner: StableKeyInterner,
     hash: StableKeyHash,
-    symbols: BTreeMap<String, SymbolFact>,
-    definitions: BTreeMap<String, DefinitionFact>,
-    references: BTreeMap<String, ReferenceFact>,
-    symbol_keys_by_id: BTreeMap<SymbolId, StableSymbolKey>,
-    id_keys: BTreeMap<IdFamilyKey, BTreeSet<String>>,
+    symbols: HashMap<StableKeyId, SymbolFact>,
+    definitions: HashMap<StableKeyId, DefinitionFact>,
+    references: HashMap<StableKeyId, ReferenceFact>,
+    symbol_keys_by_id: HashMap<SymbolId, StableSymbolKey>,
+    /// Tracks the first interned key seen for each `(family, id)` without
+    /// allocating a `BTreeSet` on the non-colliding path.
+    id_keys: HashMap<IdFamilyKey, StableKeyId>,
+    collided_id_keys: BTreeMap<IdFamilyKey, BTreeSet<String>>,
     diagnostics: BTreeMap<String, Diagnostic>,
 }
 
@@ -88,14 +92,14 @@ pub struct ReferenceDraft {
     pub precision: SymbolPrecision,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum IdFamily {
     Symbol,
     Definition,
     Reference,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct IdFamilyKey {
     family: IdFamily,
     id: u64,
@@ -115,11 +119,12 @@ impl SymbolGraphBuilder {
         Self {
             interner,
             hash,
-            symbols: BTreeMap::new(),
-            definitions: BTreeMap::new(),
-            references: BTreeMap::new(),
-            symbol_keys_by_id: BTreeMap::new(),
-            id_keys: BTreeMap::new(),
+            symbols: HashMap::new(),
+            definitions: HashMap::new(),
+            references: HashMap::new(),
+            symbol_keys_by_id: HashMap::new(),
+            id_keys: HashMap::new(),
+            collided_id_keys: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
         }
     }
@@ -128,13 +133,12 @@ impl SymbolGraphBuilder {
         let stable_key_input = draft.stable_key_input();
         let id = symbol_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
-        let fact = draft.into_fact(id, self.interner.intern(stable_key_text.clone()));
+        let stable_key = self.interner.intern(stable_key_text.as_str());
+        let fact = draft.into_fact(id, stable_key);
 
-        self.record_id_key(IdFamily::Symbol, id.0, &stable_key_text);
-        self.symbol_keys_by_id
-            .entry(id)
-            .or_insert_with(|| stable_key_input.clone());
-        self.insert_symbol(stable_key_text, fact);
+        self.record_id_key(IdFamily::Symbol, id.0, stable_key, &stable_key_text);
+        self.symbol_keys_by_id.entry(id).or_insert(stable_key_input);
+        self.insert_symbol(stable_key, &stable_key_text, fact);
         id
     }
 
@@ -151,10 +155,11 @@ impl SymbolGraphBuilder {
         let stable_key_input = StableDefinitionKey::new(symbol_key, draft.file_key.clone(), span);
         let id = definition_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
-        let fact = draft.into_fact(id, symbol, self.interner.intern(stable_key_text.clone()));
+        let stable_key = self.interner.intern(stable_key_text.as_str());
+        let fact = draft.into_fact(id, symbol, stable_key);
 
-        self.record_id_key(IdFamily::Definition, id.0, &stable_key_text);
-        self.insert_definition(stable_key_text, fact);
+        self.record_id_key(IdFamily::Definition, id.0, stable_key, &stable_key_text);
+        self.insert_definition(stable_key, &stable_key_text, fact);
         id
     }
 
@@ -242,9 +247,57 @@ impl SymbolGraphBuilder {
         let mut symbols = self.symbols.into_values().collect::<Vec<_>>();
         let mut definitions = self.definitions.into_values().collect::<Vec<_>>();
         let mut references = self.references.into_values().collect::<Vec<_>>();
-        symbols.sort_by(|left, right| symbol_order(&self.interner, left, right));
-        definitions.sort_by(|left, right| definition_order(&self.interner, left, right));
-        references.sort_by(|left, right| reference_order(&self.interner, left, right));
+        {
+            let keys = self.interner.read_view();
+            symbols.sort_by(|left, right| {
+                fact_order_key(
+                    keys.text(left.stable_key),
+                    left.file,
+                    left.primary_span.as_ref(),
+                    symbol_kind_rank(left.kind),
+                    &left.name,
+                )
+                .cmp(&fact_order_key(
+                    keys.text(right.stable_key),
+                    right.file,
+                    right.primary_span.as_ref(),
+                    symbol_kind_rank(right.kind),
+                    &right.name,
+                ))
+            });
+            definitions.sort_by(|left, right| {
+                fact_order_key(
+                    keys.text(left.stable_key),
+                    left.file,
+                    left.primary_span.as_ref(),
+                    definition_kind_rank(left.kind),
+                    &left.name,
+                )
+                .cmp(&fact_order_key(
+                    keys.text(right.stable_key),
+                    right.file,
+                    right.primary_span.as_ref(),
+                    definition_kind_rank(right.kind),
+                    &right.name,
+                ))
+            });
+            references.sort_by(|left, right| {
+                fact_order_key(
+                    keys.text(left.stable_key),
+                    left.file,
+                    left.primary_span.as_ref(),
+                    reference_kind_rank(left.kind),
+                    &left.name,
+                )
+                .cmp(&fact_order_key(
+                    keys.text(right.stable_key),
+                    right.file,
+                    right.primary_span.as_ref(),
+                    reference_kind_rank(right.kind),
+                    &right.name,
+                ))
+            });
+        }
 
         let mut diagnostics = self.diagnostics.into_values().collect::<Vec<_>>();
         diagnostics.sort_by(|left, right| {
@@ -302,55 +355,80 @@ impl SymbolGraphBuilder {
             );
         let id = reference_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
-        let fact = draft.into_fact(
-            id,
-            target,
-            candidates,
-            self.interner.intern(stable_key_text.clone()),
-            status,
-        );
+        let stable_key = self.interner.intern(stable_key_text.as_str());
+        let fact = draft.into_fact(id, target, candidates, stable_key, status);
 
-        self.record_id_key(IdFamily::Reference, id.0, &stable_key_text);
-        self.insert_reference(stable_key_text, fact);
+        self.record_id_key(IdFamily::Reference, id.0, stable_key, &stable_key_text);
+        self.insert_reference(stable_key, &stable_key_text, fact);
         id
     }
 
-    fn insert_symbol(&mut self, stable_key_text: String, fact: SymbolFact) {
-        if let Some(existing) = self.symbols.get(&stable_key_text) {
+    fn insert_symbol(&mut self, stable_key: StableKeyId, stable_key_text: &str, fact: SymbolFact) {
+        if let Some(existing) = self.symbols.get(&stable_key) {
             if !same_symbol_fact(existing, &fact) {
-                self.record_duplicate_diagnostic("symbol", fact.id.0, &stable_key_text);
+                self.record_duplicate_diagnostic("symbol", fact.id.0, stable_key_text);
             }
             return;
         }
-        self.symbols.insert(stable_key_text, fact);
+        self.symbols.insert(stable_key, fact);
     }
 
-    fn insert_definition(&mut self, stable_key_text: String, fact: DefinitionFact) {
-        if let Some(existing) = self.definitions.get(&stable_key_text) {
+    fn insert_definition(
+        &mut self,
+        stable_key: StableKeyId,
+        stable_key_text: &str,
+        fact: DefinitionFact,
+    ) {
+        if let Some(existing) = self.definitions.get(&stable_key) {
             if !same_definition_fact(existing, &fact) {
-                self.record_duplicate_diagnostic("definition", fact.id.0, &stable_key_text);
+                self.record_duplicate_diagnostic("definition", fact.id.0, stable_key_text);
             }
             return;
         }
-        self.definitions.insert(stable_key_text, fact);
+        self.definitions.insert(stable_key, fact);
     }
 
-    fn insert_reference(&mut self, stable_key_text: String, fact: ReferenceFact) {
-        if let Some(existing) = self.references.get(&stable_key_text) {
+    fn insert_reference(
+        &mut self,
+        stable_key: StableKeyId,
+        stable_key_text: &str,
+        fact: ReferenceFact,
+    ) {
+        if let Some(existing) = self.references.get(&stable_key) {
             if !same_reference_fact(existing, &fact) {
-                self.record_duplicate_diagnostic("reference", fact.id.0, &stable_key_text);
+                self.record_duplicate_diagnostic("reference", fact.id.0, stable_key_text);
             }
             return;
         }
-        self.references.insert(stable_key_text, fact);
+        self.references.insert(stable_key, fact);
     }
 
-    fn record_id_key(&mut self, family: IdFamily, id: u64, stable_key: &str) {
-        let keys = self.id_keys.entry(IdFamilyKey { family, id }).or_default();
-        keys.insert(stable_key.to_string());
-        if keys.len() > 1 {
-            let keys = keys.iter().cloned().collect::<Vec<_>>();
-            self.record_collision_diagnostic(family, id, &keys);
+    fn record_id_key(
+        &mut self,
+        family: IdFamily,
+        id: u64,
+        stable_key: StableKeyId,
+        stable_key_text: &str,
+    ) {
+        let family_key = IdFamilyKey { family, id };
+        match self.id_keys.entry(family_key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(stable_key);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let first = *entry.get();
+                if first == stable_key {
+                    return;
+                }
+                let set = self.collided_id_keys.entry(family_key).or_insert_with(|| {
+                    let mut set = BTreeSet::new();
+                    set.insert(self.interner.resolve(first).to_string());
+                    set
+                });
+                set.insert(stable_key_text.to_string());
+                let keys = set.iter().cloned().collect::<Vec<_>>();
+                self.record_collision_diagnostic(family, id, &keys);
+            }
         }
     }
 
@@ -570,75 +648,6 @@ fn same_reference_fact(left: &ReferenceFact, right: &ReferenceFact) -> bool {
         && left.candidates == right.candidates
         && left.status == right.status
         && left.precision == right.precision
-}
-
-fn symbol_order(
-    interner: &StableKeyInterner,
-    left: &SymbolFact,
-    right: &SymbolFact,
-) -> std::cmp::Ordering {
-    let left_stable_key = interner.resolve(left.stable_key);
-    let right_stable_key = interner.resolve(right.stable_key);
-    fact_order_key(
-        &left_stable_key,
-        left.file,
-        left.primary_span.as_ref(),
-        symbol_kind_rank(left.kind),
-        &left.name,
-    )
-    .cmp(&fact_order_key(
-        &right_stable_key,
-        right.file,
-        right.primary_span.as_ref(),
-        symbol_kind_rank(right.kind),
-        &right.name,
-    ))
-}
-
-fn definition_order(
-    interner: &StableKeyInterner,
-    left: &DefinitionFact,
-    right: &DefinitionFact,
-) -> std::cmp::Ordering {
-    let left_stable_key = interner.resolve(left.stable_key);
-    let right_stable_key = interner.resolve(right.stable_key);
-    fact_order_key(
-        &left_stable_key,
-        left.file,
-        left.primary_span.as_ref(),
-        definition_kind_rank(left.kind),
-        &left.name,
-    )
-    .cmp(&fact_order_key(
-        &right_stable_key,
-        right.file,
-        right.primary_span.as_ref(),
-        definition_kind_rank(right.kind),
-        &right.name,
-    ))
-}
-
-fn reference_order(
-    interner: &StableKeyInterner,
-    left: &ReferenceFact,
-    right: &ReferenceFact,
-) -> std::cmp::Ordering {
-    let left_stable_key = interner.resolve(left.stable_key);
-    let right_stable_key = interner.resolve(right.stable_key);
-    fact_order_key(
-        &left_stable_key,
-        left.file,
-        left.primary_span.as_ref(),
-        reference_kind_rank(left.kind),
-        &left.name,
-    )
-    .cmp(&fact_order_key(
-        &right_stable_key,
-        right.file,
-        right.primary_span.as_ref(),
-        reference_kind_rank(right.kind),
-        &right.name,
-    ))
 }
 
 fn fact_order_key<'a>(

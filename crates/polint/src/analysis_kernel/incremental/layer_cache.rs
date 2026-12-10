@@ -209,6 +209,10 @@ impl LayerCacheStore {
         }
     }
 
+    pub(crate) fn is_disabled(&self) -> bool {
+        !self.enabled
+    }
+
     pub(crate) fn new_with_repo_root(
         root: impl AsRef<Path>,
         enabled: bool,

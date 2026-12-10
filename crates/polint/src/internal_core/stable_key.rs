@@ -76,6 +76,84 @@ impl StableKeyInternerState {
             .map(|(_, id)| *id)
     }
 
+    /// Inserts `key` if absent under an already-held write lock, doing one
+    /// hash-table probe on the common non-colliding path.
+    fn intern_str(&mut self, base: u32, hash: u64, key: &str) -> StableKeyId {
+        match self.ids.entry(hash) {
+            Entry::Vacant(entry) => {
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(Arc::from(key));
+                entry.insert(id);
+                id
+            }
+            Entry::Occupied(entry) => {
+                let existing = *entry.get();
+                if self.text(base, existing).as_ref() == key {
+                    return existing;
+                }
+                if let Some(&(_, id)) = self
+                    .collided
+                    .iter()
+                    .find(|(other, id)| *other == hash && self.text(base, *id).as_ref() == key)
+                {
+                    return id;
+                }
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(Arc::from(key));
+                self.collided.push((hash, id));
+                id
+            }
+        }
+    }
+
+    /// Inserts an already-allocated `Arc<str>` if absent under an already-held
+    /// write lock, doing one hash-table probe on the common non-colliding path.
+    fn intern_arc(&mut self, base: u32, hash: u64, key: Arc<str>) -> StableKeyId {
+        match self.ids.entry(hash) {
+            Entry::Vacant(entry) => {
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(key);
+                entry.insert(id);
+                id
+            }
+            Entry::Occupied(entry) => {
+                let existing = *entry.get();
+                if self.text(base, existing).as_ref() == key.as_ref() {
+                    return existing;
+                }
+                if let Some(&(_, id)) = self.collided.iter().find(|(other, id)| {
+                    *other == hash && self.text(base, *id).as_ref() == key.as_ref()
+                }) {
+                    return id;
+                }
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(key);
+                self.collided.push((hash, id));
+                id
+            }
+        }
+    }
+
     fn text(&self, base: u32, id: StableKeyId) -> &Arc<str> {
         &self.keys[(id.0 - base) as usize]
     }
@@ -151,21 +229,41 @@ impl StableKeyInterner {
     /// allocating, so callers holding a `&str` pay nothing extra on the common
     /// path; the owned form is only materialized when the key is new.
     pub fn intern(&self, key: impl AsRef<str> + Into<String>) -> StableKeyId {
-        let hash = key_hash(key.as_ref());
-        if let Some(id) = self.parent_id(hash, key.as_ref()) {
+        let key_str = key.as_ref();
+        let hash = key_hash(key_str);
+        if let Some(id) = self.parent_id(hash, key_str) {
             return id;
         }
         let base = self.base();
-        if let Some(id) = self.read().find(base, hash, key.as_ref()) {
+        if let Some(id) = self.read().find(base, hash, key_str) {
             return id;
         }
 
-        let key = key.into();
         let mut state = self.write();
-        if let Some(id) = state.find(base, hash, &key) {
-            return id;
+        state.intern_str(base, hash, key_str)
+    }
+
+    /// Interns a slice of keys in order under a single write lock, pre-reserving
+    /// backing storage so bulk callers avoid repeated lock traffic and table
+    /// rehashes.
+    #[cfg(feature = "engine")]
+    pub(crate) fn intern_batch<S: AsRef<str>>(&self, keys: &[S]) -> Vec<StableKeyId> {
+        if keys.is_empty() {
+            return Vec::new();
         }
-        state.push_from(base, hash, key.into())
+        if self.parent.is_some() {
+            return keys.iter().map(|key| self.intern(key.as_ref())).collect();
+        }
+        let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let text = key.as_ref();
+            let hash = key_hash(text);
+            out.push(state.intern_str(0, hash, text));
+        }
+        out
     }
 
     /// A private interner for one task of a parallel stage.
@@ -212,13 +310,12 @@ impl StableKeyInterner {
         );
         let keys = overlay.read().keys.clone();
         let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
         let mut absorbed = Vec::with_capacity(keys.len());
         for key in keys {
             let hash = key_hash(key.as_ref());
-            let id = state
-                .find(0, hash, key.as_ref())
-                .unwrap_or_else(|| state.push_from(0, hash, key));
-            absorbed.push(id);
+            absorbed.push(state.intern_arc(0, hash, key));
         }
         StableKeyRemap {
             base: parent.base,
@@ -247,13 +344,12 @@ impl StableKeyInterner {
             return Vec::new();
         }
         let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
         let mut remap = Vec::with_capacity(keys.len());
         for key in keys {
             let hash = key_hash(key.as_ref());
-            let id = state
-                .find(0, hash, key.as_ref())
-                .unwrap_or_else(|| state.push_from(0, hash, key));
-            remap.push(id);
+            remap.push(state.intern_arc(0, hash, key));
         }
         remap
     }

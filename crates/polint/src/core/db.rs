@@ -1417,6 +1417,17 @@ impl AnalysisDb {
         Ok(())
     }
 
+    pub(crate) fn replace_normalized_data_flow_facts(
+        &mut self,
+        output: DataFlowOutput,
+    ) -> Result<(), AnalysisError> {
+        let interner = self.stable_key_interner();
+        let store = DataFlowStore::from_normalized_output(output, &interner)?;
+        *self.data_flow_store_mut() = store;
+        self.refresh_data_flow_metadata(&interner);
+        Ok(())
+    }
+
     #[allow(
         dead_code,
         reason = "Retained for AnalysisDb until dual accessors are removed."
@@ -3240,6 +3251,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Resolution);
         self.fact_meta.remove_family(FactFamily::GeneratedSymbol);
         self.fact_meta.remove_family(FactFamily::StableExport);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let scopes = self.scopes().to_vec();
         let semantic_imports = self.semantic_imports().to_vec();
@@ -3354,6 +3368,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Symbol);
         self.fact_meta.remove_family(FactFamily::Definition);
         self.fact_meta.remove_family(FactFamily::Reference);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let symbols = self.symbols().to_vec();
         let definitions = self.definitions().to_vec();
@@ -6786,6 +6803,13 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
 
     fn replace_data_flow_facts(&mut self, output: DataFlowOutput) -> Result<(), AnalysisError> {
         AnalysisDb::replace_data_flow_facts(self, output)
+    }
+
+    fn replace_normalized_data_flow_facts(
+        &mut self,
+        output: DataFlowOutput,
+    ) -> Result<(), AnalysisError> {
+        AnalysisDb::replace_normalized_data_flow_facts(self, output)
     }
 
     fn replace_evidence_facts(&mut self, output: EvidenceOutput) -> Result<(), AnalysisError> {

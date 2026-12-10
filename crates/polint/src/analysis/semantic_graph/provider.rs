@@ -183,8 +183,11 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     // Step: project + normalize. The build is read-only; normalized() fixes the
     // stable-key order the digest is computed over.
     checkpoint("ts_object_model");
-    let ts_direct_binding_output_digest =
-        ts_direct_binding_output_digest(ts_direct_bindings.output(), interner);
+    let ts_direct_binding_output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output("polint.ts.direct_bindings")
+    } else {
+        ts_direct_binding_output_digest(ts_direct_bindings.output(), interner)
+    };
     let base_output = build_semantic_graph_with_ts_direct_binding_collection(
         db,
         &ts_direct_bindings,

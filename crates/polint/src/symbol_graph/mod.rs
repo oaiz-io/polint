@@ -191,6 +191,21 @@ pub(crate) fn derive_requested_symbols_with_cache_stats(
         return SymbolGraphDerivation::default();
     }
 
+    let store = cache.layer_cache_store();
+    if store.is_disabled() {
+        let mut cache_stats = CacheStats::default();
+        cache_stats.record_disabled_bypass();
+        cache_stats.record_recompute();
+        let compute_digest = !db.skip_in_memory_digests();
+        let (mut derivation, _) =
+            derive_requested_symbols_uncached_with_payload(db, loaded, plan, false, compute_digest);
+        if !compute_digest {
+            derivation.output_digest = Some(Digest::skipped_in_memory_output(manifest.id));
+        }
+        derivation.cache_stats = cache_stats;
+        return derivation;
+    }
+
     let config_digest = input_snapshot.config.digest.clone();
     let go_lifecycle_digest = lifecycle_component_digest(
         DigestKind::GoLifecycle,
@@ -213,7 +228,6 @@ pub(crate) fn derive_requested_symbols_with_cache_stats(
         upstream_syntax_output_digests.clone(),
         &selection,
     );
-    let store = cache.layer_cache_store();
     let interner = db.stable_key_interner();
     let mut cache_stats = CacheStats::default();
     let read = store
@@ -239,8 +253,17 @@ pub(crate) fn derive_requested_symbols_with_cache_stats(
         LayerCacheReadStatus::BypassedDisabled => {
             cache_stats.record_disabled_bypass();
             cache_stats.record_recompute();
-            let (mut derivation, _) =
-                derive_requested_symbols_uncached_with_payload(db, loaded, plan);
+            let compute_digest = !db.skip_in_memory_digests();
+            let (mut derivation, _) = derive_requested_symbols_uncached_with_payload(
+                db,
+                loaded,
+                plan,
+                false,
+                compute_digest,
+            );
+            if !compute_digest {
+                derivation.output_digest = Some(Digest::skipped_in_memory_output(manifest.id));
+            }
             derivation.cache_stats = cache_stats;
             derivation
         }
@@ -252,7 +275,7 @@ pub(crate) fn derive_requested_symbols_with_cache_stats(
             }
             cache_stats.record_recompute();
             let (mut derivation, payload) =
-                derive_requested_symbols_uncached_with_payload(db, loaded, plan);
+                derive_requested_symbols_uncached_with_payload(db, loaded, plan, true, false);
             let payload = payload.unwrap_or_else(|| symbol_graph_layer_payload(db, &derivation));
             if has_setup_missing_support(&payload) {
                 // A setup-missing graph records a failure of the environment
@@ -302,13 +325,16 @@ fn derive_requested_symbols_uncached(
     loaded: &LoadedConfig,
     plan: &AnalysisPlan,
 ) -> SymbolGraphDerivation {
-    derive_requested_symbols_uncached_with_payload(db, loaded, plan).0
+    let compute_digest = !db.skip_in_memory_digests();
+    derive_requested_symbols_uncached_with_payload(db, loaded, plan, false, compute_digest).0
 }
 
 fn derive_requested_symbols_uncached_with_payload(
     db: &mut AnalysisDb,
     loaded: &LoadedConfig,
     plan: &AnalysisPlan,
+    build_payload: bool,
+    compute_digest: bool,
 ) -> (SymbolGraphDerivation, Option<SymbolGraphLayerPayload>) {
     let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
@@ -390,9 +416,14 @@ fn derive_requested_symbols_uncached_with_payload(
         .diagnostics
         .extend(capability_diagnostics(&derivation.capability_support));
     sort_symbol_derivation(&mut derivation);
+    if !build_payload && !compute_digest {
+        return (derivation, None);
+    }
     let payload = symbol_graph_layer_payload(db, &derivation);
-    derivation.output_digest = Some(symbol_graph_output_digest_for_payload(&payload, None));
-    (derivation, Some(payload))
+    if compute_digest {
+        derivation.output_digest = Some(symbol_graph_output_digest_for_payload(&payload, None));
+    }
+    (derivation, build_payload.then_some(payload))
 }
 
 #[expect(
@@ -713,28 +744,68 @@ fn validate_symbol_graph_layer_payload(
 
 fn semantic_index_payload(db: &AnalysisDb) -> SemanticIndexOutput {
     let interner = db.stable_key_interner();
+    let keys = interner.read_view();
+    let mut scopes = db.scopes().to_vec();
+    scopes.sort_by(|left, right| {
+        (keys.text(left.stable_key), left.file).cmp(&(keys.text(right.stable_key), right.file))
+    });
+    let mut semantic_imports = db.semantic_imports().to_vec();
+    semantic_imports.sort_by(|left, right| {
+        (
+            keys.text(left.stable_key),
+            left.file,
+            left.import_path.as_str(),
+        )
+            .cmp(&(
+                keys.text(right.stable_key),
+                right.file,
+                right.import_path.as_str(),
+            ))
+    });
+    let mut exports = db.exports().to_vec();
+    exports.sort_by(|left, right| {
+        (
+            keys.text(left.stable_key),
+            left.file,
+            left.export_name.as_str(),
+        )
+            .cmp(&(
+                keys.text(right.stable_key),
+                right.file,
+                right.export_name.as_str(),
+            ))
+    });
+    let mut aliases = db.aliases().to_vec();
+    aliases.sort_by(|left, right| {
+        (keys.text(left.stable_key), left.file).cmp(&(keys.text(right.stable_key), right.file))
+    });
+    let mut resolutions = db.resolution_facts().to_vec();
+    resolutions.sort_by(|left, right| {
+        (keys.text(left.stable_key), left.file).cmp(&(keys.text(right.stable_key), right.file))
+    });
+    let mut generated_symbols = db.generated_symbols().to_vec();
+    generated_symbols.sort_by(|left, right| {
+        (keys.text(left.stable_key), left.file).cmp(&(keys.text(right.stable_key), right.file))
+    });
+    let mut stable_exports = db.stable_exports().to_vec();
+    stable_exports.sort_by(|left, right| {
+        (
+            keys.text(left.stable_key),
+            keys.text(left.symbol_stable_key),
+        )
+            .cmp(&(
+                keys.text(right.stable_key),
+                keys.text(right.symbol_stable_key),
+            ))
+    });
     SemanticIndexOutput {
-        scopes: sorted_semantic_rows(db.scopes().to_vec(), |row| {
-            scope_payload_sort_key(&interner, row)
-        }),
-        semantic_imports: sorted_semantic_rows(db.semantic_imports().to_vec(), |row| {
-            semantic_import_payload_sort_key(&interner, row)
-        }),
-        exports: sorted_semantic_rows(db.exports().to_vec(), |row| {
-            export_payload_sort_key(&interner, row)
-        }),
-        aliases: sorted_semantic_rows(db.aliases().to_vec(), |row| {
-            alias_payload_sort_key(&interner, row)
-        }),
-        resolutions: sorted_semantic_rows(db.resolution_facts().to_vec(), |row| {
-            resolution_payload_sort_key(&interner, row)
-        }),
-        generated_symbols: sorted_semantic_rows(db.generated_symbols().to_vec(), |row| {
-            generated_symbol_payload_sort_key(&interner, row)
-        }),
-        stable_exports: sorted_semantic_rows(db.stable_exports().to_vec(), |row| {
-            stable_export_payload_sort_key(&interner, row)
-        }),
+        scopes,
+        semantic_imports,
+        exports,
+        aliases,
+        resolutions,
+        generated_symbols,
+        stable_exports,
         value_functions: db.value_functions().to_vec(),
         namespace_member_calls: db.namespace_member_calls().to_vec(),
     }
@@ -1123,74 +1194,6 @@ fn sort_reference_facts(
             &right.name,
         ))
     });
-}
-
-/// Sorts `rows` by `key`, keeping the order of rows with equal keys. Each key
-/// is built once per row rather than twice per comparison: the keys own their
-/// stable-key text.
-fn sorted_semantic_rows<T, K: Ord>(mut rows: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
-    rows.sort_by_cached_key(key);
-    rows
-}
-
-fn scope_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &ScopeFact,
-) -> (String, Option<crate::core::FileId>) {
-    (interner.resolve(row.stable_key).to_string(), row.file)
-}
-
-fn semantic_import_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &SemanticImportFact,
-) -> (String, Option<crate::core::FileId>, String) {
-    (
-        interner.resolve(row.stable_key).to_string(),
-        row.file,
-        row.import_path.clone(),
-    )
-}
-
-fn export_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &ExportFact,
-) -> (String, Option<crate::core::FileId>, String) {
-    (
-        interner.resolve(row.stable_key).to_string(),
-        row.file,
-        row.export_name.clone(),
-    )
-}
-
-fn alias_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &AliasFact,
-) -> (String, Option<crate::core::FileId>) {
-    (interner.resolve(row.stable_key).to_string(), row.file)
-}
-
-fn resolution_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &ResolutionFact,
-) -> (String, Option<crate::core::FileId>) {
-    (interner.resolve(row.stable_key).to_string(), row.file)
-}
-
-fn generated_symbol_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &GeneratedSymbolFact,
-) -> (String, Option<crate::core::FileId>) {
-    (interner.resolve(row.stable_key).to_string(), row.file)
-}
-
-fn stable_export_payload_sort_key(
-    interner: &crate::core::StableKeyInterner,
-    row: &StableExportIdentity,
-) -> (String, String) {
-    (
-        interner.resolve(row.stable_key).to_string(),
-        interner.resolve(row.symbol_stable_key).to_string(),
-    )
 }
 
 fn fact_order_key<'a>(

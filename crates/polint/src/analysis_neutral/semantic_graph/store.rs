@@ -38,21 +38,46 @@ impl SemanticGraphOutput {
     /// consistent after re-densification.
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
         interner.sort_by_key_text(&mut self.nodes, |row| row.stable_key, |row| row.id);
-        // Map each node's pre-sort dense id to its post-sort dense id so edges can
-        // be rewritten to the new node numbering.
-        let mut remap = HashMap::with_capacity(self.nodes.len());
-        for (index, node) in self.nodes.iter_mut().enumerate() {
-            let new_id = SemanticNodeId(index as u64);
-            remap.insert(node.id, new_id);
-            node.id = new_id;
+        // Map each node's pre-sort id to its post-sort dense id so edges and
+        // constraints can be rewritten in O(1) when ids are compact.
+        enum NodeRemap {
+            Dense(Vec<Option<SemanticNodeId>>),
+            Sparse(HashMap<SemanticNodeId, SemanticNodeId>),
         }
+        impl NodeRemap {
+            fn get(&self, id: SemanticNodeId) -> Option<SemanticNodeId> {
+                match self {
+                    Self::Dense(table) => table.get(id.0 as usize).copied().flatten(),
+                    Self::Sparse(map) => map.get(&id).copied(),
+                }
+            }
+        }
+        let max_id = self.nodes.iter().map(|node| node.id.0).max().unwrap_or(0);
+        let dense_limit = (self.nodes.len() as u64).saturating_mul(2).max(64);
+        let remap = if max_id < dense_limit {
+            let mut table = vec![None; max_id as usize + 1];
+            for (index, node) in self.nodes.iter_mut().enumerate() {
+                let new_id = SemanticNodeId(index as u64);
+                table[node.id.0 as usize] = Some(new_id);
+                node.id = new_id;
+            }
+            NodeRemap::Dense(table)
+        } else {
+            let mut map = HashMap::with_capacity(self.nodes.len());
+            for (index, node) in self.nodes.iter_mut().enumerate() {
+                let new_id = SemanticNodeId(index as u64);
+                map.insert(node.id, new_id);
+                node.id = new_id;
+            }
+            NodeRemap::Sparse(map)
+        };
         // Rewrite edge endpoints to the post-sort node IDs before sorting edges, so
         // an edge's `source`/`target` always reference the densified node numbering.
         for edge in &mut self.edges {
-            if let Some(&new_source) = remap.get(&edge.source) {
+            if let Some(new_source) = remap.get(edge.source) {
                 edge.source = new_source;
             }
-            if let Some(&new_target) = remap.get(&edge.target) {
+            if let Some(new_target) = remap.get(edge.target) {
                 edge.target = new_target;
             }
         }
@@ -68,7 +93,7 @@ impl SemanticGraphOutput {
         for constraint in &mut self.constraints {
             constraint
                 .kind
-                .remap_nodes(|node| remap.get(&node).copied().unwrap_or(node));
+                .remap_nodes(|node| remap.get(node).unwrap_or(node));
         }
         interner.sort_by_key_text(&mut self.constraints, |row| row.stable_key, |row| row.id);
         for (index, constraint) in self.constraints.iter_mut().enumerate() {

@@ -578,6 +578,16 @@ pub trait AnalysisHost: FactDatabase {
         Ok(())
     }
 
+    fn replace_normalized_data_flow_facts(
+        &mut self,
+        output: DataFlowOutput,
+    ) -> Result<(), AnalysisError> {
+        let interner = self.stable_key_interner();
+        *store_mut::<DataFlowStore>(self, DATA_FLOW_STORE_FAMILY) =
+            DataFlowStore::from_normalized_output(output, &interner)?;
+        Ok(())
+    }
+
     fn replace_evidence_facts(&mut self, output: EvidenceOutput) -> Result<(), AnalysisError> {
         let interner = self.stable_key_interner();
         *store_mut::<EvidenceStore>(self, EVIDENCE_STORE_FAMILY) =
