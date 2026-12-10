@@ -639,6 +639,16 @@ impl SnapshotTempFile {
             });
         }
 
+        Self::write_temp_file(header, db, selection)
+    }
+
+    /// Writes the snapshot to a private file under `std::env::temp_dir()`,
+    /// the path taken where no anonymous memory file is available.
+    fn write_temp_file(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+    ) -> Result<Self> {
         let dir = std::env::temp_dir();
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!("polint-snap-{}-{seq}.bin", std::process::id());
@@ -688,5 +698,99 @@ fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
             .write(true)
             .create_new(true)
             .open(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SnapshotTempFile;
+    use crate::core::AnalysisDb;
+    use crate::snapshot_protocol::snapshot_layout;
+    use crate::snapshot_protocol::{SnapshotFactSelection, write_snapshot_to_writer};
+
+    fn db() -> AnalysisDb {
+        let mut db = AnalysisDb::new();
+        db.add_file(
+            "/repo/a.ts".into(),
+            "a.ts".to_string(),
+            "export const a = 1;\n".to_string(),
+        );
+        db
+    }
+
+    fn selection() -> SnapshotFactSelection {
+        SnapshotFactSelection {
+            source_text: true,
+            ..SnapshotFactSelection::default()
+        }
+    }
+
+    fn expected_bytes(db: &AnalysisDb) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_snapshot_to_writer(&mut bytes, &snapshot_layout::header(true), db, selection())
+            .expect("encode snapshot");
+        bytes
+    }
+
+    #[test]
+    fn temp_file_snapshot_holds_the_full_snapshot_and_is_removed_on_drop() {
+        let db = db();
+        let snapshot =
+            SnapshotTempFile::write_temp_file(&snapshot_layout::header(true), &db, selection())
+                .expect("write snapshot file");
+        let path = snapshot.path().to_path_buf();
+        assert!(matches!(snapshot, SnapshotTempFile::TempFile { .. }));
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+
+        let bytes = std::fs::read(&path).expect("the host reads the snapshot by path");
+        assert_eq!(
+            bytes,
+            expected_bytes(&db),
+            "the file is complete and flushed"
+        );
+        snapshot_layout::parse(&bytes);
+
+        drop(snapshot);
+        assert!(!path.exists(), "{} survived drop", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_snapshot_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let snapshot =
+            SnapshotTempFile::write_temp_file(&snapshot_layout::header(true), &db(), selection())
+                .expect("write snapshot file");
+        let mode = std::fs::metadata(snapshot.path())
+            .expect("snapshot metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+    }
+
+    #[test]
+    fn temp_file_snapshots_written_together_get_distinct_paths() {
+        let db = db();
+        let header = snapshot_layout::header(true);
+        let first = SnapshotTempFile::write_temp_file(&header, &db, selection()).expect("first");
+        let second = SnapshotTempFile::write_temp_file(&header, &db, selection()).expect("second");
+        assert_ne!(first.path(), second.path());
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        assert!(
+            second_path.exists(),
+            "dropping one snapshot keeps the other"
+        );
+    }
+
+    #[test]
+    fn streamed_snapshot_is_readable_by_path_from_the_start() {
+        let db = db();
+        let snapshot =
+            SnapshotTempFile::write_streaming(&snapshot_layout::header(true), &db, selection())
+                .expect("write snapshot");
+        let bytes = std::fs::read(snapshot.path()).expect("read snapshot by path");
+        assert_eq!(bytes, expected_bytes(&db));
     }
 }
