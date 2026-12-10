@@ -3,6 +3,11 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// A handle to an interned stable key, valid within one analysis run.
+///
+/// The number depends on the order keys were interned in, which differs
+/// between a fresh run and one restored from the cache. A key's identity is its
+/// text, which the fact views' `stable_key` queries return; compare that.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
 )]
