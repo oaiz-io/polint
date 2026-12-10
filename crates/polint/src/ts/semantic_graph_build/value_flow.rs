@@ -292,7 +292,7 @@ impl GraphBuilder {
                         .callable_args
                         .retain(|&(_, fn_file, _)| packages[fn_file as usize] == pkg);
                 }
-                let copied = copy_factories(&flow_refs, &reaching);
+                let copied = copy_factories(&flow_refs, &reaching, &packages);
                 copied.any().then_some(copied)
             },
         );

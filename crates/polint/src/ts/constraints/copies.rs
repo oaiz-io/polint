@@ -18,9 +18,11 @@
 //! Copies are keyed by call site alone, so a site inside a copied function
 //! runs one copy for every copy of its own function. Copies are made for the
 //! outermost factories only, for those called from two sites or more, and
-//! only while the rows they add stay within half the program's. The
-//! caller decides which sites may run copies: a package's graph knows its
-//! own calls alone, so only those do.
+//! only while the rows they add stay within half the rows of the factory's
+//! own package. The caller decides which sites may run copies: a package's
+//! graph knows its own calls alone, so only those do. The budget is the
+//! package's too, so a package copies the same factories whether it is solved
+//! alone or with the rest of the program.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,8 +121,13 @@ impl Copied {
 /// from, when there are at least two sites passing at least two distinct
 /// callable-argument sets. A factory is copied for all its sites or for none:
 /// taken from the one called from the most sites, those whose copies would add
-/// more than half the program's own rows are left out.
-pub(crate) fn copy_factories(files: &[&TsValueFlows], reaching: &[Reaching]) -> Copied {
+/// more than half the rows of the factory's package are left out. `packages`
+/// names the package of each file.
+pub(crate) fn copy_factories<P: Ord>(
+    files: &[&TsValueFlows],
+    reaching: &[Reaching],
+    packages: &[P],
+) -> Copied {
     let mut copied = Copied::none(files.len());
     let mut sites = BTreeMap::<
         (usize, FlowSpan),
@@ -165,15 +172,24 @@ pub(crate) fn copy_factories(files: &[&TsValueFlows], reaching: &[Reaching]) -> 
     factories.sort_by_key(|&(cost, file, extent, ref sites)| {
         (std::cmp::Reverse(sites.len()), cost, file, extent.span)
     });
-    // Copies add at most half the program's rows: each copy is solved as
+    // Copies add at most half their package's rows: each copy is solved as
     // much as the rows it copies.
-    let mut budget = files.iter().map(|flows| flows.rows.len()).sum::<usize>() / 2;
+    let mut budgets = BTreeMap::<&P, usize>::new();
+    for (flows, package) in files.iter().zip(packages) {
+        *budgets.entry(package).or_default() += flows.rows.len();
+    }
+    for budget in budgets.values_mut() {
+        *budget /= 2;
+    }
     let mut next_span = vec![0u32; files.len()];
     for (cost, file, extent, sites) in factories {
-        if cost > budget {
+        let Some(budget) = budgets.get_mut(&packages[file]) else {
+            continue;
+        };
+        if cost > *budget {
             continue;
         }
-        budget -= cost;
+        *budget -= cost;
         let span = extent.span;
         let flows = copied.flows[file].get_or_insert_with(|| files[file].clone());
         for (site_file, site) in sites {
@@ -438,7 +454,7 @@ mod tests {
                 callable_args: Vec::new(),
             },
         ];
-        assert!(!copy_factories(&files, &no_callables).any());
+        assert!(!copy_factories(&files, &no_callables, &[0]).any());
 
         let same_callable = [
             Reaching {
@@ -456,7 +472,7 @@ mod tests {
                 callable_args: vec![(1, 0, (100, 120))],
             },
         ];
-        assert!(!copy_factories(&files, &same_callable).any());
+        assert!(!copy_factories(&files, &same_callable, &[0]).any());
 
         let distinct_callables = [
             Reaching {
@@ -474,8 +490,46 @@ mod tests {
                 callable_args: vec![(1, 0, (130, 150))],
             },
         ];
-        let copied = copy_factories(&files, &distinct_callables);
+        let copied = copy_factories(&files, &distinct_callables, &[0]);
         assert!(copied.any());
         assert_eq!(copied.substitutions[0].len(), 2);
+    }
+
+    /// A package's graph is solved from its own files, so its copies cannot
+    /// depend on how many rows other packages bring to a whole-program solve.
+    #[test]
+    fn a_package_copies_the_same_factories_alone_and_beside_a_larger_one() {
+        let small = single_factory_flows();
+        let large = TsValueFlows {
+            rows: (0..100)
+                .map(|n| FlowRow::Copy {
+                    dst: FlowVar::Temp(n),
+                    src: FlowVar::Temp(n + 1),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let site = |site, callable| Reaching {
+            file: 0,
+            site,
+            factory_file: 0,
+            factory: (10, 40),
+            callable_args: vec![(1, 0, callable)],
+        };
+        // Three sites of a one-row factory cost three rows, over half the
+        // small package's three rows.
+        let reaching = [
+            site((50, 60), (100, 120)),
+            site((70, 80), (130, 150)),
+            site((90, 95), (160, 170)),
+        ];
+        let alone = copy_factories(&[&small], &reaching, &["small"]);
+        let beside = copy_factories(&[&small, &large], &reaching, &["small", "large"]);
+        assert!(!alone.any(), "over the small package's own budget");
+        assert_eq!(
+            alone.substitutions[0], beside.substitutions[0],
+            "the whole-program solve copies what the package's own graph copies"
+        );
+        assert!(beside.flows[0].is_none());
     }
 }
