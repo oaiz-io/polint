@@ -131,7 +131,7 @@ pub enum SymbolResolutionStatus {
     Unsupported,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SymbolFact {
     pub id: SymbolId,
@@ -150,7 +150,7 @@ pub struct SymbolFact {
     pub precision: SymbolPrecision,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DefinitionFact {
     pub id: DefinitionId,
@@ -171,7 +171,7 @@ pub struct DefinitionFact {
     pub precision: SymbolPrecision,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReferenceFact {
     pub id: ReferenceId,

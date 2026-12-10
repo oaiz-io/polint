@@ -6,6 +6,7 @@
 //! input: it must not change diagnostics.
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "engine")]
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -172,11 +173,13 @@ pub(crate) fn on_worker_stack<T: Send + 'static>(
     }
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn resolved_job_count() -> usize {
     *RESOLVED.get_or_init(|| resolve_job_count(JobsSpec::Auto, available_cpus()))
 }
 
 /// Caps Cargo, Go, Rayon, and nested polint processes at the resolved job count.
+#[cfg(feature = "engine")]
 pub(crate) fn apply_to_command(command: &mut Command) {
     let jobs = resolved_job_count().to_string();
     command

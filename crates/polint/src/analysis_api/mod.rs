@@ -2,33 +2,46 @@
 //!
 //! Depends only on `polint-core` and `polint-ir`. Must not import concrete analyses or frontends.
 
+#[cfg(feature = "engine")]
 mod cache_api;
+#[cfg(feature = "engine")]
 mod callable_names;
+#[cfg(feature = "engine")]
 mod digest;
+#[cfg(feature = "engine")]
 mod fact_store;
+#[cfg(feature = "engine")]
 mod metadata;
 mod module_facts;
+#[cfg(feature = "engine")]
 mod parser_identity;
+#[cfg(feature = "engine")]
 mod provider;
 mod source_file;
 mod symbol_facts;
 mod syntax_facts;
 
+#[cfg(feature = "engine")]
 pub use cache_api::{
     AnalysisCache, DisabledAnalysisCache, FileCacheKeyParts, FileCacheReadOutcome,
     FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
     LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
 };
+#[cfg(feature = "engine")]
 pub use callable_names::{
     ANONYMOUS_CALLABLE_PREFIX, anonymous_callable_name, is_anonymous_callable_name,
 };
+#[cfg(feature = "engine")]
 pub(crate) use digest::DigestParts;
+#[cfg(feature = "engine")]
 pub use digest::{
     CacheStats, Digest, DigestBuilder, DigestKind, FileSnapshot, GoLifecycleSnapshot,
     INPUT_SNAPSHOT_SCHEMA_VERSION, InputComponent, InputComponentStatus, InputSnapshot, LayerKind,
     PrecisionTier, ProviderSchemaSnapshot, QueryKey, TsJsLifecycleSnapshot,
 };
+#[cfg(feature = "engine")]
 pub use fact_store::{FactStore, FactStoreEntry};
+#[cfg(feature = "engine")]
 pub use metadata::{
     FactConfidence, FactFamily, FactMeta, FactMetaInsert, FactMetaStore, FactPrecision, FactRef,
     MissingFactMeta, StableKeyConflict, StableKeyOwner, ValidationStatus, compact_key_reference,
@@ -38,10 +51,12 @@ pub use module_facts::{
     ModuleEdge, ModuleEdgeKind, ModuleNode, ModuleNodeKind, ResolutionPrecision, ResolutionStatus,
     ResolvedImportFact, UnresolvedReason,
 };
+#[cfg(feature = "engine")]
 pub use parser_identity::{
     GO_PARSER_BACKEND, GO_PARSER_GRAMMAR, TS_MODULE_RESOLVER, TS_PARSER_BACKEND,
     engine_parser_identity,
 };
+#[cfg(feature = "engine")]
 pub use provider::{
     CachePolicy, CaptureEnrichment, FactDatabase, HostAttachment, NullCaptureEnrichment,
     NullHostAttachment, PrecisionCeiling, Provider, ProviderCtx, ProviderExecution,
@@ -64,4 +79,5 @@ pub use syntax_facts::{
 };
 
 /// MIR identifiers shared with analysis contracts.
+#[cfg(feature = "engine")]
 pub use crate::ir::{MirBodyId, PlaceId};

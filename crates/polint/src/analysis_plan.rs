@@ -576,6 +576,58 @@ impl RulePlanInputs {
         }
     }
 
+    pub(crate) fn collect_host_rules(
+        entries: &[crate::snapshot_protocol::HostRuleEntry],
+        enabled: Option<&BTreeSet<String>>,
+    ) -> Self {
+        use crate::snapshot_protocol::HostRuleEntry;
+
+        let mut inputs = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        for entry in entries {
+            match entry {
+                HostRuleEntry::MetaPanic => {
+                    diagnostics.push(internal_plan_error("unknown", "rule metadata panicked"));
+                }
+                HostRuleEntry::CapabilitiesPanic { meta, .. } => {
+                    if let Some(enabled) = enabled
+                        && !enabled
+                            .iter()
+                            .any(|pattern| rule_id_matches(pattern, &meta.id))
+                    {
+                        continue;
+                    }
+                    diagnostics.push(capability_collection_error(meta));
+                    inputs.push(RulePlanInput {
+                        meta: meta.clone(),
+                        capabilities: Capabilities::new(),
+                    });
+                }
+                HostRuleEntry::Rule {
+                    meta, capabilities, ..
+                } => {
+                    if let Some(enabled) = enabled
+                        && !enabled
+                            .iter()
+                            .any(|pattern| rule_id_matches(pattern, &meta.id))
+                    {
+                        continue;
+                    }
+                    inputs.push(RulePlanInput {
+                        meta: meta.clone(),
+                        capabilities: *capabilities,
+                    });
+                }
+            }
+        }
+
+        Self {
+            rules: inputs,
+            diagnostics,
+        }
+    }
+
     pub(crate) fn retain_rule_pattern(&mut self, pattern: Option<&str>) {
         let Some(pattern) = pattern else {
             return;

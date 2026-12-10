@@ -346,6 +346,38 @@ impl StableKeyInterner {
             parent: None,
         }
     }
+
+    /// Exports all interned key strings in dense [`StableKeyId`] order.
+    #[cfg(feature = "engine")]
+    pub(crate) fn export_keys(&self) -> Vec<String> {
+        assert!(
+            self.parent.is_none(),
+            "only root stable-key interners can be exported"
+        );
+        self.read()
+            .keys
+            .iter()
+            .map(|key| key.as_ref().to_string())
+            .collect()
+    }
+
+    /// Reconstructs an interner whose ids match the dense index order of `keys`.
+    #[cfg(not(feature = "engine"))]
+    pub(crate) fn from_keys(keys: Vec<String>) -> Self {
+        let mut state = StableKeyInternerState {
+            keys: Vec::with_capacity(keys.len()),
+            ids: HashMap::with_capacity_and_hasher(keys.len(), BuildHasherDefault::default()),
+            collided: Vec::new(),
+        };
+        for key in keys {
+            let hash = key_hash(&key);
+            state.push_from(0, hash, Arc::from(key));
+        }
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            parent: None,
+        }
+    }
 }
 
 /// Interned key texts readable without a lock round trip per key.

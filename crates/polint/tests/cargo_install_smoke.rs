@@ -4,6 +4,8 @@
 //! This is `#[ignore]` by default (slow: full release install). CI runs:
 //! `cargo test -p polint --test cargo_install_smoke --locked -- --ignored`.
 
+#![cfg(feature = "engine")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

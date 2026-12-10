@@ -4,6 +4,8 @@
 //! of example rule packs and eval-fixture trees, and that scale-repo pins are
 //! full commit SHAs reachable through `make fetch-scale-repos` (never floating).
 
+#![cfg(feature = "engine")]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

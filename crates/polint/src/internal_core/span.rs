@@ -21,6 +21,17 @@ pub(crate) struct SourceTextIndex {
 }
 
 impl SourceTextIndex {
+    #[cfg(not(feature = "engine"))]
+    pub(crate) fn empty() -> Self {
+        Self {
+            line_starts: Arc::from([]),
+            continuation_blocks: Arc::from([]),
+            byte_count: 0,
+            line_count: 0,
+            non_empty_line_count: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub(crate) fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         line_starts.extend(

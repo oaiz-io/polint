@@ -9,10 +9,28 @@ version.workspace = true
 description = "Multi-language repo-local static-analysis rules (Go and TypeScript/JavaScript today)"
 
 [features]
-default = ["lang-go", "lang-typescript"]
-all-languages = ["lang-go", "lang-typescript"]
-lang-go = ["dep:tree-sitter"]
+default = ["engine", "lang-go", "lang-typescript"]
+# Minimal rule-authoring SDK without the analysis engine, parsers, or CLI.
+# Repo-local rule crates depend on `polint` with `default-features = false, features = ["sdk"]`.
+sdk = []
+# Full in-process analysis engine, cache, and CLI driver.
+engine = [
+    "dep:clap",
+    "dep:ignore",
+    "dep:json-strip-comments",
+    "dep:petgraph",
+    "dep:serde_norway",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:tracing-subscriber",
+    "dep:libc",
+    "dep:rustix",
+    "dep:windows-sys",
+]
+all-languages = ["engine", "lang-go", "lang-typescript"]
+lang-go = ["engine", "dep:tree-sitter"]
 lang-typescript = [
+    "engine",
     "dep:oxc_allocator",
     "dep:oxc_ast",
     "dep:oxc_parser",
@@ -21,33 +39,33 @@ lang-typescript = [
     "dep:oxc_span",
 ]
 # Exposes `polint::_bench::*` for the internal `polint-bench` crate only.
-bench = ["all-languages"]
+bench = ["engine", "all-languages"]
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 foldhash.workspace = true
 globset.workspace = true
-ignore.workspace = true
-json-strip-comments.workspace = true
+ignore = { workspace = true, optional = true }
+json-strip-comments = { workspace = true, optional = true }
 oxc_allocator = { workspace = true, optional = true }
 oxc_ast = { workspace = true, optional = true }
 oxc_parser = { workspace = true, optional = true }
 oxc_resolver = { workspace = true, optional = true }
 oxc_semantic = { workspace = true, optional = true }
 oxc_span = { workspace = true, optional = true }
-petgraph.workspace = true
+petgraph = { workspace = true, optional = true }
 polint-macros = { path = "../polint-macros", version = "0.5.10" }
 rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-serde_norway.workspace = true
-sha2.workspace = true
-tempfile.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+serde_norway = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
 
 [build-dependencies]
@@ -57,14 +75,14 @@ cc.workspace = true
 # peak RSS. Windows uses K32GetProcessMemoryInfo (kernel32) with no crate dependency.
 # Direct promotion of an already-vetted transitive dep (present in Cargo.lock).
 [target.'cfg(unix)'.dependencies]
-libc.workspace = true
-rustix.workspace = true
+libc = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
 
 # Windows-only: Job Objects keep spawned Go process trees contained after the
 # direct process exits or the runner reaches its timeout, and file IDs let the
 # rule-host disk budget count a hard-linked host binary once.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -78,6 +96,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "polint"
 path = "src/main.rs"
+required-features = ["engine"]
 
 [dev-dependencies]
 assert_cmd.workspace = true

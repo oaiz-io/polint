@@ -48,9 +48,9 @@ impl GoldenCostRecord {
 /// Run `check`, capturing wall-clock + peak RSS via [`TimedRun`], and write the
 /// record when [`COST_PATH_ENV`] is set. Ordinary CLI runs leave the env unset
 /// and pay only the env-var lookup.
-pub(crate) fn run_with_optional_cost<F>(check: F) -> anyhow::Result<u8>
+pub(crate) fn run_with_optional_cost<T, F>(check: F) -> anyhow::Result<T>
 where
-    F: FnOnce() -> anyhow::Result<u8>,
+    F: FnOnce() -> anyhow::Result<T>,
 {
     let Some(path) = std::env::var_os(COST_PATH_ENV) else {
         return check();

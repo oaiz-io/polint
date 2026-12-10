@@ -39,6 +39,26 @@ impl SourceFile {
         }
     }
 
+    #[cfg(not(feature = "engine"))]
+    pub(crate) fn new_thin(
+        id: FileId,
+        path: PathBuf,
+        relative_path: String,
+        language: Language,
+        source: Arc<str>,
+        content_hash: String,
+    ) -> Self {
+        Self {
+            id,
+            path,
+            relative_path,
+            language,
+            source,
+            content_hash,
+            source_index: SourceTextIndex::empty(),
+        }
+    }
+
     pub(crate) fn clone_with_id(&self, id: FileId) -> Self {
         Self {
             id,

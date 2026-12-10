@@ -39,6 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod rules_host_error;
 mod skill;
+mod thin_host;
 
 const POLINT_CACHE_STATUS_JSON_SCHEMA_V1_URL: &str = "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-cache-status-v1.json";
 const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
@@ -1130,30 +1131,14 @@ fn polint_deps_path_prefix(rules_dir: &Path) -> Option<String> {
     }
 }
 
-fn enabled_language_features() -> Vec<&'static str> {
-    [
-        #[cfg(feature = "lang-go")]
-        "lang-go",
-        #[cfg(feature = "lang-typescript")]
-        "lang-typescript",
-    ]
-    .into_iter()
-    .collect()
-}
-
 fn pack_cargo_toml(rules_dir: &Path) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let features = enabled_language_features()
-        .into_iter()
-        .map(|feature| format!(r#""{feature}""#))
-        .collect::<Vec<_>>()
-        .join(", ");
     let polint_dep_line = match polint_deps_path_prefix(rules_dir) {
         Some(prefix) => format!(
-            r#"polint = {{ path = "{prefix}polint", default-features = false, features = [{features}] }}"#
+            r#"polint = {{ path = "{prefix}polint", default-features = false, features = ["sdk"] }}"#
         ),
         None => format!(
-            r#"polint = {{ version = "{version}", default-features = false, features = [{features}] }}"#
+            r#"polint = {{ version = "{version}", default-features = false, features = ["sdk"] }}"#
         ),
     };
     format!(
@@ -4444,14 +4429,26 @@ fn run_leased_local_rule_host(
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
     let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+    let execute = |binary: &Path| {
+        execute_compiled_rule_host(
+            root,
+            manifest,
+            binary,
+            &cache_layout,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+            &host_args,
+        )
+    };
 
     if let Some(plan) = local_rule_host_plan(root, manifest, &cargo, &rules_target_dir) {
         // The host this checkout compiled last, when it is still the host these
         // inputs name. No Cargo build or run is needed.
         if let Some(binary) =
             rules_store::binary_recorded_by_stamp(&rules_target_dir, &plan.fingerprint.complete)
-            && let Some(result) =
-                run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
+            && let Some(result) = execute(&binary)
         {
             return result;
         }
@@ -4466,8 +4463,7 @@ fn run_leased_local_rule_host(
         if let Some(store) = store {
             if let Some(binary) =
                 rules_store::restore(store, &rules_target_dir, &plan.fingerprint.complete)
-                && let Some(result) =
-                    run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
+                && let Some(result) = execute(&binary)
             {
                 tracing::info!(target: "polint::rules", "rule host restored from store");
                 return result;
@@ -4480,16 +4476,58 @@ fn run_leased_local_rule_host(
                 build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
             {
                 record_built_rule_host(root, &plan, store, &rules_target_dir, &binary);
-                if let Some(result) =
-                    run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
-                {
+                if let Some(result) = execute(&binary) {
                     return result;
                 }
             }
+            return run_local_rule_host_through_cargo(
+                root,
+                manifest,
+                &cargo,
+                &cache_layout,
+                &host_args,
+            );
         }
     }
 
+    // Even when cross-checkout store sharing is disabled (for example local
+    // `path` dependencies or `POLINT_CACHE_STORE=off`), build the host binary
+    // separately so thin-SDK hosts execute directly via the snapshot protocol.
+    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
+        && let Some(result) = execute(&binary)
+    {
+        return result;
+    }
+
     run_local_rule_host_through_cargo(root, manifest, &cargo, &cache_layout, &host_args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_compiled_rule_host(
+    root: &Path,
+    manifest: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    args: &CheckArgs,
+    apply_ignore_comments: bool,
+    kind: &str,
+    changed_files: Option<&Path>,
+    host_args: &[OsString],
+) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
+    if let Some(host_info) = thin_host::probe_thin_sdk_host(root, binary, cache_layout) {
+        return Some(thin_host::run_thin_sdk_rule_host(
+            root,
+            manifest,
+            binary,
+            cache_layout,
+            &host_info,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+        ));
+    }
+    run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
 }
 
 /// The cargo binary polint builds repo-local Rust with.
@@ -4904,11 +4942,16 @@ fn merge_run_summary(summary: &mut crate::diagnostics::RunSummary) {
 }
 
 fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRuleReport> {
-    let cargo = std::env::var("POLINT_CARGO")
-        .or_else(|_| std::env::var("CARGO"))
-        .unwrap_or_else(|_| "cargo".to_string());
+    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
     let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
+
+    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
+        && let Some(host_info) = thin_host::probe_thin_sdk_host(root, &binary, &cache_layout)
+    {
+        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+    }
+
     let mut command = ProcessCommand::new(&cargo);
     command.current_dir(root).args(["run", "--quiet"]);
     apply_local_rule_host_profile(&mut command, root, manifest);
@@ -5078,8 +5121,8 @@ mod tests {
     use clap::CommandFactory;
 
     use super::{
-        Cli, FactsListReport, LocalRuleHostProfile, enabled_language_features,
-        explain_derived_edge_provenance, public_fact_view,
+        Cli, FactsListReport, LocalRuleHostProfile, explain_derived_edge_provenance,
+        pack_cargo_toml, public_fact_view,
     };
     #[cfg(unix)]
     use super::{ScaffoldWrite, commit_new_rule_scaffold_with};
@@ -5124,12 +5167,12 @@ mod tests {
     }
 
     #[test]
-    fn rule_host_dependency_features_match_the_cli_build() {
-        let features = enabled_language_features();
-        assert_eq!(features.contains(&"lang-go"), cfg!(feature = "lang-go"));
-        assert_eq!(
-            features.contains(&"lang-typescript"),
-            cfg!(feature = "lang-typescript")
+    fn rule_host_dependency_uses_thin_sdk_feature() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manifest = pack_cargo_toml(temp.path());
+        assert!(
+            manifest.contains(r#"default-features = false, features = ["sdk"]"#),
+            "generated rule pack should depend on thin sdk feature:\n{manifest}"
         );
     }
 

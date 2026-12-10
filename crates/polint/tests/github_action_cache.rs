@@ -21,6 +21,8 @@
 //! this file exists to catch. `crate::cache` pins the directory names and their
 //! roles; see `cache_layout_matches_the_github_action_contract`.
 
+#![cfg(feature = "engine")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

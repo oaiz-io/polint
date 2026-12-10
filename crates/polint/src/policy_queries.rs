@@ -27,23 +27,13 @@ use crate::sdk::policy::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-thread_local! {
-    /// Operations the policy queries on this thread have examined.
-    ///
-    /// Rules run one at a time per rayon worker, so a thread-local counter
-    /// attributes observations to the rule that made them without threading a
-    /// counter through every fact view. The runner resets it before each rule
-    /// and reads it after.
-    static OBSERVED_EVENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 fn observe_events(count: usize) {
-    OBSERVED_EVENTS.with(|observed| observed.set(observed.get().saturating_add(count as u64)));
+    crate::core::rule::observe_events(count as u64);
 }
 
 /// Resets the per-rule observation counter and returns what it held.
 pub(crate) fn take_observed_events() -> u64 {
-    OBSERVED_EVENTS.with(|observed| observed.replace(0))
+    crate::core::rule::take_observed_events()
 }
 
 /// Counts observations on this thread as a policy query does, so rule

@@ -989,18 +989,7 @@ fn remove_empty_dirs(path: &Path) -> Result<bool> {
 
 /// Deterministic cache key component hash (also used by `polint-bench` via `_bench::cache`).
 #[allow(unreachable_pub)]
-pub fn stable_hash(parts: &[&str]) -> String {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for part in parts {
-        for byte in part.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash ^= 0xfe;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
+pub use crate::internal_core::stable_hash;
 
 #[cfg(test)]
 mod tests {

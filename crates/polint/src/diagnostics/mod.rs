@@ -1,14 +1,18 @@
+#![cfg_attr(not(feature = "engine"), allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
+#[cfg(feature = "engine")]
+pub(crate) use crate::internal_core::fingerprint;
 pub use crate::internal_core::{
     Diagnostic, DiagnosticRange as TextRange, Evidence, Fix, Label, Severity, StructuredEvidenceV1,
     Suggestion,
 };
 pub(crate) use crate::internal_core::{
-    EvidenceBundleId, EvidenceBundleRef, diagnostic_fingerprint, fingerprint,
+    EvidenceBundleId, EvidenceBundleRef, diagnostic_fingerprint,
 };
 
 const _: () = {
@@ -1617,6 +1621,7 @@ pub(crate) fn render_sarif(
                     }]
                 })
             });
+            #[cfg(feature = "engine")]
             let code_flows = diagnostic
                 .evidence_v1
                 .as_ref()
@@ -1643,6 +1648,8 @@ pub(crate) fn render_sarif(
                         }]
                     }
                 });
+            #[cfg(not(feature = "engine"))]
+            let code_flows: Vec<SarifCodeFlow> = Vec::new();
 
             SarifResult {
                 rule_id: diagnostic.rule_id.clone(),
@@ -1686,7 +1693,7 @@ pub(crate) fn render_sarif(
     serde_json::to_string_pretty(&log).unwrap_or_else(|_| "{}".to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
     use proptest::prelude::*;

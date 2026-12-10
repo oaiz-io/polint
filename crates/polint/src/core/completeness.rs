@@ -1,7 +1,9 @@
 //! Rule-visible analysis completeness status.
 
+use serde::{Deserialize, Serialize};
+
 /// Completeness status for one capability requested by a rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CapabilityCompletenessStatus {
     /// Every tracked provider completed and no relevant unknown row was recorded.
@@ -30,7 +32,7 @@ impl CapabilityCompletenessStatus {
 }
 
 /// Completeness information for one requested capability.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CapabilityCompleteness {
     capability: String,
@@ -40,6 +42,7 @@ pub struct CapabilityCompleteness {
 }
 
 impl CapabilityCompleteness {
+    #[cfg(feature = "engine")]
     pub(crate) fn new(
         capability: String,
         status: CapabilityCompletenessStatus,
@@ -71,7 +74,7 @@ impl CapabilityCompleteness {
 }
 
 /// Read-only completeness information for the current rule's requested capabilities.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CompletenessView {
     entries: Vec<CapabilityCompleteness>,

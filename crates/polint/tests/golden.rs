@@ -7,6 +7,8 @@
 //! Set `POLINT_UPDATE_GOLDEN_COSTS=1` to rewrite cost sidecars only (wall-clock +
 //! peak RSS) without touching diagnostic goldens.
 
+#![cfg(feature = "engine")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};

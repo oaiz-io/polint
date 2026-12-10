@@ -174,6 +174,7 @@ impl Capabilities {
     }
 
     /// The requested capabilities a rule runs without when they are unavailable.
+    #[cfg(feature = "engine")]
     pub(crate) fn optional_names(self) -> impl Iterator<Item = &'static str> {
         [
             ("call_graph", self.call_graph_optional),

@@ -10,7 +10,7 @@
 //!
 //! Unix only, like the neighboring rule-host tests: the stand-in cargo is a
 //! shell script.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "engine"))]
 
 use assert_cmd::Command;
 use std::fs;

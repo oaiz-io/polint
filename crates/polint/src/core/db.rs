@@ -4440,6 +4440,10 @@ impl AnalysisDb {
         !self.unavailable_capabilities.contains(capability)
     }
 
+    pub(crate) fn unavailable_capabilities(&self) -> &BTreeSet<String> {
+        &self.unavailable_capabilities
+    }
+
     pub(crate) fn mark_call_facts_restored_without_mir(&mut self) {
         self.call_facts_without_mir = true;
     }

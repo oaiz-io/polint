@@ -13,7 +13,7 @@ mod stable_key;
 pub use diagnostic::{
     Diagnostic, Evidence, EvidenceBundleId, EvidenceBundleRef, Fix, Label, Severity,
     StructuredEvidenceV1, Suggestion, TextRange as DiagnosticRange, diagnostic_fingerprint,
-    fingerprint,
+    fingerprint, stable_hash,
 };
 pub use ids::{
     BranchId, DefinitionId, FileId, FunctionId, ImportId, ModuleEdgeId, ModuleNodeId, NodeId,

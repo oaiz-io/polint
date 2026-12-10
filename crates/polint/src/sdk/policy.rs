@@ -6,8 +6,11 @@
 //! preview scopes; unsupported patterns return no policy matches rather than
 //! exposing internal graph APIs.
 
-use crate::cache::stable_hash;
+#![cfg_attr(not(feature = "engine"), allow(dead_code))]
+
 use crate::diagnostics::{Diagnostic, StructuredEvidenceV1, TextRange};
+use crate::internal_core::stable_hash;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const POLICY_QUERY_VERSION: &str = "policy-query-preview-v1";
 
@@ -19,7 +22,7 @@ pub(crate) enum PolicyEvidenceEdgeKind {
     DataTaint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PolicyOperation {
     EventsMatching,
     CallsForbiddenReachable,
@@ -43,7 +46,7 @@ impl PolicyOperation {
 }
 
 /// Result status for a policy-query match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PolicyStatus {
     /// The query result is exact for the supported scope.
@@ -59,7 +62,7 @@ pub enum PolicyStatus {
 }
 
 /// Precision level attached to a policy-query result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PolicyPrecision {
     /// Exact semantic evidence.
@@ -77,7 +80,7 @@ pub enum PolicyPrecision {
 }
 
 /// Confidence level attached to a policy-query result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PolicyConfidence {
     /// High-confidence evidence from resolved or validated facts.
@@ -89,7 +92,7 @@ pub enum PolicyConfidence {
 }
 
 /// Preview violation returned by policy-query views.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PolicyViolation {
     query: PolicyOperation,
@@ -246,7 +249,7 @@ impl PolicyViolation {
 /// Unlike a bare violation list, an outcome distinguishes "proved" from "not
 /// decided" from "never examined", so an empty diagnostic list can no longer be
 /// read as a proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PolicyOutcome {
     /// The contract was proved for this operation, within the documented scope.
@@ -262,7 +265,7 @@ pub enum PolicyOutcome {
 }
 
 /// One operation's outcome under one policy query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PolicyResult {
     outcome: PolicyOutcome,
@@ -335,7 +338,7 @@ impl PolicyResult {
 }
 
 /// Query for reachable event/call policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReachQuery {
     /// Target event that must not be reachable.
@@ -389,7 +392,7 @@ impl ReachQuery {
 }
 
 /// Query for missing guard policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GuardQuery {
     /// Sensitive event that requires a guard.
@@ -430,7 +433,7 @@ pub struct GuardQuery {
 ///
 /// Positions are zero-based over each call's source-order arguments and never
 /// name the receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ArgumentBinding {
     /// Position in the guard call's arguments.
@@ -503,7 +506,7 @@ impl GuardQuery {
 }
 
 /// Query for resource lifecycle policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LifecycleQuery {
     /// Event that acquires or opens a resource.
@@ -558,7 +561,7 @@ impl LifecycleQuery {
 }
 
 /// Query for source-to-sink data-flow policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowQuery {
     /// Required source pattern.
@@ -605,7 +608,7 @@ impl FlowQuery {
 }
 
 /// Pattern for semantic events such as calls or field writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct EventPattern {
     kind: EventPatternKind,
@@ -646,7 +649,7 @@ impl EventPattern {
 }
 
 /// Pattern for data-flow sources.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SourcePattern {
     kind: SourcePatternKind,
@@ -684,7 +687,7 @@ impl SourcePattern {
 }
 
 /// Pattern for data-flow sinks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SinkPattern {
     kind: SinkPatternKind,
@@ -741,7 +744,7 @@ impl SinkPattern {
 }
 
 /// Pattern for guard checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GuardPattern {
     kind: GuardPatternKind,
@@ -771,7 +774,7 @@ impl GuardPattern {
 }
 
 /// Pattern for data-flow barriers or sanitizers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BarrierPattern {
     kind: BarrierPatternKind,
@@ -808,30 +811,30 @@ impl BarrierPattern {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum EventPatternKind {
     Call,
     WriteField,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SourcePatternKind {
     HttpRequest,
     SecretLike,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SinkPatternKind {
     Call,
     Logger,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GuardPatternKind {
     CallAny,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum BarrierPatternKind {
     None,
     CallAny,

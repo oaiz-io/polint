@@ -3,6 +3,8 @@
 //! Pins that each supported SDK fact view still returns non-empty, well-formed
 //! data for languages that claim support. Distinct from the golden corpus.
 
+#![cfg(feature = "engine")]
+
 use assert_cmd::Command;
 use serde::Deserialize;
 use std::borrow::Cow;

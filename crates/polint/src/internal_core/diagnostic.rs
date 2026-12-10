@@ -1033,6 +1033,21 @@ pub fn fingerprint(parts: &[&str]) -> String {
     format!("{hash:016x}")
 }
 
+/// Deterministic FNV-1a hash used for cache keys and stable query digests.
+#[allow(unreachable_pub)]
+pub fn stable_hash(parts: &[&str]) -> String {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xfe;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub fn diagnostic_fingerprint(
     rule_id: &str,
     file: &str,

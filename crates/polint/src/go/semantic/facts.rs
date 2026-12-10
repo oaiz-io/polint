@@ -1,16 +1,18 @@
+pub(crate) use crate::core::go_semantic_facts::{
+    GoGenericKind, GoRouteFunction, GoRouteFunctionKind, GoRouteTransport, GoSemanticFieldFact,
+    GoSemanticFieldId, GoSemanticFunctionFact, GoSemanticFunctionId, GoSemanticFunctionKind,
+    GoSemanticImplementsFact, GoSemanticImplementsId, GoSemanticInstantiationFact,
+    GoSemanticInstantiationId, GoSemanticMethodSetFact, GoSemanticMethodSetId, GoSemanticParamFact,
+    GoSemanticParamId, GoSemanticRouteFact, GoSemanticRouteId, GoSemanticRouteServeFact,
+    GoSemanticRouteServeId,
+};
 use crate::internal_core::{FileId, Span, StableKeyId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticPackageId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticFunctionId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticCallsiteId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticMethodSetId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticPackageErrorId(pub u64);
@@ -28,23 +30,10 @@ pub struct GoSemanticDynamicDispatchId(pub u64);
 pub struct GoSemanticRtaEdgeId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GoSemanticFunctionKind {
-    Function,
-    Method,
-    Init,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticCallEdgeId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticInterfaceId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticImplementsId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticInstantiationId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticConversionId(pub u64);
@@ -53,101 +42,7 @@ pub struct GoSemanticConversionId(pub u64);
 pub struct GoSemanticDeadCallId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticFieldId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoSemanticBuiltinCallId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticParamId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticRouteId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoSemanticRouteServeId(pub u64);
-
-/// How a route's handler or middleware was identified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GoRouteFunctionKind {
-    /// A declared function or method, passed by name or as a method value.
-    Function,
-    /// A function literal.
-    Literal,
-    /// The value a call returned; named by the function that produced it.
-    Factory,
-    /// A value read from a struct field nothing visible stored a function in.
-    Field,
-    /// A value the route interpreter could not identify.
-    Unknown,
-}
-
-/// One handler or middleware of a route, as the route interpreter named it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GoRouteFunction {
-    pub name: String,
-    pub kind: GoRouteFunctionKind,
-    /// The struct field the value was read from (`pkg.Type.Field`), if any.
-    pub field: Option<String>,
-}
-
-/// What a route serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GoRouteTransport {
-    /// An HTTP route: a method and a path.
-    Http,
-    /// A message subscription: a topic and a handler name.
-    Message,
-}
-
-/// A route the program registers with a modelled framework: where it is
-/// registered, what it serves, its handler, and the middleware a request
-/// passes through first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticRouteFact {
-    pub id: GoSemanticRouteId,
-    pub stable_key: StableKeyId,
-    pub framework: String,
-    pub transport: GoRouteTransport,
-    /// The HTTP method, `*` for any, `?` when it is not a constant; empty for a
-    /// message route.
-    pub method: String,
-    /// The full path (with every group and mount prefix) or the topic; parts
-    /// the interpreter could not read are `{?}`.
-    pub path: String,
-    pub path_complete: bool,
-    /// The path the registration call itself names, without the prefixes of
-    /// the groups and mounts above it.
-    pub registered_path: String,
-    /// A message handler's registered name.
-    pub name: Option<String>,
-    pub handlers: Vec<GoRouteFunction>,
-    pub middleware: Vec<GoRouteFunction>,
-    pub middleware_complete: bool,
-    /// The routers the registration acted on (one per calling context that
-    /// reached it with the same result), and the routers they derive from.
-    pub routers: Vec<String>,
-    pub router_roots: Vec<String>,
-    /// The function the registration call is written in.
-    pub function: String,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
-}
-
-/// A call that dispatches requests to a router (an `http.Handler` serve call,
-/// a test server): every route below one of `router_roots` is reachable from
-/// `function`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticRouteServeFact {
-    pub id: GoSemanticRouteServeId,
-    pub stable_key: StableKeyId,
-    pub function: String,
-    pub router_roots: Vec<String>,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GoSemanticCallStatus {
@@ -182,12 +77,6 @@ pub enum GoCallEdgeAlgorithm {
     TypeHierarchy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GoGenericKind {
-    Type,
-    Func,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoSemanticPackageFact {
     pub id: GoSemanticPackageId,
@@ -197,22 +86,6 @@ pub struct GoSemanticPackageFact {
     pub package_name: String,
     pub module_path: String,
     pub files: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticFunctionFact {
-    pub id: GoSemanticFunctionId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub package_path: String,
-    pub name: String,
-    pub qualified: String,
-    pub signature: String,
-    pub kind: GoSemanticFunctionKind,
-    pub receiver: Option<String>,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,33 +167,6 @@ pub struct GoSemanticInterfaceFact {
     pub span: Option<Span>,
 }
 
-/// A concrete type of a loaded package that implements an interface, directly
-/// or (`via_pointer`) only through a pointer to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticImplementsFact {
-    pub id: GoSemanticImplementsId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub type_name: String,
-    pub interface: String,
-    pub via_pointer: bool,
-}
-
-/// A generic type or function instantiation written in source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticInstantiationFact {
-    pub id: GoSemanticInstantiationId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub generic: String,
-    pub generic_kind: GoGenericKind,
-    pub type_args: Vec<String>,
-    pub type_name: String,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
-}
-
 /// A call expression that is a type conversion, not a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoSemanticConversionFact {
@@ -358,49 +204,6 @@ pub struct GoSemanticBuiltinCallFact {
     pub relative_file: Option<String>,
     pub file: Option<FileId>,
     pub span: Option<Span>,
-}
-
-/// A field of a struct type declared in a loaded package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticFieldFact {
-    pub id: GoSemanticFieldId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub owner: String,
-    pub name: String,
-    pub index: u32,
-    pub field_type: String,
-    pub embedded: bool,
-    pub tag: Option<String>,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
-}
-
-/// A declared parameter of a function with source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticParamFact {
-    pub id: GoSemanticParamId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub function: String,
-    pub index: u32,
-    pub name: String,
-    pub type_name: String,
-    pub variadic: bool,
-    pub relative_file: Option<String>,
-    pub file: Option<FileId>,
-    pub span: Option<Span>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoSemanticMethodSetFact {
-    pub id: GoSemanticMethodSetId,
-    pub stable_key: StableKeyId,
-    pub package_id: String,
-    pub package_path: String,
-    pub type_name: String,
-    pub methods: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

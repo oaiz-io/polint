@@ -1,21 +1,24 @@
 //! Bounded-context path pairing for monorepos (configured in `.polint.toml` under `[path_contexts]`).
 
+#[cfg(feature = "engine")]
 use crate::config::PathContextsConfig;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PathContextIndex {
     /// Pair name → context key → left and right relative path buckets.
     inner: BTreeMap<String, BTreeMap<String, ContextBuckets>>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ContextBuckets {
     left: Vec<String>,
     right: Vec<String>,
 }
 
 impl PathContextIndex {
+    #[cfg(feature = "engine")]
     pub(crate) fn build(config: &PathContextsConfig, relative_paths: &[String]) -> Self {
         let mut inner: BTreeMap<String, BTreeMap<String, ContextBuckets>> = BTreeMap::new();
         for pair in &config.pairs {
@@ -63,6 +66,7 @@ impl PathContextIndex {
     }
 }
 
+#[cfg(feature = "engine")]
 fn extract_ctx(path: &str, before: &str, after: &str) -> Option<String> {
     let rest = path.strip_prefix(before)?;
     let idx = rest.find(after)?;
@@ -73,7 +77,7 @@ fn extract_ctx(path: &str, before: &str, after: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
     use crate::config::PathContextPair;

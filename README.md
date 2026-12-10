@@ -124,10 +124,15 @@ Rule packs live in your repository:
 
 ```text
 .polint.toml
-.polint/rules/Cargo.toml
+.polint/rules/Cargo.toml           # depends on polint with `default-features = false, features = ["sdk"]`
 .polint/rules/src/main.rs          # calls polint::runner::run_cli(vec![...])
 .polint/rules/src/no_raw_colors.rs
 ```
+
+`polint new-rule` depends on `polint` with `default-features = false, features = ["sdk"]`,
+so rule packs compile only the rule-authoring SDK while the prebuilt `polint`
+binary runs discovery, parsing, caching, and analysis. Existing packs using
+default features continue to work unchanged.
 
 `polint new-rule <go|ts|js|generic> <name>` scaffolds a module and wires it into
 `main.rs`, with positive and negative fixtures under `.polint/tests/rules/`. Use

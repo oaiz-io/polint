@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-polint = { workspace = true }
+polint = { workspace = true, features = ["sdk"] }
 
 [lints]
 workspace = true

@@ -5,12 +5,18 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "engine")]
 use crate::analysis::refined_calls::facts::RefinedCallEdgeFact;
+#[cfg(feature = "engine")]
 use crate::analysis_neutral::calls::facts::{
     CallAlgorithm, CallPrecision, CallTargetStatus, ClaimTier,
 };
+#[cfg(feature = "engine")]
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::core::{AnalysisDb, FileId, FunctionId, Language, Span, SymbolId};
+use crate::sdk::facts::{CallEdgeAlgorithm, CallEdgePrecision};
+#[cfg(feature = "engine")]
+use crate::snapshot_protocol::SnapshotCallEdge;
 
 /// The call graph rules read: the refined call layer's edges that claim a
 /// target, by caller and by callee.
@@ -18,6 +24,7 @@ use crate::core::{AnalysisDb, FileId, FunctionId, Language, Span, SymbolId};
 /// The refined layer holds every base call target and each refinement tier's
 /// edges, so one site may name the same callee more than once; the index keeps
 /// the strongest claim for each site and callee.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CallGraphIndex {
     /// Indices into the refined call-edge family, in its storage order.
@@ -30,7 +37,16 @@ pub(crate) struct CallGraphIndex {
     pub(crate) by_callee: HashMap<FunctionId, Vec<u32>>,
 }
 
+#[cfg(not(feature = "engine"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CallGraphIndex {
+    len: usize,
+    pub(crate) by_caller: HashMap<FunctionId, Vec<u32>>,
+    pub(crate) by_callee: HashMap<FunctionId, Vec<u32>>,
+}
+
 /// What an edge calls, for keeping one edge per site and callee.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CalleeKey<'a> {
     Function(FunctionId),
@@ -38,6 +54,7 @@ enum CalleeKey<'a> {
     Label(&'a str),
 }
 
+#[cfg(feature = "engine")]
 impl CallGraphIndex {
     pub(crate) fn build(db: &AnalysisDb) -> Self {
         let site_index = db
@@ -77,6 +94,10 @@ impl CallGraphIndex {
         index
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.edges.len()
+    }
+
     pub(crate) fn edge<'a>(&self, db: &'a AnalysisDb, edge: u32) -> IndexedCallEdge<'a> {
         let edge = edge as usize;
         let refined = &db.refined_call_edges()[self.edges[edge]];
@@ -92,9 +113,68 @@ impl CallGraphIndex {
             algorithm: refined.algorithm,
         }
     }
+
+    pub(crate) fn to_snapshot_edges(&self, db: &AnalysisDb) -> Vec<SnapshotCallEdge> {
+        (0..self.edges.len())
+            .map(|index| {
+                let edge = self.edge(
+                    db,
+                    u32::try_from(index).expect("fewer than 2^32 call edges"),
+                );
+                SnapshotCallEdge {
+                    caller: edge.caller,
+                    function: edge.function,
+                    symbol: edge.symbol,
+                    label: edge.label.to_string(),
+                    file: edge.file,
+                    span: edge.span.clone(),
+                    precision: sdk_precision(edge.precision),
+                    algorithm: sdk_algorithm(edge.algorithm),
+                }
+            })
+            .collect()
+    }
 }
 
-/// One call-graph edge as the refined call layer recorded it.
+#[cfg(not(feature = "engine"))]
+impl CallGraphIndex {
+    pub(crate) fn build(db: &AnalysisDb) -> Self {
+        let edges = db.snapshot_call_graph_edges();
+        let mut index = Self {
+            len: edges.len(),
+            by_caller: HashMap::new(),
+            by_callee: HashMap::new(),
+        };
+        for (pos, edge) in edges.iter().enumerate() {
+            let id = u32::try_from(pos).expect("fewer than 2^32 call edges");
+            index.by_caller.entry(edge.caller).or_default().push(id);
+            if let Some(callee) = edge.function {
+                index.by_callee.entry(callee).or_default().push(id);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn edge<'a>(&self, db: &'a AnalysisDb, edge: u32) -> IndexedCallEdge<'a> {
+        let edge = &db.snapshot_call_graph_edges()[edge as usize];
+        IndexedCallEdge {
+            caller: edge.caller,
+            function: edge.function,
+            symbol: edge.symbol,
+            label: edge.label.as_str(),
+            file: edge.file,
+            span: &edge.span,
+            precision: edge.precision,
+            algorithm: edge.algorithm,
+        }
+    }
+}
+
+/// One call-graph edge projected for the call-graph index.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedCallEdge<'a> {
     pub(crate) caller: FunctionId,
@@ -105,13 +185,42 @@ pub(crate) struct IndexedCallEdge<'a> {
     pub(crate) file: FileId,
     pub(crate) span: &'a Span,
     /// The precision the edge claims, after its status capped it.
+    #[cfg(feature = "engine")]
     pub(crate) precision: CallPrecision,
+    #[cfg(not(feature = "engine"))]
+    pub(crate) precision: CallEdgePrecision,
+    #[cfg(feature = "engine")]
     pub(crate) algorithm: CallAlgorithm,
+    #[cfg(not(feature = "engine"))]
+    pub(crate) algorithm: CallEdgeAlgorithm,
+}
+
+#[cfg(feature = "engine")]
+impl IndexedCallEdge<'_> {
+    pub(crate) fn sdk_precision(self) -> CallEdgePrecision {
+        sdk_precision(self.precision)
+    }
+
+    pub(crate) fn sdk_algorithm(self) -> CallEdgeAlgorithm {
+        sdk_algorithm(self.algorithm)
+    }
+}
+
+#[cfg(not(feature = "engine"))]
+impl IndexedCallEdge<'_> {
+    pub(crate) fn sdk_precision(self) -> CallEdgePrecision {
+        self.precision
+    }
+
+    pub(crate) fn sdk_algorithm(self) -> CallEdgeAlgorithm {
+        self.algorithm
+    }
 }
 
 /// The precision a refined edge claims for its target, or `None` when it
 /// claims no target. A resolved edge claims its precision; an ambiguous edge
 /// names one of several candidates, so it claims no more than conservative.
+#[cfg(feature = "engine")]
 fn claimed_precision(edge: &RefinedCallEdgeFact) -> Option<CallPrecision> {
     match edge.status {
         CallTargetStatus::Resolved => Some(edge.precision),
@@ -128,9 +237,42 @@ fn claimed_precision(edge: &RefinedCallEdgeFact) -> Option<CallPrecision> {
     }
 }
 
+#[cfg(feature = "engine")]
+fn sdk_precision(precision: CallPrecision) -> CallEdgePrecision {
+    match precision {
+        CallPrecision::Exact => CallEdgePrecision::Exact,
+        CallPrecision::SetupAware => CallEdgePrecision::SetupAware,
+        CallPrecision::Conservative | CallPrecision::Ambiguous => CallEdgePrecision::Conservative,
+        CallPrecision::Heuristic | CallPrecision::Unknown | CallPrecision::Unsupported => {
+            CallEdgePrecision::Heuristic
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+fn sdk_algorithm(algorithm: CallAlgorithm) -> CallEdgeAlgorithm {
+    match algorithm {
+        CallAlgorithm::GoStatic => CallEdgeAlgorithm::Static,
+        CallAlgorithm::GoVta => CallEdgeAlgorithm::VariableTypeAnalysis,
+        CallAlgorithm::GoCha | CallAlgorithm::GoRta => CallEdgeAlgorithm::ClassHierarchy,
+        CallAlgorithm::TypeHierarchy => CallEdgeAlgorithm::TypeHierarchy,
+        CallAlgorithm::PointsTo => CallEdgeAlgorithm::PointsTo,
+        CallAlgorithm::SummaryAssisted => CallEdgeAlgorithm::Summary,
+        CallAlgorithm::FrameworkModel | CallAlgorithm::RepoModel => CallEdgeAlgorithm::Model,
+        CallAlgorithm::SyntaxOnly
+        | CallAlgorithm::DirectReference
+        | CallAlgorithm::ImportBinding
+        | CallAlgorithm::ConstructorBinding
+        | CallAlgorithm::StaticMember
+        | CallAlgorithm::DirectMember
+        | CallAlgorithm::Unsupported => CallEdgeAlgorithm::Syntactic,
+    }
+}
+
 /// The callee of an edge that is a call-graph edge: a function, a symbol, or
 /// a label other than a type conversion, which is written like a call but
 /// calls nothing.
+#[cfg(feature = "engine")]
 fn callee_key(edge: &RefinedCallEdgeFact) -> Option<CalleeKey<'_>> {
     if let Some(function) = edge.target_function {
         return Some(CalleeKey::Function(function));
@@ -146,6 +288,7 @@ fn callee_key(edge: &RefinedCallEdgeFact) -> Option<CalleeKey<'_>> {
 
 /// Orders precisions by the claim they make, strongest first, and by the
 /// precision within one tier.
+#[cfg(feature = "engine")]
 fn claim_rank(precision: CallPrecision) -> (ClaimTier, CallPrecision) {
     (precision.tier(), precision)
 }

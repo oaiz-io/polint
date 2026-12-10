@@ -19,6 +19,7 @@ use serde::ser::{
 };
 
 const MAGIC: [u8; 4] = *b"PLB1";
+const FAST_MAGIC: [u8; 4] = *b"PLF1";
 const MAX_DEPTH: usize = 128;
 
 const TAG_END: u8 = 0x00;
@@ -109,9 +110,46 @@ pub(crate) fn from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T
     Ok(value)
 }
 
+/// Positional binary encoder (`PLF1`) for fixed-schema snapshot slices that
+/// omit `#[serde(flatten)]` and `#[serde(skip_serializing_if)]`. Avoids
+/// per-struct field-name tags and symbol-table hashing on large fact vectors.
+#[cfg(any(feature = "engine", test))]
+pub(crate) fn fast_to_vec_with_capacity<T: Serialize + ?Sized>(
+    value: &T,
+    capacity: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(capacity.max(FAST_MAGIC.len()));
+    out.extend_from_slice(&FAST_MAGIC);
+    let mut ser = FastSerializer { out };
+    value.serialize(&mut ser)?;
+    Ok(ser.out)
+}
+
+/// Decodes a `PLF1` positional binary payload produced by
+/// [`fast_to_vec_with_capacity`].
+#[cfg(any(not(feature = "engine"), test))]
+pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
+    if bytes.len() < FAST_MAGIC.len() || bytes[..FAST_MAGIC.len()] != FAST_MAGIC {
+        return Err(CodecError("invalid PLF1 magic header".to_string()));
+    }
+    let mut de = FastDeserializer {
+        input: bytes,
+        pos: FAST_MAGIC.len(),
+        depth: 0,
+    };
+    let value = T::deserialize(&mut de)?;
+    if de.pos != de.input.len() {
+        return Err(CodecError(
+            "trailing bytes after PLF1 root value".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
 /// Fast deterministic 128-bit non-cryptographic integrity digest for cache
 /// blobs. Processes 16 bytes per iteration using widening 64×64→128-bit
 /// multiplication, then finalizes with splitmix64/wyhash mixing.
+#[cfg(any(feature = "engine", test))]
 pub(crate) fn fast_hash_128_hex(domain: &[u8], payload: &[u8]) -> String {
     const K0: u64 = 0xa076_1d64_78bd_642f;
     const K1: u64 = 0xe703_7ed1_a0b4_28db;
@@ -1437,6 +1475,798 @@ impl<'de> de::Deserializer<'de> for StructPayloadDeserializer<'_, 'de> {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
+struct FastSerializer {
+    out: Vec<u8>,
+}
+
+#[cfg(any(feature = "engine", test))]
+impl FastSerializer {
+    #[inline]
+    fn write_len_bytes(&mut self, bytes: &[u8]) {
+        write_varint(&mut self.out, bytes.len() as u64);
+        self.out.extend_from_slice(bytes);
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::Serializer for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    #[inline]
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.out.push(u8::from(v));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        self.out.push(v as u8);
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i16(self, v: i16) -> Result<()> {
+        write_varint(&mut self.out, zigzag_encode(i64::from(v)));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i32(self, v: i32) -> Result<()> {
+        write_varint(&mut self.out, zigzag_encode(i64::from(v)));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        write_varint(&mut self.out, zigzag_encode(v));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        self.out.extend_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_u8(self, v: u8) -> Result<()> {
+        self.out.push(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_u16(self, v: u16) -> Result<()> {
+        write_varint(&mut self.out, u64::from(v));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_u32(self, v: u32) -> Result<()> {
+        write_varint(&mut self.out, u64::from(v));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        write_varint(&mut self.out, v);
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        self.out.extend_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        self.out.extend_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        self.out.extend_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_char(self, v: char) -> Result<()> {
+        write_varint(&mut self.out, u64::from(v as u32));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.write_len_bytes(v.as_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+        self.write_len_bytes(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_none(self) -> Result<()> {
+        self.out.push(0);
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
+        self.out.push(1);
+        value.serialize(self)
+    }
+
+    #[inline]
+    fn serialize_unit(self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+    ) -> Result<()> {
+        write_varint(&mut self.out, u64::from(variant_index));
+        Ok(())
+    }
+
+    #[inline]
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        value.serialize(self)
+    }
+
+    #[inline]
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        write_varint(&mut self.out, u64::from(variant_index));
+        value.serialize(self)
+    }
+
+    #[inline]
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
+        let len = len.ok_or_else(|| CodecError("PLF1 requires known sequence length".into()))?;
+        write_varint(&mut self.out, len as u64);
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple> {
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct> {
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant> {
+        write_varint(&mut self.out, u64::from(variant_index));
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap> {
+        let len = len.ok_or_else(|| CodecError("PLF1 requires known map length".into()))?;
+        write_varint(&mut self.out, len as u64);
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct> {
+        Ok(self)
+    }
+
+    #[inline]
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant> {
+        write_varint(&mut self.out, u64::from(variant_index));
+        Ok(self)
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeSeq for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeTuple for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeTupleStruct for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeTupleVariant for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeMap for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+        key.serialize(&mut **self)
+    }
+    #[inline]
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeStruct for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "engine", test))]
+impl ser::SerializeStructVariant for &mut FastSerializer {
+    type Ok = ();
+    type Error = CodecError;
+    #[inline]
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        value.serialize(&mut **self)
+    }
+    #[inline]
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+struct FastDeserializer<'de> {
+    input: &'de [u8],
+    pos: usize,
+    depth: usize,
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> FastDeserializer<'de> {
+    #[inline]
+    fn read_byte(&mut self) -> Result<u8> {
+        let byte = *self
+            .input
+            .get(self.pos)
+            .ok_or_else(|| CodecError("unexpected EOF in PLF1 stream".to_string()))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    #[inline]
+    fn read_slice(&mut self, len: usize) -> Result<&'de [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| CodecError("PLF1 slice length overflow".to_string()))?;
+        let slice = self
+            .input
+            .get(self.pos..end)
+            .ok_or_else(|| CodecError("unexpected EOF in PLF1 slice".to_string()))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn read_varint(&mut self) -> Result<u64> {
+        let first = self.read_byte()?;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 0x7F);
+        let mut shift = 7u32;
+        loop {
+            let byte = self.read_byte()?;
+            if shift >= 64 || (shift == 63 && byte > 1) {
+                return Err(CodecError("PLF1 varint overflow".to_string()));
+            }
+            value |= u64::from(byte & 0x7F) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn read_usize(&mut self) -> Result<usize> {
+        usize::try_from(self.read_varint()?)
+            .map_err(|_| CodecError("PLF1 length exceeds usize".to_string()))
+    }
+
+    #[inline]
+    fn read_str(&mut self) -> Result<&'de str> {
+        let len = self.read_usize()?;
+        let bytes = self.read_slice(len)?;
+        std::str::from_utf8(bytes)
+            .map_err(|error| CodecError(format!("invalid UTF-8 in PLF1 stream: {error}")))
+    }
+
+    #[inline]
+    fn enter(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(CodecError("PLF1 nesting depth exceeded".to_string()));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
+    type Error = CodecError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
+        Err(CodecError(
+            "PLF1 does not support deserialize_any".to_string(),
+        ))
+    }
+
+    #[inline]
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.read_byte()? {
+            0 => visitor.visit_bool(false),
+            1 => visitor.visit_bool(true),
+            other => Err(CodecError(format!("invalid PLF1 bool tag {other}"))),
+        }
+    }
+
+    #[inline]
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_i8(self.read_byte()? as i8)
+    }
+
+    #[inline]
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let raw = zigzag_decode(self.read_varint()?);
+        let val =
+            i16::try_from(raw).map_err(|_| CodecError("PLF1 i16 out of range".to_string()))?;
+        visitor.visit_i16(val)
+    }
+
+    #[inline]
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let raw = zigzag_decode(self.read_varint()?);
+        let val =
+            i32::try_from(raw).map_err(|_| CodecError("PLF1 i32 out of range".to_string()))?;
+        visitor.visit_i32(val)
+    }
+
+    #[inline]
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_i64(zigzag_decode(self.read_varint()?))
+    }
+
+    #[inline]
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let slice = self.read_slice(16)?;
+        let bytes: [u8; 16] = slice
+            .try_into()
+            .map_err(|_| CodecError("i128 slice".into()))?;
+        visitor.visit_i128(i128::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_u8(self.read_byte()?)
+    }
+
+    #[inline]
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let val = u16::try_from(self.read_varint()?)
+            .map_err(|_| CodecError("PLF1 u16 out of range".to_string()))?;
+        visitor.visit_u16(val)
+    }
+
+    #[inline]
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let val = u32::try_from(self.read_varint()?)
+            .map_err(|_| CodecError("PLF1 u32 out of range".to_string()))?;
+        visitor.visit_u32(val)
+    }
+
+    #[inline]
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_u64(self.read_varint()?)
+    }
+
+    #[inline]
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let slice = self.read_slice(16)?;
+        let bytes: [u8; 16] = slice
+            .try_into()
+            .map_err(|_| CodecError("u128 slice".into()))?;
+        visitor.visit_u128(u128::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let slice = self.read_slice(4)?;
+        let bytes: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| CodecError("f32 slice".into()))?;
+        visitor.visit_f32(f32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let slice = self.read_slice(8)?;
+        let bytes: [u8; 8] = slice
+            .try_into()
+            .map_err(|_| CodecError("f64 slice".into()))?;
+        visitor.visit_f64(f64::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let code = u32::try_from(self.read_varint()?)
+            .map_err(|_| CodecError("PLF1 char out of range".to_string()))?;
+        let ch = char::from_u32(code)
+            .ok_or_else(|| CodecError(format!("invalid PLF1 unicode scalar {code}")))?;
+        visitor.visit_char(ch)
+    }
+
+    #[inline]
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_borrowed_str(self.read_str()?)
+    }
+
+    #[inline]
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_borrowed_str(self.read_str()?)
+    }
+
+    #[inline]
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let len = self.read_usize()?;
+        visitor.visit_borrowed_bytes(self.read_slice(len)?)
+    }
+
+    #[inline]
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let len = self.read_usize()?;
+        visitor.visit_borrowed_bytes(self.read_slice(len)?)
+    }
+
+    #[inline]
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.read_byte()? {
+            0 => visitor.visit_none(),
+            1 => {
+                self.enter()?;
+                let value = visitor.visit_some(&mut *self);
+                self.leave();
+                value
+            }
+            other => Err(CodecError(format!("invalid PLF1 option tag {other}"))),
+        }
+    }
+
+    #[inline]
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_unit()
+    }
+
+    #[inline]
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        visitor.visit_unit()
+    }
+
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    #[inline]
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let len = self.read_usize()?;
+        self.enter()?;
+        let value = visitor.visit_seq(FastSeqAccess {
+            de: self,
+            remaining: len,
+        });
+        self.leave();
+        value
+    }
+
+    #[inline]
+    fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> {
+        self.enter()?;
+        let value = visitor.visit_seq(FastSeqAccess {
+            de: self,
+            remaining: len,
+        });
+        self.leave();
+        value
+    }
+
+    #[inline]
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value> {
+        self.deserialize_tuple(len, visitor)
+    }
+
+    #[inline]
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let len = self.read_usize()?;
+        self.enter()?;
+        let value = visitor.visit_map(FastMapAccess {
+            de: self,
+            remaining: len,
+        });
+        self.leave();
+        value
+    }
+
+    #[inline]
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        self.enter()?;
+        let value = visitor.visit_seq(FastSeqAccess {
+            de: self,
+            remaining: fields.len(),
+        });
+        self.leave();
+        value
+    }
+
+    #[inline]
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        self.enter()?;
+        let value = visitor.visit_enum(FastEnumAccess { de: self });
+        self.leave();
+        value
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
+        Err(CodecError(
+            "PLF1 does not support deserialize_identifier".to_string(),
+        ))
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
+        Err(CodecError(
+            "PLF1 does not support deserialize_ignored_any".to_string(),
+        ))
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+struct FastSeqAccess<'a, 'de> {
+    de: &'a mut FastDeserializer<'de>,
+    remaining: usize,
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> SeqAccess<'de> for FastSeqAccess<'_, 'de> {
+    type Error = CodecError;
+
+    #[inline]
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        let bytes_left = self.de.input.len().saturating_sub(self.de.pos);
+        Some(self.remaining.min(bytes_left))
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+struct FastMapAccess<'a, 'de> {
+    de: &'a mut FastDeserializer<'de>,
+    remaining: usize,
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> MapAccess<'de> for FastMapAccess<'_, 'de> {
+    type Error = CodecError;
+
+    #[inline]
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+
+    #[inline]
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        seed.deserialize(&mut *self.de)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        let bytes_left = self.de.input.len().saturating_sub(self.de.pos);
+        Some(self.remaining.min(bytes_left))
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+struct FastEnumAccess<'a, 'de> {
+    de: &'a mut FastDeserializer<'de>,
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> EnumAccess<'de> for FastEnumAccess<'_, 'de> {
+    type Error = CodecError;
+    type Variant = Self;
+
+    #[inline]
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant)> {
+        let index = u32::try_from(self.de.read_varint()?)
+            .map_err(|_| CodecError("PLF1 enum variant index out of range".to_string()))?;
+        let val = seed.deserialize(de::value::U32Deserializer::<CodecError>::new(index))?;
+        Ok((val, self))
+    }
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+impl<'de> VariantAccess<'de> for FastEnumAccess<'_, 'de> {
+    type Error = CodecError;
+
+    #[inline]
+    fn unit_variant(self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        seed.deserialize(self.de)
+    }
+
+    #[inline]
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> {
+        de::Deserializer::deserialize_tuple(self.de, len, visitor)
+    }
+
+    #[inline]
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        de::Deserializer::deserialize_struct(self.de, "", fields, visitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,5 +2367,54 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn fast_codec_round_trips_positional_types_and_rejects_corruption() {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        struct PlainRecord {
+            ints: Vec<u32>,
+            signed: Vec<i64>,
+            floats: (f32, f64),
+            ch: char,
+            enums: Vec<SampleEnum>,
+            map: BTreeMap<String, Vec<u8>>,
+            opt_some: Option<String>,
+            opt_none: Option<u64>,
+        }
+
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), vec![0, 255]);
+        map.insert("b".to_string(), Vec::new());
+        let original = PlainRecord {
+            ints: vec![0, 1, 127, 128, u32::MAX],
+            signed: vec![0, -1, 1, -64, 64, i64::MIN, i64::MAX],
+            floats: (1.25, -4.5),
+            ch: 'λ',
+            enums: vec![
+                SampleEnum::Unit,
+                SampleEnum::Newtype(42),
+                SampleEnum::Tuple("pair".to_string(), -7),
+                SampleEnum::Struct {
+                    flag: true,
+                    note: Some("ok".to_string()),
+                },
+                SampleEnum::Struct {
+                    flag: false,
+                    note: None,
+                },
+            ],
+            map,
+            opt_some: Some("hello".to_string()),
+            opt_none: None,
+        };
+
+        let mut encoded = fast_to_vec_with_capacity(&original, 64).expect("encode");
+        let decoded: PlainRecord = fast_from_slice(&encoded).expect("decode");
+        assert_eq!(decoded, original);
+        assert!(fast_from_slice::<PlainRecord>(b"BAD!").is_err());
+        assert!(fast_from_slice::<PlainRecord>(&encoded[..encoded.len() - 1]).is_err());
+        encoded.push(0x00);
+        assert!(fast_from_slice::<PlainRecord>(&encoded).is_err());
     }
 }

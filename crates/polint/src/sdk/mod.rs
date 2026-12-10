@@ -15,7 +15,7 @@ mod go_types;
 pub mod policy;
 mod routes;
 pub mod scope;
-#[cfg(all(test, feature = "lang-go"))]
+#[cfg(all(test, feature = "engine", feature = "lang-go"))]
 mod typed_views_tests;
 
 use crate::core::{FileId, TestFact};

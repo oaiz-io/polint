@@ -85,7 +85,7 @@ windows-sys = "0.61.2"
 
 
 # Rule packs and tooling depend on the unified `polint` crate (path + version for publish).
-polint = { path = "crates/polint", version = "0.5.10" }
+polint = { path = "crates/polint", version = "0.5.10", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

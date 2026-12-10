@@ -12,54 +12,88 @@ pub mod sdk;
 pub use polint_macros::rule;
 
 /// CLI entry used by the `polint` binary (`src/main.rs`).
+#[cfg(feature = "engine")]
 pub fn run_main() -> anyhow::Result<u8> {
     jobs::on_worker_stack(cli::run)?
 }
 
+#[cfg(feature = "engine")]
 pub(crate) mod analysis;
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod analysis_api;
+#[cfg(feature = "engine")]
 pub(crate) mod analysis_kernel;
+#[cfg(feature = "engine")]
 #[allow(dead_code, unreachable_patterns, unreachable_pub, unused_imports)]
 pub(crate) mod analysis_neutral;
+#[cfg(feature = "engine")]
 pub(crate) mod analysis_plan;
+#[cfg(feature = "engine")]
 pub(crate) mod baseline;
 pub(crate) mod bin_codec;
+#[cfg(feature = "engine")]
 pub(crate) mod bounded_json;
+#[cfg(feature = "engine")]
 pub(crate) mod cache;
+#[cfg(feature = "engine")]
 pub(crate) mod cli;
+#[cfg(feature = "engine")]
 pub(crate) mod config;
 pub(crate) mod core;
 pub(crate) mod diagnostics;
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(
+    test,
+    feature = "engine",
+    feature = "lang-go",
+    feature = "lang-typescript"
+))]
 #[path = "../../polint-eval/src/harness/mod.rs"]
 pub(crate) mod eval;
+#[cfg(feature = "engine")]
 pub(crate) mod flow_queries;
+#[cfg(feature = "engine")]
 pub(crate) mod frontend;
+#[cfg(feature = "engine")]
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod frontend_api;
+#[cfg(feature = "engine")]
 pub(crate) mod fs;
+#[cfg(feature = "engine")]
 pub(crate) mod git;
+#[cfg(feature = "engine")]
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod go;
+#[cfg(feature = "engine")]
 pub(crate) mod golden_cost;
+#[cfg(feature = "engine")]
 pub(crate) mod ignores;
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod internal_core;
+#[cfg(feature = "engine")]
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod ir;
 pub(crate) mod jobs;
+#[cfg(feature = "engine")]
 pub(crate) mod measure;
+#[cfg(feature = "engine")]
 pub(crate) mod metrics;
+#[cfg(feature = "engine")]
 pub(crate) mod module_graph;
 pub(crate) mod path_context;
+#[cfg(feature = "engine")]
 pub(crate) mod policy_queries;
+#[cfg(feature = "engine")]
 pub(crate) mod repo_fs;
 pub(crate) mod rule_error;
 pub(crate) mod rule_manifest;
+#[cfg(feature = "engine")]
 pub(crate) mod rule_test;
+pub(crate) mod snapshot_protocol;
+#[cfg(feature = "engine")]
 pub(crate) mod subprocess;
+#[cfg(feature = "engine")]
 pub(crate) mod symbol_graph;
+#[cfg(feature = "engine")]
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod ts;
 

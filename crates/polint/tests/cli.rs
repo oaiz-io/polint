@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 mod common;
 
 use assert_cmd::assert::Assert;
@@ -7491,10 +7493,9 @@ fn new_rule_creates_skeleton() {
     );
     let manifest = fs::read_to_string(manifest_path).unwrap();
     assert!(manifest.contains("default-features = false"));
-    assert_eq!(manifest.contains(r#""lang-go""#), cfg!(feature = "lang-go"));
-    assert_eq!(
-        manifest.contains(r#""lang-typescript""#),
-        cfg!(feature = "lang-typescript")
+    assert!(
+        manifest.contains(r#"features = ["sdk"]"#),
+        "generated rule pack should depend on thin sdk feature:\n{manifest}"
     );
     assert!(
         temp.path()
@@ -14544,5 +14545,167 @@ fn enabled_typescript_feature_does_not_report_feature_disabled() {
             .all(|diagnostic| {
                 !diagnostic_has_evidence(diagnostic, "feature", "lang-typescript")
             })
+    );
+}
+
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let run_pack = |features_clause: &str, pkg_suffix: &str| -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        write_file(
+            &dir.path().join(".polint.toml"),
+            r#"
+[workspace]
+include = ["**/*.ts"]
+
+[[rules.config]]
+id = "local/thin-import-and-guard"
+severity = "error"
+banned_prefix = "legacy/"
+"#,
+        );
+        write_file(
+            &dir.path().join("src/service.ts"),
+            r#"
+import { oldHelper } from "legacy/helper";
+
+function authorize() {}
+function writeLedger() { oldHelper(); }
+
+export function allowed() {
+  authorize();
+  writeLedger();
+}
+
+export function missingGuard() {
+  writeLedger();
+}
+"#,
+        );
+        write_file(
+            &dir.path().join(".polint/rules/Cargo.toml"),
+            &format!(
+                r#"[package]
+name = "polint-thin-sdk-test-{pkg_suffix}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}"{features_clause} }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(
+            &dir.path().join(".polint/rules/src/main.rs"),
+            r#"
+use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/thin-import-and-guard",
+    description = "Verify snapshot views, custom settings, and RPC policy queries",
+    severity = "warn"
+)]
+fn thin_import_and_guard(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    imports: Imports<'_>,
+    call_graph: CallGraph<'_>,
+    control_flow: ControlFlow<'_>,
+) -> RuleResult {
+    let prefix = ctx
+        .options()
+        .settings
+        .get("banned_prefix")
+        .and_then(|value| value.as_str())
+        .unwrap_or("legacy/")
+        .to_string();
+    for (file, import) in imports.edges() {
+        if import.path.starts_with(&prefix) && files.get(file.id).is_some() {
+            ctx.warn(&import.span, format!("forbidden import `{}`", import.path));
+        }
+    }
+    let _edge_count = call_graph.edges().count();
+    let query = GuardQuery::new(
+        EventPattern::call("writeLedger"),
+        GuardPattern::call_any(["authorize"]),
+    );
+    for violation in control_flow.missing_guard(query) {
+        ctx.report(violation.diagnostic(ctx.rule_id(), "missing authorize guard"));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![thin_import_and_guard()])
+}
+"#,
+        );
+
+        let check_out = stdout_string(
+            polint_cmd()
+                .current_dir(dir.path())
+                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
+                .env("POLINT_CACHE_STORE", "off")
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--no-cache",
+                ])
+                .assert()
+                .success(),
+        );
+        let inspect_out = stdout_string(
+            polint_cmd()
+                .current_dir(dir.path())
+                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
+                .env("POLINT_CACHE_STORE", "off")
+                .args(["inspect", "rule", "--format", "json"])
+                .assert()
+                .success(),
+        );
+        (check_out, inspect_out)
+    };
+
+    let (thin_check, thin_inspect) =
+        run_pack(r#", default-features = false, features = ["sdk"]"#, "thin");
+    let (embedded_check, embedded_inspect) = run_pack("", "embedded");
+
+    let thin_json: serde_json::Value = serde_json::from_str(&thin_check).unwrap();
+    let diagnostics = thin_json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("forbidden import")),
+        "thin SDK host must emit import diagnostic: {thin_check}"
+    );
+    assert!(
+        diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing authorize guard")),
+        "thin SDK host must emit ControlFlow RPC diagnostic: {thin_check}"
+    );
+    assert_eq!(
+        thin_check, embedded_check,
+        "thin SDK check JSON must match embedded engine byte-for-byte"
+    );
+    assert_eq!(
+        thin_inspect, embedded_inspect,
+        "thin SDK inspect JSON must match embedded engine byte-for-byte"
     );
 }

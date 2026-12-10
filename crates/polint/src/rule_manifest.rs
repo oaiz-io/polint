@@ -301,6 +301,7 @@ impl RuleManifestWire {
         }
     }
 
+    #[cfg(feature = "engine")]
     pub(crate) fn with_host_path(mut self, host_path: String) -> Self {
         self.host_path = Some(host_path);
         self

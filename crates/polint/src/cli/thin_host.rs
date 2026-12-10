@@ -1,0 +1,619 @@
+//! Engine-side driver for thin-SDK rule hosts (`polint` built without the
+//! `engine` feature).
+//!
+//! Probes a compiled rule host binary once (cached by binary identity), runs
+//! analysis inside the prebuilt `polint` engine, writes a selective `PLB1`
+//! snapshot containing only the fact families requested by enabled rules, and
+//! executes the rule host binary while servicing policy/data-flow RPC queries
+//! in-process.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufReader, BufWriter, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
+use crate::cache::CacheLayout;
+use crate::cache::rule_timings::{read_rule_timings, write_rule_timings};
+use crate::cache::rules_store;
+use crate::core::{AnalysisDb, RuleKind};
+use crate::diagnostics::{Diagnostic, RunSummary, apply_report_filters};
+use crate::ignores::apply_ignores;
+use crate::rule_manifest::{InspectRuleReport, RuleManifest, RuleManifestWire};
+use crate::snapshot_protocol::{
+    ChildMessage, EngineQueryRequest, EngineQueryResponse, HOST_INFO_MAGIC, HostExecutionMode,
+    HostInfo, HostRuleEntry, SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection, SnapshotHeader,
+    WireRuleOptions, read_frame, timings_from_nanos, timings_to_nanos, write_frame,
+    write_snapshot_to_writer,
+};
+
+use super::{CheckArgs, apply_local_rule_host_env, forward_rule_host_stderr, rules_host_error};
+
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedHostProbe {
+    canonical_path: String,
+    file_len: u64,
+    mtime_nanos: u128,
+    info: Option<HostInfo>,
+}
+
+/// Probes whether `binary` is a thin-SDK rule host, returning its [`HostInfo`]
+/// when it speaks the current snapshot protocol in [`HostExecutionMode::ThinSdk`].
+///
+/// Static mock binaries and legacy embedded-engine hosts return `Ok(None)` so
+/// callers fall through to direct embedded execution without error.
+pub(super) fn probe_thin_sdk_host(
+    root: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<HostInfo> {
+    let identity = binary_identity(binary);
+    if let Some((ref canonical, len, mtime_nanos)) = identity
+        && let Some(cached) = read_cached_probe(cache_layout, canonical, len, mtime_nanos)
+    {
+        return cached.filter(|info| info.mode == HostExecutionMode::ThinSdk);
+    }
+
+    let mut command = ProcessCommand::new(binary);
+    command
+        .current_dir(root)
+        .arg("__polint-host-info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_local_rule_host_env(&mut command, cache_layout);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let probed = serde_json::from_slice::<HostInfo>(&output.stdout)
+        .ok()
+        .filter(|info| {
+            info.magic == HOST_INFO_MAGIC && info.protocol_version == SNAPSHOT_PROTOCOL_VERSION
+        });
+
+    if let Some((canonical, len, mtime_nanos)) = identity {
+        write_cached_probe(cache_layout, canonical, len, mtime_nanos, probed.as_ref());
+    }
+
+    probed.filter(|info| info.mode == HostExecutionMode::ThinSdk)
+}
+
+fn binary_identity(binary: &Path) -> Option<(String, u64, u128)> {
+    let canonical = fs::canonicalize(binary).ok()?;
+    let meta = fs::metadata(&canonical).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((canonical.to_string_lossy().into_owned(), meta.len(), mtime))
+}
+
+fn probe_cache_path(cache_layout: &CacheLayout, canonical_path: &str) -> PathBuf {
+    let key = crate::internal_core::stable_hash(&[
+        HOST_INFO_MAGIC,
+        env!("CARGO_PKG_VERSION"),
+        canonical_path,
+    ]);
+    cache_layout
+        .rules_target_dir()
+        .join("host-info")
+        .join(format!("{key}.bin"))
+}
+
+fn read_cached_probe(
+    cache_layout: &CacheLayout,
+    canonical_path: &str,
+    file_len: u64,
+    mtime_nanos: u128,
+) -> Option<Option<HostInfo>> {
+    let path = probe_cache_path(cache_layout, canonical_path);
+    let bytes = fs::read(path).ok()?;
+    let cached: CachedHostProbe = crate::bin_codec::from_slice(&bytes).ok()?;
+    if cached.canonical_path == canonical_path
+        && cached.file_len == file_len
+        && cached.mtime_nanos == mtime_nanos
+    {
+        if let Some(info) = &cached.info
+            && (info.magic != HOST_INFO_MAGIC || info.protocol_version != SNAPSHOT_PROTOCOL_VERSION)
+        {
+            return None;
+        }
+        return Some(cached.info);
+    }
+    None
+}
+
+fn write_cached_probe(
+    cache_layout: &CacheLayout,
+    canonical_path: String,
+    file_len: u64,
+    mtime_nanos: u128,
+    info: Option<&HostInfo>,
+) {
+    let path = probe_cache_path(cache_layout, &canonical_path);
+    if let Some(parent) = path.parent() {
+        let _ = rules_store::create_dir_all_private(parent);
+    }
+    let record = CachedHostProbe {
+        canonical_path,
+        file_len,
+        mtime_nanos,
+        info: info.cloned(),
+    };
+    let Ok(bytes) = crate::bin_codec::to_vec(&record) else {
+        return;
+    };
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Runs analysis in-process inside the prebuilt `polint` engine and executes
+/// the compiled thin-SDK rule host against the resulting snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_thin_sdk_rule_host(
+    root: &Path,
+    manifest: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    host_info: &HostInfo,
+    args: &CheckArgs,
+    apply_ignore_comments: bool,
+    kind: &str,
+    changed_files: Option<&Path>,
+) -> Result<(Vec<Diagnostic>, RunSummary)> {
+    crate::golden_cost::run_with_optional_cost(|| {
+        run_thin_sdk_rule_host_inner(
+            root,
+            manifest,
+            binary,
+            cache_layout,
+            host_info,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_thin_sdk_rule_host_inner(
+    root: &Path,
+    manifest: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    host_info: &HostInfo,
+    args: &CheckArgs,
+    apply_ignore_comments: bool,
+    kind: &str,
+    changed_files: Option<&Path>,
+) -> Result<(Vec<Diagnostic>, RunSummary)> {
+    let loaded = crate::runner::load_config_for_check(root, &args.paths)?;
+    let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
+    let config_digest = crate::cache::keys::config_hash(&loaded);
+    let enabled = crate::runner::selected_rule_patterns(&loaded, args.profile.as_deref())?;
+    let wanted_kind = match kind {
+        "check" => RuleKind::Check,
+        "review" => RuleKind::Review,
+        other => bail!("unsupported rule host kind `{other}`"),
+    };
+
+    let entries: Vec<HostRuleEntry> = host_info
+        .entries
+        .iter()
+        .filter(|entry| match entry {
+            HostRuleEntry::Rule { meta, .. } | HostRuleEntry::CapabilitiesPanic { meta, .. } => {
+                meta.kind == wanted_kind
+            }
+            HostRuleEntry::MetaPanic => true,
+        })
+        .cloned()
+        .collect();
+
+    let mut plan_inputs = RulePlanInputs::collect_host_rules(&entries, enabled.as_ref());
+    plan_inputs.retain_rule_pattern(args.only_rule.as_deref());
+    let exact_enabled = plan_inputs.exact_rule_ids();
+    let options = plan_inputs.rule_options_from_config(&loaded);
+    let rule_digest = plan_inputs.rule_digest(&options);
+    let plan = AnalysisPlan::from_inputs(&plan_inputs, &options);
+
+    let mut diagnostics = plan_inputs.diagnostics();
+    diagnostics.extend(plan.diagnostics());
+
+    let mut output = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &config_digest,
+        rule_digest: &rule_digest,
+        plan: &plan,
+        parallel: true,
+    })?;
+    diagnostics.extend(std::mem::take(&mut output.diagnostics));
+
+    if let Some(path) = changed_files {
+        let changeset = crate::runner::read_changeset(path)?;
+        output.db.set_changeset(changeset);
+    }
+
+    let timings = read_rule_timings(&cache, &config_digest, &rule_digest);
+
+    let mut blocked = output.runtime_blocked_rules.clone();
+    for entry in output.capability_support.entries() {
+        if entry.status != crate::core::CapabilitySupportStatus::Supported {
+            blocked.extend(entry.rules.iter().cloned());
+        }
+    }
+
+    let selection = SnapshotFactSelection::from_host_rules(&entries, &exact_enabled, &blocked);
+    let mut wire_options = BTreeMap::new();
+    for (id, opt) in &options {
+        wire_options.insert(id.clone(), WireRuleOptions::from_options(opt)?);
+    }
+
+    let snapshot_header = SnapshotHeader {
+        jobs_threads: crate::jobs::resolved_job_count(),
+        parallel: true,
+        kind: wanted_kind,
+        exact_enabled,
+        options: wire_options,
+        capability_support: output.capability_support.clone(),
+        completeness: output.completeness.clone(),
+        runtime_blocked_rules: output.runtime_blocked_rules.clone(),
+        unavailable_capabilities: output.db.unavailable_capabilities().clone(),
+        timings_nanos: timings.as_ref().map(timings_to_nanos),
+        go_semantic_route_budget_steps: if selection.routes {
+            output.db.go_semantic_route_budget_steps()
+        } else {
+            None
+        },
+        has_source_text: selection.source_text,
+    };
+    let snap_t0 = Instant::now();
+    let snapshot_file = SnapshotTempFile::write_streaming(&snapshot_header, &output.db, selection)?;
+    let snap_ms = snap_t0.elapsed().as_millis();
+
+    let child_t0 = Instant::now();
+    let wire_response = execute_snapshot_child(
+        root,
+        manifest,
+        binary,
+        cache_layout,
+        snapshot_file.path(),
+        &output.db,
+    )?;
+    let child_ms = child_t0.elapsed().as_millis();
+    drop(snapshot_file);
+    tracing::debug!(
+        target: "polint::thin_host",
+        snapshot_write_ms = snap_ms,
+        child_exec_ms = child_ms,
+        "thin-SDK snapshot round-trip complete"
+    );
+
+    let recorded_timings = timings_from_nanos(&wire_response.timings_nanos);
+    write_rule_timings(&cache, &config_digest, &rule_digest, &recorded_timings);
+
+    diagnostics.extend(wire_response.diagnostics);
+    let file_paths = output
+        .db
+        .files()
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect::<Vec<_>>();
+    let run_summary = RunSummary {
+        rules: plan.rule_execution_rows(
+            &options,
+            &file_paths,
+            &diagnostics,
+            &wire_response.observed_events,
+        ),
+        providers: crate::analysis_kernel::provider_outcome_rows(
+            &output.run_report.provider_outcomes,
+            &output.run_report.provider_telemetry,
+        ),
+        budgets: RunSummary::budget_rows(&diagnostics),
+    };
+    if apply_ignore_comments {
+        diagnostics = apply_ignores(&output.db, diagnostics, &loaded.config.ignores).diagnostics;
+    }
+    diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
+
+    Ok((diagnostics, run_summary))
+}
+
+fn execute_snapshot_child(
+    root: &Path,
+    manifest: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    snapshot_path: &Path,
+    db: &AnalysisDb,
+) -> Result<crate::snapshot_protocol::RuleRunWireResponse> {
+    let mut command = ProcessCommand::new(binary);
+    command
+        .current_dir(root)
+        .arg("__polint-run-snapshot")
+        .arg(snapshot_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_local_rule_host_env(&mut command, cache_layout);
+
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to spawn thin-SDK rule host {} ({})",
+            binary.display(),
+            manifest.display()
+        )
+    })?;
+
+    let child_stdin = child
+        .stdin
+        .take()
+        .context("thin-SDK rule host stdin pipe missing")?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .context("thin-SDK rule host stdout pipe missing")?;
+    let mut child_stderr = child
+        .stderr
+        .take()
+        .context("thin-SDK rule host stderr pipe missing")?;
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut writer = BufWriter::new(child_stdin);
+    let mut reader = BufReader::new(child_stdout);
+
+    let mut final_response = None;
+    let mut protocol_error: Option<anyhow::Error> = None;
+
+    loop {
+        match read_frame::<_, ChildMessage>(&mut reader) {
+            Ok(ChildMessage::Query(query)) => {
+                let response = handle_engine_query(db, query);
+                if let Err(error) = write_frame(&mut writer, &response) {
+                    protocol_error = Some(error);
+                    break;
+                }
+            }
+            Ok(ChildMessage::Done(response)) => {
+                final_response = Some(response);
+                break;
+            }
+            Err(error) => {
+                protocol_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    drop(writer);
+    drop(reader);
+
+    let status = child.wait().with_context(|| {
+        format!(
+            "failed to wait on thin-SDK rule host {}",
+            manifest.display()
+        )
+    })?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        bail!(rules_host_error::rules_host_error_message(
+            &manifest.display().to_string(),
+            status,
+            "",
+            stderr_text.as_ref(),
+        ));
+    }
+
+    forward_rule_host_stderr(&stderr);
+
+    if let Some(error) = protocol_error {
+        return Err(error).with_context(|| {
+            format!(
+                "thin-SDK rule host protocol failed for {}",
+                manifest.display()
+            )
+        });
+    }
+
+    final_response.with_context(|| {
+        format!(
+            "thin-SDK rule host {} exited without sending results",
+            manifest.display()
+        )
+    })
+}
+
+fn handle_engine_query(db: &AnalysisDb, request: EngineQueryRequest) -> EngineQueryResponse {
+    match request {
+        EngineQueryRequest::EventsMatching(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::matching_events(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::CallsForbiddenReachable(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::forbidden_reachable(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::ControlFlowMissingGuard(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::missing_guards(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::ControlFlowGuardOutcomes(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::guard_outcomes(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Outcomes {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::ControlFlowMissingCleanup(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::missing_cleanup(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::DataFlowForbidden(query) => {
+            let _ = crate::policy_queries::take_observed_events();
+            let items = crate::policy_queries::forbidden_flows(db, query);
+            let observed_events = crate::policy_queries::take_observed_events();
+            EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }
+        }
+        EngineQueryRequest::DataFlowFlows(spec) => {
+            let answer = crate::flow_queries::flows(db, &spec);
+            EngineQueryResponse::Flows { answer }
+        }
+    }
+}
+
+/// Builds an [`InspectRuleReport`] inside the prebuilt engine for a thin-SDK
+/// rule host so `capability_support` and resolved config options match an
+/// embedded host verbatim.
+pub(super) fn inspect_thin_sdk_rule_host(
+    root: &Path,
+    host_info: &HostInfo,
+) -> Result<InspectRuleReport> {
+    let loaded = crate::runner::load_config_for_check(root, &[])?;
+    let plan_inputs = RulePlanInputs::collect_host_rules(&host_info.entries, None);
+    let options = plan_inputs.rule_options_from_config(&loaded);
+    let plan = AnalysisPlan::from_inputs(&plan_inputs, &options);
+    let mut manifests = Vec::new();
+    for entry in &host_info.entries {
+        if let HostRuleEntry::Rule {
+            meta,
+            capabilities,
+            fact_views,
+        } = entry
+        {
+            let manifest = RuleManifest::from_parts(
+                meta.clone(),
+                *capabilities,
+                fact_views.clone(),
+                options.get(&meta.id),
+            );
+            manifests.push(RuleManifestWire::from_manifest(
+                manifest,
+                None,
+                plan.support_view(),
+            ));
+        }
+    }
+    Ok(InspectRuleReport::new(
+        "polint-local-rules",
+        &host_info.sdk_version,
+        manifests,
+    ))
+}
+
+struct SnapshotTempFile {
+    path: PathBuf,
+}
+
+impl SnapshotTempFile {
+    fn write_streaming(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+    ) -> Result<Self> {
+        let dir = snapshot_temp_dir();
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("polint-snap-{}-{seq}.bin", std::process::id());
+        let path = dir.join(name);
+        let file = open_private_file(&path)
+            .with_context(|| format!("failed to create snapshot {}", path.display()))?;
+        let guard = Self { path };
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        write_snapshot_to_writer(&mut writer, header, db, selection)
+            .with_context(|| format!("failed to write snapshot {}", guard.path.display()))?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SnapshotTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn snapshot_temp_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            return shm.to_path_buf();
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}

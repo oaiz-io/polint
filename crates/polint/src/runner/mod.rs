@@ -1,112 +1,96 @@
+#[cfg(feature = "engine")]
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+#[cfg(feature = "engine")]
 use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
+#[cfg(feature = "engine")]
 use crate::cache::rule_timings::{read_rule_timings, write_rule_timings};
+#[cfg(feature = "engine")]
 use crate::config::{LoadedConfig, load_config};
-use crate::core::{Rule, RuleKind, RuleRuntimeViews};
+#[cfg(not(feature = "engine"))]
+use crate::core::CapabilitySupportView;
+#[cfg(feature = "engine")]
+use crate::core::RuleKind;
+use crate::core::{Rule, RuleRuntimeViews};
+#[cfg(feature = "engine")]
 use crate::diagnostics::{
     ColorChoice, JsonReportMeta, OutputFormat, RenderOpts, Severity, apply_report_filters,
     build_ai_friendly_report, limit_report_diagnostics, render_ai_friendly_stdout,
     render_with_sarif_help,
 };
+#[cfg(feature = "engine")]
 use crate::ignores::apply_ignores;
 use crate::rule_manifest::{InspectRuleReport, RuleManifestWire};
-use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
+use anyhow::{Context, Result, bail};
+#[cfg(feature = "engine")]
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+#[cfg(feature = "engine")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(feature = "engine")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "engine")]
 const AI_FRIENDLY_OUTPUT_DIR: &str = ".polint/output";
+#[cfg(feature = "engine")]
 const AI_FRIENDLY_LATEST_OUTPUT: &str = ".polint/output/latest.json";
 
-#[derive(Debug, Parser)]
-#[command(name = "polint-local-rules")]
-#[command(about = "Run a repo-local native polint rule host.")]
+#[derive(Debug)]
 struct Cli {
-    /// Cap parallel work: a core count, a percentage such as `80%`, or `0` to use every available CPU. Defaults to 80% of available CPUs. `POLINT_JOBS` is the env equivalent; `--jobs` wins when both are set.
-    #[arg(short = 'j', long, value_name = "JOBS", global = true)]
     jobs: Option<String>,
-    #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug)]
 enum Command {
-    /// Run the registered local rules against the current directory.
+    HostInfo,
+    RunSnapshot(PathBuf),
     Check(CheckArgs),
-    /// Inspect registered local rules without running analysis.
-    Inspect(InspectArgs),
+    InspectRule(InspectRuleArgs),
+    Help(String),
 }
 
-#[derive(Debug, Args, Clone)]
-struct InspectArgs {
-    #[command(subcommand)]
-    command: InspectCommand,
-}
-
-#[derive(Debug, Subcommand, Clone)]
-enum InspectCommand {
-    /// Show registered rule manifests.
-    Rule(InspectRuleArgs),
-}
-
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Clone)]
 struct InspectRuleArgs {
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = InspectFormatArg::Human)]
     format: InspectFormatArg,
-    /// Only include rules whose id matches this pattern.
-    #[arg(long, value_name = "RULE_ID")]
     rule: Option<String>,
 }
 
-#[derive(Debug, Args, Clone)]
-#[command(
-    after_help = "AI agents: use `--format ai-friendly` to print a compact summary and save queryable JSON under `.polint/output/`."
-)]
+#[derive(Debug, Clone)]
 struct CheckArgs {
-    /// Files or directories to check. Defaults to the workspace include config.
-    #[arg(value_name = "PATH")]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     paths: Vec<PathBuf>,
-    /// Named profile from .polint.toml. When omitted, all registered rules run.
-    #[arg(long)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     profile: Option<String>,
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = FormatArg::Human)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     format: FormatArg,
-    /// ANSI colors for human output (no effect on JSON/SARIF).
-    #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     color: ColorArg,
-    /// Disable analysis/fact cache reads and writes.
-    #[arg(long)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     no_cache: bool,
-    /// Diagnostic level that fails the process.
-    #[arg(long, value_enum, default_value_t = FailOn::Error)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     fail_on: FailOn,
-    /// Only include diagnostics whose `rule_id` matches this pattern (same rules as profiles: exact id, `prefix/*`, or `*`).
-    #[arg(long, value_name = "PATTERN")]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     only_rule: Option<String>,
-    /// Emit at most this many diagnostics after stable sort (applies after `--only-rule`).
-    #[arg(long, value_name = "N")]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     max_diagnostics: Option<usize>,
-    /// Apply polint comment-ignore directives.
-    #[arg(long, default_value_t = true, hide = true, action = clap::ArgAction::Set)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     ignore_comments: bool,
-    /// Which rule kind to run (internal; set by `polint review`).
-    #[arg(long, value_enum, default_value_t = KindArg::Check, hide = true)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     kind: KindArg,
-    /// Internal: path to a JSON changeset injected by `polint review`.
-    #[arg(long, value_name = "FILE", hide = true)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     changed_files: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 enum KindArg {
     Check,
     Review,
 }
 
+#[cfg(feature = "engine")]
 impl From<KindArg> for RuleKind {
     fn from(value: KindArg) -> Self {
         match value {
@@ -116,14 +100,14 @@ impl From<KindArg> for RuleKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 enum ColorArg {
     Auto,
     Always,
     Never,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 enum FormatArg {
     Human,
     Github,
@@ -132,25 +116,362 @@ enum FormatArg {
     AiFriendly,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 enum InspectFormatArg {
     Human,
     Json,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy)]
 enum FailOn {
     Warn,
     Error,
     None,
 }
 
+const TOP_HELP: &str = "\
+Run a repo-local native polint rule host.
+
+Usage: polint-local-rules [OPTIONS] <COMMAND>
+
+Commands:
+  check    Run the registered local rules against the current directory
+  inspect  Inspect registered local rules without running analysis
+
+Options:
+  -j, --jobs <JOBS>  Cap parallel work (core count, percentage, or 0 for all CPUs)
+  -h, --help         Print help
+";
+
+const CHECK_HELP: &str = "\
+Run the registered local rules against the current directory.
+
+Usage: polint-local-rules check [OPTIONS] [PATH]...
+
+Options:
+      --profile <PROFILE>              Named profile from .polint.toml
+      --format <FORMAT>                Output format [possible values: human, github, json, sarif, ai-friendly]
+      --color <COLOR>                  ANSI colors for human output [possible values: auto, always, never]
+      --no-cache                       Disable analysis/fact cache reads and writes
+      --fail-on <FAIL_ON>              Diagnostic level that fails [possible values: warn, error, none]
+      --only-rule <PATTERN>            Only include diagnostics matching rule pattern
+      --max-diagnostics <N>            Emit at most this many diagnostics after stable sort
+  -j, --jobs <JOBS>                    Cap parallel work
+  -h, --help                           Print help
+
+AI agents: use `--format ai-friendly` to print a compact summary and save queryable JSON under `.polint/output/`.
+";
+
+const INSPECT_HELP: &str = "\
+Inspect registered local rules without running analysis.
+
+Usage: polint-local-rules inspect rule [OPTIONS]
+
+Options:
+      --format <FORMAT>  Output format [possible values: human, json]
+      --rule <RULE_ID>   Only include rules whose id matches this pattern
+  -j, --jobs <JOBS>      Cap parallel work
+  -h, --help             Print help
+";
+
+fn parse_cli(raw_args: impl IntoIterator<Item = OsString>) -> Result<Cli> {
+    let args: Vec<OsString> = raw_args.into_iter().skip(1).collect();
+    let mut index = 0;
+    let mut jobs: Option<String> = None;
+
+    while index < args.len() {
+        let Some(token) = args[index].to_str() else {
+            break;
+        };
+        if token == "-h" || token == "--help" {
+            return Ok(Cli {
+                jobs,
+                command: Command::Help(TOP_HELP.to_string()),
+            });
+        }
+        if let Some(value) = take_flag_value(&args, &mut index, "-j", "--jobs")? {
+            jobs = Some(value);
+            continue;
+        }
+        if token.starts_with('-') {
+            bail!("unexpected argument `{token}`");
+        }
+        break;
+    }
+
+    let Some(subcommand) = args.get(index).and_then(|arg| arg.to_str()) else {
+        bail!("missing subcommand (`check` or `inspect`)");
+    };
+    index += 1;
+
+    let command = match subcommand {
+        "__polint-host-info" => Command::HostInfo,
+        "__polint-run-snapshot" => {
+            let Some(path) = args.get(index) else {
+                bail!("missing snapshot path for `__polint-run-snapshot`");
+            };
+            Command::RunSnapshot(PathBuf::from(path))
+        }
+        "check" => parse_check_args(&args[index..], &mut jobs)?,
+        "inspect" => parse_inspect_args(&args[index..], &mut jobs)?,
+        other => bail!("unrecognized subcommand `{other}`"),
+    };
+
+    Ok(Cli { jobs, command })
+}
+
+fn parse_check_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Command> {
+    let mut out = CheckArgs {
+        paths: Vec::new(),
+        profile: None,
+        format: FormatArg::Human,
+        color: ColorArg::Auto,
+        no_cache: false,
+        fail_on: FailOn::Error,
+        only_rule: None,
+        max_diagnostics: None,
+        ignore_comments: true,
+        kind: KindArg::Check,
+        changed_files: None,
+    };
+
+    let mut index = 0;
+    let mut positional_only = false;
+    while index < args.len() {
+        if positional_only {
+            out.paths.push(PathBuf::from(&args[index]));
+            index += 1;
+            continue;
+        }
+        let Some(token) = args[index].to_str() else {
+            out.paths.push(PathBuf::from(&args[index]));
+            index += 1;
+            continue;
+        };
+        if token == "--" {
+            positional_only = true;
+            index += 1;
+            continue;
+        }
+        if token == "-h" || token == "--help" {
+            return Ok(Command::Help(CHECK_HELP.to_string()));
+        }
+        if token == "--no-cache" {
+            out.no_cache = true;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = take_flag_value(args, &mut index, "-j", "--jobs")? {
+            *jobs = Some(value);
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--profile")? {
+            out.profile = Some(value);
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--format")? {
+            out.format = match value.as_str() {
+                "human" => FormatArg::Human,
+                "github" => FormatArg::Github,
+                "json" => FormatArg::Json,
+                "sarif" => FormatArg::Sarif,
+                "ai-friendly" => FormatArg::AiFriendly,
+                _ => bail!("invalid `--format` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--color")? {
+            out.color = match value.as_str() {
+                "auto" => ColorArg::Auto,
+                "always" => ColorArg::Always,
+                "never" => ColorArg::Never,
+                _ => bail!("invalid `--color` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--fail-on")? {
+            out.fail_on = match value.as_str() {
+                "warn" => FailOn::Warn,
+                "error" => FailOn::Error,
+                "none" => FailOn::None,
+                _ => bail!("invalid `--fail-on` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--only-rule")? {
+            out.only_rule = Some(value);
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--max-diagnostics")? {
+            out.max_diagnostics = Some(
+                value
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid `--max-diagnostics` value `{value}`"))?,
+            );
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--ignore-comments")? {
+            out.ignore_comments = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => bail!("invalid `--ignore-comments` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--kind")? {
+            out.kind = match value.as_str() {
+                "check" => KindArg::Check,
+                "review" => KindArg::Review,
+                _ => bail!("invalid `--kind` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_os_value(args, &mut index, "--changed-files")? {
+            out.changed_files = Some(PathBuf::from(value));
+            continue;
+        }
+        if token.starts_with('-') {
+            bail!("unexpected argument `{token}` for `check`");
+        }
+        out.paths.push(PathBuf::from(&args[index]));
+        index += 1;
+    }
+
+    Ok(Command::Check(out))
+}
+
+fn parse_inspect_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Command> {
+    let mut index = 0;
+    while index < args.len() {
+        let Some(token) = args[index].to_str() else {
+            break;
+        };
+        if token == "-h" || token == "--help" {
+            return Ok(Command::Help(INSPECT_HELP.to_string()));
+        }
+        if let Some(value) = take_flag_value(args, &mut index, "-j", "--jobs")? {
+            *jobs = Some(value);
+            continue;
+        }
+        if token == "rule" {
+            index += 1;
+            break;
+        }
+        bail!("unrecognized `inspect` subcommand `{token}`");
+    }
+
+    let mut out = InspectRuleArgs {
+        format: InspectFormatArg::Human,
+        rule: None,
+    };
+    while index < args.len() {
+        let Some(token) = args[index].to_str() else {
+            bail!("non-UTF-8 argument for `inspect rule`");
+        };
+        if token == "-h" || token == "--help" {
+            return Ok(Command::Help(INSPECT_HELP.to_string()));
+        }
+        if let Some(value) = take_flag_value(args, &mut index, "-j", "--jobs")? {
+            *jobs = Some(value);
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--format")? {
+            out.format = match value.as_str() {
+                "human" => InspectFormatArg::Human,
+                "json" => InspectFormatArg::Json,
+                _ => bail!("invalid `--format` value `{value}`"),
+            };
+            continue;
+        }
+        if let Some(value) = take_long_value(args, &mut index, "--rule")? {
+            out.rule = Some(value);
+            continue;
+        }
+        bail!("unexpected argument `{token}` for `inspect rule`");
+    }
+
+    Ok(Command::InspectRule(out))
+}
+
+fn take_flag_value(
+    args: &[OsString],
+    index: &mut usize,
+    short: &str,
+    long: &str,
+) -> Result<Option<String>> {
+    let Some(token) = args[*index].to_str() else {
+        return Ok(None);
+    };
+    if token == short || token == long {
+        let Some(next) = args.get(*index + 1).and_then(|arg| arg.to_str()) else {
+            bail!("missing value for `{token}`");
+        };
+        *index += 2;
+        return Ok(Some(next.to_string()));
+    }
+    if let Some(rest) = token.strip_prefix(&format!("{long}=")) {
+        *index += 1;
+        return Ok(Some(rest.to_string()));
+    }
+    if let Some(rest) = token.strip_prefix(short)
+        && !rest.is_empty()
+        && !token.starts_with("--")
+    {
+        *index += 1;
+        return Ok(Some(rest.to_string()));
+    }
+    Ok(None)
+}
+
+fn take_long_value(args: &[OsString], index: &mut usize, flag: &str) -> Result<Option<String>> {
+    let Some(token) = args[*index].to_str() else {
+        return Ok(None);
+    };
+    if token == flag {
+        let Some(next) = args.get(*index + 1).and_then(|arg| arg.to_str()) else {
+            bail!("missing value for `{flag}`");
+        };
+        *index += 2;
+        return Ok(Some(next.to_string()));
+    }
+    if let Some(rest) = token.strip_prefix(&format!("{flag}=")) {
+        *index += 1;
+        return Ok(Some(rest.to_string()));
+    }
+    Ok(None)
+}
+
+fn take_long_os_value(
+    args: &[OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<Option<OsString>> {
+    let Some(token) = args[*index].to_str() else {
+        return Ok(None);
+    };
+    if token == flag {
+        let Some(next) = args.get(*index + 1) else {
+            bail!("missing value for `{flag}`");
+        };
+        *index += 2;
+        return Ok(Some(next.clone()));
+    }
+    if let Some(rest) = token.strip_prefix(&format!("{flag}=")) {
+        *index += 1;
+        return Ok(Some(OsString::from(rest)));
+    }
+    Ok(None)
+}
+
 pub fn run_cli(rules: Vec<Rule>) -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .try_init()
-        .ok();
+    #[cfg(feature = "engine")]
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init()
+            .ok();
+    }
     match crate::jobs::on_worker_stack(move || run(rules)).and_then(|code| code) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -161,22 +482,172 @@ pub fn run_cli(rules: Vec<Rule>) -> ExitCode {
 }
 
 fn run(rules: Vec<Rule>) -> Result<u8> {
-    let cli = Cli::parse();
-    crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
+    let cli = parse_cli(std::env::args_os())?;
     match cli.command {
-        Command::Check(args) => crate::golden_cost::run_with_optional_cost(|| {
-            check(std::env::current_dir()?, &args, &rules)
-        }),
-        Command::Inspect(args) => inspect(std::env::current_dir()?, &args, &rules),
+        Command::Help(text) => {
+            print!("{text}");
+            Ok(0)
+        }
+        Command::HostInfo => {
+            let mode = if cfg!(feature = "engine") {
+                HostExecutionMode::Embedded
+            } else {
+                HostExecutionMode::ThinSdk
+            };
+            let info = HostInfo::collect(&rules, mode);
+            println!("{}", serde_json::to_string(&info)?);
+            Ok(0)
+        }
+        Command::RunSnapshot(path) => run_snapshot(&path, &rules),
+        Command::Check(args) => {
+            crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
+            run_check_command(&args, &rules)
+        }
+        Command::InspectRule(args) => {
+            crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
+            run_inspect_rule_command(&args, &rules)
+        }
     }
 }
 
-fn inspect(root: PathBuf, args: &InspectArgs, rules: &[Rule]) -> Result<u8> {
-    match &args.command {
-        InspectCommand::Rule(rule_args) => inspect_rule(root, rule_args, rules),
-    }
+#[cfg(feature = "engine")]
+fn run_snapshot(_path: &Path, _rules: &[Rule]) -> Result<u8> {
+    bail!("`__polint-run-snapshot` is only used by thin-SDK rule hosts")
 }
 
+#[cfg(not(feature = "engine"))]
+fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
+    use crate::snapshot_protocol::{
+        RuleRunWireResponse, SnapshotRpcClient, decode_snapshot_bytes, timings_from_nanos,
+        timings_to_nanos,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read snapshot {}", path.display()))?;
+    let (header, data) = decode_snapshot_bytes(&bytes, |header| {
+        crate::jobs::install(crate::jobs::JobsSpec::Count(header.jobs_threads.max(1)));
+    })
+    .with_context(|| format!("failed to decode snapshot {}", path.display()))?;
+    // Release the raw snapshot buffer before running rules so peak RSS stays
+    // bounded to the hydrated fact database.
+    drop(bytes);
+
+    let wanted_kind = header.kind;
+    let parallel = header.parallel;
+    let timings = header.timings_nanos.as_ref().map(timings_from_nanos);
+
+    let mut options = std::collections::BTreeMap::new();
+    for (id, wire) in header.options.clone() {
+        options.insert(id, wire.into_options()?);
+    }
+
+    // Keep rules whose metadata panics so `run_rules_observed` reports the
+    // exact same `internal/unknown` diagnostic as an embedded host.
+    let filtered_rules: Vec<Rule> = rules
+        .iter()
+        .filter(
+            |rule| match catch_unwind(AssertUnwindSafe(|| rule.meta())) {
+                Ok(meta) => meta.kind == wanted_kind,
+                Err(_) => true,
+            },
+        )
+        .cloned()
+        .collect();
+
+    let rpc = Arc::new(SnapshotRpcClient::stdio());
+    let db = crate::core::AnalysisDb::from_snapshot_parts(&header, data, Some(Arc::clone(&rpc)));
+    let runtime = RuleRuntimeViews::new(
+        &header.capability_support,
+        &header.completeness,
+        &header.runtime_blocked_rules,
+    );
+    let rule_run = crate::core::run_rules_observed(
+        &db,
+        &filtered_rules,
+        &options,
+        Some(&header.exact_enabled),
+        parallel,
+        &runtime,
+        timings.as_ref(),
+    );
+
+    rpc.send_done(RuleRunWireResponse {
+        diagnostics: rule_run.diagnostics,
+        observed_events: rule_run.observed_events,
+        timings_nanos: timings_to_nanos(&rule_run.timings),
+    })?;
+
+    std::mem::forget(db);
+    Ok(0)
+}
+
+#[cfg(feature = "engine")]
+fn run_check_command(args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
+    crate::golden_cost::run_with_optional_cost(|| check(std::env::current_dir()?, args, rules))
+}
+
+#[cfg(not(feature = "engine"))]
+fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
+    if std::env::var_os("POLINT_DELEGATED_FROM_HOST").is_some() {
+        bail!("thin-SDK rule host must be executed via `polint check`");
+    }
+    let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from("polint"));
+    let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let status = std::process::Command::new(&polint_bin)
+        .args(&forward_args)
+        .env("POLINT_DELEGATED_FROM_HOST", "1")
+        .status()
+        .with_context(|| {
+            format!(
+                "this rule host uses the thin `polint` SDK (without the embedded engine); \
+                 run `polint check` instead (could not spawn `{}`)",
+                PathBuf::from(&polint_bin).display()
+            )
+        })?;
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .unwrap_or(2))
+}
+
+#[cfg(feature = "engine")]
+fn run_inspect_rule_command(args: &InspectRuleArgs, rules: &[Rule]) -> Result<u8> {
+    inspect_rule(std::env::current_dir()?, args, rules)
+}
+
+#[cfg(not(feature = "engine"))]
+fn run_inspect_rule_command(args: &InspectRuleArgs, rules: &[Rule]) -> Result<u8> {
+    let support = CapabilitySupportView::empty();
+    let mut manifests = Vec::new();
+    for rule in rules {
+        let meta = rule.meta();
+        if let Some(pattern) = args.rule.as_deref()
+            && !crate::core::rule_id_matches(pattern, &meta.id)
+        {
+            continue;
+        }
+        let manifest = rule.manifest(None);
+        manifests.push(RuleManifestWire::from_manifest(manifest, None, &support));
+    }
+    if args.rule.is_some() && manifests.is_empty() {
+        bail!(
+            "no registered rule matched `{}`",
+            args.rule.as_deref().unwrap_or_default()
+        );
+    }
+    let report = InspectRuleReport::new("polint-local-rules", env!("CARGO_PKG_VERSION"), manifests);
+    match args.format {
+        InspectFormatArg::Human => print!("{}", render_inspect_rule_human(&report)),
+        InspectFormatArg::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "engine")]
 fn inspect_rule(root: PathBuf, args: &InspectRuleArgs, rules: &[Rule]) -> Result<u8> {
     let loaded = load_config_for_check(&root, &[])?;
     let mut plan_inputs = RulePlanInputs::collect(rules, None);
@@ -235,6 +706,7 @@ fn render_inspect_rule_human(report: &InspectRuleReport) -> String {
     out
 }
 
+#[cfg(feature = "engine")]
 fn check(root: PathBuf, args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
     let (mut diagnostics, db, loaded, run_summary) = analyze_and_run(&root, args, rules)?;
     let rule_execution = run_summary.rules.clone();
@@ -311,6 +783,7 @@ fn check(root: PathBuf, args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
     Ok(exit_code_for(&diagnostics, args.fail_on))
 }
 
+#[cfg(feature = "engine")]
 fn write_ai_friendly_report(
     root: &Path,
     diagnostics: &[crate::diagnostics::Diagnostic],
@@ -354,6 +827,7 @@ fn write_ai_friendly_report(
     Ok(report)
 }
 
+#[cfg(feature = "engine")]
 fn ensure_polint_nested_gitignore(root: &Path) -> Result<()> {
     let path = root.join(".polint/.gitignore");
     const ENTRIES: &[&str] = &["cache/", "output/"];
@@ -387,6 +861,7 @@ fn ensure_polint_nested_gitignore(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "engine")]
 fn gitignore_line_covers(line: &str, entry: &str) -> bool {
     let t = line.trim();
     if t.is_empty() || t.starts_with('#') {
@@ -395,6 +870,7 @@ fn gitignore_line_covers(line: &str, entry: &str) -> bool {
     t.trim_end_matches('/') == entry.trim_end_matches('/')
 }
 
+#[cfg(feature = "engine")]
 fn generated_at_label() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -403,6 +879,7 @@ fn generated_at_label() -> String {
     secs.to_string()
 }
 
+#[cfg(feature = "engine")]
 fn analyze_and_run(
     root: &Path,
     args: &CheckArgs,
@@ -502,7 +979,8 @@ fn analyze_and_run(
 ///
 /// The file is polint-internal (written by the outer `review` command), so a
 /// missing or malformed file is a loud error rather than a silent empty diff.
-fn read_changeset(path: &Path) -> Result<crate::core::ReviewChangeset> {
+#[cfg(feature = "engine")]
+pub(crate) fn read_changeset(path: &Path) -> Result<crate::core::ReviewChangeset> {
     let raw = std::fs::read_to_string(path).with_context(|| {
         format!(
             "failed to read injected changeset file {} (polint review internal)",
@@ -517,7 +995,8 @@ fn read_changeset(path: &Path) -> Result<crate::core::ReviewChangeset> {
     })
 }
 
-fn selected_rule_patterns(
+#[cfg(feature = "engine")]
+pub(crate) fn selected_rule_patterns(
     config: &LoadedConfig,
     profile: Option<&str>,
 ) -> Result<Option<BTreeSet<String>>> {
@@ -526,7 +1005,8 @@ fn selected_rule_patterns(
         .map(|rules| rules.into_iter().collect()))
 }
 
-fn load_config_for_check(root: &Path, paths: &[PathBuf]) -> Result<LoadedConfig> {
+#[cfg(feature = "engine")]
+pub(crate) fn load_config_for_check(root: &Path, paths: &[PathBuf]) -> Result<LoadedConfig> {
     let mut config = load_config(root)?;
     if !paths.is_empty() {
         config.config.workspace.include = paths
@@ -537,6 +1017,7 @@ fn load_config_for_check(root: &Path, paths: &[PathBuf]) -> Result<LoadedConfig>
     Ok(config)
 }
 
+#[cfg(feature = "engine")]
 fn check_path_pattern(root: &Path, path: &Path) -> String {
     let display_path = if path.is_absolute() {
         path.strip_prefix(root).unwrap_or(path)
@@ -558,6 +1039,7 @@ fn check_path_pattern(root: &Path, path: &Path) -> String {
     }
 }
 
+#[cfg(feature = "engine")]
 fn exit_code_for(diagnostics: &[crate::diagnostics::Diagnostic], fail_on: FailOn) -> u8 {
     let threshold = match fail_on {
         FailOn::Warn => Some(Severity::Warn),

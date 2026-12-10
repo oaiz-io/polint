@@ -4,6 +4,7 @@
 //! `#[polint::rule]` macro derives capabilities from the view types and builds
 //! the matching views at runtime.
 
+use crate::core::symbol_query;
 use crate::core::{
     AnalysisDb, BranchObligation, ChangeStatus, ChangedFile, ComplexityMetricFact, CoverageFact,
     DefinitionFact, FileId, FileMetricFact, FunctionFact, FunctionId, FunctionMetricFact,
@@ -15,7 +16,6 @@ use crate::core::{
 use crate::sdk::policy::{
     EventPattern, FlowQuery, GuardQuery, LifecycleQuery, PolicyResult, PolicyViolation, ReachQuery,
 };
-use crate::symbol_graph::query;
 
 /// Public source-file view. Requesting this view maps to the `syntax` capability.
 #[derive(Clone, Copy)]
@@ -503,7 +503,7 @@ impl<'a> Symbols<'a> {
 
     /// Returns symbol facts with the exact public name.
     pub fn by_name(self, name: &str) -> impl Iterator<Item = &'a SymbolFact> {
-        query::symbols_by_name(self.db, name)
+        symbol_query::symbols_by_name(self.db.symbols(), name)
     }
 
     /// Returns symbol facts of a specific public symbol kind.
@@ -568,7 +568,7 @@ impl<'a> References<'a> {
 
     /// Returns resolved references to a symbol without cloning facts.
     pub fn to(self, symbol: SymbolId) -> impl Iterator<Item = &'a ReferenceFact> {
-        query::references_to_symbol(self.db, symbol)
+        symbol_query::references_to_symbol(self.db.references(), symbol)
     }
 
     /// Returns references in one source file without cloning facts.
@@ -578,12 +578,12 @@ impl<'a> References<'a> {
 
     /// Returns references explicitly marked unresolved.
     pub fn unresolved(self) -> impl Iterator<Item = &'a ReferenceFact> {
-        query::unresolved_references(self.db)
+        symbol_query::unresolved_references(self.db.references(), &self.db.stable_key_interner())
     }
 
     /// Returns references explicitly marked ambiguous.
     pub fn ambiguous(self) -> impl Iterator<Item = &'a ReferenceFact> {
-        query::ambiguous_references(self.db)
+        symbol_query::ambiguous_references(self.db.references(), &self.db.stable_key_interner())
     }
 
     /// Returns references explicitly resolved to one target.
@@ -884,7 +884,14 @@ impl<'a> Events<'a> {
     /// requested capability already builds them. Other event kinds remain
     /// preview vocabulary until backed facts land.
     pub fn matching(self, query: EventPattern) -> Vec<PolicyViolation> {
-        crate::policy_queries::matching_events(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::matching_events(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_matching_events(query)
+        }
     }
 }
 
@@ -901,7 +908,14 @@ impl<'a> Calls<'a> {
     /// Answers bounded reachability over the call edges the `CallGraph` view
     /// serves and the reachability roots, without exposing raw internals.
     pub fn forbidden_reachable(self, query: ReachQuery) -> Vec<PolicyViolation> {
-        crate::policy_queries::forbidden_reachable(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::forbidden_reachable(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_forbidden_reachable(query)
+        }
     }
 }
 
@@ -920,7 +934,14 @@ impl<'a> ControlFlow<'a> {
     /// ordering as fallback when CFG facts are absent. Other event families
     /// remain preview vocabulary until backed facts land.
     pub fn missing_guard(self, query: GuardQuery) -> Vec<PolicyViolation> {
-        crate::policy_queries::missing_guards(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::missing_guards(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_missing_guards(query)
+        }
     }
 
     /// Decides, per protected operation, whether a required guard covers it.
@@ -936,7 +957,14 @@ impl<'a> ControlFlow<'a> {
     /// `docs/facts/control-flow.md` for the reason vocabulary and the
     /// documented limits.
     pub fn guard_outcomes(self, query: GuardQuery) -> Vec<PolicyResult> {
-        crate::policy_queries::guard_outcomes(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::guard_outcomes(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_guard_outcomes(query)
+        }
     }
 
     /// Finds lifecycle starts missing required cleanup.
@@ -946,7 +974,14 @@ impl<'a> ControlFlow<'a> {
     /// ordering as fallback when CFG facts are absent. Exact path, error-exit,
     /// and interprocedural resource proof remains deferred.
     pub fn missing_cleanup(self, query: LifecycleQuery) -> Vec<PolicyViolation> {
-        crate::policy_queries::missing_cleanup(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::missing_cleanup(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_missing_cleanup(query)
+        }
     }
 }
 
@@ -963,7 +998,14 @@ impl<'a> DataFlow<'a> {
     /// Answers bounded source-to-sink queries over private data-flow
     /// facts without exposing raw graph nodes, edges, or solver internals.
     pub fn forbidden(self, query: FlowQuery) -> Vec<PolicyViolation> {
-        crate::policy_queries::forbidden_flows(self.db, query)
+        #[cfg(feature = "engine")]
+        {
+            crate::policy_queries::forbidden_flows(self.db, query)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_forbidden_flows(query)
+        }
     }
 
     /// Answers a data-flow question: every sink the tracked values reach, each
@@ -984,7 +1026,14 @@ impl<'a> DataFlow<'a> {
     /// is in [`FlowAnswer::unknowns`] and on the flows they affect.
     /// TypeScript programs get no flows yet. See `docs/facts/data-flow.md`.
     pub fn flows(self, spec: &FlowSpec) -> FlowAnswer {
-        crate::flow_queries::flows(self.db, spec)
+        #[cfg(feature = "engine")]
+        {
+            crate::flow_queries::flows(self.db, spec)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            self.db.query_data_flows(spec)
+        }
     }
 }
 
