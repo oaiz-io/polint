@@ -256,10 +256,55 @@ impl WireRuleOptions {
     }
 }
 
+/// File paths cross the wire as their platform bytes on Unix, where a file
+/// name need not be UTF-8, and as text elsewhere. A path that cannot be
+/// represented fails the snapshot instead of being altered.
+mod wire_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(super) fn serialize<P: AsRef<Path>, S: Serializer>(
+        path: &P,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_ref().as_os_str().as_bytes().serialize(serializer)
+        }
+        #[cfg(not(unix))]
+        {
+            path.as_ref()
+                .to_str()
+                .ok_or_else(|| serde::ser::Error::custom("path is not valid Unicode"))?
+                .serialize(serializer)
+        }
+    }
+
+    #[cfg_attr(feature = "engine", allow(dead_code))]
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(Vec::<u8>::deserialize(
+                deserializer,
+            )?)))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(PathBuf::from(String::deserialize(deserializer)?))
+        }
+    }
+}
+
 #[cfg(feature = "engine")]
 #[derive(Serialize)]
 struct SnapshotFileMetaRef<'a> {
     id: FileId,
+    #[serde(serialize_with = "wire_path::serialize")]
     path: &'a Path,
     relative_path: &'a str,
     language: Language,
@@ -271,6 +316,7 @@ struct SnapshotFileMetaRef<'a> {
 #[derive(Debug, Deserialize)]
 struct SnapshotFileMeta {
     id: FileId,
+    #[serde(deserialize_with = "wire_path::deserialize")]
     path: PathBuf,
     relative_path: String,
     language: Language,
@@ -1175,5 +1221,50 @@ impl SnapshotRpcClient {
             .unwrap_or_else(|error| error.into_inner());
         let (_, writer) = &mut *guard;
         write_frame(writer, &ChildMessage::Done(response))
+    }
+}
+
+#[cfg(test)]
+mod wire_path_tests {
+    use super::wire_path;
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Serialize)]
+    struct Sent<'a> {
+        #[serde(serialize_with = "wire_path::serialize")]
+        path: &'a Path,
+        after: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct Received {
+        #[serde(deserialize_with = "wire_path::deserialize")]
+        path: PathBuf,
+        after: u32,
+    }
+
+    fn round_trip(path: &Path) -> PathBuf {
+        let bytes = crate::bin_codec::fast_to_vec_with_capacity(&Sent { path, after: 7 }, 64)
+            .expect("encode path");
+        let received: Received = crate::bin_codec::fast_from_slice(&bytes).expect("decode path");
+        assert_eq!(received.after, 7, "the field after the path stays aligned");
+        received.path
+    }
+
+    #[test]
+    fn unicode_paths_cross_the_wire_unchanged() {
+        let path = Path::new("/repo/src/caf\u{e9}/\u{1f600}.ts");
+        assert_eq!(round_trip(path), path);
+    }
+
+    /// A file name that is not UTF-8 is a valid Unix path; the snapshot carries
+    /// it rather than failing the whole check.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_unix_paths_cross_the_wire_unchanged() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/repo/src/bad\xffname.js"));
+        assert_eq!(round_trip(path), path);
     }
 }
