@@ -29,6 +29,7 @@ engine = [
     "dep:libc",
     "dep:rustix",
     "dep:windows-sys",
+    "serde_json/preserve_order",
     "toml/parse",
     "toml/display",
 ]
@@ -63,7 +64,7 @@ petgraph = { workspace = true, optional = true }
 polint-macros = { path = "../polint-macros", version = "0.5.10" }
 rayon.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json.workspace = true
 serde_norway = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }

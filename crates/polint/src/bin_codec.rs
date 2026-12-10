@@ -842,8 +842,18 @@ impl<'de> BinaryDeserializer<'de> {
 
     #[inline]
     fn read_varint(&mut self) -> Result<u64> {
-        let mut value = 0u64;
-        let mut shift = 0u32;
+        let first = self.read_byte()?;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        self.read_varint_slow(first)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_slow(&mut self, first: u8) -> Result<u64> {
+        let mut value = u64::from(first & 0x7F);
+        let mut shift = 7u32;
         loop {
             let byte = self.read_byte()?;
             let low = u64::from(byte & 0x7F);
@@ -999,48 +1009,63 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                 }
                 TAG_SEQ => {
                     let len = self.read_len()?;
-                    visitor.visit_seq(BoundedSeqAccess {
+                    visitor.visit_seq(BinarySeqAccess {
                         de: self,
-                        remaining: len,
+                        mode: SeqAccessMode::Bounded(len),
                     })
                 }
-                TAG_SEQ_UNBOUNDED => visitor.visit_seq(UnboundedSeqAccess { de: self }),
+                TAG_SEQ_UNBOUNDED => visitor.visit_seq(BinarySeqAccess {
+                    de: self,
+                    mode: SeqAccessMode::Unbounded,
+                }),
                 TAG_MAP => {
                     let len = self.read_len()?;
-                    visitor.visit_map(BoundedMapAccess {
+                    visitor.visit_map(BinaryMapAccess {
                         de: self,
-                        remaining: len,
+                        mode: MapAccessMode::Bounded(len),
                     })
                 }
-                TAG_MAP_UNBOUNDED => visitor.visit_map(UnboundedMapAccess { de: self }),
-                TAG_STRUCT => visitor.visit_map(StructFieldMapAccess { de: self }),
+                TAG_MAP_UNBOUNDED => visitor.visit_map(BinaryMapAccess {
+                    de: self,
+                    mode: MapAccessMode::Unbounded,
+                }),
+                TAG_STRUCT => visitor.visit_map(BinaryMapAccess {
+                    de: self,
+                    mode: MapAccessMode::StructFields,
+                }),
                 TAG_UNIT_VARIANT => {
                     let name = self.read_variant_sym()?;
                     visitor.visit_borrowed_str(name)
                 }
                 TAG_NEWTYPE_VARIANT => {
                     let name = self.read_variant_sym()?;
-                    visitor.visit_map(SingleVariantMapAccess {
+                    visitor.visit_map(BinaryMapAccess {
                         de: self,
-                        variant: Some(name),
-                        kind: SingleVariantKind::Newtype,
+                        mode: MapAccessMode::SingleVariant {
+                            variant: Some(name),
+                            kind: SingleVariantKind::Newtype,
+                        },
                     })
                 }
                 TAG_TUPLE_VARIANT => {
                     let name = self.read_variant_sym()?;
                     let len = self.read_len()?;
-                    visitor.visit_map(SingleVariantMapAccess {
+                    visitor.visit_map(BinaryMapAccess {
                         de: self,
-                        variant: Some(name),
-                        kind: SingleVariantKind::Tuple(len),
+                        mode: MapAccessMode::SingleVariant {
+                            variant: Some(name),
+                            kind: SingleVariantKind::Tuple(len),
+                        },
                     })
                 }
                 TAG_STRUCT_VARIANT => {
                     let name = self.read_variant_sym()?;
-                    visitor.visit_map(SingleVariantMapAccess {
+                    visitor.visit_map(BinaryMapAccess {
                         de: self,
-                        variant: Some(name),
-                        kind: SingleVariantKind::Struct,
+                        mode: MapAccessMode::SingleVariant {
+                            variant: Some(name),
+                            kind: SingleVariantKind::Struct,
+                        },
                     })
                 }
                 other => Err(CodecError(format!("unknown PLB1 tag 0x{other:02x}"))),
@@ -1200,9 +1225,9 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
             visitor.visit_borrowed_bytes(self.read_exact(len)?)
         } else if tag == TAG_SEQ {
             let len = self.read_len()?;
-            visitor.visit_seq(BoundedSeqAccess {
+            visitor.visit_seq(BinarySeqAccess {
                 de: self,
-                remaining: len,
+                mode: SeqAccessMode::Bounded(len),
             })
         } else {
             Err(CodecError(format!("expected bytes, got tag 0x{tag:02x}")))
@@ -1267,17 +1292,15 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.enter()?;
-        let res = match self.read_byte()? {
-            TAG_SEQ => {
-                let len = self.read_len()?;
-                visitor.visit_seq(BoundedSeqAccess {
-                    de: self,
-                    remaining: len,
-                })
+        let mode = match self.read_byte()? {
+            TAG_SEQ => SeqAccessMode::Bounded(self.read_len()?),
+            TAG_SEQ_UNBOUNDED => SeqAccessMode::Unbounded,
+            other => {
+                self.leave();
+                return Err(CodecError(format!("expected seq, got tag 0x{other:02x}")));
             }
-            TAG_SEQ_UNBOUNDED => visitor.visit_seq(UnboundedSeqAccess { de: self }),
-            other => Err(CodecError(format!("expected seq, got tag 0x{other:02x}"))),
         };
+        let res = visitor.visit_seq(BinarySeqAccess { de: self, mode });
         self.leave();
         res
     }
@@ -1297,18 +1320,16 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.enter()?;
-        let res = match self.read_byte()? {
-            TAG_MAP => {
-                let len = self.read_len()?;
-                visitor.visit_map(BoundedMapAccess {
-                    de: self,
-                    remaining: len,
-                })
+        let mode = match self.read_byte()? {
+            TAG_MAP => MapAccessMode::Bounded(self.read_len()?),
+            TAG_MAP_UNBOUNDED => MapAccessMode::Unbounded,
+            TAG_STRUCT => MapAccessMode::StructFields,
+            other => {
+                self.leave();
+                return Err(CodecError(format!("expected map, got tag 0x{other:02x}")));
             }
-            TAG_MAP_UNBOUNDED => visitor.visit_map(UnboundedMapAccess { de: self }),
-            TAG_STRUCT => visitor.visit_map(StructFieldMapAccess { de: self }),
-            other => Err(CodecError(format!("expected map, got tag 0x{other:02x}"))),
         };
+        let res = visitor.visit_map(BinaryMapAccess { de: self, mode });
         self.leave();
         res
     }
@@ -1389,106 +1410,123 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
     }
 }
 
-struct BoundedSeqAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-    remaining: usize,
+enum SeqAccessMode {
+    Bounded(usize),
+    Unbounded,
 }
 
-impl<'de> SeqAccess<'de> for BoundedSeqAccess<'_, 'de> {
+struct BinarySeqAccess<'a, 'de> {
+    de: &'a mut BinaryDeserializer<'de>,
+    mode: SeqAccessMode,
+}
+
+impl<'de> SeqAccess<'de> for BinarySeqAccess<'_, 'de> {
     type Error = CodecError;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
-        if self.remaining == 0 {
-            return Ok(None);
+        match &mut self.mode {
+            SeqAccessMode::Bounded(remaining) => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+            }
+            SeqAccessMode::Unbounded => {
+                if self.de.peek_byte()? == TAG_END {
+                    self.de.pos += 1;
+                    return Ok(None);
+                }
+            }
         }
-        self.remaining -= 1;
         seed.deserialize(&mut *self.de).map(Some)
     }
 
     fn size_hint(&self) -> Option<usize> {
-        // Bound capacity hints by remaining input bytes so a corrupt length
-        // prefix cannot trigger a giant pre-allocation.
-        Some(self.remaining.min(self.de.remaining()))
-    }
-}
-
-struct UnboundedSeqAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-}
-
-impl<'de> SeqAccess<'de> for UnboundedSeqAccess<'_, 'de> {
-    type Error = CodecError;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
-        if self.de.peek_byte()? == TAG_END {
-            self.de.pos += 1;
-            return Ok(None);
+        match self.mode {
+            // Bound capacity hints by remaining input bytes so a corrupt length
+            // prefix cannot trigger a giant pre-allocation.
+            SeqAccessMode::Bounded(remaining) => Some(remaining.min(self.de.remaining())),
+            SeqAccessMode::Unbounded => None,
         }
-        seed.deserialize(&mut *self.de).map(Some)
     }
 }
 
-struct BoundedMapAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-    remaining: usize,
+enum MapAccessMode<'de> {
+    Bounded(usize),
+    Unbounded,
+    StructFields,
+    SingleVariant {
+        variant: Option<&'de str>,
+        kind: SingleVariantKind,
+    },
 }
 
-impl<'de> MapAccess<'de> for BoundedMapAccess<'_, 'de> {
+struct BinaryMapAccess<'a, 'de> {
+    de: &'a mut BinaryDeserializer<'de>,
+    mode: MapAccessMode<'de>,
+}
+
+impl<'de> MapAccess<'de> for BinaryMapAccess<'_, 'de> {
     type Error = CodecError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        if self.remaining == 0 {
-            return Ok(None);
+        match &mut self.mode {
+            MapAccessMode::Bounded(remaining) => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                seed.deserialize(&mut *self.de).map(Some)
+            }
+            MapAccessMode::Unbounded => {
+                if self.de.peek_byte()? == TAG_END {
+                    self.de.pos += 1;
+                    return Ok(None);
+                }
+                seed.deserialize(&mut *self.de).map(Some)
+            }
+            MapAccessMode::StructFields => {
+                let Some(name) = self.de.read_field_sym_or_end()? else {
+                    return Ok(None);
+                };
+                seed.deserialize(BorrowedStrDeserializer(name)).map(Some)
+            }
+            MapAccessMode::SingleVariant { variant, .. } => {
+                let Some(name) = variant.take() else {
+                    return Ok(None);
+                };
+                seed.deserialize(BorrowedStrDeserializer(name)).map(Some)
+            }
         }
-        self.remaining -= 1;
-        seed.deserialize(&mut *self.de).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        seed.deserialize(&mut *self.de)
+        match self.mode {
+            MapAccessMode::SingleVariant {
+                kind: SingleVariantKind::Tuple(len),
+                ..
+            } => seed.deserialize(TuplePayloadDeserializer { de: self.de, len }),
+            MapAccessMode::SingleVariant {
+                kind: SingleVariantKind::Struct,
+                ..
+            } => seed.deserialize(StructPayloadDeserializer { de: self.de }),
+            MapAccessMode::Bounded(_)
+            | MapAccessMode::Unbounded
+            | MapAccessMode::StructFields
+            | MapAccessMode::SingleVariant {
+                kind: SingleVariantKind::Newtype,
+                ..
+            } => seed.deserialize(&mut *self.de),
+        }
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.remaining.min(self.de.remaining() / 2))
-    }
-}
-
-struct UnboundedMapAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-}
-
-impl<'de> MapAccess<'de> for UnboundedMapAccess<'_, 'de> {
-    type Error = CodecError;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        if self.de.peek_byte()? == TAG_END {
-            self.de.pos += 1;
-            return Ok(None);
+        match self.mode {
+            MapAccessMode::Bounded(remaining) => Some(remaining.min(self.de.remaining() / 2)),
+            MapAccessMode::Unbounded
+            | MapAccessMode::StructFields
+            | MapAccessMode::SingleVariant { .. } => None,
         }
-        seed.deserialize(&mut *self.de).map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        seed.deserialize(&mut *self.de)
-    }
-}
-
-struct StructFieldMapAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-}
-
-impl<'de> MapAccess<'de> for StructFieldMapAccess<'_, 'de> {
-    type Error = CodecError;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        let Some(name) = self.de.read_field_sym_or_end()? else {
-            return Ok(None);
-        };
-        seed.deserialize(BorrowedStrDeserializer(name)).map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        seed.deserialize(&mut *self.de)
     }
 }
 
@@ -1550,9 +1588,9 @@ impl<'de> VariantAccess<'de> for BinaryEnumAccess<'_, 'de> {
 
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
         match self.kind {
-            EnumKind::Tuple(len) => visitor.visit_seq(BoundedSeqAccess {
+            EnumKind::Tuple(len) => visitor.visit_seq(BinarySeqAccess {
                 de: self.de,
-                remaining: len,
+                mode: SeqAccessMode::Bounded(len),
             }),
             _ => Err(CodecError("expected tuple variant".to_string())),
         }
@@ -1564,45 +1602,20 @@ impl<'de> VariantAccess<'de> for BinaryEnumAccess<'_, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.kind {
-            EnumKind::Struct => visitor.visit_map(StructFieldMapAccess { de: self.de }),
+            EnumKind::Struct => visitor.visit_map(BinaryMapAccess {
+                de: self.de,
+                mode: MapAccessMode::StructFields,
+            }),
             _ => Err(CodecError("expected struct variant".to_string())),
         }
     }
 }
 
+#[derive(Clone, Copy)]
 enum SingleVariantKind {
     Newtype,
     Tuple(usize),
     Struct,
-}
-
-struct SingleVariantMapAccess<'a, 'de> {
-    de: &'a mut BinaryDeserializer<'de>,
-    variant: Option<&'de str>,
-    kind: SingleVariantKind,
-}
-
-impl<'de> MapAccess<'de> for SingleVariantMapAccess<'_, 'de> {
-    type Error = CodecError;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        let Some(name) = self.variant.take() else {
-            return Ok(None);
-        };
-        seed.deserialize(BorrowedStrDeserializer(name)).map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        match self.kind {
-            SingleVariantKind::Newtype => seed.deserialize(&mut *self.de),
-            SingleVariantKind::Tuple(len) => {
-                seed.deserialize(TuplePayloadDeserializer { de: self.de, len })
-            }
-            SingleVariantKind::Struct => {
-                seed.deserialize(StructPayloadDeserializer { de: self.de })
-            }
-        }
-    }
 }
 
 struct TuplePayloadDeserializer<'a, 'de> {
@@ -1614,9 +1627,9 @@ impl<'de> de::Deserializer<'de> for TuplePayloadDeserializer<'_, 'de> {
     type Error = CodecError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_seq(BoundedSeqAccess {
+        visitor.visit_seq(BinarySeqAccess {
             de: self.de,
-            remaining: self.len,
+            mode: SeqAccessMode::Bounded(self.len),
         })
     }
 
@@ -1635,7 +1648,10 @@ impl<'de> de::Deserializer<'de> for StructPayloadDeserializer<'_, 'de> {
     type Error = CodecError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_map(StructFieldMapAccess { de: self.de })
+        visitor.visit_map(BinaryMapAccess {
+            de: self.de,
+            mode: MapAccessMode::StructFields,
+        })
     }
 
     serde::forward_to_deserialize_any! {
@@ -2026,6 +2042,12 @@ impl<'de> FastDeserializer<'de> {
         if first < 0x80 {
             return Ok(u64::from(first));
         }
+        self.read_varint_slow(first)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_slow(&mut self, first: u8) -> Result<u64> {
         let mut value = u64::from(first & 0x7F);
         let mut shift = 7u32;
         loop {

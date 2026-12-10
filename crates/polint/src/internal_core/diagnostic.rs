@@ -184,8 +184,191 @@ impl Serialize for StructuredEvidenceV1 {
     where
         S: Serializer,
     {
-        self.value.serialize(serializer)
+        #[cfg(feature = "engine")]
+        {
+            self.value.serialize(serializer)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            serialize_evidence_object(&self.value, EvidenceObjectSchema::Root, serializer)
+        }
     }
+}
+
+#[cfg(not(feature = "engine"))]
+#[derive(Clone, Copy)]
+enum EvidenceObjectSchema {
+    Root,
+    Bundle,
+    Path,
+    Edge,
+    Expansion,
+    Location,
+    Range,
+    Unknown,
+    OmittedRegion,
+    Limits,
+}
+
+#[cfg(not(feature = "engine"))]
+impl EvidenceObjectSchema {
+    const fn keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Root => &[
+                "version",
+                "bundle",
+                "paths",
+                "unknowns",
+                "omitted_regions",
+                "limits",
+            ],
+            Self::Bundle => &[
+                "id",
+                "stable_key",
+                "diagnostic_stable_key",
+                "status",
+                "precision",
+                "provenance",
+                "validation",
+                "confidence",
+                "replay_key",
+            ],
+            Self::Path => &[
+                "id",
+                "stable_key",
+                "rank",
+                "status",
+                "hidden_node_count",
+                "nodes",
+                "edges",
+                "omitted_regions",
+                "total_edges",
+                "rendered_edges",
+                "edges_truncated",
+            ],
+            Self::Edge => &[
+                "id",
+                "stable_key",
+                "kind",
+                "status",
+                "precision",
+                "provenance",
+                "validation",
+                "confidence",
+                "summary_stable_key",
+                "expansion",
+                "location",
+            ],
+            Self::Expansion => &["state", "key", "reason", "model"],
+            Self::Location => &["uri", "range"],
+            Self::Range => &["start_line", "start_col", "end_line", "end_col"],
+            Self::Unknown => &["stable_key", "reason", "message", "edge"],
+            Self::OmittedRegion => &[
+                "id",
+                "stable_key",
+                "reason",
+                "hidden_node_count",
+                "hidden_edge_count",
+                "budget_label",
+            ],
+            Self::Limits => &[
+                "max_paths",
+                "max_edges_per_path",
+                "max_unknowns",
+                "max_omitted_regions",
+                "total_paths",
+                "rendered_paths",
+                "paths_truncated",
+                "total_unknowns",
+                "rendered_unknowns",
+                "unknowns_truncated",
+                "total_omitted_regions",
+                "rendered_omitted_regions",
+                "omitted_regions_truncated",
+            ],
+        }
+    }
+
+    fn child(self, key: &str) -> Option<(EvidenceObjectSchema, bool)> {
+        match (self, key) {
+            (Self::Root, "bundle") => Some((Self::Bundle, false)),
+            (Self::Root, "paths") => Some((Self::Path, true)),
+            (Self::Root, "unknowns") => Some((Self::Unknown, true)),
+            (Self::Root, "omitted_regions") => Some((Self::OmittedRegion, true)),
+            (Self::Root, "limits") => Some((Self::Limits, false)),
+            (Self::Path, "edges") => Some((Self::Edge, true)),
+            (Self::Edge, "expansion") => Some((Self::Expansion, false)),
+            (Self::Edge, "location") => Some((Self::Location, false)),
+            (Self::Location, "range") => Some((Self::Range, false)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(feature = "engine"))]
+struct CanonicalEvidenceNode<'a> {
+    value: &'a serde_json::Value,
+    schema: EvidenceObjectSchema,
+    is_array: bool,
+}
+
+#[cfg(not(feature = "engine"))]
+impl Serialize for CanonicalEvidenceNode<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.is_array {
+            use serde::ser::SerializeSeq as _;
+            let Some(items) = self.value.as_array() else {
+                return self.value.serialize(serializer);
+            };
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for item in items {
+                seq.serialize_element(&CanonicalEvidenceNode {
+                    value: item,
+                    schema: self.schema,
+                    is_array: false,
+                })?;
+            }
+            seq.end()
+        } else {
+            serialize_evidence_object(self.value, self.schema, serializer)
+        }
+    }
+}
+
+#[cfg(not(feature = "engine"))]
+fn serialize_evidence_object<S>(
+    value: &serde_json::Value,
+    schema: EvidenceObjectSchema,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    use serde::ser::SerializeMap as _;
+    let Some(object) = value.as_object() else {
+        return value.serialize(serializer);
+    };
+    let mut map = serializer.serialize_map(Some(object.len()))?;
+    for &key in schema.keys() {
+        if let Some(field) = object.get(key) {
+            if let Some((child_schema, is_array)) = schema.child(key) {
+                map.serialize_entry(
+                    key,
+                    &CanonicalEvidenceNode {
+                        value: field,
+                        schema: child_schema,
+                        is_array,
+                    },
+                )?;
+            } else {
+                map.serialize_entry(key, field)?;
+            }
+        }
+    }
+    map.end()
 }
 
 impl<'de> Deserialize<'de> for StructuredEvidenceV1 {
@@ -1090,5 +1273,88 @@ impl Fix {
             message,
             replacement,
         }
+    }
+}
+
+#[cfg(test)]
+mod structured_evidence_tests {
+    use super::StructuredEvidenceV1;
+
+    #[test]
+    fn structured_evidence_serializes_in_canonical_schema_key_order() {
+        let evidence = StructuredEvidenceV1::try_from_value(serde_json::json!({
+            "version": 1,
+            "bundle": {
+                "id": 0,
+                "stable_key": "bundle:k",
+                "diagnostic_stable_key": "diag:k",
+                "status": "Present",
+                "precision": "Exact",
+                "provenance": "Query",
+                "validation": "RendererValidated",
+                "confidence": "High",
+                "replay_key": "replay:k",
+            },
+            "paths": [{
+                "id": 0,
+                "stable_key": "path:k",
+                "rank": 0,
+                "status": "Present",
+                "hidden_node_count": 0,
+                "nodes": [0, 1],
+                "edges": [{
+                    "id": 0,
+                    "stable_key": "edge:0",
+                    "kind": "DataTaint",
+                    "status": "Present",
+                    "precision": "Exact",
+                    "provenance": "Query",
+                    "validation": "RendererValidated",
+                    "confidence": "High",
+                    "summary_stable_key": null,
+                    "expansion": { "state": "none" },
+                    "location": {
+                        "uri": "src/app.ts",
+                        "range": {
+                            "start_line": 1,
+                            "start_col": 1,
+                            "end_line": 1,
+                            "end_col": 5,
+                        },
+                    },
+                }],
+                "omitted_regions": [],
+                "total_edges": 1,
+                "rendered_edges": 1,
+                "edges_truncated": false,
+            }],
+            "unknowns": [],
+            "omitted_regions": [],
+            "limits": {
+                "max_paths": 5,
+                "max_edges_per_path": 96,
+                "max_unknowns": 32,
+                "max_omitted_regions": 32,
+                "total_paths": 1,
+                "rendered_paths": 1,
+                "paths_truncated": false,
+                "total_unknowns": 0,
+                "rendered_unknowns": 0,
+                "unknowns_truncated": false,
+                "total_omitted_regions": 0,
+                "rendered_omitted_regions": 0,
+                "omitted_regions_truncated": false,
+            },
+        }))
+        .expect("valid evidence");
+
+        let json = serde_json::to_string(&evidence).expect("serializes");
+        assert!(json.starts_with(r#"{"version":1,"bundle":{"id":0,"stable_key":"bundle:k""#));
+        assert!(json.contains(
+            r#""location":{"uri":"src/app.ts","range":{"start_line":1,"start_col":1,"end_line":1,"end_col":5}}"#
+        ));
+        assert!(json.ends_with(
+            r#""total_omitted_regions":0,"rendered_omitted_regions":0,"omitted_regions_truncated":false}}"#
+        ));
     }
 }
