@@ -95,7 +95,9 @@ jobs:
         run: cargo clippy -p polint --all-targets ${{ matrix.args }} --locked -- -D warnings
       - name: cargo test (feature-aware library suite)
         run: cargo test -p polint --lib ${{ matrix.args }} --locked
+      # The CLI tests need the engine, which the thin-SDK lane leaves out.
       - name: cargo test (feature-specific CLI behavior)
+        if: matrix.name != 'thin SDK'
         run: |
           cargo test -p polint --test cli ${{ matrix.args }} --locked disabled_
           cargo test -p polint --test cli ${{ matrix.args }} --locked new_rule_creates_skeleton
