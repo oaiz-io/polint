@@ -564,6 +564,13 @@ pub trait AnalysisHost: FactDatabase {
         false
     }
 
+    /// Whether deep derived fact stores may skip recording per-fact `FactMeta`
+    /// digests because neither validation, the semantic store, nor local
+    /// extensions read them.
+    fn skip_deep_fact_metadata(&self) -> bool {
+        false
+    }
+
     fn replace_data_flow_facts(&mut self, output: DataFlowOutput) -> Result<(), AnalysisError> {
         let interner = self.stable_key_interner();
         *store_mut::<DataFlowStore>(self, DATA_FLOW_STORE_FAMILY) =
@@ -790,6 +797,15 @@ fn span_is_within(inner: &crate::internal_core::Span, outer: &crate::internal_co
 }
 
 fn refresh_summary_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
+    if db.skip_deep_fact_metadata() {
+        let meta = db.fact_meta_mut();
+        meta.remove_family(FactFamily::SummaryControl);
+        meta.remove_family(FactFamily::SummaryCall);
+        meta.remove_family(FactFamily::SummaryMemory);
+        meta.remove_family(FactFamily::SummaryTito);
+        meta.remove_family(FactFamily::SummaryEvent);
+        return;
+    }
     let summaries = db.summary_facts().to_vec();
     let events = db.summary_events().to_vec();
 
@@ -834,6 +850,12 @@ fn refresh_summary_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
 }
 
 fn refresh_abstract_domain_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
+    if db.skip_deep_fact_metadata() {
+        let meta = db.fact_meta_mut();
+        meta.remove_family(FactFamily::DomainObservation);
+        meta.remove_family(FactFamily::DomainEvent);
+        return;
+    }
     let observations = db.domain_store_inner().observations().to_vec();
     let events = db.domain_store_inner().events().to_vec();
 
@@ -884,6 +906,9 @@ fn refresh_cfg_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
         for family in families {
             metadata.remove_family(family);
         }
+    }
+    if db.skip_deep_fact_metadata() {
+        return;
     }
 
     let functions = db.cfg_functions().to_vec();
@@ -1335,12 +1360,15 @@ fn cfg_edge_kind_label(kind: crate::analysis_neutral::cfg::facts::CfgEdgeKind) -
 }
 
 fn refresh_refined_call_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
-    let interner = db.stable_key_interner();
-    let edges = db.refined_call_edges().to_vec();
     {
         let metadata = db.fact_meta_mut();
         metadata.remove_family(FactFamily::RefinedCallEdge);
     }
+    if db.skip_deep_fact_metadata() {
+        return;
+    }
+    let interner = db.stable_key_interner();
+    let edges = db.refined_call_edges().to_vec();
 
     for fact in &edges {
         let (precision, status_confidence) = call_status_metadata(fact.status, fact.precision);
@@ -1474,11 +1502,6 @@ fn refined_call_validation_label(validation: RefinedCallValidation) -> &'static 
 }
 
 fn refresh_call_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
-    let interner = db.stable_key_interner();
-    let call_sites = db.call_sites().to_vec();
-    let call_targets = db.call_targets().to_vec();
-    let unresolved_calls = db.unresolved_calls().to_vec();
-
     {
         let meta = db.fact_meta_mut();
         for family in [
@@ -1489,6 +1512,13 @@ fn refresh_call_metadata(db: &mut (impl AnalysisHost + ?Sized)) {
             meta.remove_family(family);
         }
     }
+    if db.skip_deep_fact_metadata() {
+        return;
+    }
+    let interner = db.stable_key_interner();
+    let call_sites = db.call_sites().to_vec();
+    let call_targets = db.call_targets().to_vec();
+    let unresolved_calls = db.unresolved_calls().to_vec();
 
     let site_metadata = call_sites
         .iter()

@@ -12,29 +12,47 @@ pub struct TsScopeOutput {
 
 impl TsScopeOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        self.scopes.sort_by_cached_key(|scope| {
-            (
-                interner.resolve(scope.stable_key),
-                scope.span.start_byte,
-                scope.span.end_byte,
-            )
-        });
+        interner.sort_by_key_text(
+            &mut self.scopes,
+            |scope| scope.stable_key,
+            |scope| (scope.span.start_byte, scope.span.end_byte),
+        );
         for (index, scope) in self.scopes.iter_mut().enumerate() {
             scope.id = TsScopeId(index as u64);
         }
 
-        self.bindings.sort_by_cached_key(|binding| {
-            (
-                interner.resolve(binding.stable_key),
-                binding.span.start_byte,
-                binding.span.end_byte,
-            )
-        });
+        interner.sort_by_key_text(
+            &mut self.bindings,
+            |binding| binding.stable_key,
+            |binding| (binding.span.start_byte, binding.span.end_byte),
+        );
         for (index, binding) in self.bindings.iter_mut().enumerate() {
             binding.id = TsBindingId(index as u64);
         }
 
         self
+    }
+
+    pub(crate) fn remap_stable_keys(&mut self, remap: &[StableKeyId]) {
+        for scope in &mut self.scopes {
+            scope.stable_key = remap[scope.stable_key.0 as usize];
+            if let Some(parent) = &mut scope.parent_scope_key {
+                *parent = remap[parent.0 as usize];
+            }
+        }
+        for binding in &mut self.bindings {
+            binding.stable_key = remap[binding.stable_key.0 as usize];
+            binding.scope_key = remap[binding.scope_key.0 as usize];
+            if let Some(parent) = &mut binding.parent_scope_key {
+                *parent = remap[parent.0 as usize];
+            }
+            if let Some(key) = &mut binding.inventory_function_key {
+                *key = remap[key.0 as usize];
+            }
+            if let Some(key) = &mut binding.inventory_callsite_key {
+                *key = remap[key.0 as usize];
+            }
+        }
     }
 }
 

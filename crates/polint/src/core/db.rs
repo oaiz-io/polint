@@ -6725,6 +6725,10 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
         self.skip_in_memory_digests
     }
 
+    fn skip_deep_fact_metadata(&self) -> bool {
+        self.skip_deep_fact_metadata
+    }
+
     fn replace_summary_facts(&mut self, output: SummaryOutput) {
         AnalysisDb::replace_summary_facts(self, output);
     }

@@ -223,9 +223,9 @@ const PRIM: Tok = 1;
 /// How many tokens a set keeps in a sorted vector before it becomes a tree.
 const FEW: usize = 32;
 
-/// A tree becomes a bit per token once it holds more than one token in this
-/// many of all tokens: from there the bits take no more room than twice the
-/// tree, and a membership test is one read.
+/// A sparse bitset becomes a dense bitset once it holds more than one token in
+/// this many of all tokens, or once its sparse chunk table would take as much
+/// memory as the dense word array: from there a membership test is one read.
 const DENSE_SHARE: usize = 64;
 
 /// The tokens of one node, read in ascending order.
@@ -236,8 +236,15 @@ const DENSE_SHARE: usize = 64;
 #[derive(Debug, Clone)]
 enum TokenSet {
     Few(Vec<Tok>),
-    Tree(BTreeSet<Tok>),
-    Bits { words: Vec<u64>, len: usize },
+    /// Sorted `(word_index, non_zero_mask)` pairs, 64 tokens per word.
+    Sparse {
+        chunks: Vec<(u32, u64)>,
+        len: usize,
+    },
+    Bits {
+        words: Vec<u64>,
+        len: usize,
+    },
 }
 
 impl Default for TokenSet {
@@ -257,29 +264,61 @@ impl TokenSet {
                 if tokens.len() < FEW {
                     tokens.insert(at, token);
                 } else {
-                    let mut tree: BTreeSet<Tok> = tokens.iter().copied().collect();
-                    tree.insert(token);
-                    *self = Self::Tree(tree);
+                    let mut chunks: Vec<(u32, u64)> = Vec::with_capacity(tokens.len() + 1);
+                    for &existing in tokens.iter() {
+                        insert_sparse_chunk(&mut chunks, existing);
+                    }
+                    insert_sparse_chunk(&mut chunks, token);
+                    let len = tokens.len() + 1;
+                    let dense_words = universe.div_ceil(64);
+                    if len.saturating_mul(DENSE_SHARE) > universe
+                        || chunks.len().saturating_mul(2) >= dense_words
+                    {
+                        let mut words = vec![0u64; dense_words];
+                        for &(word_idx, mask) in &chunks {
+                            words[word_idx as usize] = mask;
+                        }
+                        *self = Self::Bits { words, len };
+                    } else {
+                        *self = Self::Sparse { chunks, len };
+                    }
                 }
                 true
             }
-            Self::Tree(tokens) => {
-                if !tokens.insert(token) {
-                    return false;
-                }
-                if tokens.len().saturating_mul(DENSE_SHARE) > universe {
-                    let mut words = vec![0u64; universe.div_ceil(64)];
-                    for &token in tokens.iter() {
-                        words[token as usize / 64] |= 1 << (token % 64);
+            Self::Sparse { chunks, len } => {
+                let word_idx = token >> 6;
+                let bit = 1u64 << (token & 63);
+                match chunks.binary_search_by_key(&word_idx, |&(idx, _)| idx) {
+                    Ok(pos) => {
+                        if chunks[pos].1 & bit != 0 {
+                            return false;
+                        }
+                        chunks[pos].1 |= bit;
                     }
-                    let len = tokens.len();
-                    *self = Self::Bits { words, len };
+                    Err(pos) => {
+                        chunks.insert(pos, (word_idx, bit));
+                    }
+                }
+                *len += 1;
+                let dense_words = universe.div_ceil(64);
+                if (*len).saturating_mul(DENSE_SHARE) > universe
+                    || chunks.len().saturating_mul(2) >= dense_words
+                {
+                    let mut words = vec![0u64; dense_words];
+                    for &(idx, mask) in chunks.iter() {
+                        words[idx as usize] = mask;
+                    }
+                    let promoted_len = *len;
+                    *self = Self::Bits {
+                        words,
+                        len: promoted_len,
+                    };
                 }
                 true
             }
             Self::Bits { words, len } => {
-                let word = &mut words[token as usize / 64];
-                let bit = 1 << (token % 64);
+                let word = &mut words[token as usize >> 6];
+                let bit = 1u64 << (token & 63);
                 if *word & bit != 0 {
                     return false;
                 }
@@ -293,25 +332,34 @@ impl TokenSet {
     fn contains(&self, token: Tok) -> bool {
         match self {
             Self::Few(tokens) => tokens.binary_search(&token).is_ok(),
-            Self::Tree(tokens) => tokens.contains(&token),
+            Self::Sparse { chunks, .. } => {
+                let word_idx = token >> 6;
+                chunks
+                    .binary_search_by_key(&word_idx, |&(idx, _)| idx)
+                    .is_ok_and(|pos| chunks[pos].1 & (1u64 << (token & 63)) != 0)
+            }
             Self::Bits { words, .. } => words
-                .get(token as usize / 64)
-                .is_some_and(|word| word & (1 << (token % 64)) != 0),
+                .get(token as usize >> 6)
+                .is_some_and(|word| word & (1u64 << (token & 63)) != 0),
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
             Self::Few(tokens) => tokens.is_empty(),
-            Self::Tree(tokens) => tokens.is_empty(),
-            Self::Bits { len, .. } => *len == 0,
+            Self::Sparse { len, .. } | Self::Bits { len, .. } => *len == 0,
         }
     }
 
     fn iter(&self) -> TokenIter<'_> {
         match self {
             Self::Few(tokens) => TokenIter::Few(tokens.iter()),
-            Self::Tree(tokens) => TokenIter::Tree(tokens.iter()),
+            Self::Sparse { chunks, .. } => TokenIter::Sparse {
+                chunks,
+                next: 0,
+                word_base: 0,
+                bits: 0,
+            },
             Self::Bits { words, .. } => TokenIter::Bits {
                 words,
                 next: 0,
@@ -321,9 +369,29 @@ impl TokenSet {
     }
 }
 
+fn insert_sparse_chunk(chunks: &mut Vec<(u32, u64)>, token: Tok) {
+    let word_idx = token >> 6;
+    let bit = 1u64 << (token & 63);
+    if let Some(last) = chunks.last_mut()
+        && last.0 == word_idx
+    {
+        last.1 |= bit;
+        return;
+    }
+    match chunks.binary_search_by_key(&word_idx, |&(idx, _)| idx) {
+        Ok(pos) => chunks[pos].1 |= bit,
+        Err(pos) => chunks.insert(pos, (word_idx, bit)),
+    }
+}
+
 enum TokenIter<'a> {
     Few(std::slice::Iter<'a, Tok>),
-    Tree(std::collections::btree_set::Iter<'a, Tok>),
+    Sparse {
+        chunks: &'a [(u32, u64)],
+        next: usize,
+        word_base: Tok,
+        bits: u64,
+    },
     /// `bits` holds what is left of word `next - 1`.
     Bits {
         words: &'a [u64],
@@ -338,7 +406,22 @@ impl Iterator for TokenIter<'_> {
     fn next(&mut self) -> Option<Tok> {
         match self {
             Self::Few(tokens) => tokens.next().copied(),
-            Self::Tree(tokens) => tokens.next().copied(),
+            Self::Sparse {
+                chunks,
+                next,
+                word_base,
+                bits,
+            } => loop {
+                if *bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    *bits &= *bits - 1;
+                    return Some(*word_base + bit);
+                }
+                let &(word_idx, mask) = chunks.get(*next)?;
+                *next += 1;
+                *word_base = word_idx << 6;
+                *bits = mask;
+            },
             Self::Bits { words, next, bits } => loop {
                 if *bits != 0 {
                     let bit = bits.trailing_zeros();
@@ -791,6 +874,105 @@ impl<'a> Solve<'a> {
         }
     }
 
+    fn add_slice(&mut self, node: usize, tokens: &[Tok]) {
+        let universe = self.tokens.len();
+        let set = &mut self.sets[node];
+        let delta = &mut self.delta[node];
+        let was_empty = delta.is_empty();
+        let mut added = false;
+        for &token in tokens {
+            if set.insert(token, universe) {
+                delta.push(token);
+                added = true;
+            }
+        }
+        if added {
+            if was_empty {
+                self.queue.push_back(node);
+            }
+            if self.chain_link[node] {
+                self.chains_changed = true;
+            }
+        }
+    }
+
+    fn add_set(&mut self, dst: usize, src: &TokenSet) {
+        let universe = self.tokens.len();
+        let set = &mut self.sets[dst];
+        let delta = &mut self.delta[dst];
+        let was_empty = delta.is_empty();
+        let mut added = false;
+        match (src, set) {
+            (
+                TokenSet::Bits {
+                    words: src_words, ..
+                },
+                TokenSet::Bits {
+                    words: dst_words,
+                    len,
+                },
+            ) => {
+                for (word_idx, (&src_word, dst_word)) in
+                    src_words.iter().zip(dst_words.iter_mut()).enumerate()
+                {
+                    let mut diff = src_word & !*dst_word;
+                    if diff != 0 {
+                        *dst_word |= diff;
+                        *len += diff.count_ones() as usize;
+                        added = true;
+                        let base = (word_idx as Tok) << 6;
+                        while diff != 0 {
+                            let bit = diff.trailing_zeros();
+                            diff &= diff - 1;
+                            delta.push(base + bit);
+                        }
+                    }
+                }
+            }
+            (
+                TokenSet::Sparse {
+                    chunks: src_chunks, ..
+                },
+                TokenSet::Bits {
+                    words: dst_words,
+                    len,
+                },
+            ) => {
+                for &(word_idx, src_mask) in src_chunks {
+                    let dst_word = &mut dst_words[word_idx as usize];
+                    let mut diff = src_mask & !*dst_word;
+                    if diff != 0 {
+                        *dst_word |= diff;
+                        *len += diff.count_ones() as usize;
+                        added = true;
+                        let base = word_idx << 6;
+                        while diff != 0 {
+                            let bit = diff.trailing_zeros();
+                            diff &= diff - 1;
+                            delta.push(base + bit);
+                        }
+                    }
+                }
+            }
+            (_, dst_set) => {
+                for token in src.iter() {
+                    if dst_set.insert(token, universe) {
+                        delta.push(token);
+                        added = true;
+                    }
+                }
+            }
+        }
+        if added {
+            if was_empty {
+                self.queue.push_back(dst);
+            }
+            if self.chain_link[dst] {
+                self.chains_changed = true;
+            }
+        }
+    }
+
     /// Adds an unknown value to `node` that outside code writing a field of
     /// an object it holds does not explain: a parameter outside code fills,
     /// an import nothing links, the result of unknown code, a field of an
@@ -803,12 +985,10 @@ impl<'a> Solve<'a> {
     fn edge(&mut self, src: usize, dst: usize) {
         if src != dst && self.edges.insert((src, dst)) {
             self.successors[src].push(dst);
-            // `add` never touches `src` here, so its set is lent out
+            // `add_set` never touches `src` here, so its set is lent out
             // instead of copied.
             let tokens = std::mem::take(&mut self.sets[src]);
-            for token in tokens.iter() {
-                self.add(dst, token);
-            }
+            self.add_set(dst, &tokens);
             self.sets[src] = tokens;
         }
     }
@@ -1270,31 +1450,40 @@ impl<'a> Solve<'a> {
     fn propagate(&mut self) {
         while let Some(node) = self.queue.pop_front() {
             let delta = std::mem::take(&mut self.delta[node]);
+            // Propagate the whole delta batch to each existing successor first
+            // so `sets[dst]` stays cache-hot across the slice. Any successor
+            // added later by `loads`/`stores`/`calls`/`boundary` receives the
+            // full set of `node` (which already contains `delta`).
+            let succ_len = self.successors[node].len();
+            for index in 0..succ_len {
+                let dst = self.successors[node][index];
+                self.add_slice(dst, &delta);
+            }
             // Loads, stores and calls are fixed once seeded, so the node's
-            // lists are set aside while its tokens run. Successors may grow:
-            // a new one receives the whole set when its edge is added.
+            // lists are set aside while its tokens run.
             let loads = std::mem::take(&mut self.loads_by_base[node]);
             let stores = std::mem::take(&mut self.stores_by_base[node]);
             let calls = std::mem::take(&mut self.calls_by_callee[node]);
-            for token in delta {
-                for index in 0..self.successors[node].len() {
-                    let dst = self.successors[node][index];
-                    self.add(dst, token);
-                }
-                for &load in &loads {
-                    self.load(load, token);
-                }
-                for &store in &stores {
-                    self.store(store, token);
-                }
-                for call in &calls {
-                    self.call(call, token);
-                }
-                if node == self.sink {
-                    self.boundary(token, true);
-                }
-                if node == self.export {
-                    self.boundary(token, false);
+            let is_sink = node == self.sink;
+            let is_export = node == self.export;
+            if !loads.is_empty() || !stores.is_empty() || !calls.is_empty() || is_sink || is_export
+            {
+                for token in delta {
+                    for &load in &loads {
+                        self.load(load, token);
+                    }
+                    for &store in &stores {
+                        self.store(store, token);
+                    }
+                    for call in &calls {
+                        self.call(call, token);
+                    }
+                    if is_sink {
+                        self.boundary(token, true);
+                    }
+                    if is_export {
+                        self.boundary(token, false);
+                    }
                 }
             }
             self.loads_by_base[node] = loads;
@@ -2210,7 +2399,7 @@ mod tests {
         }
         assert!(matches!(set, TokenSet::Few(_)));
         assert!(set.insert(7, 1_000_000));
-        assert!(matches!(set, TokenSet::Tree(_)));
+        assert!(matches!(set, TokenSet::Sparse { .. }));
         assert!(!set.insert(7, 1_000_000));
         assert!(!set.contains(8));
         assert_eq!(set.iter().next(), Some(7));

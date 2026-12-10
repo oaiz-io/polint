@@ -211,13 +211,51 @@ impl StableKeyInterner {
             "an overlay is absorbed into the interner it was taken from"
         );
         let keys = overlay.read().keys.clone();
+        let mut state = self.write();
+        let mut absorbed = Vec::with_capacity(keys.len());
+        for key in keys {
+            let hash = key_hash(key.as_ref());
+            let id = state
+                .find(0, hash, key.as_ref())
+                .unwrap_or_else(|| state.push_from(0, hash, key));
+            absorbed.push(id);
+        }
         StableKeyRemap {
             base: parent.base,
-            absorbed: keys
-                .into_iter()
-                .map(|key| self.intern(key.as_ref()))
-                .collect(),
+            absorbed,
         }
+    }
+
+    /// Interns every key collected in a standalone task-local interner under
+    /// one write lock, returning a dense id-to-id remap table.
+    ///
+    /// Unlike [`overlay`](Self::overlay), a standalone `StableKeyInterner::default()`
+    /// never reads the shared interner during parallel work, avoiding cross-thread
+    /// read-lock traffic altogether.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn absorb_local(&self, local: StableKeyInterner) -> Vec<StableKeyId> {
+        assert!(
+            self.parent.is_none(),
+            "a standalone interner must be absorbed into a root interner"
+        );
+        assert!(
+            local.parent.is_none(),
+            "use `absorb` for an overlay interner"
+        );
+        let keys = std::mem::take(&mut local.write().keys);
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.write();
+        let mut remap = Vec::with_capacity(keys.len());
+        for key in keys {
+            let hash = key_hash(key.as_ref());
+            let id = state
+                .find(0, hash, key.as_ref())
+                .unwrap_or_else(|| state.push_from(0, hash, key));
+            remap.push(id);
+        }
+        remap
     }
 
     fn base(&self) -> u32 {
@@ -564,5 +602,24 @@ mod tests {
         assert_eq!(state.find(0, 7, "second"), Some(second));
         assert_eq!(state.find(0, 7, "third"), None);
         assert_eq!(state.find(0, 8, "first"), None);
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn absorb_local_remaps_keys_and_preserves_existing_ids() {
+        let shared = StableKeyInterner::default();
+        let existing = shared.intern("existing");
+
+        let local = StableKeyInterner::default();
+        let local_a = local.intern("a");
+        let local_existing = local.intern("existing");
+        let local_b = local.intern("b");
+
+        let remap = shared.absorb_local(local);
+        assert_eq!(remap[local_existing.0 as usize], existing);
+        assert_eq!(shared.resolve(remap[local_a.0 as usize]).as_ref(), "a");
+        assert_eq!(shared.resolve(remap[local_b.0 as usize]).as_ref(), "b");
+        assert_eq!(shared.intern("a"), remap[local_a.0 as usize]);
+        assert_eq!(shared.intern("b"), remap[local_b.0 as usize]);
     }
 }

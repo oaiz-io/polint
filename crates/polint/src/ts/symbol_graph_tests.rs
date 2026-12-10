@@ -286,7 +286,9 @@ const lazy = import(moduleName);
 
 #[cfg(test)]
 mod semantic_resolution {
-    use super::{derive_ts_file_semantic_index, derive_ts_file_symbols, derive_ts_semantic_index};
+    use super::{
+        commit_extracted_ts_file_symbols, derive_ts_semantic_index, extract_ts_file_symbols,
+    };
     use crate::ts::parse::parse_ts_file;
     use oxc_allocator::Allocator;
     use oxc_semantic::SemanticBuilder;
@@ -327,8 +329,8 @@ mod semantic_resolution {
         let mut builder = SymbolGraphBuilder::new(interner.clone());
         let mut output = LanguageSymbolOutput::default();
 
-        let index = derive_ts_file_semantic_index(&interner, &file, false);
-        derive_ts_file_symbols(&mut builder, &mut output, &file, index, false);
+        let extracted = extract_ts_file_symbols(&file, false);
+        commit_extracted_ts_file_symbols(&interner, &mut builder, &mut output, extracted);
         let symbol_output = builder.finish();
 
         (interner, symbol_output.symbols, output.semantic)
@@ -459,8 +461,8 @@ export const used = localThing;
         let interner = crate::internal_core::StableKeyInterner::default();
         let mut builder = SymbolGraphBuilder::new(interner.clone());
         let mut output = LanguageSymbolOutput::default();
-        let index = derive_ts_file_semantic_index(&interner, &file, true);
-        derive_ts_file_symbols(&mut builder, &mut output, &file, index, true);
+        let extracted = extract_ts_file_symbols(&file, true);
+        commit_extracted_ts_file_symbols(&interner, &mut builder, &mut output, extracted);
         let symbols = builder.finish().symbols;
         let semantic = output.semantic;
         let key = |id| interner.resolve(id).len();

@@ -308,13 +308,29 @@ fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalys
         .filter(|file| file.language.is_ts_family())
         .collect::<Vec<_>>();
     // An Oxc tree cannot cross threads, so each file is analyzed on the thread
-    // that parses it.
-    files
+    // that parses it using a standalone task-local interner; the local keys
+    // are folded back into the shared interner in deterministic file order.
+    let per_file = files
         .par_iter()
         .map(|file| {
             let arena = Allocator::default();
             let parsed = parse_ts_file(&arena, file);
-            crate::ts::semantic_graph::analyze_parsed_ts_file(&interner, file, &parsed)
+            let local_interner = StableKeyInterner::default();
+            let analysis =
+                crate::ts::semantic_graph::analyze_parsed_ts_file(&local_interner, file, &parsed);
+            (analysis, local_interner)
+        })
+        .collect::<Vec<_>>();
+    per_file
+        .into_iter()
+        .map(|(mut analysis, local_interner)| {
+            let remap = interner.absorb_local(local_interner);
+            if !remap.is_empty() {
+                analysis.inventory.remap_stable_keys(&remap);
+                analysis.scope.remap_stable_keys(&remap);
+                analysis.object_model.remap_stable_keys(&remap);
+            }
+            analysis
         })
         .collect()
 }

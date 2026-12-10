@@ -115,6 +115,7 @@ pub fn extract_ts_scope_from_program(
             &written,
         ));
         bindings.extend(extract_boundary_rows(
+            interner,
             file,
             source,
             nodes,
@@ -836,6 +837,7 @@ fn object_literal_destructuring_aliases(
 }
 
 fn extract_boundary_rows(
+    interner: &StableKeyInterner,
     file: &SourceFile,
     source: &str,
     nodes: &AstNodes<'_>,
@@ -843,29 +845,153 @@ fn extract_boundary_rows(
     scoping: &Scoping,
     bindings: &[TsBindingFact],
 ) -> Vec<TsBindingFact> {
-    let module_scope = scope_keys
-        .get(&scoping.root_scope_id())
-        .cloned()
-        .unwrap_or_else(|| module_scope_key(file));
-    let scope_parents = scope_parent_keys(scoping, scope_keys);
+    use foldhash::{HashMap, HashSet};
+
+    let param_names: HashSet<&str> = bindings
+        .iter()
+        .filter(|binding| binding.binding_kind == TsBindingKind::Parameter)
+        .map(|binding| binding.name.as_str())
+        .collect();
+
+    let mut module_scope: Option<(String, crate::internal_core::StableKeyId)> = None;
+    let mut non_module_scopes: Option<Vec<(u32, u32, &str, crate::internal_core::StableKeyId)>> =
+        None;
+    let mut scope_parent_ids: Option<
+        HashMap<crate::internal_core::StableKeyId, Option<crate::internal_core::StableKeyId>>,
+    > = None;
+    let mut first_binding_kind: Option<
+        HashMap<(crate::internal_core::StableKeyId, &str), TsBindingKind>,
+    > = None;
+
     let mut rows = Vec::new();
 
     for (_, node) in nodes.iter_enumerated() {
         let AstKind::CallExpression(call) = node.kind() else {
             continue;
         };
-        let call_scope = scope_key_for_span(scope_keys, scoping, nodes, call.span)
-            .unwrap_or_else(|| module_scope.clone());
-        let Some((name, reason)) =
-            boundary_reason(&call.callee, bindings, &scope_parents, call_scope.as_str())
-        else {
-            continue;
+
+        // Pre-filter before computing `call_scope` or building scope lookup tables.
+        enum Candidate<'a> {
+            ParamIdent(&'a str),
+            ComputedMember,
+            PrototypeMember,
+            ThisMember,
+        }
+        let candidate = match &call.callee {
+            Expression::Identifier(identifier) => {
+                if !param_names.contains(identifier.name.as_str()) {
+                    continue;
+                }
+                Candidate::ParamIdent(identifier.name.as_str())
+            }
+            Expression::ComputedMemberExpression(_) => Candidate::ComputedMember,
+            Expression::StaticMemberExpression(member) => {
+                if static_member_has_prototype(member) {
+                    Candidate::PrototypeMember
+                } else if matches!(&member.object, Expression::ThisExpression(_)) {
+                    Candidate::ThisMember
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
         };
+
+        let (root_scope_str, root_scope_id) = module_scope.get_or_insert_with(|| {
+            let key = scope_keys
+                .get(&scoping.root_scope_id())
+                .cloned()
+                .unwrap_or_else(|| module_scope_key(file));
+            let id = interner.intern(key.as_str());
+            (key, id)
+        });
+        let scopes_vec = non_module_scopes.get_or_insert_with(|| {
+            scoping
+                .scope_descendants_from_root()
+                .filter_map(|scope| {
+                    let node_id = scoping.get_node_id(scope);
+                    let kind = ts_scope_kind(nodes.kind(node_id));
+                    if kind == TsScopeKind::Module {
+                        return None;
+                    }
+                    let scope_span = nodes.kind(node_id).span();
+                    let key = scope_keys.get(&scope)?;
+                    let id = interner.intern(key.as_str());
+                    Some((scope_span.start, scope_span.end, key.as_str(), id))
+                })
+                .collect()
+        });
+
+        let (call_scope_str, call_scope_id) = scopes_vec
+            .iter()
+            .filter(|(start, end, _, _)| *start <= call.span.start && *end >= call.span.end)
+            .min_by_key(|(start, end, _, _)| *end - *start)
+            .map(|(_, _, key, id)| (*key, *id))
+            .unwrap_or((root_scope_str.as_str(), *root_scope_id));
+
+        let (name, reason) = match candidate {
+            Candidate::ParamIdent(ident_name) => {
+                let parents = scope_parent_ids.get_or_insert_with(|| {
+                    let mut map = HashMap::default();
+                    for scope in scoping.scope_descendants_from_root() {
+                        let Some(key) = scope_keys.get(&scope) else {
+                            continue;
+                        };
+                        let key_id = interner.intern(key.as_str());
+                        let parent_id = scoping
+                            .scope_parent_id(scope)
+                            .and_then(|parent| scope_keys.get(&parent))
+                            .map(|parent_key| interner.intern(parent_key.as_str()));
+                        map.insert(key_id, parent_id);
+                    }
+                    map
+                });
+                let by_scope_name = first_binding_kind.get_or_insert_with(|| {
+                    let mut map = HashMap::default();
+                    map.reserve(bindings.len());
+                    for binding in bindings {
+                        map.entry((binding.scope_key, binding.name.as_str()))
+                            .or_insert(binding.binding_kind);
+                    }
+                    map
+                });
+
+                let mut visible_kind = None;
+                let mut current = Some(call_scope_id);
+                while let Some(scope_id) = current {
+                    if let Some(&kind) = by_scope_name.get(&(scope_id, ident_name)) {
+                        visible_kind = Some(kind);
+                        break;
+                    }
+                    current = parents.get(&scope_id).and_then(|parent| *parent);
+                }
+                if visible_kind != Some(TsBindingKind::Parameter) {
+                    continue;
+                }
+                (
+                    ident_name.to_string(),
+                    "parameter callback requires function-token analysis",
+                )
+            }
+            Candidate::ComputedMember => (
+                "<computed-member>".to_string(),
+                "computed property requires property-flow analysis",
+            ),
+            Candidate::PrototypeMember => (
+                expression_text(&call.callee).unwrap_or_else(|| "<prototype>".to_string()),
+                "prototype dispatch requires prototype analysis",
+            ),
+            Candidate::ThisMember => (
+                expression_text(&call.callee).unwrap_or_else(|| "this.<member>".to_string()),
+                "this-dependent call requires receiver modeling",
+            ),
+        };
+
         rows.push(binding_row(BindingRowDraft {
             file,
             source,
             span: span_from_oxc(file, call.span),
-            scope_key: call_scope,
+            scope_key: call_scope_str.to_string(),
             name,
             declaration_kind: TsDeclarationKind::UnsupportedDynamic,
             binding_kind: TsBindingKind::UnsupportedDynamic,
@@ -880,116 +1006,26 @@ fn extract_boundary_rows(
     rows
 }
 
-fn boundary_reason(
-    callee: &Expression<'_>,
-    bindings: &[TsBindingFact],
-    scope_parents: &BTreeMap<String, Option<String>>,
-    call_scope: &str,
-) -> Option<(String, &'static str)> {
-    match callee {
-        Expression::Identifier(identifier)
-            if visible_binding_in_rows(
-                bindings,
-                scope_parents,
-                call_scope,
-                identifier.name.as_str(),
-            )
-            .is_some_and(|binding| binding.binding_kind == TsBindingKind::Parameter) =>
-        {
-            Some((
-                identifier.name.to_string(),
-                "parameter callback requires function-token analysis",
-            ))
-        }
-        Expression::ComputedMemberExpression(_) => Some((
-            "<computed-member>".to_string(),
-            "computed property requires property-flow analysis",
-        )),
-        Expression::StaticMemberExpression(_)
-            if expression_text(callee)
-                .as_deref()
-                .is_some_and(|text| text.contains(".prototype.")) =>
-        {
-            Some((
-                expression_text(callee).unwrap_or_else(|| "<prototype>".to_string()),
-                "prototype dispatch requires prototype analysis",
-            ))
-        }
-        Expression::StaticMemberExpression(member)
-            if matches!(&member.object, Expression::ThisExpression(_)) =>
-        {
-            Some((
-                expression_text(callee).unwrap_or_else(|| "this.<member>".to_string()),
-                "this-dependent call requires receiver modeling",
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn scope_parent_keys(
-    scoping: &Scoping,
-    scope_keys: &BTreeMap<OxcScopeId, String>,
-) -> BTreeMap<String, Option<String>> {
-    scoping
-        .scope_descendants_from_root()
-        .filter_map(|scope| {
-            let key = scope_keys.get(&scope)?.clone();
-            let parent = scoping
-                .scope_parent_id(scope)
-                .and_then(|parent| scope_keys.get(&parent).cloned());
-            Some((key, parent))
-        })
-        .collect()
-}
-
-fn visible_binding_in_rows<'a>(
-    bindings: &'a [TsBindingFact],
-    scope_parents: &BTreeMap<String, Option<String>>,
-    scope_key: &str,
-    name: &str,
-) -> Option<&'a TsBindingFact> {
-    let mut current = Some(scope_key);
-    while let Some(scope) = current {
-        if let Some(binding) = bindings.iter().find(|binding| {
-            crate::ts::resolve_frontend_stable_key(binding.scope_key).as_ref() == scope
-                && binding.name == name
-        }) {
-            return Some(binding);
-        }
-        current = scope_parents
-            .get(scope)
-            .and_then(|parent| parent.as_deref());
-    }
-    None
-}
-
-fn scope_key_for_span(
-    scope_keys: &BTreeMap<OxcScopeId, String>,
-    scoping: &Scoping,
-    nodes: &AstNodes<'_>,
-    span: oxc_span::Span,
-) -> Option<String> {
-    scoping
-        .scope_descendants_from_root()
-        .filter_map(|scope| {
-            let node_id = scoping.get_node_id(scope);
-            let kind = ts_scope_kind(nodes.kind(node_id));
-            if kind == TsScopeKind::Module {
-                return None;
+fn static_member_has_prototype(member: &oxc_ast::ast::StaticMemberExpression<'_>) -> bool {
+    let mut has_proto = false;
+    let mut current = &member.object;
+    loop {
+        match current {
+            Expression::Identifier(_) => return has_proto,
+            Expression::StaticMemberExpression(inner) => {
+                if inner.property.name.as_str() == "prototype" {
+                    has_proto = true;
+                }
+                current = &inner.object;
             }
-            let scope_span = nodes.kind(node_id).span();
-            if scope_span.start > span.start || scope_span.end < span.end {
-                return None;
-            }
-            Some((
-                scope_span.end - scope_span.start,
-                scope_keys.get(&scope)?.clone(),
-            ))
-        })
-        .min_by_key(|(width, _)| *width)
-        .map(|(_, key)| key)
-        .or_else(|| scope_keys.get(&scoping.root_scope_id()).cloned())
+            Expression::ParenthesizedExpression(expression) => current = &expression.expression,
+            Expression::TSAsExpression(expression) => current = &expression.expression,
+            Expression::TSSatisfiesExpression(expression) => current = &expression.expression,
+            Expression::TSNonNullExpression(expression) => current = &expression.expression,
+            Expression::TSTypeAssertion(expression) => current = &expression.expression,
+            _ => return false,
+        }
+    }
 }
 
 #[derive(Clone)]
