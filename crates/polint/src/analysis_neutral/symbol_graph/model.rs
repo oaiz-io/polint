@@ -650,7 +650,7 @@ fn same_reference_fact(left: &ReferenceFact, right: &ReferenceFact) -> bool {
         && left.precision == right.precision
 }
 
-fn fact_order_key<'a>(
+pub(crate) fn fact_order_key<'a>(
     stable_key: &'a str,
     file: Option<FileId>,
     span: Option<&Span>,
@@ -663,7 +663,7 @@ fn fact_order_key<'a>(
     (file, start_byte, end_byte, kind, name, stable_key)
 }
 
-fn symbol_kind_rank(kind: SymbolKind) -> u8 {
+pub(crate) fn symbol_kind_rank(kind: SymbolKind) -> u8 {
     match kind {
         SymbolKind::Package => 0,
         SymbolKind::Module => 1,
@@ -688,7 +688,7 @@ fn symbol_kind_rank(kind: SymbolKind) -> u8 {
     }
 }
 
-fn definition_kind_rank(kind: DefinitionKind) -> u8 {
+pub(crate) fn definition_kind_rank(kind: DefinitionKind) -> u8 {
     match kind {
         DefinitionKind::Declaration => 0,
         DefinitionKind::Definition => 1,
@@ -700,7 +700,7 @@ fn definition_kind_rank(kind: DefinitionKind) -> u8 {
     }
 }
 
-fn reference_kind_rank(kind: ReferenceKind) -> u8 {
+pub(crate) fn reference_kind_rank(kind: ReferenceKind) -> u8 {
     match kind {
         ReferenceKind::Read => 0,
         ReferenceKind::Write => 1,

@@ -12,12 +12,15 @@ use crate::analysis_kernel::incremental::{
     LayerCacheWriteStatus, LayerKey, LayerKind, PrecisionTier, ShapeKind, dependency_layer_digest,
     relative_manifest_dependency_source, semantic_provider_parameter_digest,
 };
+use crate::analysis_neutral::symbol_graph::model::{
+    definition_kind_rank, fact_order_key, reference_kind_rank, symbol_kind_rank,
+};
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::LoadedConfig;
 use crate::core::{
     AnalysisDb, CapabilitySupport, CapabilitySupportStatus, CapabilitySupportView, DefinitionFact,
-    FunctionFact, ImportFact, Language, PackageFact, ReferenceFact, SourceFile, Span, SymbolFact,
+    FunctionFact, ImportFact, Language, PackageFact, ReferenceFact, SourceFile, SymbolFact,
 };
 use crate::diagnostics::{Diagnostic, TextRange};
 use model::{
@@ -1143,12 +1146,14 @@ fn sort_symbol_facts(interner: &crate::core::StableKeyInterner, symbols: &mut [S
             keys.text(left.stable_key),
             left.file,
             left.primary_span.as_ref(),
+            symbol_kind_rank(left.kind),
             &left.name,
         )
         .cmp(&fact_order_key(
             keys.text(right.stable_key),
             right.file,
             right.primary_span.as_ref(),
+            symbol_kind_rank(right.kind),
             &right.name,
         ))
     });
@@ -1164,12 +1169,14 @@ fn sort_definition_facts(
             keys.text(left.stable_key),
             left.file,
             left.primary_span.as_ref(),
+            definition_kind_rank(left.kind),
             &left.name,
         )
         .cmp(&fact_order_key(
             keys.text(right.stable_key),
             right.file,
             right.primary_span.as_ref(),
+            definition_kind_rank(right.kind),
             &right.name,
         ))
     });
@@ -1185,27 +1192,17 @@ fn sort_reference_facts(
             keys.text(left.stable_key),
             left.file,
             left.primary_span.as_ref(),
+            reference_kind_rank(left.kind),
             &left.name,
         )
         .cmp(&fact_order_key(
             keys.text(right.stable_key),
             right.file,
             right.primary_span.as_ref(),
+            reference_kind_rank(right.kind),
             &right.name,
         ))
     });
-}
-
-fn fact_order_key<'a>(
-    stable_key: &'a str,
-    file: Option<crate::core::FileId>,
-    span: Option<&Span>,
-    name: &'a str,
-) -> (&'a str, Option<crate::core::FileId>, u32, u32, &'a str) {
-    let (start_byte, end_byte) = span
-        .map(|span| (span.start_byte, span.end_byte))
-        .unwrap_or((u32::MAX, u32::MAX));
-    (stable_key, file, start_byte, end_byte, name)
 }
 
 fn merge_language_output(
