@@ -151,8 +151,59 @@ impl HostInfo {
     }
 }
 
+/// Lossless wire representation of [`toml::Value`] so thin-SDK rule hosts can
+/// decode [`RuleOptions::settings`] without compiling `toml`'s parser or writer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum WireTomlValue {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Datetime(toml::value::Datetime),
+    Array(Vec<WireTomlValue>),
+    Table(BTreeMap<String, WireTomlValue>),
+}
+
+impl WireTomlValue {
+    #[cfg(feature = "engine")]
+    fn from_toml(value: &toml::Value) -> Self {
+        match value {
+            toml::Value::String(s) => Self::String(s.clone()),
+            toml::Value::Integer(n) => Self::Integer(*n),
+            toml::Value::Float(f) => Self::Float(*f),
+            toml::Value::Boolean(b) => Self::Boolean(*b),
+            toml::Value::Datetime(dt) => Self::Datetime(*dt),
+            toml::Value::Array(items) => Self::Array(items.iter().map(Self::from_toml).collect()),
+            toml::Value::Table(map) => Self::Table(
+                map.iter()
+                    .map(|(key, val)| (key.clone(), Self::from_toml(val)))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[cfg(not(feature = "engine"))]
+    fn into_toml(self) -> toml::Value {
+        match self {
+            Self::String(s) => toml::Value::String(s),
+            Self::Integer(n) => toml::Value::Integer(n),
+            Self::Float(f) => toml::Value::Float(f),
+            Self::Boolean(b) => toml::Value::Boolean(b),
+            Self::Datetime(dt) => toml::Value::Datetime(dt),
+            Self::Array(items) => {
+                toml::Value::Array(items.into_iter().map(Self::into_toml).collect())
+            }
+            Self::Table(map) => toml::Value::Table(
+                map.into_iter()
+                    .map(|(key, val)| (key, val.into_toml()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// Serializable representation of [`RuleOptions`], preserving `toml::Value`
-/// settings losslessly (including TOML datetimes) via TOML encoding.
+/// settings losslessly (including TOML datetimes).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct WireRuleOptions {
     pub(crate) severity: Option<Severity>,
@@ -162,25 +213,17 @@ pub(crate) struct WireRuleOptions {
     pub(crate) max: Option<u32>,
     pub(crate) deny: Vec<String>,
     pub(crate) forbidden_imports: BTreeMap<String, Vec<String>>,
-    pub(crate) settings_toml: Option<String>,
+    pub(crate) settings: BTreeMap<String, WireTomlValue>,
 }
 
 impl WireRuleOptions {
     #[cfg(feature = "engine")]
     pub(crate) fn from_options(options: &RuleOptions) -> Result<Self> {
-        let settings_toml = if options.settings.is_empty() {
-            None
-        } else {
-            let table: toml::Table = options
-                .settings
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            Some(
-                toml::to_string(&table)
-                    .context("failed to encode rule settings for snapshot transfer")?,
-            )
-        };
+        let settings = options
+            .settings
+            .iter()
+            .map(|(key, value)| (key.clone(), WireTomlValue::from_toml(value)))
+            .collect();
         Ok(Self {
             severity: options.severity,
             files: options.files.clone(),
@@ -189,20 +232,17 @@ impl WireRuleOptions {
             max: options.max,
             deny: options.deny.clone(),
             forbidden_imports: options.forbidden_imports.clone(),
-            settings_toml,
+            settings,
         })
     }
 
     #[cfg(not(feature = "engine"))]
     pub(crate) fn into_options(self) -> Result<RuleOptions> {
-        let settings = match self.settings_toml {
-            Some(raw) => {
-                let table: toml::Table =
-                    toml::from_str(&raw).context("failed to decode rule settings from snapshot")?;
-                table.into_iter().collect()
-            }
-            None => BTreeMap::new(),
-        };
+        let settings = self
+            .settings
+            .into_iter()
+            .map(|(key, value)| (key, value.into_toml()))
+            .collect();
         Ok(RuleOptions {
             severity: self.severity,
             files: self.files,

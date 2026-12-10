@@ -76,7 +76,7 @@ sha2 = "0.10"
 syn = { version = "2.0.111", features = ["full", "parsing", "printing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.18"
-toml = "1.1.2"
+toml = { version = "1.1.2", default-features = false, features = ["std", "serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tree-sitter = "=0.26.8"

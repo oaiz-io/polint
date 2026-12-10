@@ -487,6 +487,7 @@ pub(crate) fn run_rules_observed(
         let result = catch_unwind(AssertUnwindSafe(|| rule.run(db, &mut ctx)));
         let observed = take_observed_events();
         let elapsed = started.elapsed();
+        #[cfg(feature = "engine")]
         tracing::info!(
             target: "polint::rules",
             rule = %meta.id,

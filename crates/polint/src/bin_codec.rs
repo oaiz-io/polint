@@ -91,6 +91,7 @@ pub(crate) fn to_vec_with_capacity<T: Serialize + ?Sized>(
     Ok(ser.out)
 }
 
+#[inline(never)]
 pub(crate) fn from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
     if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC {
         return Err(CodecError("invalid PLB1 magic header".to_string()));
@@ -128,6 +129,7 @@ pub(crate) fn fast_to_vec_with_capacity<T: Serialize + ?Sized>(
 /// Decodes a `PLF1` positional binary payload produced by
 /// [`fast_to_vec_with_capacity`].
 #[cfg(any(not(feature = "engine"), test))]
+#[inline(never)]
 pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
     if bytes.len() < FAST_MAGIC.len() || bytes[..FAST_MAGIC.len()] != FAST_MAGIC {
         return Err(CodecError("invalid PLF1 magic header".to_string()));

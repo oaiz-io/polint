@@ -16,16 +16,21 @@ sdk = []
 # Full in-process analysis engine, cache, and CLI driver.
 engine = [
     "dep:clap",
+    "dep:globset",
     "dep:ignore",
     "dep:json-strip-comments",
     "dep:petgraph",
     "dep:serde_norway",
     "dep:sha2",
     "dep:tempfile",
+    "dep:thiserror",
+    "dep:tracing",
     "dep:tracing-subscriber",
     "dep:libc",
     "dep:rustix",
     "dep:windows-sys",
+    "toml/parse",
+    "toml/display",
 ]
 all-languages = ["engine", "lang-go", "lang-typescript"]
 lang-go = ["engine", "dep:tree-sitter"]
@@ -45,7 +50,7 @@ bench = ["engine", "all-languages"]
 anyhow.workspace = true
 clap = { workspace = true, optional = true }
 foldhash.workspace = true
-globset.workspace = true
+globset = { workspace = true, optional = true }
 ignore = { workspace = true, optional = true }
 json-strip-comments = { workspace = true, optional = true }
 oxc_allocator = { workspace = true, optional = true }
@@ -62,9 +67,9 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 serde_norway = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-thiserror.workspace = true
+thiserror = { workspace = true, optional = true }
 toml.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
 
@@ -108,7 +113,7 @@ proptest.workspace = true
 # the bundled SQLite amalgamation.
 rusqlite.workspace = true
 tempfile.workspace = true
-toml.workspace = true
+toml = { workspace = true, features = ["parse", "display"] }
 
 # polint owns its lint table (instead of `[lints] workspace = true`) so that the
 # single audited `getrusage` FFI in src/measure.rs can opt in via a
