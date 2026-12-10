@@ -15,10 +15,19 @@ enum Repr {
     Dense(Vec<u64>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub(super) struct ObjectSet {
     repr: Repr,
     len: usize,
+    /// Order-independent XOR of mixed member indices for O(1) inequality checks.
+    fingerprint: u64,
+}
+
+impl PartialEq for ObjectSet {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.fingerprint == other.fingerprint && self.repr == other.repr
+    }
 }
 
 impl Default for ObjectSet {
@@ -26,8 +35,17 @@ impl Default for ObjectSet {
         Self {
             repr: Repr::Sparse(Vec::new()),
             len: 0,
+            fingerprint: 0,
         }
     }
+}
+
+#[inline]
+fn mix_object(object: u32) -> u64 {
+    let mut x = (object as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 impl ObjectSet {
@@ -62,12 +80,78 @@ impl ObjectSet {
 
     /// Appends the members of `objects` the set lacks to `missing`.
     pub(super) fn missing(&self, objects: &[u32], missing: &mut Vec<u32>) {
-        missing.extend(
-            objects
-                .iter()
-                .copied()
-                .filter(|object| !self.contains(*object)),
-        );
+        match &self.repr {
+            Repr::Sparse(members) if members.is_empty() => {
+                missing.extend_from_slice(objects);
+            }
+            Repr::Sparse(members) => {
+                missing.extend(
+                    objects
+                        .iter()
+                        .copied()
+                        .filter(|object| members.binary_search(object).is_err()),
+                );
+            }
+            Repr::Dense(words) => {
+                for &object in objects {
+                    let word_idx = object as usize / 64;
+                    if words
+                        .get(word_idx)
+                        .is_none_or(|word| word & (1u64 << (object % 64)) == 0)
+                    {
+                        missing.push(object);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Appends the members of ascending, deduplicated `objects` the set lacks to `missing`.
+    pub(super) fn missing_sorted(&self, objects: &[u32], missing: &mut Vec<u32>) {
+        match &self.repr {
+            Repr::Sparse(members) if members.is_empty() => {
+                missing.extend_from_slice(objects);
+            }
+            Repr::Sparse(members) => {
+                if objects.len() <= 2 {
+                    for &object in objects {
+                        if members.binary_search(&object).is_err() {
+                            missing.push(object);
+                        }
+                    }
+                    return;
+                }
+                let mut i = 0;
+                let mut j = 0;
+                while i < objects.len() && j < members.len() {
+                    let obj = objects[i];
+                    let mem = members[j];
+                    if obj < mem {
+                        missing.push(obj);
+                        i += 1;
+                    } else if obj == mem {
+                        i += 1;
+                        j += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if i < objects.len() {
+                    missing.extend_from_slice(&objects[i..]);
+                }
+            }
+            Repr::Dense(words) => {
+                for &object in objects {
+                    let word_idx = object as usize / 64;
+                    if words
+                        .get(word_idx)
+                        .is_none_or(|word| word & (1u64 << (object % 64)) == 0)
+                    {
+                        missing.push(object);
+                    }
+                }
+            }
+        }
     }
 
     /// Adds `new`: ascending, without repeats, and none of them members.
@@ -76,39 +160,66 @@ impl ObjectSet {
             return;
         }
         self.len += new.len();
+        let mut fp = self.fingerprint;
+        for &object in new {
+            fp ^= mix_object(object);
+        }
+        self.fingerprint = fp;
         if let Repr::Sparse(members) = &mut self.repr {
             if self.len <= DENSE_ABOVE {
-                let mut merged = Vec::with_capacity(self.len);
-                let (mut left, mut right) = (members.iter().peekable(), new.iter().peekable());
-                while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-                    let next = if a < b { left.next() } else { right.next() };
-                    merged.extend(next.copied());
+                if members.is_empty() || new[0] > *members.last().expect("non-empty") {
+                    members.extend_from_slice(new);
+                    return;
                 }
-                merged.extend(left);
-                merged.extend(right);
+                if new.len() == 1 {
+                    let val = new[0];
+                    let pos = members.binary_search(&val).unwrap_or_else(|pos| pos);
+                    members.insert(pos, val);
+                    return;
+                }
+                let mut merged = Vec::with_capacity(self.len);
+                let mut i = 0;
+                let mut j = 0;
+                while i < members.len() && j < new.len() {
+                    if members[i] < new[j] {
+                        merged.push(members[i]);
+                        i += 1;
+                    } else {
+                        merged.push(new[j]);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&members[i..]);
+                merged.extend_from_slice(&new[j..]);
                 *members = merged;
                 return;
             }
-            let mut words = Vec::new();
-            for object in members.iter() {
-                set_bit(&mut words, *object);
+            let max_obj = members
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .max(*new.last().expect("non-empty"));
+            let mut words = vec![0u64; max_obj as usize / 64 + 1];
+            for &object in members.iter() {
+                words[object as usize / 64] |= 1u64 << (object % 64);
+            }
+            for &object in new {
+                words[object as usize / 64] |= 1u64 << (object % 64);
             }
             self.repr = Repr::Dense(words);
+            return;
         }
         if let Repr::Dense(words) = &mut self.repr {
-            for object in new {
-                set_bit(words, *object);
+            let max_obj = *new.last().expect("non-empty");
+            let needed = max_obj as usize / 64 + 1;
+            if words.len() < needed {
+                words.resize(needed, 0);
+            }
+            for &object in new {
+                words[object as usize / 64] |= 1u64 << (object % 64);
             }
         }
     }
-}
-
-fn set_bit(words: &mut Vec<u64>, object: u32) {
-    let word = object as usize / 64;
-    if words.len() <= word {
-        words.resize(word + 1, 0);
-    }
-    words[word] |= 1 << (object % 64);
 }
 
 fn dense_members(words: &[u64]) -> impl Iterator<Item = u32> + '_ {

@@ -23,7 +23,9 @@
 //! deterministic and terminating because the cycle is detected and the back-edge is
 //! not re-expanded.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+use foldhash::{HashMap, HashMapExt};
 
 use crate::analysis_api::FactPrecision;
 use crate::analysis_neutral::ids::SemanticNodeId;
@@ -121,143 +123,142 @@ pub fn detect_solver_summary_cycle(
     constraints: &[ConstraintFact],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> usize {
-    // Directed value-flow adjacency `src -> {dst}` over CopyEdge constraints.
-    let mut adjacency: BTreeMap<SemanticNodeId, BTreeSet<SemanticNodeId>> = BTreeMap::new();
-    // Summary (CallConstraint) anchor nodes.
-    let mut summary_nodes: BTreeSet<SemanticNodeId> = BTreeSet::new();
-
+    // Summary (CallConstraint) anchor nodes. Skip building the value-flow graph
+    // when no summary constraints exist.
+    let mut summary_nodes: Vec<SemanticNodeId> = Vec::new();
     for constraint in constraints {
-        match &constraint.kind {
-            ConstraintKind::CopyEdge { dst, src } => {
-                adjacency.entry(*src).or_default().insert(*dst);
-            }
-            ConstraintKind::CallConstraint { callsite, .. } => {
-                summary_nodes.insert(*callsite);
-            }
-            _ => {}
+        if let ConstraintKind::CallConstraint { callsite, .. } = &constraint.kind {
+            summary_nodes.push(*callsite);
         }
     }
-
-    // A summary node participates in a solver↔summary cycle iff it lies on a directed
-    // cycle in the value-flow graph. Compute ALL on-cycle nodes ONCE via a single
-    // Tarjan SCC pass (O(N+E)) rather than a per-summary full traversal
-    // (O(summaries · (N+E))), then intersect with the summary anchors.
-    let on_cycle = nodes_on_cycle(&adjacency);
-    let implicated: BTreeSet<SemanticNodeId> =
-        summary_nodes.intersection(&on_cycle).copied().collect();
-
-    for node in &implicated {
-        push_diagnostic(
-            diagnostics,
-            &format!("summary|node|{}", node.0),
-            "cycle",
-            "solver-summary cycle detected and bounded: summaries are an input \
-             snapshot, never re-fed into the same fixpoint (D-12)",
-        );
+    if summary_nodes.is_empty() {
+        return 0;
     }
+    summary_nodes.sort_unstable();
+    summary_nodes.dedup();
 
-    implicated.len()
-}
-
-/// All nodes lying on a directed cycle of `adjacency`, computed in one deterministic
-/// Tarjan SCC pass (iterative — no recursion, so deep graphs cannot blow the stack).
-///
-/// A node is on a cycle iff its strongly-connected component has more than one member
-/// OR it has a self-loop edge. Roots and successors are visited in
-/// `BTreeMap`/`BTreeSet` order, so the result is byte-stable. This replaces the prior
-/// per-summary reachability BFS (one full traversal per summary node) with a single
-/// whole-graph pass.
-fn nodes_on_cycle(
-    adjacency: &BTreeMap<SemanticNodeId, BTreeSet<SemanticNodeId>>,
-) -> BTreeSet<SemanticNodeId> {
-    /// One node's frame on the explicit DFS work stack.
-    struct Frame {
-        node: SemanticNodeId,
-        successors: Vec<SemanticNodeId>,
-        next: usize,
-    }
-
-    let mut index_of: BTreeMap<SemanticNodeId, usize> = BTreeMap::new();
-    let mut lowlink: BTreeMap<SemanticNodeId, usize> = BTreeMap::new();
-    let mut on_stack: BTreeSet<SemanticNodeId> = BTreeSet::new();
-    let mut scc_stack: Vec<SemanticNodeId> = Vec::new();
-    let mut next_index: usize = 0;
-    let mut on_cycle: BTreeSet<SemanticNodeId> = BTreeSet::new();
-
-    let successors_of = |node: SemanticNodeId| -> Vec<SemanticNodeId> {
-        adjacency
-            .get(&node)
-            .map(|targets| targets.iter().copied().collect())
-            .unwrap_or_default()
+    // Map SemanticNodeId -> dense u32 index for fast array-backed Tarjan SCC.
+    let mut node_to_idx: HashMap<SemanticNodeId, u32> = HashMap::new();
+    let mut adjacency: Vec<Vec<u32>> = Vec::new();
+    let intern_node = |node: SemanticNodeId,
+                       node_to_idx: &mut HashMap<SemanticNodeId, u32>,
+                       adjacency: &mut Vec<Vec<u32>>|
+     -> u32 {
+        if let Some(&idx) = node_to_idx.get(&node) {
+            return idx;
+        }
+        let idx = adjacency.len() as u32;
+        node_to_idx.insert(node, idx);
+        adjacency.push(Vec::new());
+        idx
     };
 
-    for &root in adjacency.keys() {
-        if index_of.contains_key(&root) {
+    for constraint in constraints {
+        if let ConstraintKind::CopyEdge { dst, src } = &constraint.kind {
+            let src_idx = intern_node(*src, &mut node_to_idx, &mut adjacency);
+            let dst_idx = intern_node(*dst, &mut node_to_idx, &mut adjacency);
+            adjacency[src_idx as usize].push(dst_idx);
+        }
+    }
+
+    // A summary node participates in a solver↔summary cycle iff it lies on a
+    // directed cycle in the value-flow graph. The set of nodes lying on a cycle
+    // is a graph invariant independent of DFS traversal order; sorting
+    // `summary_nodes` keeps diagnostic emission deterministic.
+    let on_cycle = nodes_on_cycle(&adjacency);
+    let mut implicated_count = 0usize;
+
+    for node in summary_nodes {
+        if node_to_idx
+            .get(&node)
+            .is_some_and(|&idx| on_cycle[idx as usize])
+        {
+            push_diagnostic(
+                diagnostics,
+                &format!("summary|node|{}", node.0),
+                "cycle",
+                "solver-summary cycle detected and bounded: summaries are an input \
+                 snapshot, never re-fed into the same fixpoint (D-12)",
+            );
+            implicated_count += 1;
+        }
+    }
+
+    implicated_count
+}
+
+/// Dense boolean mask of all nodes lying on a directed cycle of `adjacency`,
+/// computed in one iterative Tarjan SCC pass (no recursion, so deep graphs
+/// cannot blow the stack).
+///
+/// A node is on a cycle iff its strongly-connected component has more than one
+/// member OR it has a self-loop edge.
+fn nodes_on_cycle(adjacency: &[Vec<u32>]) -> Vec<bool> {
+    const UNVISITED: u32 = u32::MAX;
+    let n = adjacency.len();
+    let mut index_of = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut on_cycle = vec![false; n];
+    let mut scc_stack: Vec<u32> = Vec::new();
+    let mut work: Vec<(u32, usize)> = Vec::new();
+    let mut next_index: u32 = 0;
+
+    for root in 0..n {
+        if index_of[root] != UNVISITED || adjacency[root].is_empty() {
             continue;
         }
-        index_of.insert(root, next_index);
-        lowlink.insert(root, next_index);
+        let root_u32 = root as u32;
+        index_of[root] = next_index;
+        lowlink[root] = next_index;
         next_index += 1;
-        scc_stack.push(root);
-        on_stack.insert(root);
-        let mut work: Vec<Frame> = vec![Frame {
-            node: root,
-            successors: successors_of(root),
-            next: 0,
-        }];
+        scc_stack.push(root_u32);
+        on_stack[root] = true;
+        work.push((root_u32, 0));
 
-        while let Some(frame) = work.last_mut() {
-            let node = frame.node;
-            if frame.next < frame.successors.len() {
-                let w = frame.successors[frame.next];
-                frame.next += 1;
-                if w == node {
-                    // Self-loop: the node is trivially on a cycle.
-                    on_cycle.insert(node);
+        while let Some((node, next)) = work.last_mut() {
+            let u = *node as usize;
+            let successors = &adjacency[u];
+            if *next < successors.len() {
+                let w = successors[*next];
+                *next += 1;
+                let wu = w as usize;
+                if wu == u {
+                    on_cycle[u] = true;
                 }
-                match index_of.get(&w).copied() {
-                    // Tree edge: `w` is unvisited — assign its index and descend.
-                    None => {
-                        index_of.insert(w, next_index);
-                        lowlink.insert(w, next_index);
-                        next_index += 1;
-                        scc_stack.push(w);
-                        on_stack.insert(w);
-                        work.push(Frame {
-                            node: w,
-                            successors: successors_of(w),
-                            next: 0,
-                        });
-                    }
-                    // Back/cross edge: only an on-stack target tightens the lowlink.
-                    Some(iw) => {
-                        if on_stack.contains(&w) {
-                            let ln = lowlink[&node];
-                            lowlink.insert(node, ln.min(iw));
-                        }
-                    }
+                let iw = index_of[wu];
+                if iw == UNVISITED {
+                    index_of[wu] = next_index;
+                    lowlink[wu] = next_index;
+                    next_index += 1;
+                    scc_stack.push(w);
+                    on_stack[wu] = true;
+                    work.push((w, 0));
+                } else if on_stack[wu] && iw < lowlink[u] {
+                    lowlink[u] = iw;
                 }
             } else {
-                // Finished `node`: if it roots an SCC, pop the component.
-                if lowlink[&node] == index_of[&node] {
-                    let mut component: Vec<SemanticNodeId> = Vec::new();
-                    loop {
-                        let w = scc_stack.pop().expect("scc stack non-empty");
-                        on_stack.remove(&w);
-                        component.push(w);
-                        if w == node {
-                            break;
+                if lowlink[u] == index_of[u] {
+                    let pos = scc_stack
+                        .iter()
+                        .rposition(|&w| w == *node)
+                        .expect("scc root on stack");
+                    let multi = scc_stack.len() - pos > 1;
+                    for &w in &scc_stack[pos..] {
+                        let wu = w as usize;
+                        on_stack[wu] = false;
+                        if multi {
+                            on_cycle[wu] = true;
                         }
                     }
-                    if component.len() > 1 {
-                        on_cycle.extend(component);
-                    }
+                    scc_stack.truncate(pos);
                 }
                 work.pop();
-                if let Some(parent) = work.last() {
-                    let lp = lowlink[&parent.node];
-                    let ln = lowlink[&node];
-                    lowlink.insert(parent.node, lp.min(ln));
+                if let Some((parent, _)) = work.last() {
+                    let pu = *parent as usize;
+                    if lowlink[u] < lowlink[pu] {
+                        lowlink[pu] = lowlink[u];
+                    }
                 }
             }
         }
