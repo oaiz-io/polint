@@ -1345,3 +1345,627 @@ mod wire_path_tests {
         assert_eq!(round_trip(path), path);
     }
 }
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{FRAME_MAGIC, MAX_FRAME_BYTES, read_frame, write_frame};
+    use std::io::{Cursor, Read};
+
+    /// A reader that fails the test when asked for more bytes than its
+    /// budget, so a decoder that allocates or reads a declared payload before
+    /// checking its length is caught instead of hanging or exhausting memory.
+    struct BudgetReader<'a> {
+        bytes: &'a [u8],
+        budget: usize,
+    }
+
+    impl Read for BudgetReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                buf.len() <= self.budget,
+                "frame reader asked for {} bytes past an over-limit length",
+                buf.len()
+            );
+            let n = buf.len().min(self.bytes.len());
+            buf[..n].copy_from_slice(&self.bytes[..n]);
+            self.bytes = &self.bytes[n..];
+            Ok(n)
+        }
+    }
+
+    fn frame_with_len(len: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = FRAME_MAGIC.to_vec();
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn encoded(value: &(String, Vec<u32>)) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, value).expect("write frame");
+        bytes
+    }
+
+    #[test]
+    fn frames_round_trip_back_to_back() {
+        let first = ("first".to_string(), vec![1, 2, 3]);
+        let second = (String::new(), Vec::new());
+        let mut bytes = encoded(&first);
+        bytes.extend(encoded(&second));
+
+        let mut reader = Cursor::new(bytes);
+        let read_first: (String, Vec<u32>) = read_frame(&mut reader).expect("first frame");
+        let read_second: (String, Vec<u32>) = read_frame(&mut reader).expect("second frame");
+        assert_eq!(read_first, first);
+        assert_eq!(read_second, second);
+        assert!(
+            read_frame::<_, (String, Vec<u32>)>(&mut reader).is_err(),
+            "end of input after the last frame is an error"
+        );
+    }
+
+    #[test]
+    fn written_frame_is_magic_then_little_endian_payload_length() {
+        let bytes = encoded(&("x".to_string(), vec![7]));
+        assert_eq!(bytes[..4], FRAME_MAGIC);
+        let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        assert_eq!(len, bytes.len() - 8);
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let mut bytes = encoded(&("x".to_string(), vec![7]));
+        bytes[0] ^= 0xff;
+        let error = read_frame::<_, (String, Vec<u32>)>(&mut Cursor::new(bytes))
+            .expect_err("bad magic must fail");
+        assert!(format!("{error:#}").contains("magic"), "{error:#}");
+    }
+
+    #[test]
+    fn over_limit_length_is_rejected_before_reading_the_payload() {
+        let over = u32::try_from(MAX_FRAME_BYTES + 1).expect("limit fits u32");
+        let bytes = frame_with_len(over, b"tail");
+        let mut reader = BudgetReader {
+            bytes: &bytes,
+            budget: 8,
+        };
+        let error = read_frame::<_, (String, Vec<u32>)>(&mut reader)
+            .expect_err("over-limit frame must fail");
+        assert!(format!("{error:#}").contains("exceeds limit"), "{error:#}");
+        assert_eq!(reader.bytes, b"tail", "the payload is left unread");
+
+        let max = frame_with_len(u32::MAX, &[]);
+        let mut reader = BudgetReader {
+            bytes: &max,
+            budget: 8,
+        };
+        assert!(read_frame::<_, (String, Vec<u32>)>(&mut reader).is_err());
+    }
+
+    #[test]
+    fn end_of_input_before_any_frame_is_an_error() {
+        let error = read_frame::<_, (String, Vec<u32>)>(&mut Cursor::new(Vec::new()))
+            .expect_err("empty input must fail");
+        assert!(format!("{error:#}").contains("header"), "{error:#}");
+    }
+
+    #[test]
+    fn truncated_header_is_an_error_at_every_length() {
+        let bytes = encoded(&("x".to_string(), vec![7]));
+        for cut in 1..8 {
+            let error = read_frame::<_, (String, Vec<u32>)>(&mut Cursor::new(&bytes[..cut]))
+                .expect_err("truncated header must fail");
+            assert!(
+                format!("{error:#}").contains("header"),
+                "cut {cut}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_payload_is_an_error_at_every_length() {
+        let bytes = encoded(&("payload".to_string(), vec![1, 2, 3, 4]));
+        for cut in 8..bytes.len() {
+            let error = read_frame::<_, (String, Vec<u32>)>(&mut Cursor::new(&bytes[..cut]))
+                .expect_err("truncated payload must fail");
+            assert!(
+                format!("{error:#}").contains("payload"),
+                "cut {cut}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn payload_that_does_not_decode_is_an_error() {
+        let bytes = frame_with_len(3, &[0xff, 0xff, 0xff]);
+        let error = read_frame::<_, (String, Vec<u32>)>(&mut Cursor::new(bytes))
+            .expect_err("undecodable payload must fail");
+        assert!(format!("{error:#}").contains("decode"), "{error:#}");
+    }
+}
+
+/// Test-side model of the `PLSN` layout: magic, protocol version, length-
+/// prefixed header, section count, then `(id: u8, len: u64, payload)` per
+/// section, all little-endian. The engine build checks the encoder's output
+/// against it and the SDK build feeds its output to the decoder, so both ends
+/// are held to one layout although no build compiles both ends.
+#[cfg(test)]
+pub(crate) mod snapshot_layout {
+    use super::{SNAPSHOT_FILE_MAGIC, SnapshotHeader, wire_path};
+    use crate::core::{CapabilitySupportView, CompletenessView, FileId, Language, RuleKind};
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct Layout {
+        pub(crate) version: u32,
+        pub(crate) header: Vec<u8>,
+        pub(crate) sections: Vec<(u8, Vec<u8>)>,
+    }
+
+    /// The file-metadata section entry, mirroring the encoder's borrowed form
+    /// and the decoder's owned form field for field.
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct FileMeta {
+        pub(crate) id: FileId,
+        #[serde(
+            serialize_with = "wire_path::serialize",
+            deserialize_with = "wire_path::deserialize"
+        )]
+        pub(crate) path: PathBuf,
+        pub(crate) relative_path: String,
+        pub(crate) language: Language,
+        pub(crate) content_hash: String,
+        pub(crate) source_len: u64,
+    }
+
+    pub(crate) fn header(has_source_text: bool) -> SnapshotHeader {
+        SnapshotHeader {
+            jobs_threads: 3,
+            parallel: true,
+            kind: RuleKind::Check,
+            exact_enabled: BTreeSet::from(["local/a".to_string()]),
+            options: BTreeMap::new(),
+            capability_support: CapabilitySupportView::empty(),
+            completeness: CompletenessView::unknown(),
+            runtime_blocked_rules: BTreeSet::new(),
+            unavailable_capabilities: BTreeSet::new(),
+            timings_nanos: None,
+            go_semantic_route_budget_steps: Some(11),
+            has_source_text,
+        }
+    }
+
+    pub(crate) fn build(layout: &Layout) -> Vec<u8> {
+        let mut bytes = SNAPSHOT_FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&layout.version.to_le_bytes());
+        let header_len = u32::try_from(layout.header.len()).expect("header fits u32");
+        bytes.extend_from_slice(&header_len.to_le_bytes());
+        bytes.extend_from_slice(&layout.header);
+        let count = u32::try_from(layout.sections.len()).expect("count fits u32");
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for (id, payload) in &layout.sections {
+            bytes.push(*id);
+            bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    /// Splits `bytes` into its layout, failing the test on any framing
+    /// violation, including bytes left over after the last section.
+    #[cfg(feature = "engine")]
+    pub(crate) fn parse(bytes: &[u8]) -> Layout {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize, what: &str) -> &'a [u8] {
+            assert!(bytes.len() >= n, "snapshot truncated in {what}");
+            let (head, tail) = bytes.split_at(n);
+            *bytes = tail;
+            head
+        }
+        let mut rest = bytes;
+        assert_eq!(take(&mut rest, 4, "magic"), SNAPSHOT_FILE_MAGIC);
+        let version = u32::from_le_bytes(take(&mut rest, 4, "version").try_into().unwrap());
+        let header_len =
+            u32::from_le_bytes(take(&mut rest, 4, "header length").try_into().unwrap()) as usize;
+        let header = take(&mut rest, header_len, "header").to_vec();
+        let count =
+            u32::from_le_bytes(take(&mut rest, 4, "section count").try_into().unwrap()) as usize;
+        let mut sections = Vec::new();
+        for _ in 0..count {
+            let id = take(&mut rest, 1, "section id")[0];
+            let len = u64::from_le_bytes(take(&mut rest, 8, "section length").try_into().unwrap());
+            let len = usize::try_from(len).expect("section length fits usize");
+            sections.push((id, take(&mut rest, len, "section payload").to_vec()));
+        }
+        assert!(
+            rest.is_empty(),
+            "{} trailing bytes after the last section",
+            rest.len()
+        );
+        Layout {
+            version,
+            header,
+            sections,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "engine"))]
+mod snapshot_encode_tests {
+    use super::snapshot_layout::{self, FileMeta};
+    use super::{
+        SEC_CALL_GRAPH, SEC_FILES_META, SEC_IMPORTS, SEC_SOURCE_BLOB, SEC_SYMBOLS,
+        SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection, SnapshotHeader, write_snapshot_to_writer,
+    };
+    use crate::core::{AnalysisDb, ImportFact, ImportId, Language, Span};
+
+    const SOURCES: [(&str, &str); 2] = [
+        ("a.ts", "import x from 'x';\n"),
+        ("dir/b.ts", "export const caf\u{e9} = 1;\n"),
+    ];
+
+    fn db() -> AnalysisDb {
+        let mut db = AnalysisDb::new();
+        for (relative, source) in SOURCES {
+            let file = db.add_file(
+                format!("/repo/{relative}").into(),
+                relative.to_string(),
+                source.to_string(),
+            );
+            db.push_import(ImportFact::new(
+                ImportId::from_raw(0),
+                file,
+                None,
+                "x".to_string(),
+                Span::point(file, 1, 1),
+                Language::TypeScript,
+            ));
+        }
+        db
+    }
+
+    fn encode(db: &AnalysisDb, selection: SnapshotFactSelection) -> Vec<u8> {
+        let header = snapshot_layout::header(selection.source_text);
+        let mut bytes = Vec::new();
+        write_snapshot_to_writer(&mut bytes, &header, db, selection).expect("encode snapshot");
+        bytes
+    }
+
+    fn selection(source_text: bool) -> SnapshotFactSelection {
+        SnapshotFactSelection {
+            source_text,
+            imports: true,
+            call_graph: true,
+            ..SnapshotFactSelection::default()
+        }
+    }
+
+    #[test]
+    fn encoded_snapshot_follows_the_sectioned_layout() {
+        let db = db();
+        let bytes = encode(&db, selection(true));
+        let layout = snapshot_layout::parse(&bytes);
+
+        assert_eq!(layout.version, SNAPSHOT_PROTOCOL_VERSION);
+        assert_eq!(
+            snapshot_layout::build(&layout),
+            bytes,
+            "the layout model reproduces the encoder's bytes exactly"
+        );
+        let header: SnapshotHeader =
+            crate::bin_codec::from_slice(&layout.header).expect("header decodes");
+        assert_eq!(header.jobs_threads, 3);
+        assert!(header.has_source_text);
+        assert_eq!(header.go_semantic_route_budget_steps, Some(11));
+
+        let ids: Vec<u8> = layout.sections.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![SEC_FILES_META, SEC_IMPORTS, SEC_CALL_GRAPH, SEC_SOURCE_BLOB],
+            "fact sections ascend by id, unselected families are absent, and the source blob comes last"
+        );
+    }
+
+    #[test]
+    fn source_blob_is_the_file_sources_in_file_order_with_matching_lengths() {
+        let db = db();
+        let layout = snapshot_layout::parse(&encode(&db, selection(true)));
+
+        let metas: Vec<FileMeta> = crate::bin_codec::fast_from_slice(&layout.sections[0].1)
+            .expect("file metadata decodes");
+        assert_eq!(metas.len(), SOURCES.len());
+        for (meta, (relative, source)) in metas.iter().zip(SOURCES) {
+            assert_eq!(meta.relative_path, relative);
+            assert_eq!(
+                meta.path,
+                std::path::Path::new(&format!("/repo/{relative}"))
+            );
+            assert_eq!(meta.source_len, source.len() as u64);
+        }
+
+        let (blob_id, blob) = layout.sections.last().expect("source blob section");
+        assert_eq!(*blob_id, SEC_SOURCE_BLOB);
+        let expected: String = SOURCES.iter().map(|(_, source)| *source).collect();
+        assert_eq!(blob.as_slice(), expected.as_bytes());
+    }
+
+    #[test]
+    fn without_source_text_there_is_no_blob_and_file_lengths_are_zero() {
+        let db = db();
+        let layout = snapshot_layout::parse(&encode(&db, selection(false)));
+
+        assert!(
+            layout
+                .sections
+                .iter()
+                .all(|(id, _)| *id != SEC_SOURCE_BLOB && *id != SEC_SYMBOLS)
+        );
+        let metas: Vec<FileMeta> = crate::bin_codec::fast_from_slice(&layout.sections[0].1)
+            .expect("file metadata decodes");
+        assert!(metas.iter().all(|meta| meta.source_len == 0), "{metas:?}");
+    }
+
+    #[test]
+    fn empty_database_writes_only_the_sections_it_must() {
+        let db = AnalysisDb::new();
+        let layout = snapshot_layout::parse(&encode(&db, selection(true)));
+        let ids: Vec<u8> = layout.sections.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![SEC_CALL_GRAPH],
+            "empty fact families and an empty source blob are omitted"
+        );
+    }
+
+    #[test]
+    fn encoding_is_deterministic_across_runs() {
+        let db = db();
+        let first = encode(&db, selection(true));
+        for _ in 0..8 {
+            assert_eq!(encode(&db, selection(true)), first);
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "engine")))]
+mod snapshot_decode_tests {
+    use super::snapshot_layout::{self, FileMeta, Layout};
+    use super::{
+        SEC_FILES_META, SEC_SOURCE_BLOB, SEC_STABLE_KEYS, SNAPSHOT_PROTOCOL_VERSION,
+        decode_snapshot_bytes,
+    };
+    use crate::core::{FileId, Language};
+    use std::cell::Cell;
+
+    const SOURCES: [(&str, &str); 2] = [("a.ts", "let a = 1;\n"), ("b.ts", "caf\u{e9}\n")];
+
+    fn header_bytes(has_source_text: bool) -> Vec<u8> {
+        crate::bin_codec::to_vec(&snapshot_layout::header(has_source_text)).expect("header")
+    }
+
+    fn files_meta(with_lengths: bool) -> Vec<u8> {
+        let metas: Vec<FileMeta> = SOURCES
+            .iter()
+            .enumerate()
+            .map(|(index, (relative, source))| FileMeta {
+                id: FileId::from_raw(index as u32),
+                path: format!("/repo/{relative}").into(),
+                relative_path: (*relative).to_string(),
+                language: Language::TypeScript,
+                content_hash: format!("hash-{index}"),
+                source_len: if with_lengths { source.len() as u64 } else { 0 },
+            })
+            .collect();
+        crate::bin_codec::fast_to_vec_with_capacity(&metas, 256).expect("file metadata")
+    }
+
+    fn blob() -> Vec<u8> {
+        SOURCES
+            .iter()
+            .flat_map(|(_, source)| source.bytes())
+            .collect()
+    }
+
+    fn stable_keys() -> Vec<u8> {
+        let keys = vec!["k0".to_string(), "k1".to_string()];
+        crate::bin_codec::fast_to_vec_with_capacity(&keys, 64).expect("stable keys")
+    }
+
+    fn valid_layout() -> Layout {
+        Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: vec![
+                (SEC_FILES_META, files_meta(true)),
+                (SEC_STABLE_KEYS, stable_keys()),
+                (SEC_SOURCE_BLOB, blob()),
+            ],
+        }
+    }
+
+    fn decode_error(bytes: &[u8]) -> String {
+        match decode_snapshot_bytes(bytes, |_| {}) {
+            Ok(_) => panic!("malformed snapshot decoded"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn well_formed_snapshot_decodes_files_sources_and_sections() {
+        let headers_seen = Cell::new(0);
+        let (header, data) = decode_snapshot_bytes(&snapshot_layout::build(&valid_layout()), |h| {
+            assert_eq!(h.jobs_threads, 3);
+            headers_seen.set(headers_seen.get() + 1);
+        })
+        .expect("decode");
+
+        assert_eq!(headers_seen.get(), 1, "the header callback runs once");
+        assert!(header.has_source_text);
+        assert_eq!(data.stable_keys, vec!["k0", "k1"]);
+        assert_eq!(data.files.len(), SOURCES.len());
+        for (index, (file, (relative, source))) in data.files.iter().zip(SOURCES).enumerate() {
+            assert_eq!(file.id, FileId::from_raw(index as u32));
+            assert_eq!(file.relative_path, relative);
+            assert_eq!(
+                file.path,
+                std::path::Path::new(&format!("/repo/{relative}"))
+            );
+            assert_eq!(&*file.source, source);
+        }
+    }
+
+    #[test]
+    fn sections_decode_in_any_order() {
+        let mut layout = valid_layout();
+        layout.sections.reverse();
+        let (_, data) =
+            decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| {}).expect("decode");
+        assert_eq!(data.files.len(), SOURCES.len());
+        assert_eq!(&*data.files[1].source, SOURCES[1].1);
+    }
+
+    #[test]
+    fn without_source_text_files_decode_with_empty_sources() {
+        let layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(false),
+            sections: vec![(SEC_FILES_META, files_meta(false))],
+        };
+        let (_, data) =
+            decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| {}).expect("decode");
+        assert_eq!(data.files.len(), SOURCES.len());
+        assert!(data.files.iter().all(|file| file.source.is_empty()));
+    }
+
+    #[test]
+    fn bad_file_magic_is_rejected() {
+        let mut bytes = snapshot_layout::build(&valid_layout());
+        bytes[..4].copy_from_slice(b"PLB1");
+        assert!(decode_error(&bytes).contains("magic"));
+    }
+
+    #[test]
+    fn input_shorter_than_the_fixed_prefix_is_rejected_at_every_length() {
+        let bytes = snapshot_layout::build(&valid_layout());
+        for cut in 0..12 {
+            let error = decode_error(&bytes[..cut]);
+            assert!(error.contains("magic"), "cut {cut}: {error}");
+        }
+    }
+
+    #[test]
+    fn protocol_version_mismatch_is_rejected_before_the_header_is_read() {
+        let mut layout = valid_layout();
+        layout.version = SNAPSHOT_PROTOCOL_VERSION + 1;
+        let called = Cell::new(false);
+        let error = decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| called.set(true))
+            .err()
+            .map(|error| format!("{error:#}"))
+            .expect("version mismatch must fail");
+        assert!(error.contains("protocol mismatch"), "{error}");
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let bytes = snapshot_layout::build(&valid_layout());
+        for cut in 12..bytes.len() {
+            let result = decode_snapshot_bytes(&bytes[..cut], |_| {});
+            assert!(
+                result.is_err(),
+                "snapshot cut at {cut} of {} decoded",
+                bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_header_is_rejected_without_calling_back() {
+        let bytes = snapshot_layout::build(&valid_layout());
+        let header_len = header_bytes(true).len();
+        let called = Cell::new(false);
+        let result = decode_snapshot_bytes(&bytes[..12 + header_len - 1], |_| called.set(true));
+        let error = format!("{:#}", result.err().expect("truncated header must fail"));
+        assert!(error.contains("header truncated"), "{error}");
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn missing_section_count_is_rejected() {
+        let mut bytes = snapshot_layout::build(&Layout {
+            sections: Vec::new(),
+            ..valid_layout()
+        });
+        bytes.truncate(bytes.len() - 1);
+        assert!(decode_error(&bytes).contains("section count truncated"));
+    }
+
+    #[test]
+    fn truncated_section_header_is_rejected() {
+        let mut bytes = snapshot_layout::build(&Layout {
+            sections: vec![(SEC_STABLE_KEYS, stable_keys())],
+            ..valid_layout()
+        });
+        let section_start = bytes.len() - stable_keys().len() - 9;
+        bytes.truncate(section_start + 5);
+        assert!(decode_error(&bytes).contains("section header truncated"));
+    }
+
+    #[test]
+    fn section_length_past_the_end_is_rejected() {
+        let mut layout = valid_layout();
+        layout.sections.truncate(1);
+        let mut bytes = snapshot_layout::build(&layout);
+        let len_at = bytes.len() - layout.sections[0].1.len() - 8;
+        for declared in [layout.sections[0].1.len() as u64 + 1, u64::MAX] {
+            bytes[len_at..len_at + 8].copy_from_slice(&declared.to_le_bytes());
+            let error = decode_error(&bytes);
+            assert!(
+                error.contains("payload truncated"),
+                "len {declared}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut bytes = snapshot_layout::build(&valid_layout());
+        bytes.push(0);
+        assert!(decode_error(&bytes).contains("trailing bytes"));
+    }
+
+    #[test]
+    fn unknown_section_id_is_rejected() {
+        let mut layout = valid_layout();
+        layout.sections.push((200, Vec::new()));
+        assert!(
+            decode_error(&snapshot_layout::build(&layout)).contains("unknown snapshot section")
+        );
+    }
+
+    #[test]
+    fn source_blob_that_disagrees_with_file_lengths_is_rejected() {
+        let mut short = valid_layout();
+        short.sections[2].1.pop();
+        assert!(decode_error(&snapshot_layout::build(&short)).contains("source blob truncated"));
+
+        let mut long = valid_layout();
+        long.sections[2].1.push(b'\n');
+        assert!(decode_error(&snapshot_layout::build(&long)).contains("length mismatch"));
+    }
+
+    #[test]
+    fn source_that_is_not_utf8_is_rejected() {
+        let mut layout = valid_layout();
+        layout.sections[2].1[0] = 0xff;
+        assert!(decode_error(&snapshot_layout::build(&layout)).contains("UTF-8"));
+    }
+
+    #[test]
+    fn undecodable_section_payload_is_rejected() {
+        let mut layout = valid_layout();
+        layout.sections[1].1 = vec![0xff; 3];
+        assert!(decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| {}).is_err());
+    }
+}
