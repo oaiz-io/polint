@@ -13,11 +13,14 @@
 //! passes open values to whatever it may call.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::analysis_api::{FunctionFact, ImportSyntax, ResolutionStatus};
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::platform;
-use crate::analysis_neutral::ids::{PlaceId, SemanticNodeId};
+use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::PointsToPrecision;
 use crate::analysis_neutral::semantic_graph::build::{function_node_key, node_key_from_identity};
@@ -95,12 +98,12 @@ struct Pending {
     constraints: Vec<(ConstraintKind, String)>,
     /// Call sites whose callee the rows name: earlier writes of their callee
     /// value and earlier calls at them are removed.
-    named: BTreeSet<SemanticNodeId>,
+    named: HashSet<SemanticNodeId>,
     /// Return places of lowered functions: the rows describe every value they
     /// return, so the earlier summary of the returns is removed.
-    returns: BTreeSet<SemanticNodeId>,
+    returns: HashSet<SemanticNodeId>,
     /// Call sites in a factory that copies share; see `FileProjection::call`.
-    shared: BTreeSet<SemanticNodeId>,
+    shared: HashSet<SemanticNodeId>,
 }
 
 impl GraphBuilder {
@@ -362,7 +365,7 @@ impl GraphBuilder {
         }
 
         let mut pending = Pending::default();
-        let mut described_sites = BTreeSet::<(FileId, FlowSpan)>::new();
+        let mut described_sites = HashSet::<(FileId, FlowSpan)>::new();
         let max_params = flows
             .iter()
             .flat_map(|(_, flows)| flows.functions.iter().map(|function| function.params))
@@ -389,11 +392,12 @@ impl GraphBuilder {
                 links: &links[file_index],
                 substitutions: &copied.substitutions[file_index],
                 earlier_callees: &earlier_callees,
-                places: BTreeMap::new(),
+                places: HashMap::new(),
                 next_place: &mut next_place,
                 pending: &mut pending,
                 rows: 0,
                 held_field: None,
+                identity_buf: String::new(),
             };
             projection.project(flows, &described[file_index], &results_by_callsite);
             described_sites.extend(flows.calls.iter().map(|call| (file, call.site)));
@@ -401,7 +405,7 @@ impl GraphBuilder {
 
         // A call the rows do not describe may call a lowered function with
         // anything: it passes open values to every parameter and to `this`.
-        let open = self.value_flow_place(interner, &mut next_place, "guard#open".to_string());
+        let open = self.value_flow_place(interner, &mut next_place, "guard#open");
         for (file, span, node, site_key) in sites {
             if described_sites.contains(&(file, span)) {
                 continue;
@@ -530,15 +534,10 @@ impl GraphBuilder {
         &mut self,
         interner: &StableKeyInterner,
         next_place: &mut u64,
-        identity: String,
+        identity: impl AsRef<str>,
     ) -> SemanticNodeId {
-        let key = node_key_from_identity("value_flow", &identity);
-        if let Some(node) = self.node_for_key(interner, &key) {
-            return node;
-        }
-        let place = PlaceId(*next_place);
-        *next_place += 1;
-        self.intern_node(interner, NodeKind::Place(place), key)
+        self.inner
+            .intern_value_flow_place(interner, next_place, identity.as_ref())
     }
 }
 
@@ -560,12 +559,13 @@ struct FileProjection<'b, 'n> {
     /// file is its target.
     links: &'n [Vec<usize>],
     earlier_callees: &'n BTreeSet<SemanticNodeId>,
-    places: BTreeMap<(FlowVar, bool), SemanticNodeId>,
+    places: HashMap<(FlowVar, bool), SemanticNodeId>,
     next_place: &'b mut u64,
     pending: &'b mut Pending,
     rows: usize,
     /// The place [`Self::held_field`] made, once it has.
     held_field: Option<SemanticNodeId>,
+    identity_buf: String,
 }
 
 impl FileProjection<'_, '_> {
@@ -1082,11 +1082,11 @@ impl FileProjection<'_, '_> {
                 }
                 dst
             }
-            FlowVar::Local(symbol) => self.place(format!("local#{symbol}")),
-            FlowVar::Temp(temp) => self.place(format!("temp#{temp}")),
-            FlowVar::Open => self.place("open".to_string()),
-            FlowVar::Sink => self.place("sink".to_string()),
-            FlowVar::Prim => self.place("prim".to_string()),
+            FlowVar::Local(symbol) => self.place_fmt(format_args!("local#{symbol}")),
+            FlowVar::Temp(temp) => self.place_fmt(format_args!("temp#{temp}")),
+            FlowVar::Open => self.place_str("open"),
+            FlowVar::Sink => self.place_str("sink"),
+            FlowVar::Prim => self.place_str("prim"),
             FlowVar::Function(span) if is_copy(span) => match nodes.value(span) {
                 Some(node) => node,
                 None => self.var(missing, written),
@@ -1158,23 +1158,30 @@ impl FileProjection<'_, '_> {
     }
 
     fn object_place(&mut self, file: usize, object: Obj) -> SemanticNodeId {
-        let suffix = match object {
-            Obj::Site(span) => format!("{}:{}", span.0, span.1),
-            Obj::Prototype(span) => format!("prototype#{}:{}", span.0, span.1),
-            Obj::Instance((start, end)) => format!("instance#{start}:{end}"),
-            Obj::Namespace => "namespace".into(),
-            Obj::Module => "module".into(),
-            Obj::Exports => "exports".into(),
-        };
-        self.builder.value_flow_place(
-            self.interner,
-            self.next_place,
-            format!("{}#object#{suffix}", self.file_paths[file]),
-        )
+        self.identity_buf.clear();
+        self.identity_buf.push_str(&self.file_paths[file]);
+        self.identity_buf.push_str("#object#");
+        match object {
+            Obj::Site(span) => {
+                let _ = write!(&mut self.identity_buf, "{}:{}", span.0, span.1);
+            }
+            Obj::Prototype(span) => {
+                let _ = write!(&mut self.identity_buf, "prototype#{}:{}", span.0, span.1);
+            }
+            Obj::Instance((start, end)) => {
+                let _ = write!(&mut self.identity_buf, "instance#{start}:{end}");
+            }
+            Obj::Namespace => self.identity_buf.push_str("namespace"),
+            Obj::Module => self.identity_buf.push_str("module"),
+            Obj::Exports => self.identity_buf.push_str("exports"),
+        }
+        self.builder
+            .value_flow_place(self.interner, self.next_place, &self.identity_buf)
     }
 
     fn token_value(&mut self, token: Token) -> SemanticNodeId {
-        let tmp = self.place(format!("lookup#{}", self.rows));
+        let rows = self.rows;
+        let tmp = self.place_fmt(format_args!("lookup#{rows}"));
         match token {
             Token::Object(file, object) => {
                 let object = self.object_place(file as usize, object);
@@ -1248,9 +1255,25 @@ impl FileProjection<'_, '_> {
     }
 
     fn place(&mut self, local: String) -> SemanticNodeId {
-        let identity = format!("{}#{local}", self.path);
+        self.place_str(&local)
+    }
+
+    fn place_str(&mut self, local: &str) -> SemanticNodeId {
+        self.identity_buf.clear();
+        self.identity_buf.push_str(&self.path);
+        self.identity_buf.push('#');
+        self.identity_buf.push_str(local);
         self.builder
-            .value_flow_place(self.interner, self.next_place, identity)
+            .value_flow_place(self.interner, self.next_place, &self.identity_buf)
+    }
+
+    fn place_fmt(&mut self, args: std::fmt::Arguments<'_>) -> SemanticNodeId {
+        self.identity_buf.clear();
+        self.identity_buf.push_str(&self.path);
+        self.identity_buf.push('#');
+        let _ = self.identity_buf.write_fmt(args);
+        self.builder
+            .value_flow_place(self.interner, self.next_place, &self.identity_buf)
     }
 
     fn push(&mut self, kind: ConstraintKind) {

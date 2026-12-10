@@ -950,9 +950,9 @@ fn ts_inventory_display_matches_function_name(display: Option<&str>, function_na
 
 struct TsObjectModelNodeContext<'a> {
     direct: TsDirectBindingNodeContext<'a>,
-    object_token_by_key: BTreeMap<Arc<str>, ObjectTokenId>,
-    place_by_stable_key: BTreeMap<Arc<str>, PlaceId>,
-    synthetic_place_by_key: BTreeMap<String, PlaceId>,
+    object_token_by_key: foldhash::HashMap<Arc<str>, ObjectTokenId>,
+    place_by_stable_key: foldhash::HashMap<Arc<str>, PlaceId>,
+    synthetic_place_by_key: foldhash::HashMap<String, PlaceId>,
 }
 
 impl<'a> TsObjectModelNodeContext<'a> {
@@ -963,54 +963,62 @@ impl<'a> TsObjectModelNodeContext<'a> {
         object_model: &TsObjectModelOutput,
     ) -> Self {
         let direct = TsDirectBindingNodeContext::new(interner, db, builder);
-        let object_token_by_key = object_model
-            .allocations
-            .iter()
-            .map(|allocation| interner.resolve(allocation.stable_key))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        let view = interner.read_view();
+        let mut unique_allocations = BTreeMap::new();
+        for allocation in &object_model.allocations {
+            unique_allocations
+                .entry(view.text(allocation.stable_key))
+                .or_insert(allocation.stable_key);
+        }
+        let object_token_by_key = unique_allocations
+            .into_values()
             .enumerate()
-            .map(|(index, stable_key)| (stable_key, ObjectTokenId(index as u64)))
+            .map(|(index, stable_key)| (view.arc(stable_key), ObjectTokenId(index as u64)))
             .collect();
         let place_by_stable_key = db
             .mir_places()
             .iter()
-            .map(|place| (interner.resolve(place.stable_key), place.id))
-            .collect::<BTreeMap<_, _>>();
+            .map(|place| (view.arc(place.stable_key), place.id))
+            .collect::<foldhash::HashMap<_, _>>();
 
         let mut synthetic_place_keys = BTreeSet::new();
         for allocation in &object_model.allocations {
             insert_synthetic_place_key(
                 &place_by_stable_key,
                 &mut synthetic_place_keys,
-                allocation_result_place_identity(&interner.resolve(allocation.stable_key)),
+                allocation_result_place_identity(view.text(allocation.stable_key)),
             );
         }
         for write in &object_model.property_writes {
+            let source_identity = write
+                .value_function_stable_key
+                .or(write.value_object_stable_key)
+                .unwrap_or(write.stable_key);
             insert_synthetic_place_key(
                 &place_by_stable_key,
                 &mut synthetic_place_keys,
-                property_write_source_place_identity(interner, write),
+                object_model_place_identity("property_write_source", view.text(source_identity)),
             );
         }
         for read in &object_model.property_reads {
             let key = read
                 .destination_stable_key
-                .map(|key| interner.resolve(key).to_string())
+                .map(|key| view.text(key).to_string())
                 .unwrap_or_else(|| {
-                    property_read_destination_place_identity(&interner.resolve(read.stable_key))
+                    property_read_destination_place_identity(view.text(read.stable_key))
                 });
             insert_synthetic_place_key(&place_by_stable_key, &mut synthetic_place_keys, key);
         }
         for binding in &object_model.receiver_bindings {
             let key = binding
                 .receiver_place_stable_key
-                .map(|key| interner.resolve(key).to_string())
+                .map(|key| view.text(key).to_string())
                 .unwrap_or_else(|| {
-                    receiver_destination_place_identity(&interner.resolve(binding.stable_key))
+                    receiver_destination_place_identity(view.text(binding.stable_key))
                 });
             insert_synthetic_place_key(&place_by_stable_key, &mut synthetic_place_keys, key);
         }
+        drop(view);
 
         let next_place_id = db
             .mir_places()
@@ -1161,7 +1169,7 @@ impl<'a> TsObjectModelNodeContext<'a> {
 }
 
 fn insert_synthetic_place_key(
-    place_by_stable_key: &BTreeMap<Arc<str>, PlaceId>,
+    place_by_stable_key: &foldhash::HashMap<Arc<str>, PlaceId>,
     synthetic_place_keys: &mut BTreeSet<String>,
     key: String,
 ) {

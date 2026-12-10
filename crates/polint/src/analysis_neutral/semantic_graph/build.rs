@@ -58,6 +58,34 @@ impl SemanticGraphBuilder {
         })
     }
 
+    /// Interns a value-flow synthetic place node using the builder's reusable
+    /// key scratch buffer and a single interner + map lookup.
+    pub(crate) fn intern_value_flow_place(
+        &mut self,
+        interner: &StableKeyInterner,
+        next_place: &mut u64,
+        identity: &str,
+    ) -> SemanticNodeId {
+        write_stable_key_text(
+            &mut self.key_text,
+            FactFamily::Scope,
+            &mut [("node_kind", "value_flow"), ("identity", identity)],
+        );
+        let stable_key = interner.intern(self.key_text.as_str());
+        *self.node_by_key.entry(stable_key).or_insert_with(|| {
+            let place = PlaceId(*next_place);
+            *next_place += 1;
+            let id = SemanticNodeId(self.nodes.len() as u64);
+            self.nodes.push(SemanticNodeFact {
+                id,
+                kind: NodeKind::Place(place),
+                precision: SemanticPrecision::Conservative,
+                stable_key,
+            });
+            id
+        })
+    }
+
     pub fn push_edge(
         &mut self,
         interner: &StableKeyInterner,

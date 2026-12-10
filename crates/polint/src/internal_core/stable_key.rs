@@ -445,18 +445,50 @@ impl StableKeyInterner {
     ///
     /// Equivalent to comparing `(resolve(key(row)), rest(row))` tuples, but
     /// reads every key under one read view instead of one lock and `Arc`
-    /// clone per comparison. Runs on the calling thread, so the view rules
-    /// of [`read_view`](Self::read_view) hold as long as `key` and `rest` do
-    /// not touch this interner.
+    /// clone per comparison. For large slices of wide rows, sorts compact
+    /// `(&str, usize)` pairs and applies the resulting permutation in place so
+    /// key text is resolved once per row and wide rows are moved at most once.
+    /// Runs on the calling thread, so the view rules of [`read_view`](Self::read_view)
+    /// hold as long as `key` and `rest` do not touch this interner.
     pub(crate) fn sort_by_key_text<T, R: Ord>(
         &self,
         rows: &mut [T],
         key: impl Fn(&T) -> StableKeyId,
         rest: impl Fn(&T) -> R,
     ) {
+        if rows.len() <= 1 {
+            return;
+        }
         let keys = self.read_view();
+        if rows.len() > 64 && std::mem::size_of::<T>() > 24 {
+            let mut order: Vec<(&str, usize)> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (keys.text(key(row)), index))
+                .collect();
+            order.sort_unstable_by(|&(left_text, left_index), &(right_text, right_index)| {
+                left_text
+                    .cmp(right_text)
+                    .then_with(|| rest(&rows[left_index]).cmp(&rest(&rows[right_index])))
+                    .then_with(|| left_index.cmp(&right_index))
+            });
+            for start in 0..rows.len() {
+                let mut dst = start;
+                let mut src = order[dst].1;
+                order[dst].1 = dst;
+                while src != start {
+                    rows.swap(dst, src);
+                    dst = src;
+                    src = order[dst].1;
+                    order[dst].1 = dst;
+                }
+            }
+            return;
+        }
         rows.sort_by(|left, right| {
-            (keys.text(key(left)), rest(left)).cmp(&(keys.text(key(right)), rest(right)))
+            keys.text(key(left))
+                .cmp(keys.text(key(right)))
+                .then_with(|| rest(left).cmp(&rest(right)))
         });
     }
 
@@ -523,6 +555,15 @@ pub(crate) struct StableKeyReadView<'a> {
 impl StableKeyReadView<'_> {
     /// The text of `id`, which must have been interned before the view was taken.
     pub(crate) fn text(&self, id: StableKeyId) -> &str {
+        self.slot(id)
+    }
+
+    /// Cheaply clones the shared `Arc<str>` backing `id` without allocating.
+    pub(crate) fn arc(&self, id: StableKeyId) -> Arc<str> {
+        Arc::clone(self.slot(id))
+    }
+
+    fn slot(&self, id: StableKeyId) -> &Arc<str> {
         let (keys, index) = match &self.parent {
             Some((parent, base)) if id.0 < *base => (&parent.keys, id.0),
             Some((_, base)) => (&self.state.keys, id.0 - base),
@@ -717,5 +758,38 @@ mod tests {
         assert_eq!(shared.resolve(remap[local_b.0 as usize]).as_ref(), "b");
         assert_eq!(shared.intern("a"), remap[local_a.0 as usize]);
         assert_eq!(shared.intern("b"), remap[local_b.0 as usize]);
+    }
+
+    #[test]
+    fn sort_by_key_text_preserves_stability_on_wide_rows() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct WideRow {
+            key: StableKeyId,
+            tie: u32,
+            seq: usize,
+            padding: [u64; 4],
+        }
+
+        assert!(std::mem::size_of::<WideRow>() > 24);
+        let interner = StableKeyInterner::default();
+        let keys: Vec<StableKeyId> = (0..17)
+            .map(|i| interner.intern(format!("k{:02}", (i * 7 + 3) % 17)))
+            .collect();
+        let mut actual: Vec<WideRow> = (0..140)
+            .map(|seq| WideRow {
+                key: keys[(seq * 5 + 1) % keys.len()],
+                tie: (seq % 3) as u32,
+                seq,
+                padding: [seq as u64; 4],
+            })
+            .collect();
+        let mut expected = actual.clone();
+
+        interner.sort_by_key_text(&mut actual, |row| row.key, |row| row.tie);
+        expected.sort_by(|left, right| {
+            (interner.resolve(left.key), left.tie).cmp(&(interner.resolve(right.key), right.tie))
+        });
+
+        assert_eq!(actual, expected);
     }
 }
