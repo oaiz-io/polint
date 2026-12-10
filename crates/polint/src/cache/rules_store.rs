@@ -1503,6 +1503,45 @@ fn env_path(variable: &str) -> Option<PathBuf> {
 ///
 /// A file that is not there redirects nothing — nor does a location where cargo
 /// could not keep one, such as a `.cargo` that is a file rather than a directory.
+/// Whether a cargo config or variable that applies to this build sets the
+/// runtime environment (`[env]`) or a runner (`target.<..>.runner`).
+///
+/// Only `cargo run` applies those to the process it starts, so a host such a
+/// config shapes is started through cargo rather than executed directly. A
+/// config file that exists and cannot be read or parsed counts as shaping it.
+pub(crate) fn cargo_config_shapes_runtime(rule_pkg_dir: &Path, repo_root: &Path) -> bool {
+    std::env::vars_os().any(|(name, _)| {
+        name.to_str()
+            .is_some_and(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"))
+    }) || cargo_config_files(rule_pkg_dir, repo_root, cargo_home())
+        .iter()
+        .any(|path| cargo_config_sets_runtime(path))
+}
+
+fn cargo_config_sets_runtime(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(metadata) if !metadata.is_file() => return true,
+        Ok(_) => {}
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(config) = toml::from_str::<toml::Value>(&text) else {
+        return true;
+    };
+    config.get("env").is_some()
+        || config
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|targets| {
+                targets
+                    .values()
+                    .any(|target| target.get("runner").is_some())
+            })
+}
+
 /// A file that IS there and cannot be read or parsed is treated as if it did
 /// redirect: the store may only ever make a run faster, so a config whose effect
 /// this run could not establish is never one it claims to have proven.

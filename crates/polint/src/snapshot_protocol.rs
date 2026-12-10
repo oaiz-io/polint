@@ -1243,45 +1243,58 @@ pub(crate) struct SnapshotRpcClient {
     transport: std::sync::Mutex<RpcTransport>,
 }
 
+/// The engine's reply pipe, inherited under the number the engine passed, or
+/// standard input when none was passed.
 #[cfg(all(unix, not(feature = "engine")))]
 #[allow(unsafe_code)]
-fn take_reply_input() -> Box<dyn Read + Send> {
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-    let Ok(replies) = std::io::stdin().as_fd().try_clone_to_owned() else {
-        return Box::new(std::io::stdin());
+fn reply_input(handle: Option<i64>) -> Result<Box<dyn Read + Send>> {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let Some(handle) = handle else {
+        return Ok(Box::new(std::io::stdin()));
     };
-    // SAFETY: descriptor 0 is this process's standard input; its only other
-    // user is `std::io::stdin()`, which this host does not read after the
-    // replies moved to the private duplicate above. Closing it frees slot 0,
-    // which the next `open` takes, as POSIX gives the lowest free descriptor.
-    drop(unsafe { OwnedFd::from_raw_fd(0) });
-    if let Ok(empty) = std::fs::File::open("/dev/null")
-        && empty.as_raw_fd() == 0
-    {
-        let _ = empty.into_raw_fd();
-    }
-    Box::new(std::fs::File::from(replies))
+    let fd = RawFd::try_from(handle)
+        .ok()
+        .filter(|&fd| fd > 2)
+        .context("reply pipe is not an inherited descriptor")?;
+    // SAFETY: the engine opened `fd` for this process and passed its number as
+    // the sole owner; nothing else in the host wraps it.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(Box::new(std::fs::File::from(owned)))
 }
 
-#[cfg(all(not(unix), not(feature = "engine")))]
-fn take_reply_input() -> Box<dyn Read + Send> {
-    Box::new(std::io::stdin())
+#[cfg(all(windows, not(feature = "engine")))]
+#[allow(unsafe_code)]
+fn reply_input(handle: Option<i64>) -> Result<Box<dyn Read + Send>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    let Some(handle) = handle else {
+        return Ok(Box::new(std::io::stdin()));
+    };
+    let raw = usize::try_from(handle)
+        .ok()
+        .filter(|&raw| raw != 0)
+        .context("reply pipe is not an inherited handle")?;
+    // SAFETY: the engine made this pipe handle inheritable for this process and
+    // passed its value as the sole owner; nothing else in the host wraps it.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+    Ok(Box::new(std::fs::File::from(owned)))
+}
+
+#[cfg(all(not(unix), not(windows), not(feature = "engine")))]
+fn reply_input(_handle: Option<i64>) -> Result<Box<dyn Read + Send>> {
+    Ok(Box::new(std::io::stdin()))
 }
 
 #[cfg(not(feature = "engine"))]
 impl SnapshotRpcClient {
-    /// The client over the pipes the engine started this host with. Replies
-    /// arrive on standard input, so on Unix the pipe is moved to a private
-    /// descriptor first and standard input becomes empty: a rule, or a process
-    /// a rule starts, that reads standard input sees end of input instead of
-    /// waiting on, or consuming, the engine's replies.
-    pub(crate) fn stdio() -> Self {
-        Self {
+    /// The client over the engine's reply pipe (`reply`, inherited) and this
+    /// host's standard output.
+    pub(crate) fn new(reply: Option<i64>) -> Result<Self> {
+        Ok(Self {
             transport: std::sync::Mutex::new((
-                std::io::BufReader::new(take_reply_input()),
+                std::io::BufReader::new(reply_input(reply)?),
                 std::io::BufWriter::new(std::io::stdout()),
             )),
-        }
+        })
     }
 
     pub(crate) fn request(&self, request: EngineQueryRequest) -> Result<EngineQueryResponse> {

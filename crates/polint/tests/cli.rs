@@ -14616,6 +14616,12 @@ polint = {{ path = "{polint_path}"{features_clause} }}
             &dir.path().join(".polint/rules/src/bin/helper.rs"),
             "fn main() {}\n",
         );
+        // Only `cargo run` applies a cargo `[env]` table, so the host must be
+        // started through cargo for the rule below to see it.
+        write_file(
+            &dir.path().join(".cargo/config.toml"),
+            "[env]\nPOLINT_TEST_CARGO_ENV = \"from-cargo-config\"\n",
+        );
         // Linux file systems store names as bytes; macOS and Windows reject a
         // name that is not valid Unicode.
         #[cfg(target_os = "linux")]
@@ -14654,6 +14660,17 @@ fn thin_import_and_guard(
     }
     let mut byte = [0_u8; 1];
     let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
+    let mut problems = Vec::new();
+    if std::env::var("POLINT_TEST_CARGO_ENV").as_deref() != Ok("from-cargo-config") {
+        problems.push("the cargo [env] table did not reach the rule host");
+    }
+    #[cfg(unix)]
+    {
+        let inherited = std::process::Command::new("cat").status();
+        if !inherited.is_ok_and(|status| status.success()) {
+            problems.push("a process inheriting standard input failed");
+        }
+    }
     let prefix = ctx
         .options()
         .settings
@@ -14661,6 +14678,11 @@ fn thin_import_and_guard(
         .and_then(|value| value.as_str())
         .unwrap_or("legacy/")
         .to_string();
+    if let Some((_, first)) = imports.edges().next() {
+        for problem in problems {
+            ctx.warn(&first.span, problem);
+        }
+    }
     for (file, import) in imports.edges() {
         if import.path.starts_with(&prefix) && files.get(file.id).is_some() {
             ctx.warn(&import.span, format!("forbidden import `{}`", import.path));
@@ -14716,6 +14738,12 @@ fn main() -> ExitCode {
     let (embedded_check, embedded_inspect, _embedded_dir, _embedded_target) =
         run_pack("", "embedded");
 
+    for problem in [
+        "the cargo [env] table did not reach the rule host",
+        "a process inheriting standard input failed",
+    ] {
+        assert!(!thin_check.contains(problem), "{problem}: {thin_check}");
+    }
     let thin_json: serde_json::Value = serde_json::from_str(&thin_check).unwrap();
     let diagnostics = thin_json["diagnostics"].as_array().unwrap();
     assert!(
@@ -14758,6 +14786,9 @@ fn main() -> ExitCode {
         command
             .current_dir(thin_dir.path())
             .env("POLINT_ENGINE_BIN", engine)
+            // Run without cargo, as a user would run the built binary; cargo
+            // would otherwise supply the `[env]` table.
+            .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
             .env("POLINT_RULES_TARGET_DIR", thin_target.path())
             .env("POLINT_CACHE_STORE", "off")
             .env("POLINT_RULES_PROFILE", "dev")

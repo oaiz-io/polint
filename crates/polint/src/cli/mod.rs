@@ -4434,6 +4434,7 @@ fn run_local_rule_host_kind(
             kind,
             changed_files,
             &host_args,
+            false,
         ) {
             return result;
         }
@@ -4474,6 +4475,10 @@ fn run_leased_local_rule_host(
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
     let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+    // A cargo `[env]` table or runner reaches the host only through `cargo run`.
+    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
+        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+    });
     let execute = |binary: &Path| {
         execute_compiled_rule_host(
             root,
@@ -4485,6 +4490,7 @@ fn run_leased_local_rule_host(
             kind,
             changed_files,
             &host_args,
+            through_cargo,
         )
     };
 
@@ -4558,6 +4564,7 @@ fn execute_compiled_rule_host(
     kind: &str,
     changed_files: Option<&Path>,
     host_args: &[OsString],
+    through_cargo: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
     let probed = match thin_host::probe_thin_sdk_host(root, binary, cache_layout) {
         Ok(probed) => probed,
@@ -4574,7 +4581,13 @@ fn execute_compiled_rule_host(
             apply_ignore_comments,
             kind,
             changed_files,
+            through_cargo,
         ));
+    }
+    // An embedded host runs through `cargo run` instead, as the caller's
+    // fallback does.
+    if through_cargo {
+        return None;
     }
     run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
 }

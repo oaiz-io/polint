@@ -46,7 +46,8 @@ struct Cli {
 #[derive(Debug)]
 enum Command {
     HostInfo,
-    RunSnapshot(PathBuf),
+    /// The snapshot path and the engine reply pipe the host inherited.
+    RunSnapshot(PathBuf, Option<i64>),
     Check(CheckArgs),
     InspectRule(InspectRuleArgs),
     Help(String),
@@ -210,7 +211,16 @@ fn parse_cli(raw_args: impl IntoIterator<Item = OsString>) -> Result<Cli> {
             let Some(path) = args.get(index) else {
                 bail!("missing snapshot path for `__polint-run-snapshot`");
             };
-            Command::RunSnapshot(PathBuf::from(path))
+            let reply = match args.get(index + 1) {
+                Some(handle) => Some(
+                    handle
+                        .to_str()
+                        .and_then(|handle| handle.parse::<i64>().ok())
+                        .context("invalid reply pipe for `__polint-run-snapshot`")?,
+                ),
+                None => None,
+            };
+            Command::RunSnapshot(PathBuf::from(path), reply)
         }
         "check" => parse_check_args(&args[index..], &mut jobs)?,
         "inspect" => parse_inspect_args(&args[index..], &mut jobs)?,
@@ -498,7 +508,7 @@ fn run(rules: Vec<Rule>) -> Result<u8> {
             println!("{}", serde_json::to_string(&info)?);
             Ok(0)
         }
-        Command::RunSnapshot(path) => run_snapshot(&path, &rules),
+        Command::RunSnapshot(path, reply) => run_snapshot(&path, reply, &rules),
         Command::Check(args) => {
             crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
             run_check_command(&args, &rules)
@@ -511,12 +521,12 @@ fn run(rules: Vec<Rule>) -> Result<u8> {
 }
 
 #[cfg(feature = "engine")]
-fn run_snapshot(_path: &Path, _rules: &[Rule]) -> Result<u8> {
+fn run_snapshot(_path: &Path, _reply: Option<i64>, _rules: &[Rule]) -> Result<u8> {
     bail!("`__polint-run-snapshot` is only used by thin-SDK rule hosts")
 }
 
 #[cfg(not(feature = "engine"))]
-fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
+fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> Result<u8> {
     use crate::snapshot_protocol::{
         RuleRunWireResponse, SnapshotRpcClient, decode_snapshot_bytes, timings_from_nanos,
         timings_to_nanos,
@@ -524,7 +534,7 @@ fn run_snapshot(path: &std::path::Path, rules: &[Rule]) -> Result<u8> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
-    let rpc = Arc::new(SnapshotRpcClient::stdio());
+    let rpc = Arc::new(SnapshotRpcClient::new(reply)?);
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read snapshot {}", path.display()))?;
     release_inherited_snapshot_descriptor(path);

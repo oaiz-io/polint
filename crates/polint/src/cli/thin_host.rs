@@ -208,6 +208,7 @@ pub(super) fn run_thin_sdk_rule_host(
     apply_ignore_comments: bool,
     kind: &str,
     changed_files: Option<&Path>,
+    through_cargo: bool,
 ) -> Result<(Vec<Diagnostic>, RunSummary)> {
     crate::golden_cost::run_with_optional_cost(|| {
         run_thin_sdk_rule_host_inner(
@@ -220,6 +221,7 @@ pub(super) fn run_thin_sdk_rule_host(
             apply_ignore_comments,
             kind,
             changed_files,
+            through_cargo,
         )
     })
 }
@@ -235,6 +237,7 @@ fn run_thin_sdk_rule_host_inner(
     apply_ignore_comments: bool,
     kind: &str,
     changed_files: Option<&Path>,
+    through_cargo: bool,
 ) -> Result<(Vec<Diagnostic>, RunSummary)> {
     let loaded = crate::runner::load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
@@ -328,6 +331,7 @@ fn run_thin_sdk_rule_host_inner(
         cache_layout,
         snapshot_file.path(),
         &output.db,
+        through_cargo,
     )?;
     let child_ms = child_t0.elapsed().as_millis();
     drop(snapshot_file);
@@ -369,6 +373,7 @@ fn run_thin_sdk_rule_host_inner(
     Ok((diagnostics, run_summary))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_snapshot_child(
     root: &Path,
     manifest: &Path,
@@ -376,18 +381,39 @@ fn execute_snapshot_child(
     cache_layout: &CacheLayout,
     snapshot_path: &Path,
     db: &AnalysisDb,
+    through_cargo: bool,
 ) -> Result<crate::snapshot_protocol::RuleRunWireResponse> {
-    let mut command = ProcessCommand::new(binary);
+    // Replies travel on a pipe of their own, so the host's standard input stays
+    // empty for its rules and the processes they start, as an embedded host's is.
+    let (reply_reader, reply_writer) =
+        std::io::pipe().context("failed to create the thin-SDK reply pipe")?;
+    let reply_handle = inheritable_reply_handle(&reply_reader)?;
+    let mut command = if through_cargo {
+        let mut command = ProcessCommand::new(super::local_rule_host_cargo());
+        command.current_dir(root).args(["run", "--quiet"]);
+        super::apply_local_rule_host_profile(&mut command, root, manifest);
+        command
+            .args(["--manifest-path", super::manifest_path_argument(manifest)?])
+            .arg("--");
+        command
+    } else {
+        let mut command = ProcessCommand::new(binary);
+        command.current_dir(root);
+        command
+    };
     command
-        .current_dir(root)
         .arg("__polint-run-snapshot")
         .arg(snapshot_path)
-        .stdin(Stdio::piped())
+        .arg(reply_handle.to_string())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_local_rule_host_env(&mut command, cache_layout);
 
-    let mut child = command.spawn().with_context(|| {
+    let spawned = command.spawn();
+    // The host holds its own copy now; the engine keeps only the write end.
+    drop(reply_reader);
+    let mut child = spawned.with_context(|| {
         format!(
             "failed to spawn thin-SDK rule host {} ({})",
             binary.display(),
@@ -395,10 +421,6 @@ fn execute_snapshot_child(
         )
     })?;
 
-    let child_stdin = child
-        .stdin
-        .take()
-        .context("thin-SDK rule host stdin pipe missing")?;
     let child_stdout = child
         .stdout
         .take()
@@ -414,7 +436,7 @@ fn execute_snapshot_child(
         buf
     });
 
-    let mut writer = BufWriter::new(child_stdin);
+    let mut writer = BufWriter::new(reply_writer);
     let mut reader = BufReader::new(child_stdout);
 
     let mut final_response = None;
@@ -485,6 +507,31 @@ fn execute_snapshot_child(
             manifest.display()
         )
     })
+}
+
+/// The reply pipe's read end made inheritable by the host, as the number the
+/// host names it by.
+#[cfg(unix)]
+fn inheritable_reply_handle(reader: &std::io::PipeReader) -> Result<i64> {
+    use std::os::fd::AsRawFd;
+    rustix::io::fcntl_setfd(reader, rustix::io::FdFlags::empty())
+        .context("failed to pass the thin-SDK reply pipe to the rule host")?;
+    Ok(i64::from(reader.as_raw_fd()))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn inheritable_reply_handle(reader: &std::io::PipeReader) -> Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let handle = reader.as_raw_handle();
+    // SAFETY: `handle` is the live pipe handle `reader` owns for this call.
+    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to pass the thin-SDK reply pipe to the rule host");
+    }
+    Ok(handle as usize as i64)
 }
 
 fn ends_at_closed_stream(error: &anyhow::Error) -> bool {
