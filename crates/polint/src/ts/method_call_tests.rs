@@ -1234,3 +1234,105 @@ fn a_factory_outside_code_calls_keeps_its_calls_open() {
     assert!(answer.exact.is_empty(), "{answer:?}");
     assert!(answer.conservative.contains("a"), "{answer:?}");
 }
+
+/// Every exact target is a runtime target, and a complete site names every
+/// runtime target as exact or conservative.
+fn assert_sound(answer: &Served, runtime: &[&str], label: &str) {
+    let runtime: BTreeSet<String> = runtime.iter().map(|name| (*name).to_string()).collect();
+    for name in &answer.exact {
+        assert!(
+            runtime.contains(name),
+            "{label}: wrong exact target {name}: {answer:?}"
+        );
+    }
+    if !answer.open {
+        for name in &runtime {
+            assert!(
+                answer.exact.contains(name) || answer.conservative.contains(name),
+                "{label}: complete site misses runtime target {name}: {answer:?}"
+            );
+        }
+    }
+}
+
+/// A factory also reached from an exported function whose callers are outside
+/// the package keeps the call inside its closures open.
+#[test]
+fn a_copied_factory_with_an_open_argument_keeps_its_call_open() {
+    let source = r#"
+function wrap(fn) { return function wrapped(value) { return fn(value); }; }
+function a() { return 1; }
+function b() { return 2; }
+const useA = wrap(a);
+const useB = wrap(b);
+export function api(cb) { const w = wrap(cb); return w(1); }
+useA(1); useB(1);
+"#;
+    let answer = served(source, "fn(value)");
+    assert!(
+        answer.open,
+        "an open argument keeps the site open: {answer:?}"
+    );
+    assert_sound(&answer, &["a", "b"], "open argument");
+}
+
+/// A factory that calls itself with a new closure is copied a bounded number
+/// of times and answers soundly.
+#[test]
+fn a_recursive_factory_terminates_and_stays_sound() {
+    let source = r#"
+function make(g, n) {
+  const h = g;
+  if (n > 0) { return make(function inner() { return g(); }, n - 1); }
+  return function leaf() { return h(); };
+}
+function a() { return 1; }
+function b() { return 2; }
+const x = make(a, 2);
+const y = make(b, 2);
+x(); y();
+"#;
+    assert_sound(
+        &served(source, "g()"),
+        &["inner", "a", "b"],
+        "recursive g()",
+    );
+    assert_sound(&served(source, "h()"), &["inner"], "recursive h()");
+}
+
+/// Closures from different copies merged through one container answer with
+/// every target the container holds.
+#[test]
+fn closures_merged_through_a_container_stay_sound() {
+    let source = r#"
+function wrap(fn) { return function wrapped() { return fn(); }; }
+function a() { return 1; }
+function b() { return 2; }
+const handlers = [];
+handlers.push(wrap(a));
+handlers.push(wrap(b));
+handlers[0](); handlers[1]();
+"#;
+    assert_sound(&served(source, "fn()"), &["a", "b"], "container");
+}
+
+/// A captured binding reassigned after the closure was made reaches the new
+/// value as well as the one the copy was made with.
+#[test]
+fn closure_state_mutated_after_creation_stays_sound() {
+    let source = r#"
+function wrap(fn) { let cur = fn; return { call() { return cur(); }, set(next) { cur = next; } }; }
+function a() { return 1; }
+function b() { return 2; }
+function c() { return 3; }
+const one = wrap(a);
+const two = wrap(b);
+one.set(c);
+one.call(); two.call();
+"#;
+    assert_sound(
+        &served(source, "cur()"),
+        &["a", "b", "c"],
+        "reassigned capture",
+    );
+}
