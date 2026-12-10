@@ -87,14 +87,38 @@ impl SolverStore {
         output: SolverOutput,
         interner: &StableKeyInterner,
     ) -> Result<Self, AnalysisError> {
-        let output = output.normalized(interner);
+        let already_normalized = {
+            let keys = interner.read_view();
+            let mut prev: Option<&str> = None;
+            let mut ok = true;
+            for (index, edge) in output.derived_edges.iter().enumerate() {
+                if edge.id.0 != index as u64 {
+                    ok = false;
+                    break;
+                }
+                let text = keys.text(edge.stable_key);
+                if let Some(previous) = prev
+                    && previous > text
+                {
+                    ok = false;
+                    break;
+                }
+                prev = Some(text);
+            }
+            ok
+        };
+        let output = if already_normalized {
+            output
+        } else {
+            output.normalized(interner)
+        };
         validate_budget_evidence(
             output.budget_status,
             &output.budget_reasons,
             output.derived_edges.is_empty(),
         )?;
 
-        let mut seen_keys: BTreeSet<StableKeyId> = BTreeSet::new();
+        let mut prev_key: Option<StableKeyId> = None;
         for edge in &output.derived_edges {
             if !edge.honors_precision_ceiling() {
                 return Err(AnalysisError::InvalidFact {
@@ -105,7 +129,7 @@ impl SolverStore {
                     ),
                 });
             }
-            if !seen_keys.insert(edge.stable_key) {
+            if prev_key == Some(edge.stable_key) {
                 return Err(AnalysisError::InvalidFact {
                     provider: SOLVER_PROVIDER_ID,
                     reason: format!(
@@ -114,6 +138,7 @@ impl SolverStore {
                     ),
                 });
             }
+            prev_key = Some(edge.stable_key);
         }
 
         let mut store = Self {

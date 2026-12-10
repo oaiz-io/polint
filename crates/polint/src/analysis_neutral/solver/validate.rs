@@ -25,14 +25,17 @@
 
 use std::collections::BTreeSet;
 
-use foldhash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::analysis_api::FactPrecision;
 use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
+use crate::analysis_neutral::semantic_graph::facts::SemanticNodeFact;
 use crate::analysis_neutral::solver::facts::{DerivedEdgeFact, derived_edge_precision_ceiling};
 use crate::analysis_neutral::solver::store::SOLVER_PROVIDER_ID;
-use crate::internal_core::{Diagnostic, DiagnosticRange as TextRange};
+use crate::internal_core::{
+    Diagnostic, DiagnosticRange as TextRange, StableKeyId, StableKeyReadView,
+};
 
 /// Validates the solver's derived-edge rows, emitting an evidence-bearing
 /// [`Diagnostic`] per problem (D-06). Operates over the normalized rows the store
@@ -44,38 +47,88 @@ pub fn validate_derived_edges(
     node_ids: &BTreeSet<SemanticNodeId>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let resolved_keys: Vec<std::sync::Arc<str>> = derived_edges
-        .iter()
-        .map(|row| interner.resolve(row.stable_key))
-        .collect();
+    validate_derived_edges_impl(
+        interner,
+        derived_edges,
+        !node_ids.is_empty(),
+        |id| node_ids.contains(&id),
+        diagnostics,
+    );
+}
 
-    // Duplicate stable keys (compare by resolved text).
-    check_duplicate_stable_keys(diagnostics, resolved_keys.iter().map(AsRef::as_ref));
+/// Validates derived edges against the stored semantic nodes using an O(1)
+/// dense-id check when the node table is already normalized (`0..n`).
+pub(crate) fn validate_derived_edges_with_nodes(
+    interner: &crate::internal_core::StableKeyInterner,
+    derived_edges: &[DerivedEdgeFact],
+    nodes: &[SemanticNodeFact],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let dense = nodes
+        .iter()
+        .enumerate()
+        .all(|(index, node)| node.id.0 == index as u64);
+    let sparse_set = if dense {
+        None
+    } else {
+        let mut set = HashSet::with_capacity(nodes.len());
+        for node in nodes {
+            set.insert(node.id);
+        }
+        Some(set)
+    };
+    validate_derived_edges_impl(
+        interner,
+        derived_edges,
+        !nodes.is_empty(),
+        |id| match &sparse_set {
+            None => (id.0 as usize) < nodes.len(),
+            Some(set) => set.contains(&id),
+        },
+        diagnostics,
+    );
+}
+
+fn validate_derived_edges_impl(
+    interner: &crate::internal_core::StableKeyInterner,
+    derived_edges: &[DerivedEdgeFact],
+    check_nodes: bool,
+    has_node: impl Fn(SemanticNodeId) -> bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let keys = interner.read_view();
+
+    // Duplicate stable keys (interner maps text bijectively to StableKeyId).
+    check_duplicate_stable_keys(
+        diagnostics,
+        &keys,
+        derived_edges.len(),
+        derived_edges.iter().map(|row| row.stable_key),
+    );
 
     // Dense IDs contiguous (0..n) and stable-key-sorted by resolved text.
     check_dense_ids_sorted(
         diagnostics,
         derived_edges
             .iter()
-            .zip(resolved_keys.iter())
-            .map(|(row, key)| (row.id.0, key.as_ref())),
+            .map(|row| (row.id.0, keys.text(row.stable_key))),
     );
 
-    for (edge, edge_key) in derived_edges.iter().zip(&resolved_keys) {
+    for edge in derived_edges {
         // Dangling endpoint references.
-        if !node_ids.is_empty() {
-            if !node_ids.contains(&edge.source) {
+        if check_nodes {
+            if !has_node(edge.source) {
                 push_diagnostic(
                     diagnostics,
-                    edge_key.as_ref(),
+                    keys.text(edge.stable_key),
                     "source",
                     "dangling derived edge source node reference",
                 );
             }
-            if !node_ids.contains(&edge.target) {
+            if !has_node(edge.target) {
                 push_diagnostic(
                     diagnostics,
-                    edge_key.as_ref(),
+                    keys.text(edge.stable_key),
                     "target",
                     "dangling derived edge target node reference",
                 );
@@ -83,11 +136,8 @@ pub fn validate_derived_edges(
         }
 
         // Precision ceiling (D-06): a derived edge must never claim Exact.
-        if let Some(diagnostic) = reject_exact_precision(
-            derived_edge_precision_ceiling(edge.precision),
-            edge_key.as_ref(),
-        ) {
-            diagnostics.push(diagnostic);
+        if derived_edge_precision_ceiling(edge.precision) == FactPrecision::Exact {
+            diagnostics.push(precision_ceiling_diagnostic(keys.text(edge.stable_key)));
         }
     }
 }
@@ -267,14 +317,21 @@ fn nodes_on_cycle(adjacency: &[Vec<u32>]) -> Vec<bool> {
     on_cycle
 }
 
-fn check_duplicate_stable_keys<'a>(
+fn check_duplicate_stable_keys(
     diagnostics: &mut Vec<Diagnostic>,
-    keys: impl Iterator<Item = &'a str>,
+    keys: &StableKeyReadView<'_>,
+    expected_len: usize,
+    ids: impl Iterator<Item = StableKeyId>,
 ) {
-    let mut seen = BTreeSet::new();
-    for key in keys {
-        if !seen.insert(key) {
-            push_diagnostic(diagnostics, key, "stable_key", "duplicate stable key");
+    let mut seen = HashSet::with_capacity(expected_len);
+    for id in ids {
+        if !seen.insert(id) {
+            push_diagnostic(
+                diagnostics,
+                keys.text(id),
+                "stable_key",
+                "duplicate stable key",
+            );
         }
     }
 }

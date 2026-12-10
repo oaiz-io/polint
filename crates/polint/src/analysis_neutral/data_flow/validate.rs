@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use foldhash::{HashSet, HashSetExt};
 
 use super::facts::{DataFlowEdgeKind, DataFlowStatus, DataFlowValidation};
 use super::store::DataFlowOutput;
@@ -14,41 +14,70 @@ pub fn validate_output(
     interner: &crate::internal_core::StableKeyInterner,
 ) -> Vec<DataFlowValidationIssue> {
     let mut issues = Vec::new();
-    let nodes = output
+    let nodes_dense = output
         .nodes
         .iter()
-        .map(|node| node.id)
-        .collect::<BTreeSet<_>>();
-    let models = output
+        .enumerate()
+        .all(|(index, node)| node.id.0 == index as u64);
+    let sparse_nodes = (!nodes_dense).then(|| {
+        let mut set = HashSet::with_capacity(output.nodes.len());
+        set.extend(output.nodes.iter().map(|node| node.id));
+        set
+    });
+    let has_node = |id: crate::analysis_neutral::ids::DataFlowNodeId| match &sparse_nodes {
+        None => (id.0 as usize) < output.nodes.len(),
+        Some(set) => set.contains(&id),
+    };
+    let models_dense = output
         .models
         .iter()
-        .map(|model| model.id)
-        .collect::<BTreeSet<_>>();
-    let budgets = output
+        .enumerate()
+        .all(|(index, model)| model.id.0 == index as u64);
+    let sparse_models = (!models_dense).then(|| {
+        let mut set = HashSet::with_capacity(output.models.len());
+        set.extend(output.models.iter().map(|model| model.id));
+        set
+    });
+    let has_model = |id: crate::analysis_neutral::ids::DataFlowModelId| match &sparse_models {
+        None => (id.0 as usize) < output.models.len(),
+        Some(set) => set.contains(&id),
+    };
+    let budgets_dense = output
         .budgets
         .iter()
-        .map(|budget| budget.id)
-        .collect::<BTreeSet<_>>();
-    let mut stable_keys = BTreeSet::new();
+        .enumerate()
+        .all(|(index, budget)| budget.id.0 == index as u64);
+    let sparse_budgets = (!budgets_dense).then(|| {
+        let mut set = HashSet::with_capacity(output.budgets.len());
+        set.extend(output.budgets.iter().map(|budget| budget.id));
+        set
+    });
+    let has_budget = |id: crate::analysis_neutral::ids::DataFlowBudgetId| match &sparse_budgets {
+        None => (id.0 as usize) < output.budgets.len(),
+        Some(set) => set.contains(&id),
+    };
 
+    let keys = interner.read_view();
+    let mut node_keys = HashSet::with_capacity(output.nodes.len());
     for node in &output.nodes {
-        if !stable_keys.insert(("node", node.stable_key)) {
+        if !node_keys.insert(node.stable_key) {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(node.stable_key).to_string(),
+                stable_key_text: keys.text(node.stable_key).to_string(),
                 reason: "duplicate node stable key".to_string(),
             });
         }
     }
+    let mut edge_keys = HashSet::with_capacity(output.edges.len());
     for edge in &output.edges {
-        if !stable_keys.insert(("edge", edge.stable_key)) {
+        if !edge_keys.insert(edge.stable_key) {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "duplicate edge stable key".to_string(),
             });
         }
-        if !nodes.contains(&edge.from) || !nodes.contains(&edge.to) {
+        if !has_node(edge.from) || !has_node(edge.to) {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "dangling edge endpoint".to_string(),
             });
         }
@@ -59,21 +88,21 @@ pub fn validate_output(
                 .all(|key| key.trim().is_empty())
         {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "summary-projected edge missing summary stable-key evidence".to_string(),
             });
         }
         if edge.status == DataFlowStatus::BudgetExceeded && edge.budget.is_none() {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "budget-exceeded edge missing budget row".to_string(),
             });
         }
         if let Some(budget) = edge.budget
-            && !budgets.contains(&budget)
+            && !has_budget(budget)
         {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "edge references missing budget row".to_string(),
             });
         }
@@ -83,7 +112,7 @@ pub fn validate_output(
         ) && edge.evidence.is_empty()
         {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(edge.stable_key).to_string(),
+                stable_key_text: keys.text(edge.stable_key).to_string(),
                 reason: "uncertainty edge missing evidence".to_string(),
             });
         }
@@ -93,17 +122,17 @@ pub fn validate_output(
             && model.validation == DataFlowValidation::Rejected
         {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(model.stable_key).to_string(),
+                stable_key_text: keys.text(model.stable_key).to_string(),
                 reason: "present model cannot be rejected".to_string(),
             });
         }
     }
     for node in &output.nodes {
         if let Some(model) = node.model
-            && !models.contains(&model)
+            && !has_model(model)
         {
             issues.push(DataFlowValidationIssue {
-                stable_key_text: interner.resolve(node.stable_key).to_string(),
+                stable_key_text: keys.text(node.stable_key).to_string(),
                 reason: "node references missing model".to_string(),
             });
         }

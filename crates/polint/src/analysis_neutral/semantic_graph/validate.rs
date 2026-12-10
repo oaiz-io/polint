@@ -1,5 +1,5 @@
 use crate::analysis_neutral::AnalysisHost;
-use std::collections::BTreeSet;
+use foldhash::{HashSet, HashSetExt};
 
 use crate::analysis_api::FactPrecision;
 use crate::analysis_neutral::ids::SemanticNodeId;
@@ -8,7 +8,9 @@ use crate::analysis_neutral::semantic_graph::facts::{
     SemanticEdgeFact, SemanticNodeFact, SemanticPrecision,
 };
 use crate::analysis_neutral::semantic_graph::store::SEMANTIC_GRAPH_PROVIDER_ID;
-use crate::internal_core::{Diagnostic, DiagnosticRange as TextRange};
+use crate::internal_core::{
+    Diagnostic, DiagnosticRange as TextRange, StableKeyId, StableKeyReadView,
+};
 
 /// Validates the stored semantic-graph facts, emitting an evidence-bearing
 /// diagnostic per problem rather than silently dropping a malformed row (D-15):
@@ -43,85 +45,100 @@ fn validate_semantic_graph_rows(
     constraints: &[ConstraintFact],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let keys = interner.read_view();
+
     // Duplicate stable keys per family.
     check_duplicate_stable_keys(
         diagnostics,
+        &keys,
         "SemanticNode",
-        nodes.iter().map(|row| interner.resolve(row.stable_key)),
+        nodes.len(),
+        nodes.iter().map(|row| row.stable_key),
     );
     check_duplicate_stable_keys(
         diagnostics,
+        &keys,
         "SemanticEdge",
-        edges.iter().map(|row| interner.resolve(row.stable_key)),
+        edges.len(),
+        edges.iter().map(|row| row.stable_key),
     );
     check_duplicate_stable_keys(
         diagnostics,
+        &keys,
         "SemanticConstraint",
-        constraints
-            .iter()
-            .map(|row| interner.resolve(row.stable_key)),
+        constraints.len(),
+        constraints.iter().map(|row| row.stable_key),
     );
 
     // Dense IDs contiguous (0..n) and stable-key-sorted, per family.
-    check_dense_ids_sorted(
+    let nodes_dense = check_dense_ids_sorted(
         diagnostics,
+        &keys,
         "SemanticNode",
-        nodes
-            .iter()
-            .map(|row| (row.id.0, interner.resolve(row.stable_key))),
+        nodes.iter().map(|row| (row.id.0, row.stable_key)),
     );
     check_dense_ids_sorted(
         diagnostics,
+        &keys,
         "SemanticEdge",
-        edges
-            .iter()
-            .map(|row| (row.id.0, interner.resolve(row.stable_key))),
+        edges.iter().map(|row| (row.id.0, row.stable_key)),
     );
     check_dense_ids_sorted(
         diagnostics,
+        &keys,
         "SemanticConstraint",
-        constraints
-            .iter()
-            .map(|row| (row.id.0, interner.resolve(row.stable_key))),
+        constraints.iter().map(|row| (row.id.0, row.stable_key)),
     );
 
-    let node_ids: BTreeSet<SemanticNodeId> = nodes.iter().map(|node| node.id).collect();
+    let sparse_node_ids = if nodes_dense {
+        None
+    } else {
+        let mut set = HashSet::with_capacity(nodes.len());
+        for node in nodes {
+            set.insert(node.id);
+        }
+        Some(set)
+    };
+    let has_node = |id: SemanticNodeId| match &sparse_node_ids {
+        None => (id.0 as usize) < nodes.len(),
+        Some(set) => set.contains(&id),
+    };
 
     // Referential checks + precision ceiling on nodes.
     for node in nodes {
-        let stable_key = interner.resolve(node.stable_key);
-        if let Some(diagnostic) =
-            reject_exact_node_edge_precision("SemanticNode", node.precision, &stable_key)
-        {
-            diagnostics.push(diagnostic);
+        if node.precision == SemanticPrecision::ResolvedStatic {
+            diagnostics.push(precision_ceiling_diagnostic(
+                "SemanticNode",
+                keys.text(node.stable_key),
+            ));
         }
     }
 
     // Edge endpoint referential checks + precision ceiling.
     for edge in edges {
-        let stable_key = interner.resolve(edge.stable_key);
-        if !node_ids.contains(&edge.source) {
+        if !has_node(edge.source) {
             push_diagnostic(
                 diagnostics,
                 "SemanticEdge",
-                &stable_key,
+                keys.text(edge.stable_key),
                 "source",
                 "dangling semantic edge source node reference",
             );
         }
-        if !node_ids.contains(&edge.target) {
+        if !has_node(edge.target) {
             push_diagnostic(
                 diagnostics,
                 "SemanticEdge",
-                &stable_key,
+                keys.text(edge.stable_key),
                 "target",
                 "dangling semantic edge target node reference",
             );
         }
-        if let Some(diagnostic) =
-            reject_exact_node_edge_precision("SemanticEdge", edge.precision, &stable_key)
-        {
-            diagnostics.push(diagnostic);
+        if edge.precision == SemanticPrecision::ResolvedStatic {
+            diagnostics.push(precision_ceiling_diagnostic(
+                "SemanticEdge",
+                keys.text(edge.stable_key),
+            ));
         }
     }
 
@@ -129,24 +146,23 @@ fn validate_semantic_graph_rows(
     // references the type substrate (a different family) and is intentionally not
     // checked against the node set here.
     for constraint in constraints {
-        let stable_key = interner.resolve(constraint.stable_key);
         if let ConstraintKind::CallConstraint { arguments, .. } = &constraint.kind
             && arguments.len() > MAX_CALL_ARGUMENTS
         {
             push_diagnostic(
                 diagnostics,
                 "SemanticConstraint",
-                &stable_key,
+                keys.text(constraint.stable_key),
                 "arguments",
                 "call constraint has more arguments than a call can pass",
             );
         }
         for node in constraint.kind.referenced_nodes() {
-            if !node_ids.contains(&node) {
+            if !has_node(node) {
                 push_diagnostic(
                     diagnostics,
                     "SemanticConstraint",
-                    &stable_key,
+                    keys.text(constraint.stable_key),
                     "node_ref",
                     "dangling semantic constraint node reference",
                 );
@@ -161,6 +177,7 @@ fn validate_semantic_graph_rows(
 /// precision tier. `SemanticPrecision` carries no literal `Exact` variant by design
 /// (see `facts.rs`); `ResolvedStatic` is its exact-equivalent ceiling, so this
 /// rejects exactly that tier. Returns a diagnostic when the ceiling is exceeded.
+#[cfg(test)]
 fn reject_exact_node_edge_precision(
     family: &'static str,
     precision: SemanticPrecision,
@@ -188,16 +205,18 @@ pub fn reject_exact_precision(precision: FactPrecision, stable_key: &str) -> Opt
 
 fn check_duplicate_stable_keys(
     diagnostics: &mut Vec<Diagnostic>,
+    keys: &StableKeyReadView<'_>,
     family: &'static str,
-    keys: impl Iterator<Item = std::sync::Arc<str>>,
+    expected_len: usize,
+    ids: impl Iterator<Item = StableKeyId>,
 ) {
-    let mut seen = BTreeSet::new();
-    for key in keys {
-        if !seen.insert(key.clone()) {
+    let mut seen = HashSet::with_capacity(expected_len);
+    for id in ids {
+        if !seen.insert(id) {
             push_diagnostic(
                 diagnostics,
                 family,
-                &key,
+                keys.text(id),
                 "stable_key",
                 "duplicate stable key",
             );
@@ -210,33 +229,38 @@ fn check_duplicate_stable_keys(
 /// `normalized()` was skipped or the store was mutated out of band.
 fn check_dense_ids_sorted(
     diagnostics: &mut Vec<Diagnostic>,
+    keys: &StableKeyReadView<'_>,
     family: &'static str,
-    rows: impl Iterator<Item = (u64, std::sync::Arc<str>)>,
-) {
-    let mut previous_key: Option<std::sync::Arc<str>> = None;
-    for (index, (id, stable_key)) in rows.enumerate() {
+    rows: impl Iterator<Item = (u64, StableKeyId)>,
+) -> bool {
+    let mut all_dense = true;
+    let mut previous_key: Option<&str> = None;
+    for (index, (id, stable_key_id)) in rows.enumerate() {
+        let stable_key = keys.text(stable_key_id);
         if id != index as u64 {
+            all_dense = false;
             push_diagnostic(
                 diagnostics,
                 family,
-                &stable_key,
+                stable_key,
                 "id",
                 "dense id is not contiguous with the stable-key sort order",
             );
         }
-        if let Some(previous) = &previous_key
-            && previous > &stable_key
+        if let Some(previous) = previous_key
+            && previous > stable_key
         {
             push_diagnostic(
                 diagnostics,
                 family,
-                &stable_key,
+                stable_key,
                 "stable_key",
                 "rows are not sorted by stable key",
             );
         }
         previous_key = Some(stable_key);
     }
+    all_dense
 }
 
 fn push_diagnostic(

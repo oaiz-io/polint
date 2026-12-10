@@ -20,12 +20,15 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(test)]
 use crate::analysis::ids::SemanticNodeId;
 use crate::analysis::solver::budget::{BudgetStatus, SolverBudget};
 use crate::analysis::solver::engine::SolverEngine;
 use crate::analysis::solver::policy::{GoRtaPolicy, SolverPolicy, TsPointsToPolicy};
 use crate::analysis::solver::store::{SOLVER_PROVIDER_ID, SolverOutput};
-use crate::analysis::solver::validate::{detect_solver_summary_cycle, validate_derived_edges};
+use crate::analysis::solver::validate::{
+    detect_solver_summary_cycle, validate_derived_edges_with_nodes,
+};
 use crate::analysis_api::{ProviderExecution, ProviderFailureReason, ProviderFailureStage};
 use crate::analysis_kernel::ProviderManifest;
 use crate::analysis_kernel::incremental::{CacheStats, Digest, InputSnapshot};
@@ -132,9 +135,12 @@ pub(crate) fn derive_solver_with_go_points_to(
     // Step: validate the derived edges + the D-12 cycle-detection check. These are
     // surfaced as diagnostics; the store performs the hard referential rejection.
     let mut diagnostics = Vec::new();
-    let node_ids: BTreeSet<SemanticNodeId> =
-        db.semantic_nodes().iter().map(|node| node.id).collect();
-    validate_derived_edges(interner, &output.derived_edges, &node_ids, &mut diagnostics);
+    validate_derived_edges_with_nodes(
+        interner,
+        &output.derived_edges,
+        db.semantic_nodes(),
+        &mut diagnostics,
+    );
     detect_solver_summary_cycle(constraints, &mut diagnostics);
     // Surface budget exhaustion as an honest diagnostic (D-06): when the solver
     // truncated any source's closure under the per-source step budget, the run is
