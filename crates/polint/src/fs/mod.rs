@@ -1,6 +1,6 @@
 use crate::config::LoadedConfig;
 use crate::core::{AnalysisDb, Language};
-use crate::diagnostics::{Diagnostic, TextRange};
+use crate::diagnostics::{Diagnostic, TextRange, fingerprint};
 use crate::path_context::PathContextIndex;
 use crate::repo_fs::{self, RepoFileReadError};
 use anyhow::{Result, anyhow};
@@ -8,7 +8,7 @@ use globset::GlobSet;
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -203,18 +203,30 @@ fn load_analysis_files_with_timings_scoped(
 
     let t2 = Instant::now();
     let mut db = AnalysisDb::new();
+    db.reserve_files(outcomes.len());
     let mut diagnostics = Vec::new();
     for outcome in outcomes {
         match outcome {
-            SourceReadOutcome::Loaded { file, source } => {
-                db.add_file(file.path, file.relative_path, source);
+            SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            } => {
+                db.add_source_file(
+                    file.path,
+                    file.relative_path,
+                    language,
+                    source,
+                    content_hash,
+                );
             }
             SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
         }
     }
-    let rel_paths: Vec<String> = db.files().iter().map(|f| f.relative_path.clone()).collect();
-    let path_ix = PathContextIndex::build(&config.config.path_contexts, &rel_paths);
     if !config.config.path_contexts.pairs.is_empty() {
+        let rel_paths: Vec<String> = db.files().iter().map(|f| f.relative_path.clone()).collect();
+        let path_ix = PathContextIndex::build(&config.config.path_contexts, &rel_paths);
         db.set_path_contexts(path_ix);
     }
     timings.fingerprint_and_push = t2.elapsed();
@@ -225,14 +237,26 @@ fn load_analysis_files_with_timings_scoped(
 enum SourceReadOutcome {
     Loaded {
         file: DiscoveredFile,
-        source: String,
+        language: Language,
+        source: Arc<str>,
+        content_hash: String,
     },
     Skipped(Box<Diagnostic>),
 }
 
 fn read_discovered_source(file: DiscoveredFile) -> Result<SourceReadOutcome> {
     match repo_fs::read_file_to_string_with_limit(&file.path, SOURCE_FILE_MAX_BYTES) {
-        Ok(source) => Ok(SourceReadOutcome::Loaded { file, source }),
+        Ok(source) => {
+            let language = Language::from_path(&file.path);
+            let content_hash = fingerprint(&[&source]);
+            let source: Arc<str> = Arc::from(source);
+            Ok(SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            })
+        }
         Err(RepoFileReadError::TooLarge { max_bytes }) => Ok(SourceReadOutcome::Skipped(Box::new(
             oversized_source_diagnostic(&file.relative_path, max_bytes),
         ))),
@@ -264,8 +288,19 @@ fn load_analysis_files_sequential(config: &LoadedConfig) -> Result<(AnalysisDb, 
     let mut diagnostics = Vec::new();
     for file in discover_files(config)? {
         match read_discovered_source(file)? {
-            SourceReadOutcome::Loaded { file, source } => {
-                db.add_file(file.path, file.relative_path, source);
+            SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            } => {
+                db.add_source_file(
+                    file.path,
+                    file.relative_path,
+                    language,
+                    source,
+                    content_hash,
+                );
             }
             SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
         }

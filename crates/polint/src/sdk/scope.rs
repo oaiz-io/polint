@@ -36,18 +36,6 @@
 use crate::core::RuleOptions;
 use foldhash::HashMap;
 use std::cell::RefCell;
-use std::sync::{OnceLock, RwLock};
-
-/// Process-wide memo of compiled glob matchers, keyed by pattern text.
-///
-/// Rules call [`file_in_scope`] once per fact row (every file, function, and
-/// literal they inspect). The cache is bounded by the number of distinct
-/// patterns in `.polint.toml`. Invalid patterns memoize as `None` so the
-/// substring fallback stays cheap too.
-fn matcher_cache() -> &'static RwLock<HashMap<String, Option<CompiledGlob>>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Option<CompiledGlob>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::default()))
-}
 
 #[derive(Default)]
 struct MatchScratch {
@@ -59,10 +47,19 @@ struct MatchScratch {
     gen_id: u32,
 }
 
+#[derive(Default)]
+struct ThreadGlobCache {
+    /// Per-thread memo of compiled glob matchers keyed by pattern text.
+    ///
+    /// Rules call [`file_in_scope`] once per fact row across parallel rayon
+    /// workers; keeping the small bounded pattern map thread-local avoids
+    /// cross-core lock contention on every fact check.
+    matchers: HashMap<String, Option<CompiledGlob>>,
+    scratch: MatchScratch,
+}
+
 thread_local! {
-    /// Per-thread scratch buffers for `./`-prefixed candidates and NFA state
-    /// sets so repeated matches allocate nothing.
-    static MATCH_SCRATCH: RefCell<MatchScratch> = RefCell::new(MatchScratch::default());
+    static GLOB_CACHE: RefCell<ThreadGlobCache> = RefCell::new(ThreadGlobCache::default());
 }
 
 /// Match `value` against a single glob `pattern`.
@@ -73,39 +70,28 @@ thread_local! {
 /// `./` behave identically.
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
-    let cache = matcher_cache();
-    if let Ok(read) = cache.read()
-        && let Some(cached) = read.get(pattern)
-    {
-        return matches_memoized(cached.as_ref(), pattern, value);
-    }
-    let compiled = CompiledGlob::compile(pattern);
-    let Ok(mut write) = cache.write() else {
-        return matches_memoized(compiled.as_ref(), pattern, value);
-    };
-    let cached = write.entry(pattern.to_string()).or_insert(compiled);
-    matches_memoized(cached.as_ref(), pattern, value)
+    GLOB_CACHE.with_borrow_mut(|cache| {
+        if !cache.matchers.contains_key(pattern) {
+            cache
+                .matchers
+                .insert(pattern.to_string(), CompiledGlob::compile(pattern));
+        }
+        let matcher = cache.matchers.get(pattern).and_then(Option::as_ref);
+        matches_memoized(matcher, pattern, value, &mut cache.scratch)
+    })
 }
 
 /// Decide a single match from a memo entry: `Some` is a compiled matcher tried
 /// against `value` and its `./`-prefixed variant, `None` is a pattern that failed
 /// to compile and falls back to a substring test.
-fn matches_memoized(matcher: Option<&CompiledGlob>, pattern: &str, value: &str) -> bool {
+fn matches_memoized(
+    matcher: Option<&CompiledGlob>,
+    pattern: &str,
+    value: &str,
+    scratch: &mut MatchScratch,
+) -> bool {
     match matcher {
-        Some(matcher) => MATCH_SCRATCH.with_borrow_mut(|scratch| {
-            if matcher.is_match(value, scratch) {
-                return true;
-            }
-            scratch.dot_slash.clear();
-            scratch.dot_slash.push_str("./");
-            scratch.dot_slash.push_str(value);
-            // Borrow `dot_slash` separately by swapping out temporarily would
-            // complicate lifetimes; pass a stack copy for short paths or swap.
-            let candidate = std::mem::take(&mut scratch.dot_slash);
-            let matched = matcher.is_match(&candidate, scratch);
-            scratch.dot_slash = candidate;
-            matched
-        }),
+        Some(matcher) => matcher.is_match_or_dot_slash(value, scratch),
         None => value.contains(pattern.trim_matches('*')),
     }
 }
@@ -155,20 +141,93 @@ enum CompiledGlob {
     Exact(String),
     Prefix(String),
     Suffix(String),
+    PrefixSuffix {
+        prefix: String,
+        suffix: String,
+    },
+    PrefixSuffixes {
+        prefix: String,
+        suffixes: Vec<String>,
+    },
+    RecursiveExact {
+        prefix: Option<String>,
+        exact: String,
+        slash_exact: String,
+    },
+    ContainsSegment {
+        seg_slash: String,
+        slash_seg_slash: String,
+    },
+    /// Matches `prefix/(?:.*/)?mid/.*suffix` (covers `p/**/mid/**`,
+    /// `p/**/mid/**/*.ext`, and `p/**/mid/*.ext`).
+    PrefixMidSuffix {
+        prefix: String,
+        seg_slash: String,
+        slash_seg_slash: String,
+        suffix: String,
+    },
     Nfa {
         insts: Vec<NfaInst>,
         classes: Vec<CharClass>,
     },
 }
 
+fn collect_literals(tokens: &[GlobToken]) -> Option<String> {
+    let mut out = String::with_capacity(tokens.len());
+    for tok in tokens {
+        match *tok {
+            GlobToken::Literal(c) => out.push(c),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Expands a tail of literals plus an optional single `Alternates` of literal
+/// branches (e.g. `.{ts,tsx}` or `/*.{go,sql}`) into literal suffix strings.
+fn collect_literal_suffixes(tokens: &[GlobToken]) -> Option<Vec<String>> {
+    if let Some(lit) = collect_literals(tokens) {
+        return Some(vec![lit]);
+    }
+    let alt_pos = tokens
+        .iter()
+        .position(|tok| matches!(tok, GlobToken::Alternates(_)))?;
+    let head = collect_literals(&tokens[..alt_pos])?;
+    let tail = collect_literals(&tokens[alt_pos + 1..])?;
+    let GlobToken::Alternates(alts) = &tokens[alt_pos] else {
+        return None;
+    };
+    let mut out = Vec::new();
+    for alt in alts {
+        if tokens_are_empty(alt) {
+            continue;
+        }
+        let mid = collect_literals(alt)?;
+        let mut combined = String::with_capacity(head.len() + mid.len() + tail.len());
+        combined.push_str(&head);
+        combined.push_str(&mid);
+        combined.push_str(&tail);
+        out.push(combined);
+    }
+    if out.is_empty() {
+        let mut combined = String::with_capacity(head.len() + tail.len());
+        combined.push_str(&head);
+        combined.push_str(&tail);
+        out.push(combined);
+    }
+    Some(out)
+}
+
 impl CompiledGlob {
     fn compile(pattern: &str) -> Option<Self> {
         let tokens = parse_glob_tokens(pattern)?;
-        // Special case matching `globset`: a standalone `**` (or `**/**`)
+        // Special case matching `globset`: a standalone `**` (or `*` or `**/*`)
         // matches every path.
         if matches!(
             tokens.as_slice(),
-            [GlobToken::RecursivePrefix] | [GlobToken::ZeroOrMore]
+            [GlobToken::RecursivePrefix]
+                | [GlobToken::ZeroOrMore]
+                | [GlobToken::RecursivePrefix, GlobToken::ZeroOrMore]
         ) {
             return Some(Self::AnyMatch);
         }
@@ -183,69 +242,170 @@ impl CompiledGlob {
     }
 
     fn try_fast_path(tokens: &[GlobToken]) -> Option<Self> {
-        if tokens
-            .iter()
-            .all(|tok| matches!(tok, GlobToken::Literal(_)))
-        {
-            let literal: String = tokens
-                .iter()
-                .map(|tok| match *tok {
-                    GlobToken::Literal(c) => c,
-                    _ => unreachable!(),
-                })
-                .collect();
+        if let Some(literal) = collect_literals(tokens) {
             return Some(Self::Exact(literal));
         }
-        // Pure `prefix*` or `prefix/**` (matches any string with that prefix).
-        if let Some((last, head)) = tokens.split_last()
-            && head.iter().all(|tok| matches!(tok, GlobToken::Literal(_)))
+
+        // `**/mid/**` -> matches `(?:/?|.*/)mid/.*`.
+        if let [
+            GlobToken::RecursivePrefix,
+            mid @ ..,
+            GlobToken::RecursiveSuffix,
+        ] = tokens
+            && !mid.is_empty()
+            && let Some(segment) = collect_literals(mid)
         {
-            match last {
-                GlobToken::ZeroOrMore => {
-                    let mut prefix: String = head
-                        .iter()
-                        .map(|tok| match *tok {
-                            GlobToken::Literal(c) => c,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    if !prefix.is_empty() {
-                        prefix.shrink_to_fit();
-                        return Some(Self::Prefix(prefix));
+            return Some(Self::ContainsSegment {
+                seg_slash: format!("{segment}/"),
+                slash_seg_slash: format!("/{segment}/"),
+            });
+        }
+
+        // `**/...` patterns.
+        if let Some((GlobToken::RecursivePrefix, rest)) = tokens.split_first() {
+            // `**/*suffix` or `**/*.{a,b}`: `(?:/?|.*/).*` simplifies to `.*`.
+            if let Some((GlobToken::ZeroOrMore, tail)) = rest.split_first() {
+                if let Some(mut suffixes) = collect_literal_suffixes(tail) {
+                    if suffixes.len() == 1 {
+                        let suffix = suffixes.pop().unwrap_or_default();
+                        return Some(if suffix.is_empty() {
+                            Self::AnyMatch
+                        } else {
+                            Self::Suffix(suffix)
+                        });
                     }
+                    return Some(Self::PrefixSuffixes {
+                        prefix: String::new(),
+                        suffixes,
+                    });
                 }
-                GlobToken::RecursiveSuffix => {
-                    let mut prefix: String = head
-                        .iter()
-                        .map(|tok| match *tok {
-                            GlobToken::Literal(c) => c,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    prefix.push('/');
-                    return Some(Self::Prefix(prefix));
-                }
-                _ => {}
+            } else if let Some(exact) = collect_literals(rest)
+                && !exact.is_empty()
+            {
+                return Some(Self::RecursiveExact {
+                    prefix: None,
+                    slash_exact: format!("/{exact}"),
+                    exact,
+                });
             }
         }
-        // Pure `*suffix` (since `literal_separator` is false, `*` matches `.*`).
+
+        // Leading `*...` patterns (`*.go`, `*.{ts,tsx}`).
         if let Some((GlobToken::ZeroOrMore, tail)) = tokens.split_first()
-            && !tail.is_empty()
-            && tail.iter().all(|tok| matches!(tok, GlobToken::Literal(_)))
+            && let Some(mut suffixes) = collect_literal_suffixes(tail)
         {
-            let suffix: String = tail
-                .iter()
-                .map(|tok| match *tok {
-                    GlobToken::Literal(c) => c,
-                    _ => unreachable!(),
-                })
-                .collect();
-            return Some(Self::Suffix(suffix));
+            if suffixes.len() == 1 {
+                let suffix = suffixes.pop().unwrap_or_default();
+                return Some(if suffix.is_empty() {
+                    Self::AnyMatch
+                } else {
+                    Self::Suffix(suffix)
+                });
+            }
+            return Some(Self::PrefixSuffixes {
+                prefix: String::new(),
+                suffixes,
+            });
         }
-        None
+
+        // Find the first non-literal token to match `prefix + wildcard + tail` shapes.
+        let split = tokens
+            .iter()
+            .position(|tok| !matches!(tok, GlobToken::Literal(_)))?;
+        if split == 0 {
+            return None;
+        }
+        let mut prefix = collect_literals(&tokens[..split])?;
+        let rest = &tokens[split..];
+
+        match rest {
+            // `prefix*`
+            [GlobToken::ZeroOrMore] => Some(Self::Prefix(prefix)),
+            // `prefix/**` or `prefix/**/*`
+            [GlobToken::RecursiveSuffix]
+            | [GlobToken::RecursiveZeroOrMore, GlobToken::ZeroOrMore] => {
+                prefix.push('/');
+                Some(Self::Prefix(prefix))
+            }
+            // `prefix*suffix` or `prefix*.{a,b}`
+            [GlobToken::ZeroOrMore, tail @ ..] => {
+                let mut suffixes = collect_literal_suffixes(tail)?;
+                if suffixes.len() == 1 {
+                    let suffix = suffixes.pop().unwrap_or_default();
+                    Some(Self::PrefixSuffix { prefix, suffix })
+                } else {
+                    Some(Self::PrefixSuffixes { prefix, suffixes })
+                }
+            }
+            // `prefix/**/*suffix` or `prefix/**/*.{a,b}`: `(?:/|/.*/).*` simplifies to `/.*`.
+            [
+                GlobToken::RecursiveZeroOrMore,
+                GlobToken::ZeroOrMore,
+                tail @ ..,
+            ] => {
+                prefix.push('/');
+                let mut suffixes = collect_literal_suffixes(tail)?;
+                if suffixes.len() == 1 {
+                    let suffix = suffixes.pop().unwrap_or_default();
+                    Some(Self::PrefixSuffix { prefix, suffix })
+                } else {
+                    Some(Self::PrefixSuffixes { prefix, suffixes })
+                }
+            }
+            // `prefix/**/exact` or `prefix/**/mid/**` or `prefix/**/mid/**/*suffix` or `prefix/**/mid/*suffix`
+            [GlobToken::RecursiveZeroOrMore, tail @ ..] => {
+                if let Some(exact) = collect_literals(tail)
+                    && !exact.is_empty()
+                {
+                    prefix.push('/');
+                    return Some(Self::RecursiveExact {
+                        prefix: Some(prefix),
+                        slash_exact: format!("/{exact}"),
+                        exact,
+                    });
+                }
+                let mid_end = tail
+                    .iter()
+                    .position(|tok| !matches!(tok, GlobToken::Literal(_)))?;
+                if mid_end == 0 {
+                    return None;
+                }
+                let mid = collect_literals(&tail[..mid_end])?;
+                let after_mid = &tail[mid_end..];
+                let (seg_slash, suffix) = match after_mid {
+                    [GlobToken::RecursiveSuffix]
+                    | [GlobToken::RecursiveZeroOrMore, GlobToken::ZeroOrMore] => {
+                        (format!("{mid}/"), String::new())
+                    }
+                    [
+                        GlobToken::RecursiveZeroOrMore,
+                        GlobToken::ZeroOrMore,
+                        s @ ..,
+                    ] => {
+                        let suffix = collect_literals(s)?;
+                        (format!("{mid}/"), suffix)
+                    }
+                    [GlobToken::ZeroOrMore, s @ ..] if mid.ends_with('/') => {
+                        let suffix = collect_literals(s)?;
+                        (mid, suffix)
+                    }
+                    _ => return None,
+                };
+                prefix.push('/');
+                let slash_seg_slash = format!("/{seg_slash}");
+                Some(Self::PrefixMidSuffix {
+                    prefix,
+                    seg_slash,
+                    slash_seg_slash,
+                    suffix,
+                })
+            }
+            _ => None,
+        }
     }
 
-    fn is_match(&self, value: &str, scratch: &mut MatchScratch) -> bool {
+    #[inline]
+    fn is_match_or_dot_slash(&self, value: &str, scratch: &mut MatchScratch) -> bool {
         #[cfg(windows)]
         let owned;
         #[cfg(windows)]
@@ -256,11 +416,136 @@ impl CompiledGlob {
             value
         };
 
+        if self.is_match_normalized(value, scratch) {
+            return true;
+        }
+        // Fast reject for `./value` without allocating when the matcher's
+        // structure cannot possibly match a string starting with `./` unless
+        // `value` itself already matched.
+        match self {
+            Self::AnyMatch => true,
+            Self::Exact(literal) => literal.strip_prefix("./").is_some_and(|rest| value == rest),
+            Self::Prefix(prefix) => {
+                prefix == "."
+                    || prefix == "./"
+                    || prefix
+                        .strip_prefix("./")
+                        .is_some_and(|rest| value.starts_with(rest))
+            }
+            Self::Suffix(suffix) => {
+                // `value` did not end with `suffix`; `./value` can only match
+                // if `suffix` extends into the prepended `./`.
+                if suffix.len() <= value.len() {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::PrefixSuffix { prefix, suffix } => {
+                if !prefix.is_empty() && !prefix.starts_with('.') {
+                    return false;
+                }
+                if prefix.is_empty() && suffix.len() <= value.len() {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::PrefixSuffixes { prefix, suffixes } => {
+                if !prefix.is_empty() && !prefix.starts_with('.') {
+                    return false;
+                }
+                if prefix.is_empty() && suffixes.iter().all(|s| s.len() <= value.len()) {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::RecursiveExact { prefix, exact, .. } => {
+                if let Some(p) = prefix {
+                    if !p.starts_with('.') {
+                        return false;
+                    }
+                } else if !exact.starts_with('.') && !exact.starts_with('/') {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::ContainsSegment { seg_slash, .. } => {
+                if !seg_slash.starts_with('.') {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::PrefixMidSuffix { prefix, .. } => {
+                if !prefix.starts_with('.') {
+                    return false;
+                }
+                self.match_with_dot_slash_scratch(value, scratch)
+            }
+            Self::Nfa { .. } => self.match_with_dot_slash_scratch(value, scratch),
+        }
+    }
+
+    fn match_with_dot_slash_scratch(&self, value: &str, scratch: &mut MatchScratch) -> bool {
+        scratch.dot_slash.clear();
+        scratch.dot_slash.push_str("./");
+        scratch.dot_slash.push_str(value);
+        let candidate = std::mem::take(&mut scratch.dot_slash);
+        let matched = self.is_match_normalized(&candidate, scratch);
+        scratch.dot_slash = candidate;
+        matched
+    }
+
+    #[inline]
+    fn is_match_normalized(&self, value: &str, scratch: &mut MatchScratch) -> bool {
         match self {
             Self::AnyMatch => true,
             Self::Exact(literal) => value == literal,
             Self::Prefix(prefix) => value.starts_with(prefix.as_str()),
             Self::Suffix(suffix) => value.ends_with(suffix.as_str()),
+            Self::PrefixSuffix { prefix, suffix } => {
+                value.len() >= prefix.len() + suffix.len()
+                    && value.starts_with(prefix.as_str())
+                    && value.ends_with(suffix.as_str())
+            }
+            Self::PrefixSuffixes { prefix, suffixes } => {
+                value.starts_with(prefix.as_str())
+                    && suffixes.iter().any(|suffix| {
+                        value.len() >= prefix.len() + suffix.len()
+                            && value.ends_with(suffix.as_str())
+                    })
+            }
+            Self::RecursiveExact {
+                prefix,
+                exact,
+                slash_exact,
+            } => {
+                let rest = match prefix {
+                    Some(prefix) => match value.strip_prefix(prefix.as_str()) {
+                        Some(rest) => rest,
+                        None => return false,
+                    },
+                    None => value,
+                };
+                rest == exact.as_str() || rest.ends_with(slash_exact.as_str())
+            }
+            Self::ContainsSegment {
+                seg_slash,
+                slash_seg_slash,
+            } => value.starts_with(seg_slash.as_str()) || value.contains(slash_seg_slash.as_str()),
+            Self::PrefixMidSuffix {
+                prefix,
+                seg_slash,
+                slash_seg_slash,
+                suffix,
+            } => {
+                let Some(rest) = value.strip_prefix(prefix.as_str()) else {
+                    return false;
+                };
+                let Some(before_suffix) = rest.strip_suffix(suffix.as_str()) else {
+                    return false;
+                };
+                before_suffix.starts_with(seg_slash.as_str())
+                    || before_suffix.contains(slash_seg_slash.as_str())
+            }
             Self::Nfa { insts, classes } => run_nfa(insts, classes, value, scratch),
         }
     }
@@ -785,9 +1070,24 @@ mod tests {
             "**/*".to_string(),
             "**/**".to_string(),
             "**/a/**".to_string(),
+            "**/vendor/**".to_string(),
+            "**/go.mod".to_string(),
+            "**/*.go".to_string(),
+            "**/*.{ts,tsx}".to_string(),
             "src/**/a.ts".to_string(),
+            "src/**/adapters/**/*.go".to_string(),
+            "src/**/ports/*.go".to_string(),
+            "src/**/ports/docs/**".to_string(),
+            "./src/**/ports/**/*.go".to_string(),
+            "src/**/*.ts".to_string(),
+            "src/**/*.{ts,tsx}".to_string(),
+            "./src/**/*.ts".to_string(),
+            "./src/*.ts".to_string(),
+            "./a.ts".to_string(),
             "src/**".to_string(),
+            "src/**/*".to_string(),
             "src/*".to_string(),
+            "src/*.ts".to_string(),
             "*.{ts,tsx,js}".to_string(),
             "src/**/*.{go,ts,{tsx,jsx}}".to_string(),
             "{a,}".to_string(),
@@ -864,8 +1164,28 @@ mod tests {
             "a,b".to_string(),
             "src".to_string(),
             "src/".to_string(),
+            "src/.ts".to_string(),
+            "src.ts".to_string(),
             "src/a.ts".to_string(),
+            "src/a.tsx".to_string(),
             "src/x/y/a.ts".to_string(),
+            "src/x/y/.ts".to_string(),
+            "src/adapters/a.go".to_string(),
+            "src/x/adapters/y/a.go".to_string(),
+            "src/x/myadapters/y/a.go".to_string(),
+            "src/ports/a.go".to_string(),
+            "src/x/ports/a.go".to_string(),
+            "src/x/ports/docs/a.md".to_string(),
+            "src/x/ports/docs".to_string(),
+            "vendor".to_string(),
+            "vendor/a.go".to_string(),
+            "a/vendor/b.go".to_string(),
+            "a/myvendor/b.go".to_string(),
+            "go.mod".to_string(),
+            "a/go.mod".to_string(),
+            "a/mygo.mod".to_string(),
+            "a.ts".to_string(),
+            ".ts".to_string(),
             "src/a*b.ts".to_string(),
             "src/a1b.ts".to_string(),
             "src/0foo.go".to_string(),

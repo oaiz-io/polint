@@ -1,9 +1,16 @@
 //! Source-file spine shared by frontends and the host fact database.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::internal_core::{FileId, Language, SourceTextIndex, Span, span_from_byte_range};
+
+#[derive(Debug, Default)]
+struct LazySourceIndex {
+    text_index: OnceLock<SourceTextIndex>,
+    line_count: OnceLock<usize>,
+    non_empty_line_count: OnceLock<usize>,
+}
 
 /// A discovered source file loaded into the analysis database.
 #[derive(Debug, Clone)]
@@ -15,7 +22,7 @@ pub struct SourceFile {
     pub language: Language,
     pub source: Arc<str>,
     pub content_hash: String,
-    source_index: SourceTextIndex,
+    source_index: Arc<LazySourceIndex>,
 }
 impl SourceFile {
     /// Constructs a discovered source file from its complete fields.
@@ -27,7 +34,6 @@ impl SourceFile {
         source: Arc<str>,
         content_hash: String,
     ) -> Self {
-        let source_index = SourceTextIndex::new(&source);
         Self {
             id,
             path,
@@ -35,7 +41,7 @@ impl SourceFile {
             language,
             source,
             content_hash,
-            source_index,
+            source_index: Arc::new(LazySourceIndex::default()),
         }
     }
 
@@ -48,15 +54,7 @@ impl SourceFile {
         source: Arc<str>,
         content_hash: String,
     ) -> Self {
-        Self {
-            id,
-            path,
-            relative_path,
-            language,
-            source,
-            content_hash,
-            source_index: SourceTextIndex::empty(),
-        }
+        Self::new(id, path, relative_path, language, source, content_hash)
     }
 
     pub(crate) fn clone_with_id(&self, id: FileId) -> Self {
@@ -67,29 +65,46 @@ impl SourceFile {
             language: self.language,
             source: Arc::clone(&self.source),
             content_hash: self.content_hash.clone(),
-            source_index: self.source_index.clone(),
+            source_index: Arc::clone(&self.source_index),
         }
     }
 
     pub(crate) fn span_from_byte_range(&self, start_byte: usize, end_byte: usize) -> Span {
-        span_from_byte_range(
-            self.id,
-            &self.source,
-            &self.source_index,
-            start_byte,
-            end_byte,
-        )
+        let index = self
+            .source_index
+            .text_index
+            .get_or_init(|| SourceTextIndex::new(&self.source));
+        span_from_byte_range(self.id, &self.source, index, start_byte, end_byte)
     }
 
     pub(crate) fn byte_count(&self) -> usize {
-        self.source_index.byte_count()
+        self.source.len()
     }
 
     pub(crate) fn line_count(&self) -> usize {
-        self.source_index.line_count()
+        *self.source_index.line_count.get_or_init(|| {
+            if let Some(index) = self.source_index.text_index.get() {
+                return index.line_count();
+            }
+            if self.source.is_empty() {
+                return 0;
+            }
+            let newlines = self
+                .source
+                .as_bytes()
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            newlines + 1 - usize::from(self.source.ends_with('\n'))
+        })
     }
 
     pub(crate) fn non_empty_line_count(&self) -> usize {
-        self.source_index.non_empty_line_count(&self.source)
+        *self.source_index.non_empty_line_count.get_or_init(|| {
+            self.source
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
     }
 }

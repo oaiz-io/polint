@@ -128,7 +128,6 @@ pub(crate) fn fast_to_vec_with_capacity<T: Serialize + ?Sized>(
 
 /// Decodes a `PLF1` positional binary payload produced by
 /// [`fast_to_vec_with_capacity`].
-#[cfg(any(not(feature = "engine"), test))]
 #[inline(never)]
 pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
     if bytes.len() < FAST_MAGIC.len() || bytes[..FAST_MAGIC.len()] != FAST_MAGIC {
@@ -146,6 +145,175 @@ pub(crate) fn fast_from_slice<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Res
         ));
     }
     Ok(value)
+}
+
+#[cfg(feature = "engine")]
+const CHUNKED_FAST_MAGIC: [u8; 4] = *b"PLFC";
+#[cfg(feature = "engine")]
+const CHUNKED_FAST_CHUNKS: usize = 8;
+
+/// Encodes a `PLB1` header and a slice of items partitioned into a deterministic
+/// number of `PLF1` chunks (`PLFC` container). Large slices encode in parallel
+/// across `rayon` workers with deterministic bytes independent of thread count.
+#[cfg(feature = "engine")]
+pub(crate) fn encode_chunked_fast_with<H, T, F>(
+    header: &H,
+    items: &[T],
+    encode_chunk: F,
+) -> Result<Vec<u8>>
+where
+    H: Serialize + ?Sized,
+    T: Sync,
+    F: Fn(&[T]) -> Result<Vec<u8>> + Sync,
+{
+    use rayon::prelude::*;
+
+    let header_bytes = to_vec(header)?;
+    let header_len = u32::try_from(header_bytes.len())
+        .map_err(|_| CodecError("PLFC header exceeds u32 length".to_string()))?;
+
+    let chunk_slices: Vec<&[T]> = if items.len() >= 64 {
+        let chunk_size = items.len().div_ceil(CHUNKED_FAST_CHUNKS);
+        items.chunks(chunk_size).collect()
+    } else if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![items]
+    };
+
+    let encoded_chunks: Vec<Vec<u8>> = if chunk_slices.len() > 1 {
+        chunk_slices
+            .par_iter()
+            .map(|chunk| encode_chunk(chunk))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        chunk_slices
+            .iter()
+            .map(|chunk| encode_chunk(chunk))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let chunk_count = u32::try_from(encoded_chunks.len())
+        .map_err(|_| CodecError("PLFC chunk count exceeds u32".to_string()))?;
+    let total_payload: usize = encoded_chunks.iter().map(Vec::len).sum();
+    let total_size = CHUNKED_FAST_MAGIC.len()
+        + 4
+        + header_bytes.len()
+        + 4
+        + encoded_chunks.len() * 4
+        + total_payload;
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&CHUNKED_FAST_MAGIC);
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&chunk_count.to_le_bytes());
+    for chunk in &encoded_chunks {
+        let len = u32::try_from(chunk.len())
+            .map_err(|_| CodecError("PLFC chunk exceeds u32 length".to_string()))?;
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    for chunk in &encoded_chunks {
+        out.extend_from_slice(chunk);
+    }
+    Ok(out)
+}
+
+/// Decodes a `PLFC` container produced by [`encode_chunked_fast_with`], decoding
+/// `PLF1` chunks in parallel across `rayon` workers.
+#[cfg(feature = "engine")]
+pub(crate) fn decode_chunked_fast_with<H, T, F>(
+    bytes: &[u8],
+    decode_chunk: F,
+) -> Result<(H, Vec<T>)>
+where
+    H: for<'de> Deserialize<'de>,
+    T: Send,
+    F: Fn(&[u8]) -> Result<Vec<T>> + Sync,
+{
+    use rayon::prelude::*;
+
+    if bytes.len() < CHUNKED_FAST_MAGIC.len() + 8
+        || bytes[..CHUNKED_FAST_MAGIC.len()] != CHUNKED_FAST_MAGIC
+    {
+        return Err(CodecError("invalid PLFC magic header".to_string()));
+    }
+    let mut pos = CHUNKED_FAST_MAGIC.len();
+    let header_len = u32::from_le_bytes(
+        bytes[pos..pos + 4]
+            .try_into()
+            .map_err(|_| CodecError("truncated PLFC header len".to_string()))?,
+    ) as usize;
+    pos += 4;
+    let header_end = pos
+        .checked_add(header_len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| CodecError("truncated PLFC header".to_string()))?;
+    let header: H = from_slice(&bytes[pos..header_end])?;
+    pos = header_end;
+
+    let count_end = pos
+        .checked_add(4)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| CodecError("truncated PLFC chunk count".to_string()))?;
+    let chunk_count = u32::from_le_bytes(
+        bytes[pos..count_end]
+            .try_into()
+            .map_err(|_| CodecError("truncated PLFC chunk count".to_string()))?,
+    ) as usize;
+    pos = count_end;
+    if chunk_count > 256 {
+        return Err(CodecError("PLFC chunk count exceeds limit".to_string()));
+    }
+
+    let table_bytes = chunk_count
+        .checked_mul(4)
+        .and_then(|len| pos.checked_add(len))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| CodecError("truncated PLFC chunk table".to_string()))?;
+    let mut chunk_lens = Vec::with_capacity(chunk_count);
+    while pos < table_bytes {
+        let len = u32::from_le_bytes(
+            bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| CodecError("truncated PLFC chunk len".to_string()))?,
+        ) as usize;
+        chunk_lens.push(len);
+        pos += 4;
+    }
+
+    let mut chunk_slices = Vec::with_capacity(chunk_count);
+    for len in chunk_lens {
+        let end = pos
+            .checked_add(len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| CodecError("truncated PLFC chunk payload".to_string()))?;
+        chunk_slices.push(&bytes[pos..end]);
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err(CodecError(
+            "trailing bytes after PLFC chunk payloads".to_string(),
+        ));
+    }
+
+    let decoded_chunks: Vec<Vec<T>> = if chunk_slices.len() > 1 {
+        chunk_slices
+            .par_iter()
+            .map(|slice| decode_chunk(slice))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        chunk_slices
+            .iter()
+            .map(|slice| decode_chunk(slice))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let total_items: usize = decoded_chunks.iter().map(Vec::len).sum();
+    let mut items = Vec::with_capacity(total_items);
+    for chunk in decoded_chunks {
+        items.extend(chunk);
+    }
+    Ok((header, items))
 }
 
 /// Fast deterministic 128-bit non-cryptographic integrity digest for cache
@@ -1821,14 +1989,12 @@ impl ser::SerializeStructVariant for &mut FastSerializer {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 struct FastDeserializer<'de> {
     input: &'de [u8],
     pos: usize,
     depth: usize,
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> FastDeserializer<'de> {
     #[inline]
     fn read_byte(&mut self) -> Result<u8> {
@@ -1904,7 +2070,6 @@ impl<'de> FastDeserializer<'de> {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     type Error = CodecError;
 
@@ -2164,13 +2329,11 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 struct FastSeqAccess<'a, 'de> {
     de: &'a mut FastDeserializer<'de>,
     remaining: usize,
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> SeqAccess<'de> for FastSeqAccess<'_, 'de> {
     type Error = CodecError;
 
@@ -2190,13 +2353,11 @@ impl<'de> SeqAccess<'de> for FastSeqAccess<'_, 'de> {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 struct FastMapAccess<'a, 'de> {
     de: &'a mut FastDeserializer<'de>,
     remaining: usize,
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> MapAccess<'de> for FastMapAccess<'_, 'de> {
     type Error = CodecError;
 
@@ -2221,12 +2382,10 @@ impl<'de> MapAccess<'de> for FastMapAccess<'_, 'de> {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 struct FastEnumAccess<'a, 'de> {
     de: &'a mut FastDeserializer<'de>,
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> EnumAccess<'de> for FastEnumAccess<'_, 'de> {
     type Error = CodecError;
     type Variant = Self;
@@ -2240,7 +2399,6 @@ impl<'de> EnumAccess<'de> for FastEnumAccess<'_, 'de> {
     }
 }
 
-#[cfg(any(not(feature = "engine"), test))]
 impl<'de> VariantAccess<'de> for FastEnumAccess<'_, 'de> {
     type Error = CodecError;
 
@@ -2418,5 +2576,55 @@ mod tests {
         assert!(fast_from_slice::<PlainRecord>(&encoded[..encoded.len() - 1]).is_err());
         encoded.push(0x00);
         assert!(fast_from_slice::<PlainRecord>(&encoded).is_err());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn chunked_fast_round_trips_small_and_parallel_slices_and_rejects_corruption() {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        struct Header {
+            schema: String,
+            count: u64,
+        }
+
+        for len in [0usize, 1, 17, 64, 257] {
+            let items: Vec<(u32, String)> =
+                (0..len).map(|i| (i as u32, format!("item-{i}"))).collect();
+            let header = Header {
+                schema: "test-v1".to_string(),
+                count: len as u64,
+            };
+            let encoded = encode_chunked_fast_with(&header, &items, |chunk| {
+                fast_to_vec_with_capacity(chunk, 64)
+            })
+            .expect("encode chunked");
+            let (decoded_header, decoded_items): (Header, Vec<(u32, String)>) =
+                decode_chunked_fast_with(&encoded, |chunk| fast_from_slice(chunk))
+                    .expect("decode chunked");
+            assert_eq!(decoded_header, header);
+            assert_eq!(decoded_items, items);
+
+            assert!(
+                decode_chunked_fast_with::<Header, (u32, String), _>(b"BAD!", |chunk| {
+                    fast_from_slice(chunk)
+                })
+                .is_err()
+            );
+            assert!(
+                decode_chunked_fast_with::<Header, (u32, String), _>(
+                    &encoded[..encoded.len() - 1],
+                    |chunk| fast_from_slice(chunk)
+                )
+                .is_err()
+            );
+            let mut trailing = encoded.clone();
+            trailing.push(0xFF);
+            assert!(
+                decode_chunked_fast_with::<Header, (u32, String), _>(&trailing, |chunk| {
+                    fast_from_slice(chunk)
+                })
+                .is_err()
+            );
+        }
     }
 }

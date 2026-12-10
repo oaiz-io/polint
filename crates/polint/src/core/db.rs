@@ -844,6 +844,10 @@ impl AnalysisDb {
         self.changeset.as_ref()
     }
 
+    pub(crate) fn reserve_files(&mut self, additional: usize) {
+        self.files.reserve(additional);
+    }
+
     pub fn add_file(&mut self, path: PathBuf, relative_path: String, source: String) -> FileId {
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
@@ -4277,8 +4281,60 @@ impl AnalysisDb {
     }
 
     pub fn restore_file_facts(&mut self, file: FileId, facts: CachedFileFacts) {
-        let mut function_ids = BTreeMap::new();
-        let mut branch_ids = BTreeMap::new();
+        enum FunctionIdRemap {
+            Unused,
+            Contiguous { base: u64, len: u64 },
+            Table(BTreeMap<FunctionId, FunctionId>),
+        }
+
+        impl FunctionIdRemap {
+            fn insert(&mut self, cached_id: FunctionId, restored_id: FunctionId) {
+                match self {
+                    Self::Unused => {}
+                    Self::Contiguous { base, len } => {
+                        if *len == 0 && cached_id.0 == 0 {
+                            *base = restored_id.0;
+                            *len = 1;
+                        } else if cached_id.0 == *len && restored_id.0 == *base + *len {
+                            *len += 1;
+                        } else {
+                            let mut table = BTreeMap::new();
+                            for offset in 0..*len {
+                                table.insert(
+                                    FunctionId::from_raw(offset),
+                                    FunctionId::from_raw(*base + offset),
+                                );
+                            }
+                            table.insert(cached_id, restored_id);
+                            *self = Self::Table(table);
+                        }
+                    }
+                    Self::Table(table) => {
+                        table.insert(cached_id, restored_id);
+                    }
+                }
+            }
+
+            fn get(&self, cached_id: FunctionId) -> Option<FunctionId> {
+                match self {
+                    Self::Unused => None,
+                    Self::Contiguous { base, len } => {
+                        (cached_id.0 < *len).then(|| FunctionId::from_raw(*base + cached_id.0))
+                    }
+                    Self::Table(table) => table.get(&cached_id).copied(),
+                }
+            }
+        }
+
+        let needs_function_ids = !facts.branches.is_empty()
+            || !facts.tests.is_empty()
+            || !facts.ts_components.is_empty();
+        let mut function_ids = if needs_function_ids {
+            FunctionIdRemap::Contiguous { base: 0, len: 0 }
+        } else {
+            FunctionIdRemap::Unused
+        };
+        let mut branch_ids = (!facts.coverage.is_empty()).then(BTreeMap::new);
         let defer = self.defer_syntax_metadata;
         debug_assert!(
             !self.deferred_metric_metadata,
@@ -4326,7 +4382,7 @@ impl AnalysisDb {
             branch.file = file;
             branch.function = branch
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             branch.decision_span.file = file;
             let restored_id = if defer {
                 let id = self.go_syntax_store_mut().push_branch(branch);
@@ -4335,14 +4391,16 @@ impl AnalysisDb {
             } else {
                 self.push_branch(branch)
             };
-            branch_ids.insert(cached_id, restored_id);
+            if let Some(table) = branch_ids.as_mut() {
+                table.insert(cached_id, restored_id);
+            }
         }
 
         for mut test in facts.tests {
             test.file = file;
             test.function = test
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             test.span.file = file;
             if defer {
                 let run_id = self.go_syntax_store_mut().push_test(test);
@@ -4352,14 +4410,16 @@ impl AnalysisDb {
             }
         }
 
-        for mut coverage in facts.coverage {
-            if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
-                coverage.branch = branch;
-                if defer {
-                    let run_id = self.metrics_store_mut().push_coverage(coverage);
-                    self.defer_fact_metadata(FactFamily::Coverage, run_id);
-                } else {
-                    self.push_coverage(coverage);
+        if let Some(branch_ids) = branch_ids {
+            for mut coverage in facts.coverage {
+                if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
+                    coverage.branch = branch;
+                    if defer {
+                        let run_id = self.metrics_store_mut().push_coverage(coverage);
+                        self.defer_fact_metadata(FactFamily::Coverage, run_id);
+                    } else {
+                        self.push_coverage(coverage);
+                    }
                 }
             }
         }
@@ -4368,7 +4428,7 @@ impl AnalysisDb {
             component.file = file;
             component.function = component
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             component.span.file = file;
             if defer {
                 let run_id = self.ts_syntax_store_mut().push_ts_component(component);

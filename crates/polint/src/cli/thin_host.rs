@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -554,8 +554,15 @@ pub(super) fn inspect_thin_sdk_rule_host(
     ))
 }
 
-struct SnapshotTempFile {
-    path: PathBuf,
+enum SnapshotTempFile {
+    /// Anonymous RAM-backed file inherited across `exec` on Linux and read by
+    /// the child via `/proc/self/fd/<fd>`. Avoids `/dev/shm` (which
+    /// `systemd-logind` `RemoveIPC=yes` can sweep mid-run) and leaks zero
+    /// files on `SIGKILL`.
+    #[cfg(target_os = "linux")]
+    Memfd { _file: fs::File, fd_path: PathBuf },
+    /// Private file under `std::env::temp_dir()`, removed on drop.
+    TempFile { path: PathBuf },
 }
 
 impl SnapshotTempFile {
@@ -564,39 +571,64 @@ impl SnapshotTempFile {
         db: &AnalysisDb,
         selection: SnapshotFactSelection,
     ) -> Result<Self> {
-        let dir = snapshot_temp_dir();
+        #[cfg(target_os = "linux")]
+        if Path::new("/proc/self/fd").is_dir()
+            && let Ok(fd) =
+                rustix::fs::memfd_create(c"polint-snap", rustix::fs::MemfdFlags::empty())
+        {
+            use std::os::fd::AsRawFd;
+
+            let file = fs::File::from(fd);
+            let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            write_snapshot_to_writer(&mut writer, header, db, selection)
+                .with_context(|| format!("failed to write snapshot {}", fd_path.display()))?;
+            writer
+                .flush()
+                .with_context(|| format!("failed to flush snapshot {}", fd_path.display()))?;
+            let mut file = writer
+                .into_inner()
+                .map_err(|error| error.into_error())
+                .with_context(|| format!("failed to flush snapshot {}", fd_path.display()))?;
+            file.seek(SeekFrom::Start(0))
+                .with_context(|| format!("failed to rewind snapshot {}", fd_path.display()))?;
+            return Ok(Self::Memfd {
+                _file: file,
+                fd_path,
+            });
+        }
+
+        let dir = std::env::temp_dir();
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!("polint-snap-{}-{seq}.bin", std::process::id());
         let path = dir.join(name);
         let file = open_private_file(&path)
             .with_context(|| format!("failed to create snapshot {}", path.display()))?;
-        let guard = Self { path };
+        let guard = Self::TempFile { path };
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         write_snapshot_to_writer(&mut writer, header, db, selection)
-            .with_context(|| format!("failed to write snapshot {}", guard.path.display()))?;
+            .with_context(|| format!("failed to write snapshot {}", guard.path().display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("failed to flush snapshot {}", guard.path().display()))?;
         Ok(guard)
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Memfd { fd_path, .. } => fd_path,
+            Self::TempFile { path } => path,
+        }
     }
 }
 
 impl Drop for SnapshotTempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn snapshot_temp_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
-        let shm = Path::new("/dev/shm");
-        if shm.is_dir() {
-            return shm.to_path_buf();
+        if let Self::TempFile { path } = self {
+            let _ = fs::remove_file(path);
         }
     }
-    std::env::temp_dir()
 }
 
 fn open_private_file(path: &Path) -> std::io::Result<fs::File> {

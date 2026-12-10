@@ -359,6 +359,33 @@ impl Cache {
         self.root.join(format!("{}.json", key.stable_id()))
     }
 
+    /// Opens a batch handle for binary per-file cache entries stored under
+    /// `self.root` as `<stable_id>.bin`. Verifies `self.root` once at batch open
+    /// and uses `openat`/`renameat` with `O_NOFOLLOW` on Unix so parallel file
+    /// reads and writes avoid repeated ancestor traversal and JSON re-parsing.
+    pub(crate) fn open_binary_batch(&self) -> BinaryFileCacheBatch {
+        if !self.enabled {
+            return BinaryFileCacheBatch::Disabled;
+        }
+        let existing_dir =
+            match crate::repo_fs::VerifiedDir::open_existing(&self.root, self.repo_root.as_deref())
+            {
+                Ok(dir) => dir,
+                Err(_) => return BinaryFileCacheBatch::UnsafeRoot,
+            };
+        BinaryFileCacheBatch::Active {
+            root: self.root.clone(),
+            repo_root: self.repo_root.clone(),
+            dir: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(dir) = existing_dir {
+                    let _ = lock.set(Ok(dir));
+                }
+                lock
+            },
+        }
+    }
+
     fn read_cache_file_to_string(&self, path: &Path) -> Result<Option<String>, CacheFileAccess> {
         if let Some(repo_root) = &self.repo_root {
             let Some(relative_path) = self.repo_relative_path(path) else {
@@ -416,6 +443,106 @@ impl Cache {
 enum CacheFileAccess {
     Unsafe,
     ReadFailed(PathBuf),
+}
+
+pub(crate) enum BinaryFileCacheBatch {
+    Disabled,
+    UnsafeRoot,
+    Active {
+        root: PathBuf,
+        repo_root: Option<PathBuf>,
+        dir: std::sync::OnceLock<Result<crate::repo_fs::VerifiedDir, String>>,
+    },
+}
+
+impl BinaryFileCacheBatch {
+    pub(crate) fn read_bytes_with_status(&self, key: &CacheKey) -> CacheReadOutcome<Vec<u8>> {
+        match self {
+            Self::Disabled => CacheReadOutcome {
+                value: None,
+                status: CacheReadStatus::Disabled,
+            },
+            Self::UnsafeRoot => CacheReadOutcome {
+                value: None,
+                status: CacheReadStatus::InvalidEvicted,
+            },
+            Self::Active { dir, .. } => {
+                // If the cache directory does not exist yet (cold run), every
+                // read is an immediate miss without touching the filesystem.
+                let Some(Ok(verified_dir)) = dir.get() else {
+                    return CacheReadOutcome {
+                        value: None,
+                        status: CacheReadStatus::Miss,
+                    };
+                };
+                let file_name = format!("{}.bin", key.stable_id());
+                match verified_dir.read_file_with_limit(&file_name, ANALYSIS_CACHE_MAX_BYTES) {
+                    Ok(Some(bytes)) => {
+                        if bytes.len() >= 4 && matches!(&bytes[..4], b"PLF1" | b"PLB1" | b"PLFC") {
+                            CacheReadOutcome {
+                                value: Some(bytes),
+                                status: CacheReadStatus::Hit,
+                            }
+                        } else {
+                            verified_dir.remove_file(&file_name);
+                            CacheReadOutcome {
+                                value: None,
+                                status: CacheReadStatus::InvalidEvicted,
+                            }
+                        }
+                    }
+                    Ok(None) => CacheReadOutcome {
+                        value: None,
+                        status: CacheReadStatus::Miss,
+                    },
+                    Err(crate::repo_fs::RepoFileReadError::EscapesRepo) => CacheReadOutcome {
+                        value: None,
+                        status: CacheReadStatus::InvalidEvicted,
+                    },
+                    Err(_) => {
+                        verified_dir.remove_file(&file_name);
+                        CacheReadOutcome {
+                            value: None,
+                            status: CacheReadStatus::InvalidEvicted,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_bytes_with_status(
+        &self,
+        key: &CacheKey,
+        bytes: &[u8],
+    ) -> Result<CacheWriteStatus> {
+        match self {
+            Self::Disabled => Ok(CacheWriteStatus::Disabled),
+            Self::UnsafeRoot => anyhow::bail!("cache root failed symlink or repository checks"),
+            Self::Active {
+                root,
+                repo_root,
+                dir,
+            } => {
+                let verified_dir = dir
+                    .get_or_init(|| {
+                        crate::repo_fs::VerifiedDir::create_and_open(root, repo_root.as_deref())
+                            .map_err(|error| error.to_string())
+                    })
+                    .as_ref()
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to prepare cache dir {}: {error}", root.display())
+                    })?;
+                let file_name = format!("{}.bin", key.stable_id());
+                verified_dir
+                    .write_file_atomic(&file_name, bytes)
+                    .with_context(|| {
+                        format!("failed to write cache {}", root.join(&file_name).display())
+                    })?;
+                Ok(CacheWriteStatus::Written)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1485,6 +1612,85 @@ mod tests {
                 .expect_err("symlink cache parent should fail");
 
             assert!(format!("{error:#}").contains("path escapes repository root"));
+            assert!(!outside.path().join("cache/analysis").exists());
+        }
+
+        #[test]
+        fn binary_batch_round_trips_evicts_corrupt_entries_and_respects_disabled() {
+            let temp = tempfile::tempdir().unwrap();
+            let key = key();
+
+            let disabled = Cache::default_for_repo(temp.path(), false).open_binary_batch();
+            assert_eq!(
+                disabled.read_bytes_with_status(&key).status,
+                CacheReadStatus::Disabled
+            );
+            assert_eq!(
+                disabled.write_bytes_with_status(&key, b"PLF1ok").unwrap(),
+                CacheWriteStatus::Disabled
+            );
+            assert!(!temp.path().join(".polint/cache").exists());
+
+            let cache = Cache::default_for_repo(temp.path(), true);
+            let cold_batch = cache.open_binary_batch();
+            assert_eq!(
+                cold_batch.read_bytes_with_status(&key).status,
+                CacheReadStatus::Miss
+            );
+            let payload = crate::bin_codec::fast_to_vec_with_capacity(&vec![1u32, 2, 3], 16)
+                .expect("encode PLF1");
+            assert_eq!(
+                cold_batch.write_bytes_with_status(&key, &payload).unwrap(),
+                CacheWriteStatus::Written
+            );
+
+            let warm_batch = cache.open_binary_batch();
+            let hit = warm_batch.read_bytes_with_status(&key);
+            assert_eq!(hit.status, CacheReadStatus::Hit);
+            assert_eq!(hit.value.as_deref(), Some(payload.as_slice()));
+
+            let bin_path = cache.root().join(format!("{}.bin", key.stable_id()));
+            fs::write(&bin_path, b"BAD!").unwrap();
+            let corrupt = warm_batch.read_bytes_with_status(&key);
+            assert_eq!(corrupt.status, CacheReadStatus::InvalidEvicted);
+            assert!(corrupt.value.is_none());
+            assert!(!bin_path.exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn binary_batch_rejects_symlink_entry_and_symlink_cache_parent() {
+            let temp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let cache = Cache::default_for_repo(temp.path(), true);
+            let key = key();
+            fs::create_dir_all(cache.root()).unwrap();
+            let outside_file = outside.path().join("entry.bin");
+            fs::write(&outside_file, b"PLF1secret").unwrap();
+            let bin_path = cache.root().join(format!("{}.bin", key.stable_id()));
+            std::os::unix::fs::symlink(&outside_file, &bin_path).unwrap();
+
+            let batch = cache.open_binary_batch();
+            let outcome = batch.read_bytes_with_status(&key);
+            assert_eq!(outcome.status, CacheReadStatus::InvalidEvicted);
+            assert!(outcome.value.is_none());
+            assert!(bin_path.exists());
+            assert!(outside_file.exists());
+
+            let escaped_temp = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), escaped_temp.path().join(".polint"))
+                .unwrap();
+            let escaped_cache = Cache::default_for_repo(escaped_temp.path(), true);
+            let escaped_batch = escaped_cache.open_binary_batch();
+            assert_eq!(
+                escaped_batch.read_bytes_with_status(&key).status,
+                CacheReadStatus::InvalidEvicted
+            );
+            assert!(
+                escaped_batch
+                    .write_bytes_with_status(&key, b"PLF1payload")
+                    .is_err()
+            );
             assert!(!outside.path().join("cache/analysis").exists());
         }
     }

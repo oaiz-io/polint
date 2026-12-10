@@ -396,18 +396,18 @@ impl LayerCacheStore {
         if !self.manifest_metadata_is_supported(manifest, &manifest.key) {
             return Err(anyhow!("unsupported layer cache manifest metadata"));
         }
-        self.write_json_bytes_inner(&manifest.key, manifest, payload)
+        self.write_json_bytes_inner(&manifest.key, manifest, &payload)
     }
 
     pub(crate) fn write_json_bytes(
         &self,
         manifest: &LayerCacheManifest,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> Result<LayerCacheWriteStatus> {
         if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
             return Err(anyhow!("unsupported layer cache manifest schema"));
         }
-        let payload_digest = payload_digest_for_bytes(&payload)?;
+        let payload_digest = payload_digest_for_bytes(payload)?;
         if payload_digest != manifest.payload_digest {
             return Err(anyhow!("layer cache payload digest mismatch"));
         }
@@ -421,7 +421,7 @@ impl LayerCacheStore {
         &self,
         key: &LayerKey,
         manifest: &LayerCacheManifest,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> Result<LayerCacheWriteStatus> {
         if !self.enabled {
             return Ok(LayerCacheWriteStatus::BypassedDisabled);
@@ -672,7 +672,8 @@ impl LayerCacheStore {
     where
         T: Serialize,
     {
-        self.write_json_bytes_inner(key, manifest, crate::bin_codec::to_vec(value)?)
+        let bytes = crate::bin_codec::to_vec(value)?;
+        self.write_json_bytes_inner(key, manifest, &bytes)
     }
 
     #[cfg(test)]
@@ -684,7 +685,8 @@ impl LayerCacheStore {
     where
         T: Serialize,
     {
-        self.write_json_bytes_inner(&manifest.key, manifest, crate::bin_codec::to_vec(value)?)
+        let bytes = crate::bin_codec::to_vec(value)?;
+        self.write_json_bytes_inner(&manifest.key, manifest, &bytes)
     }
 }
 

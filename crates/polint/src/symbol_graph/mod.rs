@@ -892,7 +892,7 @@ fn write_symbol_graph_layer_payload(
         Vec::new(),
     );
 
-    match store.write_json_bytes(&manifest, payload_bytes) {
+    match store.write_json_bytes(&manifest, &payload_bytes) {
         Ok(LayerCacheWriteStatus::Written) => stats.record_write(),
         Ok(LayerCacheWriteStatus::BypassedDisabled) => stats.record_disabled_bypass(),
         Err(error) => diagnostics.push(cache_write_diagnostic("symbol graph layer", error)),
