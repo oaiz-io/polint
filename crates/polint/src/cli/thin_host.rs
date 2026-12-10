@@ -756,7 +756,47 @@ fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use super::SnapshotTempFile;
+    use super::{SnapshotTempFile, read_cached_probe, write_cached_probe};
+    use crate::cache::CacheLayout;
+    use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
+
+    /// A probe is reused only for the binary it was taken of: a rebuilt host
+    /// (another length or modification time) is probed again, so a rule added
+    /// to the pack is planned.
+    #[test]
+    fn a_cached_probe_answers_only_for_the_same_binary_identity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = CacheLayout::from_root(temp.path());
+        let info = HostInfo::collect(&[], HostExecutionMode::ThinSdk);
+        let path = "/repo/.polint/cache/rules-target/release/host";
+        write_cached_probe(&layout, path.to_string(), 100, 7, Some(&info));
+
+        let cached = read_cached_probe(&layout, path, 100, 7).expect("same binary hits");
+        assert_eq!(
+            cached.map(|info| info.protocol_version),
+            Some(info.protocol_version)
+        );
+        assert!(
+            read_cached_probe(&layout, path, 101, 7).is_none(),
+            "length changed"
+        );
+        assert!(
+            read_cached_probe(&layout, path, 100, 8).is_none(),
+            "mtime changed"
+        );
+        assert!(
+            read_cached_probe(&layout, "/other/host", 100, 7).is_none(),
+            "another binary"
+        );
+
+        write_cached_probe(&layout, path.to_string(), 100, 9, None);
+        assert_eq!(
+            read_cached_probe(&layout, path, 100, 9).map(|info| info.is_some()),
+            Some(false),
+            "a binary that is not a thin host is remembered as such"
+        );
+    }
+
     use crate::core::AnalysisDb;
     use crate::snapshot_protocol::snapshot_layout;
     use crate::snapshot_protocol::{SnapshotFactSelection, write_snapshot_to_writer};

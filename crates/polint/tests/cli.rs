@@ -14807,6 +14807,47 @@ fn main() -> ExitCode {
         delegated, thin_check,
         "a directly run thin host reports what `polint check` reports"
     );
+    // A rule added to the pack after a check is planned on the next one: the
+    // rebuilt host is probed again rather than answered from the probe cache.
+    let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
+    let source = std::fs::read_to_string(&main_rs).unwrap();
+    let source = source.replace(
+        "polint::runner::run_cli(vec![thin_import_and_guard()])",
+        "polint::runner::run_cli(vec![thin_import_and_guard(), thin_added_after_first_check()])",
+    ) + r#"
+#[polint::rule(
+    id = "local/thin-added-after-first-check",
+    description = "Registered after the pack's first check",
+    severity = "warn"
+)]
+fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "added rule ran");
+    }
+    Ok(())
+}
+"#;
+    std::fs::write(&main_rs, source).unwrap();
+    let after_edit = stdout_string(
+        polint_cmd()
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        after_edit.contains("added rule ran"),
+        "the rule added after the first check runs: {after_edit}"
+    );
+
     let missing = direct(&thin_dir.path().join("no-such-polint")).failure();
     assert!(
         String::from_utf8_lossy(&missing.get_output().stderr).contains("could not spawn"),
