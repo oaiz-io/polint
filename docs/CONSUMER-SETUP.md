@@ -20,6 +20,20 @@ binary fact snapshot to the compiled rule host, and answers policy/data-flow
 queries over framed RPC. Existing packs that keep default features continue to
 work through the embedded-engine host path.
 
+A thin-SDK host must be run by a `polint` engine that speaks its snapshot
+protocol. `polint check` reports a host built for another protocol as an error
+naming both versions, and a host run directly (`cargo run -- check`) refuses to
+hand its run to an engine that cannot run it; keep the `polint` CLI and the rule
+pack's `polint` dependency on the same release.
+
+The thin SDK keeps the SDK's types and signatures. It leaves out optional
+features of two dependencies that only the engine needs: `toml` parsing
+(`str::parse::<RuleConfigValue>()`, `toml::from_str`) and insertion-ordered
+`serde_json` maps (`preserve_order`; maps iterate in key order). A rule crate
+that uses either adds it to its own manifest, for example
+`toml = { version = "1", features = ["parse"] }`, and Cargo enables it for
+`polint` too. Structured evidence is written in schema key order in both modes.
+
 If `polint check` fails while compiling `.polint/rules` with an MSRV error, align
 `rust-toolchain.toml` (or your CI image) with that MSRV, or pin the compiler for
 the child `cargo` process (see below).

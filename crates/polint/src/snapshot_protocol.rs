@@ -1657,6 +1657,37 @@ mod snapshot_encode_tests {
         }
     }
 
+    /// The bytes of a fixed snapshot: the header with a configured rule's
+    /// options and settings, and the files, imports, call graph and source
+    /// sections. A host built for one format misreads another without an error,
+    /// so any change to these bytes is a new wire format: bump
+    /// `SNAPSHOT_PROTOCOL_VERSION` and this pin together. Unix only: file
+    /// paths cross the wire as bytes there and as text elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn wire_format_is_pinned_to_the_protocol_version() {
+        let mut options = crate::core::RuleOptions::default();
+        options.max = Some(57);
+        options.files = vec!["src/**".to_string()];
+        options
+            .settings
+            .insert("enforce".to_string(), toml::Value::Boolean(true));
+        let mut header = snapshot_layout::header(true);
+        header.options.insert(
+            "local/a".to_string(),
+            super::WireRuleOptions::from_options(&options).expect("wire options"),
+        );
+        let mut bytes = Vec::new();
+        write_snapshot_to_writer(&mut bytes, &header, &db(), selection(true))
+            .expect("encode snapshot");
+        let digest = crate::bin_codec::fast_hash_128_hex(b"snapshot-wire-format", &bytes);
+        assert_eq!(
+            (SNAPSHOT_PROTOCOL_VERSION, digest.as_str()),
+            (1, "2d59fe2107ae96826390ad10ae59a897"),
+            "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin"
+        );
+    }
+
     #[test]
     fn encoded_snapshot_follows_the_sectioned_layout() {
         let db = db();
