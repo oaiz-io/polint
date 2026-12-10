@@ -666,13 +666,14 @@ pub fn stable_key_from_parts<V: AsRef<str>>(
     family: FactFamily,
     parts: &[(&str, V)],
 ) -> StableKeyId {
-    let mut borrowed = parts
-        .iter()
-        .map(|(label, value)| (*label, value.as_ref()))
-        .collect::<Vec<_>>();
-    let mut text = String::new();
-    write_stable_key_text(&mut text, family, &mut borrowed);
-    interner.intern(text)
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut text = cell.borrow_mut();
+        write_stable_key_text_from_parts(&mut text, family, parts);
+        interner.intern(text.as_str())
+    })
 }
 
 /// Canonical stable-key text for `family` and `parts`, **without interning it**.
@@ -686,13 +687,30 @@ pub fn stable_key_text_from_parts<V: AsRef<str>>(
     family: FactFamily,
     parts: &[(&str, V)],
 ) -> String {
-    let mut borrowed = parts
-        .iter()
-        .map(|(label, value)| (*label, value.as_ref()))
-        .collect::<Vec<_>>();
     let mut text = String::new();
-    write_stable_key_text(&mut text, family, &mut borrowed);
+    write_stable_key_text_from_parts(&mut text, family, parts);
     text
+}
+
+fn write_stable_key_text_from_parts<V: AsRef<str>>(
+    buffer: &mut String,
+    family: FactFamily,
+    parts: &[(&str, V)],
+) {
+    const INLINE_CAP: usize = 8;
+    if parts.len() <= INLINE_CAP {
+        let mut stack = [("", ""); INLINE_CAP];
+        for (slot, (label, value)) in stack.iter_mut().zip(parts.iter()) {
+            *slot = (*label, value.as_ref());
+        }
+        write_stable_key_text(buffer, family, &mut stack[..parts.len()]);
+    } else {
+        let mut borrowed = Vec::with_capacity(parts.len());
+        for (label, value) in parts {
+            borrowed.push((*label, value.as_ref()));
+        }
+        write_stable_key_text(buffer, family, &mut borrowed);
+    }
 }
 
 /// Writes the canonical stable-key text for `family` and `parts` into `buffer`,
@@ -706,26 +724,93 @@ pub fn stable_key_text_from_parts<V: AsRef<str>>(
 /// Callers reuse one buffer across many facts; the text is only copied when a
 /// key turns out to be new.
 pub fn write_stable_key_text(buffer: &mut String, family: FactFamily, parts: &mut [(&str, &str)]) {
-    parts.sort_by(|left, right| left.0.cmp(right.0));
+    match parts.len() {
+        0 | 1 => {}
+        2 => {
+            if parts[0].0 > parts[1].0 {
+                parts.swap(0, 1);
+            }
+        }
+        n if n <= 16 => {
+            for i in 1..n {
+                let mut j = i;
+                while j > 0 && parts[j - 1].0 > parts[j].0 {
+                    parts.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        }
+        _ => parts.sort_by(|left, right| left.0.cmp(right.0)),
+    }
+
+    let family_label = family.label();
+    let compact = family.compacts_long_part_values();
+    let mut needed = decimal_len(family_label.len()) + 1 + family_label.len();
+    for (label, value) in parts.iter() {
+        let val_len = if compact && value.len() > COMPACT_PART_VALUE_MAX_BYTES {
+            33
+        } else {
+            value.len()
+        };
+        needed +=
+            1 + decimal_len(label.len()) + 1 + label.len() + 1 + decimal_len(val_len) + 1 + val_len;
+    }
 
     buffer.clear();
-    push_length_prefixed(buffer, family.label());
-    let compact = family.compacts_long_part_values();
+    if buffer.capacity() < needed {
+        buffer.reserve(needed);
+    }
+    push_length_prefixed(buffer, family_label);
     for (label, value) in parts.iter() {
         buffer.push('|');
         push_length_prefixed(buffer, label);
         buffer.push('=');
         if compact && value.len() > COMPACT_PART_VALUE_MAX_BYTES {
-            push_length_prefixed(buffer, &compact_part_value(value));
+            let compacted = compact_part_value_bytes(value);
+            let compacted_str = std::str::from_utf8(&compacted).expect("compacted digest is ASCII");
+            push_length_prefixed(buffer, compacted_str);
         } else {
             push_length_prefixed_path(buffer, value);
         }
     }
 }
 
+#[inline]
+fn decimal_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
 /// The longest part value a compacting family embeds verbatim; see
 /// [`FactFamily::compacts_long_part_values`].
 pub const COMPACT_PART_VALUE_MAX_BYTES: usize = 64;
+
+fn compact_part_value_bytes(value: &str) -> [u8; 33] {
+    use sha2::{Digest, Sha256};
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut hasher = Sha256::new();
+    let mut rest = value;
+    while let Some(index) = rest.find('\\') {
+        hasher.update(&rest.as_bytes()[..index]);
+        hasher.update(b"/");
+        rest = &rest[index + 1..];
+    }
+    hasher.update(rest.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 33];
+    out[0] = b'#';
+    for (i, &byte) in digest[..16].iter().enumerate() {
+        out[1 + i * 2] = HEX[usize::from(byte >> 4)];
+        out[2 + i * 2] = HEX[usize::from(byte & 0x0f)];
+    }
+    out
+}
 
 /// The digest form of a long key part value: `#` followed by the first 128 bits
 /// of the SHA-256 of the value (with `\` folded to `/`, as every key value is),
@@ -737,24 +822,8 @@ pub const COMPACT_PART_VALUE_MAX_BYTES: usize = 64;
 /// No value is ever parsed back out of a key, so nothing reads the digest but
 /// equality and ordering.
 pub fn compact_part_value(value: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    let mut rest = value;
-    while let Some(index) = rest.find('\\') {
-        hasher.update(&rest.as_bytes()[..index]);
-        hasher.update(b"/");
-        rest = &rest[index + 1..];
-    }
-    hasher.update(rest.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(33);
-    out.push('#');
-    for byte in &digest[..16] {
-        out.push(char::from_digit(u32::from(byte >> 4), 16).expect("a nibble is a hex digit"));
-        out.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("a nibble is a hex digit"));
-    }
-    out
+    let bytes = compact_part_value_bytes(value);
+    String::from_utf8(bytes.to_vec()).expect("compacted digest is ASCII")
 }
 
 /// A key's text as another composed key embeds it: verbatim when short, by

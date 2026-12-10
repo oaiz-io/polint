@@ -43,6 +43,8 @@ struct StoredCall {
     spread_from: Option<usize>,
     result: Option<PtVarId>,
     precision: PointsToPrecision,
+    #[serde(default)]
+    copies: Vec<(ObjectTokenId, ObjectTokenId)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +93,7 @@ pub(crate) fn write(
                 spread_from: call.spread_from,
                 result: call.result,
                 precision: call.precision,
+                copies: call.copies.clone(),
             })
             .collect(),
         signatures: calls
@@ -150,6 +153,7 @@ pub(crate) fn read(
             spread_from: call.spread_from,
             result: call.result,
             precision: call.precision,
+            copies: call.copies,
         })
         .collect();
     let signatures = input
@@ -282,6 +286,7 @@ mod tests {
                 spread_from: None,
                 result: Some(PtVarId(3)),
                 precision: PointsToPrecision::FlowInsensitive,
+                copies: Vec::new(),
             }],
             signatures: BTreeMap::from([(
                 ObjectTokenId(7),

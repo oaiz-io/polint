@@ -12,9 +12,13 @@
 //! that the graph names the rows' callee there and keeps the earlier callee
 //! everywhere else.
 
+pub(crate) mod copies;
 pub(crate) mod described;
 #[cfg(feature = "lang-typescript")]
 mod lower;
+
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// The field a call reads its callee `o[k]` through when the rows cannot
 /// fold `k`. It stands for the elements of `o` when `o` is an array the
@@ -160,6 +164,36 @@ pub(crate) struct TsValueFlows {
     /// it unconditionally. An outside instance without each of them is not
     /// read through it.
     pub(crate) required: Vec<(FlowVar, Vec<Box<str>>)>,
+    /// The functions of the file that make closures over their own bindings
+    /// and can be copied for one call; see [`copies`].
+    pub(crate) factories: Vec<FunctionExtent>,
+    /// The number of [`FlowVar::Temp`] variables the rows use: a copy numbers
+    /// its own from here.
+    pub(crate) temps: u32,
+    /// The copies of functions made for one call each, by the span that names
+    /// the copy, with the span of the function copied; see [`copies`].
+    pub(crate) copied_functions: BTreeMap<FlowSpan, FlowSpan>,
+    /// The index of the first call made by a copy, once one is made: every
+    /// call from it on is in a copy.
+    pub(crate) first_copied_call: Option<usize>,
+}
+
+/// Where the lowering of one function wrote: the rows, calls and other lists
+/// of its body and the bodies of the functions in it, each a range of the
+/// file's list, and the bindings declared in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FunctionExtent {
+    pub(crate) span: FlowSpan,
+    pub(crate) rows: Range<usize>,
+    pub(crate) calls: Range<usize>,
+    pub(crate) functions: Range<usize>,
+    pub(crate) rests: Range<usize>,
+    pub(crate) required: Range<usize>,
+    pub(crate) rewritten: Range<usize>,
+    pub(crate) temps: Range<u32>,
+    /// The bindings declared in the function, by symbol, ascending. Nothing
+    /// outside the extent reads or writes them.
+    pub(crate) locals: Vec<u32>,
 }
 
 /// Lowers a file that was not lowered during extraction.
