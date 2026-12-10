@@ -43,7 +43,12 @@ fn references_with_status<'a>(
         .iter()
         .filter(move |reference| reference.status == status)
         .collect::<Vec<_>>();
+    #[cfg(feature = "engine")]
     matched.sort_by(|left, right| reference_order(interner, left, right));
+    #[cfg(not(feature = "engine"))]
+    crate::internal_core::sort_by_dyn(&mut matched, |left, right| {
+        reference_order(interner, left, right)
+    });
     matched.into_iter()
 }
 

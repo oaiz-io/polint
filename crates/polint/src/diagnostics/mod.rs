@@ -101,7 +101,7 @@ pub fn diagnostics_from_json_report(s: &str) -> Result<Vec<Diagnostic>, serde_js
 }
 
 pub(crate) fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
-    diagnostics.sort_by(|a, b| {
+    crate::internal_core::sort_by_dyn(diagnostics, |a, b| {
         (
             a.file.as_str(),
             a.range.start_line,

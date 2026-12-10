@@ -869,7 +869,7 @@ fn encode_event_pattern_list(label: &str, patterns: &[EventPattern]) -> String {
         .iter()
         .map(|pattern| encode_event_pattern("pattern", pattern))
         .collect::<Vec<_>>();
-    encoded.sort();
+    crate::internal_core::sort_dyn(&mut encoded);
     format!("{}=[{}]", encode_str(label), encoded.join("|"))
 }
 
@@ -928,7 +928,7 @@ fn encode_string_set(values: &[String]) -> String {
         .iter()
         .map(|value| encode_str(value))
         .collect::<Vec<_>>();
-    values.sort();
+    crate::internal_core::sort_dyn(&mut values);
     values.dedup();
     values.join(",")
 }

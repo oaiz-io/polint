@@ -450,6 +450,7 @@ impl StableKeyInterner {
     /// key text is resolved once per row and wide rows are moved at most once.
     /// Runs on the calling thread, so the view rules of [`read_view`](Self::read_view)
     /// hold as long as `key` and `rest` do not touch this interner.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn sort_by_key_text<T, R: Ord>(
         &self,
         rows: &mut [T],

@@ -567,7 +567,10 @@ fn longest_first_order(rules: &[Rule], timings: &RuleTimings) -> Option<Vec<usiz
         return None;
     }
     let mut order: Vec<usize> = (0..rules.len()).collect();
-    order.sort_by_key(|&index| (recorded[index].is_some(), Reverse(recorded[index])));
+    crate::internal_core::sort_by_dyn(&mut order, |&left, &right| {
+        (recorded[left].is_some(), Reverse(recorded[left]))
+            .cmp(&(recorded[right].is_some(), Reverse(recorded[right])))
+    });
     Some(order)
 }
 
