@@ -1336,3 +1336,92 @@ one.call(); two.call();
         "reassigned capture",
     );
 }
+
+/// A factory copied for each call that makes a grouping function, as
+/// underscore's `group` is: the callback each copy passes to `each` is a copy
+/// of `visit`, and `func.call` in `optimize` reaches every copy.
+const GROUPING_FACTORY: &str = r#"
+function optimize(func, context) {
+  return function optimized(value, index) { return func.call(context, value, index); };
+}
+function each(obj, f, context) {
+  const g = optimize(f, context);
+  for (let i = 0; i < obj.length; i++) { g(obj[i], i); }
+}
+function group(behavior, partition) {
+  return function grouped(obj, iteratee) {
+    const result = partition ? [[], []] : {};
+    each(obj, function visit(value, index) {
+      behavior(result, value, iteratee(value, index));
+    });
+    return result;
+  };
+}
+const groupBy = group(function byGroup(r, v, k) { (r[k] || (r[k] = [])).push(v); });
+const indexBy = group(function byIndex(r, v, k) { r[k] = v; });
+const countBy = group(function byCount(r, v, k) { r[k] = (r[k] || 0) + 1; });
+const partition = group(function byPass(r, v, pass) { r[pass ? 0 : 1].push(v); }, true);
+groupBy([1, 2], function first(x) { return x % 2; });
+indexBy([1, 2], function second(x) { return x; });
+countBy([1, 2], function third(x) { return x > 1; });
+partition([1, 2], function fourth(x) { return x > 1; });
+"#;
+
+/// The grouping factory with the rest of a package beside it, which leaves
+/// copying the factory for its four calls within the package's budget.
+fn grouping_package() -> String {
+    let rest = (0..200)
+        .map(|n| format!("const z{n} = {{ a: {n} }}; z{n}.b = z{n}.a;\n"))
+        .collect::<String>();
+    format!("{GROUPING_FACTORY}{rest}")
+}
+
+/// A call that reaches a copied function reaches the function itself, once:
+/// the copies of `visit` that `func.call` reaches give one edge, as every
+/// other edge is one fact.
+// Node: `groupBy([1, 2], first)` calls `visit` through `func.call` twice.
+#[test]
+fn a_call_reaching_copies_of_a_function_gives_one_edge() {
+    let source = grouping_package();
+    let temp = tempfile::tempdir().expect("temp dir");
+    std::fs::write(temp.path().join("main.js"), &source).expect("write source");
+    let output = run(temp.path(), REFINED);
+    let db = &output.db;
+    let mut seen = BTreeMap::new();
+    for edge in db.refined_call_edges() {
+        let identity = (
+            edge.site,
+            edge.caller,
+            edge.target_function,
+            edge.target_symbol,
+            edge.synthetic_target.clone(),
+            edge.status,
+            edge.reason,
+            edge.precision,
+        );
+        *seen.entry(identity).or_insert(0_usize) += 1;
+    }
+    let repeated = seen.values().filter(|count| **count > 1).count();
+    assert_eq!(repeated, 0, "edges given more than once");
+
+    // The `CallGraph` view serves the edge once as well.
+    let start = u32::try_from(source.rfind("func.call(").expect("the site")).expect("small");
+    let index = db.call_graph_index();
+    let served = (0..u32::try_from(index.edges.len()).expect("few edges"))
+        .map(|id| index.edge(db, id))
+        .filter(|edge| edge.span.start_byte == start)
+        .filter_map(|edge| edge.function)
+        .collect::<Vec<_>>();
+    let distinct = served.iter().collect::<BTreeSet<_>>();
+    assert!(!served.is_empty(), "the site has edges");
+    assert_eq!(served.len(), distinct.len(), "the view repeats an edge");
+
+    let answer = served_with(&source, "func.call(context, value, index)", REFINED);
+    let named = |names: &BTreeSet<String>| names.iter().cloned().collect::<Vec<_>>().join(", ");
+    assert!(
+        answer.conservative.contains("visit") && answer.exact.is_empty(),
+        "exact [{}], conservative [{}]",
+        named(&answer.exact),
+        named(&answer.conservative)
+    );
+}

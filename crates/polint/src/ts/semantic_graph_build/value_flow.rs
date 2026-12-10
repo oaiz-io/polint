@@ -104,6 +104,8 @@ struct Pending {
     returns: HashSet<SemanticNodeId>,
     /// Call sites in a factory that copies share; see `FileProjection::call`.
     shared: HashSet<SemanticNodeId>,
+    /// The model edges added so far; see `FileProjection::push_model_edge`.
+    model_edges: HashSet<ConstraintKind>,
 }
 
 impl GraphBuilder {
@@ -428,6 +430,7 @@ impl GraphBuilder {
             named,
             returns,
             shared,
+            model_edges: _,
         } = pending;
         // At a site copies share, the earlier calls bind at a place of their
         // own as well: it holds what the earlier projections wrote into the
@@ -780,17 +783,7 @@ impl FileProjection<'_, '_> {
                     if let Token::Function(file, span) = token
                         && let Some(target) = self.function_target(*file, *span)
                     {
-                        self.push(ConstraintKind::ModelEdge {
-                            source,
-                            target,
-                            language: "javascript".into(),
-                            scope: self.path.clone(),
-                            confidence: "conservative".into(),
-                            evidence: vec![
-                                format!("{}{model}", platform::EVIDENCE_PREFIX),
-                                platform::digest_evidence(),
-                            ],
-                        });
+                        self.push_model_edge(source, target, model);
                     }
                 }
             }
@@ -1228,17 +1221,7 @@ impl FileProjection<'_, '_> {
                 src: value,
             });
             if let Some(source) = source {
-                self.push(ConstraintKind::ModelEdge {
-                    source,
-                    target,
-                    language: "javascript".into(),
-                    scope: self.path.clone(),
-                    confidence: "conservative".into(),
-                    evidence: vec![
-                        format!("{}accessor", platform::EVIDENCE_PREFIX),
-                        platform::digest_evidence(),
-                    ],
-                });
+                self.push_model_edge(source, target, "accessor");
             }
         }
         let callsite = self.place(format!("accessor#{}:{}#{index}", call.site.0, call.site.1));
@@ -1274,6 +1257,30 @@ impl FileProjection<'_, '_> {
         let _ = self.identity_buf.write_fmt(args);
         self.builder
             .value_flow_place(self.interner, self.next_place, &self.identity_buf)
+    }
+
+    /// Adds the conservative edge the platform model `model` gives from the
+    /// call site `source` to `target`, once. The copies of a function are that
+    /// function, so a model that finds the function and its copies at one site
+    /// gives one edge. The row keeps its number either way, so a merged edge
+    /// leaves the identities of the rows after it as they are.
+    fn push_model_edge(&mut self, source: SemanticNodeId, target: SemanticNodeId, model: &str) {
+        let kind = ConstraintKind::ModelEdge {
+            source,
+            target,
+            language: "javascript".into(),
+            scope: self.path.clone(),
+            confidence: "conservative".into(),
+            evidence: vec![
+                format!("{}{model}", platform::EVIDENCE_PREFIX),
+                platform::digest_evidence(),
+            ],
+        };
+        if self.pending.model_edges.insert(kind.clone()) {
+            self.push(kind);
+        } else {
+            self.rows += 1;
+        }
     }
 
     fn push(&mut self, kind: ConstraintKind) {
