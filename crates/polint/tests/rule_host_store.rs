@@ -590,3 +590,32 @@ fn checkouts_with_identically_named_rule_packs_each_run_their_own_host() {
         );
     }
 }
+
+/// A thin-SDK host built for another snapshot protocol cannot be run by this
+/// engine; the check fails naming both sides instead of falling back to a path
+/// that cannot run it either.
+#[test]
+fn a_thin_host_of_another_protocol_fails_naming_both_versions() {
+    let workspace = fixture_workspace();
+    write_file(
+        &workspace.path().join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    if std::env::args().nth(1).as_deref() == Some("__polint-host-info") {
+        print!("{}\n", r#"{"magic":"polint-host-info-v1","protocol_version":999,"sdk_version":"9.9.9","mode":"ThinSdk","entries":[]}"#);
+        return;
+    }
+    print!("{}\n", r#"{"diagnostics":[]}"#);
+}
+"##,
+    );
+    let failed = polint_cmd()
+        .current_dir(workspace.path())
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("polint 9.9.9 SDK") && stderr.contains("protocol 999"),
+        "the error names the host's SDK and protocol, got: {stderr}"
+    );
+}

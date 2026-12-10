@@ -431,6 +431,9 @@ fn execute_snapshot_child(
                 final_response = Some(response);
                 break;
             }
+            // The host closed its output before a whole frame: it exited
+            // without reporting, which the missing result below names.
+            Err(error) if ends_at_closed_stream(&error) => break,
             Err(error) => {
                 protocol_error = Some(error);
                 break;
@@ -449,6 +452,19 @@ fn execute_snapshot_child(
     })?;
     let stderr = stderr_handle.join().unwrap_or_default();
 
+    // A broken reply stream is the cause when there is one: the host then fails
+    // only because the engine stopped answering it.
+    if let Some(error) = protocol_error {
+        return Err(error).with_context(|| {
+            format!(
+                "thin-SDK rule host protocol failed for {} (host {status}); standard output \
+                 carries engine replies, so a rule must not print to it\nhost stderr:\n{}",
+                manifest.display(),
+                String::from_utf8_lossy(&stderr).trim_end()
+            )
+        });
+    }
+
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr);
         bail!(rules_host_error::rules_host_error_message(
@@ -461,20 +477,19 @@ fn execute_snapshot_child(
 
     forward_rule_host_stderr(&stderr);
 
-    if let Some(error) = protocol_error {
-        return Err(error).with_context(|| {
-            format!(
-                "thin-SDK rule host protocol failed for {}",
-                manifest.display()
-            )
-        });
-    }
-
     final_response.with_context(|| {
         format!(
             "thin-SDK rule host {} exited without sending results",
             manifest.display()
         )
+    })
+}
+
+fn ends_at_closed_stream(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
     })
 }
 

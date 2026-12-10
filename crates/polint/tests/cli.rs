@@ -14644,6 +14644,12 @@ fn thin_import_and_guard(
     call_graph: CallGraph<'_>,
     control_flow: ControlFlow<'_>,
 ) -> RuleResult {
+    if std::env::var_os("POLINT_TEST_RULE_EXITS_EARLY").is_some() {
+        std::process::exit(0);
+    }
+    if std::env::var_os("POLINT_TEST_RULE_PRINTS").is_some() {
+        println!("debug output from a rule");
+    }
     let mut byte = [0_u8; 1];
     let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
     let prefix = ctx
@@ -14768,6 +14774,42 @@ fn main() -> ExitCode {
         delegated, thin_check,
         "a directly run thin host reports what `polint check` reports"
     );
+    let missing = direct(&thin_dir.path().join("no-such-polint")).failure();
+    assert!(
+        String::from_utf8_lossy(&missing.get_output().stderr).contains("could not spawn"),
+        "a missing engine binary is named in the error"
+    );
+
+    // A host that stops before reporting, or writes into the reply stream,
+    // fails the check instead of hanging or passing.
+    for (variable, expected) in [
+        (
+            "POLINT_TEST_RULE_EXITS_EARLY",
+            "exited without sending results",
+        ),
+        ("POLINT_TEST_RULE_PRINTS", "protocol failed"),
+    ] {
+        let failed = polint_cmd()
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env(variable, "1")
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ])
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains(expected),
+            "{variable}: expected `{expected}`, got: {stderr}"
+        );
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
