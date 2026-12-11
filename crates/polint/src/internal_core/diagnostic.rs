@@ -313,7 +313,7 @@ impl Serialize for CanonicalEvidenceNode<'_> {
         if self.is_array {
             use serde::ser::SerializeSeq as _;
             let Some(items) = self.value.as_array() else {
-                return self.value.serialize(serializer);
+                return PortableJson(self.value).serialize(serializer);
             };
             let mut seq = serializer.serialize_seq(Some(items.len()))?;
             for item in items {
@@ -330,6 +330,53 @@ impl Serialize for CanonicalEvidenceNode<'_> {
     }
 }
 
+/// A JSON value written the same way whichever `serde_json` features a build
+/// enables: numbers as plain integers or floats rather than through
+/// `serde_json::Number`, which `arbitrary_precision` writes as a private
+/// structure that a build without that feature reads as an object. A thin rule
+/// host and the engine are separate builds, so evidence crossing between them
+/// must not depend on either one's features.
+struct PortableJson<'a>(&'a serde_json::Value);
+
+impl Serialize for PortableJson<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::{SerializeMap as _, SerializeSeq as _};
+        match self.0 {
+            serde_json::Value::Null => serializer.serialize_unit(),
+            serde_json::Value::Bool(value) => serializer.serialize_bool(*value),
+            serde_json::Value::Number(number) => {
+                if let Some(value) = number.as_u64() {
+                    serializer.serialize_u64(value)
+                } else if let Some(value) = number.as_i64() {
+                    serializer.serialize_i64(value)
+                } else if let Some(value) = number.as_f64() {
+                    serializer.serialize_f64(value)
+                } else {
+                    number.serialize(serializer)
+                }
+            }
+            serde_json::Value::String(value) => serializer.serialize_str(value),
+            serde_json::Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&PortableJson(item))?;
+                }
+                seq.end()
+            }
+            serde_json::Value::Object(object) => {
+                let mut map = serializer.serialize_map(Some(object.len()))?;
+                for (key, value) in object {
+                    map.serialize_entry(key, &PortableJson(value))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
 fn serialize_evidence_object<S>(
     value: &serde_json::Value,
     schema: EvidenceObjectSchema,
@@ -340,7 +387,7 @@ where
 {
     use serde::ser::SerializeMap as _;
     let Some(object) = value.as_object() else {
-        return value.serialize(serializer);
+        return PortableJson(value).serialize(serializer);
     };
     let mut map = serializer.serialize_map(Some(object.len()))?;
     for &key in schema.keys() {
@@ -355,7 +402,7 @@ where
                     },
                 )?;
             } else {
-                map.serialize_entry(key, field)?;
+                map.serialize_entry(key, &PortableJson(field))?;
             }
         }
     }
