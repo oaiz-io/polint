@@ -51,12 +51,20 @@ struct CachedHostProbe {
     info: Option<HostInfo>,
 }
 
-/// A digest of the environment a probed host inherits.
-fn host_environment_digest() -> String {
-    let mut variables = std::env::vars_os()
+/// A digest of the environment `command` starts its host with: what it
+/// inherits, with the variables the command sets or removes applied.
+fn host_environment_digest(command: &ProcessCommand) -> String {
+    let mut environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => environment.insert(key.to_os_string(), value.to_os_string()),
+            None => environment.remove(key),
+        };
+    }
+    let variables = environment
+        .iter()
         .map(|(key, value)| format!("{}={}", key.to_string_lossy(), value.to_string_lossy()))
         .collect::<Vec<_>>();
-    variables.sort();
     let parts = variables.iter().map(String::as_str).collect::<Vec<_>>();
     crate::internal_core::stable_hash(&parts)
 }
@@ -80,14 +88,6 @@ pub(super) fn probe_thin_sdk_host(
         .is_none()
         .then(|| binary_identity(binary))
         .flatten();
-    let environment = host_environment_digest();
-    if let Some((ref canonical, len, mtime_nanos)) = identity
-        && let Some(cached) =
-            read_cached_probe(cache_layout, canonical, len, mtime_nanos, &environment)
-    {
-        return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
-    }
-
     let mut command = host_command(root, binary, cargo_env);
     command
         .arg("__polint-host-info")
@@ -95,6 +95,14 @@ pub(super) fn probe_thin_sdk_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_local_rule_host_env(&mut command, cache_layout);
+    let environment = host_environment_digest(&command);
+    if let Some((ref canonical, len, mtime_nanos)) = identity
+        && let Some(cached) =
+            read_cached_probe(cache_layout, canonical, len, mtime_nanos, &environment)
+    {
+        return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
+    }
+
     let Ok(output) = command.output() else {
         return Ok(None);
     };
@@ -792,9 +800,29 @@ fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SnapshotTempFile, read_cached_probe, write_cached_probe};
+    use super::{SnapshotTempFile, host_environment_digest, read_cached_probe, write_cached_probe};
     use crate::cache::CacheLayout;
     use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
+
+    /// The probe cache is keyed by the environment the host is started with,
+    /// including what polint sets for it (such as the job count), not only by
+    /// what polint inherited.
+    #[test]
+    fn the_probe_environment_includes_what_polint_sets_for_the_host() {
+        let host = |jobs: Option<&str>| {
+            let mut command = std::process::Command::new("host");
+            if let Some(jobs) = jobs {
+                command.env("POLINT_TEST_PROBE_JOBS", jobs);
+            }
+            host_environment_digest(&command)
+        };
+        assert_eq!(host(Some("2")), host(Some("2")));
+        assert_ne!(host(Some("1")), host(Some("2")));
+        assert_ne!(host(None), host(Some("1")));
+        let mut removed = std::process::Command::new("host");
+        removed.env_remove("PATH");
+        assert_ne!(host_environment_digest(&removed), host(None));
+    }
 
     /// A probe is reused only for the binary it was taken of: a rebuilt host
     /// (another length or modification time) is probed again, so a rule added
