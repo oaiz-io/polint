@@ -3683,6 +3683,23 @@ mod tests {
                 &rule_visible(eager_facts),
                 label,
             );
+            // What a rule check reports besides facts: its diagnostics,
+            // capability support and completeness, and the rules it blocks.
+            let reported = |output: &KernelOutput| {
+                (
+                    format!("{:?}", output.diagnostics),
+                    output.capability_support.clone(),
+                    output.completeness.clone(),
+                    output.runtime_blocked_rules.clone(),
+                    output.db.unavailable_capabilities().clone(),
+                )
+            };
+            assert_eq!(reported(&fast), reported(&eager), "{label}: reported");
+            assert_eq!(
+                reported(&fast_uncached),
+                reported(&eager),
+                "{label} without a cache: reported"
+            );
         };
 
         check("cold");
