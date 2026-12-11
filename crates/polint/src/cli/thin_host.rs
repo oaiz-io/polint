@@ -88,13 +88,12 @@ pub(super) fn probe_thin_sdk_host(
         .is_none()
         .then(|| binary_identity(binary))
         .flatten();
-    let mut command = host_command(root, binary, cargo_env);
+    let mut command = host_command(root, binary, cargo_env, cache_layout);
     command
         .arg("__polint-host-info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_local_rule_host_env(&mut command, cache_layout);
     let environment = host_environment_digest(&command);
     if let Some((ref canonical, len, mtime_nanos)) = identity
         && let Some(cached) =
@@ -427,7 +426,7 @@ fn execute_snapshot_child(
     // empty for its rules and the processes they start, as an embedded host's is.
     let (reply_reader, reply_writer) =
         std::io::pipe().context("failed to create the thin-SDK reply pipe")?;
-    let mut command = host_command(root, binary, cargo_env);
+    let mut command = host_command(root, binary, cargo_env, cache_layout);
     command
         .arg("__polint-run-snapshot")
         .arg(snapshot_path)
@@ -435,7 +434,6 @@ fn execute_snapshot_child(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_local_rule_host_env(&mut command, cache_layout);
 
     let spawned = command.spawn();
     // The host holds its own copy now; the engine keeps only the write end.
@@ -542,13 +540,19 @@ fn host_command(
     root: &Path,
     binary: &Path,
     cargo_env: Option<&[(OsString, OsString)]>,
+    cache_layout: &CacheLayout,
 ) -> ProcessCommand {
     let mut command = ProcessCommand::new(binary);
     command.current_dir(root);
-    if let Some(environment) = cargo_env {
-        command
-            .env_clear()
-            .envs(environment.iter().map(|(key, value)| (key, value)));
+    match cargo_env {
+        // Cargo's environment already holds what polint set for the host, as
+        // the cargo config left it: a value the config forces stays forced.
+        Some(environment) => {
+            command
+                .env_clear()
+                .envs(environment.iter().map(|(key, value)| (key, value)));
+        }
+        None => apply_local_rule_host_env(&mut command, cache_layout),
     }
     command
 }
