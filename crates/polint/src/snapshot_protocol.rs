@@ -261,9 +261,31 @@ pub(crate) enum WireTomlValue {
     Integer(i64),
     Float(f64),
     Boolean(bool),
-    Datetime(toml::value::Datetime),
+    /// Carried as its TOML text: `Datetime`'s own encoding is a private
+    /// single-field struct, which the binary codec cannot frame.
+    Datetime(#[serde(with = "wire_datetime")] toml::value::Datetime),
     Array(Vec<WireTomlValue>),
     Table(BTreeMap<String, WireTomlValue>),
+}
+
+/// A TOML datetime as the text TOML writes it, which parses back to the same
+/// value (offset, precision and the date- or time-only forms included).
+mod wire_datetime {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &toml::value::Datetime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<toml::value::Datetime, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(D::Error::custom)
+    }
 }
 
 impl WireTomlValue {
@@ -1527,6 +1549,53 @@ mod rpc_client_tests {
         bytes.extend_from_slice(&[0xff, 0xff, 0xff]);
         let (client, _) = client(bytes);
         assert!(client.request(query()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wire_toml_tests {
+    use super::WireTomlValue;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    struct Framed {
+        settings: WireTomlValue,
+        after: u32,
+    }
+
+    /// A datetime setting crosses the wire unchanged, in every TOML form, and
+    /// leaves what follows it in the frame where it was.
+    #[test]
+    fn datetime_settings_round_trip_and_keep_the_frame_aligned() {
+        for text in [
+            "2026-03-01T04:05:06Z",
+            "2026-03-01T04:05:06.123+02:00",
+            "2026-03-01T04:05:06",
+            "2026-03-01",
+            "04:05:06",
+        ] {
+            let datetime: toml::value::Datetime = text.parse().expect("datetime");
+            let settings = WireTomlValue::Table(BTreeMap::from([
+                ("a_when".to_string(), WireTomlValue::Datetime(datetime)),
+                (
+                    "z_after".to_string(),
+                    WireTomlValue::String("kept".to_string()),
+                ),
+            ]));
+            let bytes = crate::bin_codec::to_vec(&Framed { settings, after: 7 }).expect("encode");
+            let decoded: Framed = crate::bin_codec::from_slice(&bytes).expect("decode");
+            assert_eq!(decoded.after, 7, "{text}: the frame stays aligned");
+            let WireTomlValue::Table(table) = decoded.settings else {
+                panic!("{text}: not a table");
+            };
+            assert!(
+                matches!(&table["a_when"], WireTomlValue::Datetime(value) if *value == datetime),
+                "{text}: {:?}",
+                table["a_when"]
+            );
+            assert!(matches!(&table["z_after"], WireTomlValue::String(value) if value == "kept"));
+        }
     }
 }
 
