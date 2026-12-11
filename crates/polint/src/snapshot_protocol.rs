@@ -1300,7 +1300,7 @@ pub(crate) fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result
 #[cfg(not(feature = "engine"))]
 type RpcTransport = (
     std::io::BufReader<Box<dyn Read + Send>>,
-    std::io::BufWriter<std::io::Stdout>,
+    std::io::BufWriter<Box<dyn Write + Send>>,
 );
 
 #[cfg(not(feature = "engine"))]
@@ -1401,12 +1401,18 @@ impl SnapshotRpcClient {
     /// The client over the engine's reply pipe (`reply`, inherited) and this
     /// host's standard output.
     pub(crate) fn new(reply: Option<i64>) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::over(reply_input(reply)?, Box::new(std::io::stdout())))
+    }
+
+    /// The client over `replies`, read for the engine's answers, and
+    /// `requests`, written with this host's queries.
+    fn over(replies: Box<dyn Read + Send>, requests: Box<dyn Write + Send>) -> Self {
+        Self {
             transport: std::sync::Mutex::new((
-                std::io::BufReader::new(reply_input(reply)?),
-                std::io::BufWriter::new(std::io::stdout()),
+                std::io::BufReader::new(replies),
+                std::io::BufWriter::new(requests),
             )),
-        })
+        }
     }
 
     pub(crate) fn request(&self, request: EngineQueryRequest) -> Result<EngineQueryResponse> {
@@ -1426,6 +1432,101 @@ impl SnapshotRpcClient {
             .unwrap_or_else(|error| error.into_inner());
         let (_, writer) = &mut *guard;
         write_frame(writer, &ChildMessage::Done(response))
+    }
+}
+
+/// A host's queries when the engine's replies break: each one is an error,
+/// never a hang or an answer read from the wrong place.
+#[cfg(all(test, not(feature = "engine")))]
+mod rpc_client_tests {
+    use super::{
+        ChildMessage, EngineQueryRequest, EngineQueryResponse, FRAME_MAGIC, SnapshotRpcClient,
+        read_frame, write_frame,
+    };
+    use crate::sdk::dataflow::{FlowAnswer, FlowSpec};
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    /// What the client wrote, kept after the client is gone.
+    #[derive(Clone, Default)]
+    struct Sent(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sent {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn client(replies: Vec<u8>) -> (SnapshotRpcClient, Sent) {
+        let sent = Sent::default();
+        let client =
+            SnapshotRpcClient::over(Box::new(Cursor::new(replies)), Box::new(sent.clone()));
+        (client, sent)
+    }
+
+    fn query() -> EngineQueryRequest {
+        EngineQueryRequest::DataFlowFlows(FlowSpec::new())
+    }
+
+    fn frame(value: &impl serde::Serialize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, value).expect("encode frame");
+        bytes
+    }
+
+    #[test]
+    fn a_reply_answers_the_query_the_host_sent() {
+        let reply = EngineQueryResponse::Flows {
+            answer: FlowAnswer::default(),
+        };
+        let (client, sent) = client(frame(&reply));
+        let answer = client.request(query()).expect("answered");
+        assert!(matches!(answer, EngineQueryResponse::Flows { .. }));
+        let written = sent.0.lock().unwrap().clone();
+        let message: ChildMessage = read_frame(&mut Cursor::new(written)).expect("query frame");
+        assert!(matches!(
+            message,
+            ChildMessage::Query(EngineQueryRequest::DataFlowFlows(_))
+        ));
+    }
+
+    #[test]
+    fn a_closed_reply_pipe_fails_every_query() {
+        let (client, _) = client(Vec::new());
+        assert!(client.request(query()).is_err(), "the engine is gone");
+        assert!(client.request(query()).is_err(), "and stays gone");
+    }
+
+    #[test]
+    fn a_garbage_reply_fails_the_query() {
+        let (client, _) = client(b"not a frame at all".to_vec());
+        let error = client.request(query()).expect_err("garbage is refused");
+        assert!(format!("{error:#}").contains("magic"), "{error:#}");
+    }
+
+    #[test]
+    fn a_reply_cut_off_mid_frame_fails_the_query_and_the_next() {
+        let reply = EngineQueryResponse::Flows {
+            answer: FlowAnswer::default(),
+        };
+        let mut bytes = frame(&reply);
+        bytes.truncate(bytes.len() - 1);
+        let (client, _) = client(bytes);
+        assert!(client.request(query()).is_err());
+        assert!(client.request(query()).is_err());
+    }
+
+    #[test]
+    fn a_framed_reply_that_is_no_response_fails_the_query() {
+        let mut bytes = FRAME_MAGIC.to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff]);
+        let (client, _) = client(bytes);
+        assert!(client.request(query()).is_err());
     }
 }
 
