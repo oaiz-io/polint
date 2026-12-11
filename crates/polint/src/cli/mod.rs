@@ -4865,7 +4865,9 @@ fn build_local_rule_host_binary(
 /// Whether a rule package declares more than one binary target, explicitly or
 /// through cargo's automatic discovery (`src/main.rs`, `src/bin/*.rs`,
 /// `src/bin/*/main.rs`). Without `default-run`, `cargo run` refuses such a
-/// package as ambiguous, and so does polint, whichever binary built.
+/// package as ambiguous, and so does polint, whichever binary built. As cargo
+/// does, a discovered file that a `[[bin]]` entry already builds (under any
+/// name) is not counted again.
 fn manifest_declares_several_binaries(manifest: &Path) -> bool {
     let Ok(text) = fs::read_to_string(manifest) else {
         return false;
@@ -4877,15 +4879,33 @@ fn manifest_declares_several_binaries(manifest: &Path) -> bool {
         return false;
     };
     let package = document.get("package");
+    let package_name = package
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str);
     let mut names = BTreeSet::new();
+    let mut declared_paths = BTreeSet::new();
     for bin in document
         .get("bin")
         .and_then(toml::Value::as_array)
         .into_iter()
         .flatten()
     {
-        if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
-            names.insert(name.to_string());
+        let Some(name) = bin.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        names.insert(name.to_string());
+        match bin.get("path").and_then(toml::Value::as_str) {
+            Some(path) => {
+                declared_paths.insert(package_dir.join(path));
+            }
+            // Cargo's inferred path for a `[[bin]]` without one.
+            None => {
+                if Some(name) == package_name {
+                    declared_paths.insert(package_dir.join("src/main.rs"));
+                }
+                declared_paths.insert(package_dir.join("src/bin").join(format!("{name}.rs")));
+                declared_paths.insert(package_dir.join("src/bin").join(name).join("main.rs"));
+            }
         }
     }
     let autobins = package
@@ -4893,26 +4913,33 @@ fn manifest_declares_several_binaries(manifest: &Path) -> bool {
         .and_then(toml::Value::as_bool)
         .unwrap_or(true);
     if autobins {
-        if package_dir.join("src/main.rs").is_file()
-            && let Some(name) = package
-                .and_then(|package| package.get("name"))
-                .and_then(toml::Value::as_str)
+        let mut discovered = Vec::new();
+        let main = package_dir.join("src/main.rs");
+        if main.is_file()
+            && let Some(name) = package_name
         {
-            names.insert(name.to_string());
+            discovered.push((name.to_string(), main));
         }
         if let Ok(entries) = fs::read_dir(package_dir.join("src/bin")) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let name = if path.is_dir() && path.join("main.rs").is_file() {
-                    path.file_name()
+                let found = if path.is_dir() && path.join("main.rs").is_file() {
+                    path.file_name().map(|name| (name, path.join("main.rs")))
                 } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    path.file_stem()
+                    path.file_stem().map(|name| (name, path.clone()))
                 } else {
                     None
                 };
-                if let Some(name) = name.and_then(|name| name.to_str()) {
-                    names.insert(name.to_string());
+                if let Some((name, file)) = found
+                    && let Some(name) = name.to_str()
+                {
+                    discovered.push((name.to_string(), file));
                 }
+            }
+        }
+        for (name, file) in discovered {
+            if !declared_paths.contains(&file) {
+                names.insert(name);
             }
         }
     }
@@ -5349,6 +5376,39 @@ mod tests {
         assert!(
             !manifest_declares_several_binaries(&manifest),
             "discovery off and one declared binary"
+        );
+
+        // A `[[bin]]` that builds `src/main.rs` under another name is the only
+        // binary: cargo does not discover that file again.
+        std::fs::remove_file(package.join("src/bin/helper.rs")).unwrap();
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\n\n[[bin]]\nname = \"host\"\npath = \"src/main.rs\"\n",
+        );
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "a renamed main binary"
+        );
+        // A `[[bin]]` without a path names the file cargo infers for it.
+        write(&package.join("src/bin/tool.rs"), "fn main() {}\n");
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\nautobins = true\n\n[[bin]]\nname = \"tool\"\n",
+        );
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "src/main.rs and the declared tool"
+        );
+        std::fs::remove_file(package.join("src/main.rs")).unwrap();
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "only the declared tool, found at its inferred path"
+        );
+        // A directory binary is discovered as cargo discovers it.
+        write(&package.join("src/bin/extra/main.rs"), "fn main() {}\n");
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "the declared tool and a src/bin/extra/main.rs binary"
         );
     }
 
