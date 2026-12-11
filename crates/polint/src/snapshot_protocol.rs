@@ -1255,6 +1255,13 @@ pub(crate) fn timings_from_nanos(timings: &BTreeMap<String, u64>) -> BTreeMap<St
 pub(crate) fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<()> {
     let payload = crate::bin_codec::to_vec(value)
         .map_err(|error| anyhow::anyhow!("snapshot protocol encode failed: {error}"))?;
+    // The reader's limit: a larger frame would only be written to be refused.
+    if payload.len() > MAX_FRAME_BYTES {
+        bail!(
+            "snapshot protocol frame length {} exceeds limit {MAX_FRAME_BYTES}",
+            payload.len()
+        );
+    }
     let len = u32::try_from(payload.len())
         .map_err(|_| anyhow::anyhow!("snapshot protocol frame exceeds u32 length"))?;
     writer
@@ -1316,8 +1323,49 @@ fn reply_input(handle: Option<i64>) -> Result<Box<dyn Read + Send>> {
         .context("reply pipe is not an inherited descriptor")?;
     // SAFETY: the engine opened `fd` for this process and passed its number as
     // the sole owner; nothing else in the host wraps it.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    Ok(Box::new(std::fs::File::from(owned)))
+    let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(Box::new(take_over_reply_pipe(inherited)?))
+}
+
+/// Keeps a close-on-exec copy of the inherited reply pipe and closes the
+/// inherited descriptor, so processes a rule starts never hold the engine's
+/// reply pipe open.
+#[cfg(all(unix, not(feature = "engine")))]
+fn take_over_reply_pipe(inherited: std::os::fd::OwnedFd) -> Result<std::fs::File> {
+    let owned = inherited
+        .try_clone()
+        .context("failed to take over the engine's reply pipe")?;
+    drop(inherited);
+    Ok(std::fs::File::from(owned))
+}
+
+#[cfg(all(test, target_os = "linux", not(feature = "engine")))]
+mod reply_pipe_tests {
+    use super::take_over_reply_pipe;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    /// The descriptor the host reads replies on is close-on-exec, and it still
+    /// carries what the engine writes.
+    #[test]
+    fn the_reply_pipe_is_taken_over_close_on_exec() {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let mut replies = take_over_reply_pipe(OwnedFd::from(reader)).expect("take over");
+        let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", replies.as_raw_fd()))
+            .expect("fdinfo");
+        let flags = flags
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .map(|value| u32::from_str_radix(value.trim(), 8).expect("octal flags"))
+            .expect("flags line");
+        const O_CLOEXEC: u32 = 0o2_000_000;
+        assert_ne!(flags & O_CLOEXEC, 0, "close-on-exec: {flags:o}");
+        writer.write_all(b"reply").expect("write");
+        drop(writer);
+        let mut text = String::new();
+        replies.read_to_string(&mut text).expect("read");
+        assert_eq!(text, "reply");
+    }
 }
 
 #[cfg(all(windows, not(feature = "engine")))]
@@ -1333,7 +1381,13 @@ fn reply_input(handle: Option<i64>) -> Result<Box<dyn Read + Send>> {
         .context("reply pipe is not an inherited handle")?;
     // SAFETY: the engine made this pipe handle inheritable for this process and
     // passed its value as the sole owner; nothing else in the host wraps it.
-    let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+    let inherited = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+    // Keep a non-inheritable copy and close the inherited one, so processes a
+    // rule starts never hold the engine's reply pipe open.
+    let owned = inherited
+        .try_clone()
+        .context("failed to take over the engine's reply pipe")?;
+    drop(inherited);
     Ok(Box::new(std::fs::File::from(owned)))
 }
 
