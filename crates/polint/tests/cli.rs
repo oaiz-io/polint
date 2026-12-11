@@ -2434,6 +2434,52 @@ fn polint_test_runs_temp_repo_fixtures() {
     }
 }
 
+/// `polint test` starts a thin-SDK host through `cargo run`, and the host
+/// hands its check back to the engine that started it, not to another
+/// `polint` found first on `PATH`.
+#[cfg(unix)]
+#[test]
+fn polint_test_runs_a_thin_sdk_pack_through_the_engine_that_started_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    write_polint_test_rule_repo(temp.path(), "design token");
+    let manifest = temp.path().join(".polint/rules/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let thin = text.replace(
+        "\" }",
+        "\", default-features = false, features = [\"sdk\"] }",
+    );
+    assert_ne!(thin, text, "the pack depends on the thin SDK");
+    write_file(&manifest, &thin);
+
+    // An older `polint` first on `PATH`, which cannot run a thin host.
+    let stand_in = tempfile::tempdir().unwrap();
+    let old_polint = stand_in.path().join("polint");
+    write_file(
+        &old_polint,
+        "#!/bin/sh\necho '{\"diagnostics\":[]}'\nexit 0\n",
+    );
+    fs::set_permissions(&old_polint, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(stand_in.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    let stdout = stdout_string(
+        polint_cmd()
+            .current_dir(temp.path())
+            .env("PATH", path)
+            .env_remove("POLINT_ENGINE_BIN")
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("stdout was not test JSON: {error}\n{stdout}"));
+    assert_eq!(report["summary"]["total"], 1, "{stdout}");
+    assert_eq!(report["summary"]["failed"], 0, "{stdout}");
+}
+
 fn assert_rule_test_json_is_public(json: &str, root: &Path) {
     for marker in [
         "AnalysisDb",

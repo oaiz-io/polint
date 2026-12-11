@@ -60,6 +60,18 @@ pub(crate) const ENGINE_INFO_MAGIC: &str = "polint-engine-info-v1";
 /// Hidden host subcommand that prints the host's environment, so the engine can
 /// start the host with the environment `cargo run` gives it.
 pub(crate) const HOST_ENV_SUBCOMMAND: &str = "__polint-host-env";
+/// The engine a directly run thin-SDK host hands `check` and `inspect rule` to.
+pub(crate) const ENGINE_BIN_ENV: &str = "POLINT_ENGINE_BIN";
+
+/// Points a rule host this engine starts back at this engine: a thin host that
+/// hands a command on (as `polint test` makes it, through `cargo run`) then
+/// reaches the engine that started it, not whichever `polint` is on `PATH`.
+#[cfg(feature = "engine")]
+pub(crate) fn point_host_at_this_engine(command: &mut std::process::Command) {
+    if let Ok(engine) = std::env::current_exe() {
+        command.env(ENGINE_BIN_ENV, engine);
+    }
+}
 
 /// The environment as `KEY=VALUE` entries, each ended by a NUL byte: platform
 /// bytes on Unix, text elsewhere.

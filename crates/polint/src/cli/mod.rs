@@ -4808,6 +4808,7 @@ fn apply_local_rule_host_env(command: &mut ProcessCommand, cache_layout: &CacheL
         .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
         .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
     crate::jobs::apply_to_command(command);
+    crate::snapshot_protocol::point_host_at_this_engine(command);
     if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
         && !toolchain.is_empty()
     {
@@ -5195,15 +5196,7 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
         "--format",
         "json",
     ]);
-    command
-        .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
-        .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
-    crate::jobs::apply_to_command(&mut command);
-    if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
-        && !toolchain.is_empty()
-    {
-        command.env("RUSTUP_TOOLCHAIN", toolchain);
-    }
+    apply_local_rule_host_env(&mut command, &cache_layout);
 
     let output = command.output().with_context(|| {
         format!(
