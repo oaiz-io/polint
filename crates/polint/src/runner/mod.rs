@@ -6,8 +6,6 @@ use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
 use crate::cache::rule_timings::{read_rule_timings, write_rule_timings};
 #[cfg(feature = "engine")]
 use crate::config::{LoadedConfig, load_config};
-#[cfg(not(feature = "engine"))]
-use crate::core::CapabilitySupportView;
 #[cfg(feature = "engine")]
 use crate::core::RuleKind;
 use crate::core::{Rule, RuleRuntimeViews};
@@ -19,6 +17,7 @@ use crate::diagnostics::{
 };
 #[cfg(feature = "engine")]
 use crate::ignores::apply_ignores;
+#[cfg(feature = "engine")]
 use crate::rule_manifest::{InspectRuleReport, RuleManifestWire};
 use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
 use anyhow::{Context, Result, bail};
@@ -655,22 +654,31 @@ fn run_check_command(args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
 
 #[cfg(not(feature = "engine"))]
 fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
-    if std::env::var_os("POLINT_DELEGATED_FROM_HOST").is_some() {
-        bail!("thin-SDK rule host must be executed via `polint check`");
-    }
-    let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // `--kind` is passed only by the engine. An engine that starts this host as
-    // an embedded one (through `cargo run`, after the binary could not be
-    // started directly) cannot run it; delegating back would only recurse.
-    if forward_args.iter().any(|arg| arg == "--kind") {
+    // an embedded one cannot run it; delegating back would only recurse.
+    if std::env::args_os().any(|arg| arg == "--kind") {
         bail!(
-            "polint started this thin-SDK rule host as an embedded one, which it cannot run: \
-             the built rule host could not be started directly (for example, it needs a \
-             cargo runner or a dynamic loader path that only `cargo run` provides). Build the \
+            "polint started this thin-SDK rule host as an embedded one, which it cannot run. \
+             Either the installed polint predates thin-SDK rule hosts (install polint {sdk}), \
+             or the built rule host could not be started directly (for example, it needs a \
+             cargo runner or a dynamic loader path that only `cargo run` provides): build the \
              rule pack so its binary runs on its own, or depend on `polint` with a language \
-             feature to embed the engine"
+             feature to embed the engine",
+            sdk = env!("CARGO_PKG_VERSION"),
         );
     }
+    delegate_to_engine("check")
+}
+
+/// Hands this command line to the installed engine, which runs this host over
+/// the snapshot protocol: a thin host has no engine of its own to check with,
+/// or to resolve rule settings and capability support for `inspect rule`.
+#[cfg(not(feature = "engine"))]
+fn delegate_to_engine(command: &str) -> Result<u8> {
+    if std::env::var_os("POLINT_DELEGATED_FROM_HOST").is_some() {
+        bail!("thin-SDK rule host must be executed via `polint {command}`");
+    }
+    let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("polint"));
@@ -685,7 +693,7 @@ fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
         .with_context(|| {
             format!(
                 "this rule host uses the thin `polint` SDK (without the embedded engine); \
-                 run `polint check` instead (could not spawn `{}`)",
+                 run `polint {command}` instead (could not spawn `{}`)",
                 PathBuf::from(&polint_bin).display()
             )
         })?;
@@ -745,31 +753,8 @@ fn run_inspect_rule_command(args: &InspectRuleArgs, rules: &[Rule]) -> Result<u8
 }
 
 #[cfg(not(feature = "engine"))]
-fn run_inspect_rule_command(args: &InspectRuleArgs, rules: &[Rule]) -> Result<u8> {
-    let support = CapabilitySupportView::empty();
-    let mut manifests = Vec::new();
-    for rule in rules {
-        let meta = rule.meta();
-        if let Some(pattern) = args.rule.as_deref()
-            && !crate::core::rule_id_matches(pattern, &meta.id)
-        {
-            continue;
-        }
-        let manifest = rule.manifest(None);
-        manifests.push(RuleManifestWire::from_manifest(manifest, None, &support));
-    }
-    if args.rule.is_some() && manifests.is_empty() {
-        bail!(
-            "no registered rule matched `{}`",
-            args.rule.as_deref().unwrap_or_default()
-        );
-    }
-    let report = InspectRuleReport::new("polint-local-rules", env!("CARGO_PKG_VERSION"), manifests);
-    match args.format {
-        InspectFormatArg::Human => print!("{}", render_inspect_rule_human(&report)),
-        InspectFormatArg::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-    }
-    Ok(0)
+fn run_inspect_rule_command(_args: &InspectRuleArgs, _rules: &[Rule]) -> Result<u8> {
+    delegate_to_engine("inspect rule")
 }
 
 #[cfg(feature = "engine")]
@@ -808,6 +793,7 @@ fn inspect_rule(root: PathBuf, args: &InspectRuleArgs, rules: &[Rule]) -> Result
     Ok(0)
 }
 
+#[cfg(feature = "engine")]
 fn render_inspect_rule_human(report: &InspectRuleReport) -> String {
     if report.rules.is_empty() {
         return "No registered local rules.\n".to_string();

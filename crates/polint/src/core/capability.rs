@@ -250,6 +250,7 @@ impl Capabilities {
         self
     }
 
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn requested_names(self) -> impl Iterator<Item = &'static str> {
         [
             ("syntax", self.syntax),

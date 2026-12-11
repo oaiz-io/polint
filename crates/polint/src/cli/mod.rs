@@ -4572,11 +4572,16 @@ fn execute_compiled_rule_host(
         true => Some(cargo_run_environment(root, manifest, cache_layout)?),
         false => None,
     };
-    let probed =
-        match thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env.as_deref()) {
-            Ok(probed) => probed,
-            Err(error) => return Some(Err(error)),
-        };
+    let probed = match thin_host::probe_thin_sdk_host(
+        root,
+        binary,
+        cache_layout,
+        cargo_env.as_deref(),
+        !args.no_cache,
+    ) {
+        Ok(probed) => probed,
+        Err(error) => return Some(Err(error)),
+    };
     if let Some(host_info) = probed {
         return Some(thin_host::run_thin_sdk_rule_host(
             root,
@@ -5150,6 +5155,17 @@ fn merge_run_summary(summary: &mut crate::diagnostics::RunSummary) {
 fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRuleReport> {
     let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
+    // A thin host run directly hands `inspect rule` here with its own binary.
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        let host_info = thin_host::probe_thin_sdk_host(root, manifest, &cache_layout, None, true)?
+            .with_context(|| {
+                format!(
+                    "delegated rule host `{}` could not be executed",
+                    manifest.display()
+                )
+            })?;
+        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+    }
     let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
 
     if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
@@ -5165,6 +5181,7 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
                 .then(|| cargo_run_environment(root, manifest, &cache_layout))
                 .flatten()
                 .as_deref(),
+            true,
         )?
     {
         return thin_host::inspect_thin_sdk_rule_host(root, &host_info);

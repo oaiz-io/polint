@@ -1,3 +1,7 @@
+// A thin rule host reads only the fact-view requirements here; the manifest
+// and inspect report are built by the engine.
+#![cfg_attr(not(feature = "engine"), allow(dead_code))]
+
 use crate::core::{
     Capabilities, CapabilitySupportStatus, CapabilitySupportView, Language, RuleMeta, RuleOptions,
 };
