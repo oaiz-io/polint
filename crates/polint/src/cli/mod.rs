@@ -4858,7 +4858,65 @@ fn build_local_rule_host_binary(
         &cache_layout.rules_target_dir(),
         &LocalRuleHostProfile::from_env().target_subdirectory(),
         manifest_default_run(manifest).as_deref(),
+        manifest_declares_several_binaries(manifest),
     ))
+}
+
+/// Whether a rule package declares more than one binary target, explicitly or
+/// through cargo's automatic discovery (`src/main.rs`, `src/bin/*.rs`,
+/// `src/bin/*/main.rs`). Without `default-run`, `cargo run` refuses such a
+/// package as ambiguous, and so does polint, whichever binary built.
+fn manifest_declares_several_binaries(manifest: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Ok(document) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    let Some(package_dir) = manifest.parent() else {
+        return false;
+    };
+    let package = document.get("package");
+    let mut names = BTreeSet::new();
+    for bin in document
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+            names.insert(name.to_string());
+        }
+    }
+    let autobins = package
+        .and_then(|package| package.get("autobins"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    if autobins {
+        if package_dir.join("src/main.rs").is_file()
+            && let Some(name) = package
+                .and_then(|package| package.get("name"))
+                .and_then(toml::Value::as_str)
+        {
+            names.insert(name.to_string());
+        }
+        if let Ok(entries) = fs::read_dir(package_dir.join("src/bin")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = if path.is_dir() && path.join("main.rs").is_file() {
+                    path.file_name()
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    path.file_stem()
+                } else {
+                    None
+                };
+                if let Some(name) = name.and_then(|name| name.to_str()) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    names.len() > 1
 }
 
 /// The `package.default-run` binary name a rule package's manifest declares.
@@ -4885,6 +4943,7 @@ fn built_rule_host_binary(
     rules_target_dir: &Path,
     profile_directory: &str,
     default_run: Option<&str>,
+    several_declared: bool,
 ) -> Option<PathBuf> {
     let mut executables = std::str::from_utf8(stdout)
         .ok()?
@@ -4920,7 +4979,7 @@ fn built_rule_host_binary(
                 _ => None,
             }
         }
-        ([only], None) => Some(only.clone()),
+        ([only], None) if !several_declared => Some(only.clone()),
         _ => None,
     }
 }
@@ -5252,7 +5311,7 @@ fn sanitize_name(name: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
-    use super::built_rule_host_binary;
+    use super::{built_rule_host_binary, manifest_declares_several_binaries};
     use std::path::{Path, PathBuf};
 
     fn artifact(executable: &str) -> String {
@@ -5265,6 +5324,35 @@ mod tests {
     }
 
     #[test]
+    fn several_declared_binaries_are_counted_as_cargo_discovers_them() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let package = temp.path();
+        let manifest = package.join("Cargo.toml");
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(&manifest, "[package]\nname = \"rules\"\n");
+        write(&package.join("src/main.rs"), "fn main() {}\n");
+        assert!(!manifest_declares_several_binaries(&manifest), "one host");
+
+        write(&package.join("src/bin/helper.rs"), "fn main() {}\n");
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "an auto-discovered helper"
+        );
+
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\nautobins = false\n\n[[bin]]\nname = \"rules\"\npath = \"src/main.rs\"\n",
+        );
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "discovery off and one declared binary"
+        );
+    }
+
+    #[test]
     fn the_built_host_is_the_declared_default_run_binary() {
         let target = Path::new("/t");
         let host = "/t/release/host";
@@ -5272,7 +5360,7 @@ mod tests {
         let both = format!("{}\n{}\n", artifact(host), artifact(helper));
         let helper_only = format!("{}\n", artifact(helper));
         let pick = |stdout: &str, default_run| {
-            built_rule_host_binary(stdout.as_bytes(), target, "release", default_run)
+            built_rule_host_binary(stdout.as_bytes(), target, "release", default_run, false)
         };
         assert_eq!(pick(&both, Some("host")), Some(PathBuf::from(host)));
         assert_eq!(pick(&both, None), None, "two binaries and no default-run");
@@ -5282,6 +5370,12 @@ mod tests {
             "a helper never runs in place of a default-run host cargo did not build"
         );
         assert_eq!(pick(&helper_only, None), Some(PathBuf::from(helper)));
+        assert_eq!(
+            built_rule_host_binary(helper_only.as_bytes(), target, "release", None, true),
+            None,
+            "a package declaring several binaries without default-run is ambiguous, \
+             as `cargo run` finds it, whichever one built"
+        );
     }
 
     use super::{
