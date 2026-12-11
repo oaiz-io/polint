@@ -555,7 +555,7 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
         .with_context(|| format!("failed to read snapshot {}", path.display()))?;
     release_inherited_snapshot_descriptor(path);
     let (header, data) = decode_snapshot_bytes(&bytes, |header| {
-        crate::jobs::install(crate::jobs::JobsSpec::Count(header.jobs_threads.max(1)));
+        crate::jobs::install(snapshot_jobs_spec(header.jobs_threads));
     })
     .with_context(|| format!("failed to decode snapshot {}", path.display()))?;
     // Release the raw snapshot buffer before running rules so peak RSS stays
@@ -608,6 +608,20 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
 
     std::mem::forget(db);
     Ok(0)
+}
+
+/// The worker count a thin host runs its rules with: `POLINT_JOBS` from its
+/// own environment, as an embedded host reads it, so a value a cargo `[env]`
+/// table forces applies to both; the engine's count when that is unset or
+/// unreadable.
+#[cfg(not(feature = "engine"))]
+fn snapshot_jobs_spec(engine_jobs: usize) -> crate::jobs::JobsSpec {
+    match std::env::var_os(crate::jobs::JOBS_ENV) {
+        Some(_) => {
+            crate::jobs::spec_from_env().unwrap_or(crate::jobs::JobsSpec::Count(engine_jobs.max(1)))
+        }
+        None => crate::jobs::JobsSpec::Count(engine_jobs.max(1)),
+    }
 }
 
 /// Close the descriptor a snapshot handed over as `/proc/self/fd/<n>` once it
