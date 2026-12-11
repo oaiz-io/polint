@@ -3419,23 +3419,12 @@ mod tests {
                     file.relative_path, file.language, file.content_hash
                 )
             }));
-            // A symbol graph restored from the layer cache lists its rows in
-            // another order than a fresh one (as on `main`); compare the rows.
-            macro_rules! rows {
-                ($($family:ident),* $(,)?) => {
-                    $({
-                        let mut rows = db
-                            .$family()
-                            .iter()
-                            .map(|row| format!(concat!(stringify!($family), " {:?}"), row))
-                            .collect::<Vec<_>>();
-                        rows.sort();
-                        out.extend(rows);
-                    })*
-                };
-            }
-            rows!(symbols, definitions, references);
+            // Symbol-graph rows in order: a graph restored from the layer cache
+            // lists them as a fresh one does.
             whole!(
+                symbols,
+                definitions,
+                references,
                 packages,
                 functions,
                 go_types,
