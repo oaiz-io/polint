@@ -23,7 +23,7 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use super::SNAPSHOT_PROTOCOL_VERSION;
 
 /// The protocol version the pins below were taken at.
-const PINNED_PROTOCOL_VERSION: u32 = 1;
+const PINNED_PROTOCOL_VERSION: u32 = 2;
 
 const WIRE_FORMAT_CHANGED: &str =
     "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin";
@@ -217,8 +217,8 @@ mod sections {
 
     /// The hash of each section's payload and of the header, by name.
     const SECTION_PINS: &[(&str, &str)] = &[
-        ("header/Check", "f332cc18c5df964c856533d107e66d9e"),
-        ("header/Review", "7dcf54595f835dfc9861d019fa43cc15"),
+        ("header/Check", "ecdd9b5a7d2553d6c595f34453b9a0d4"),
+        ("header/Review", "c2fb745095f71045267d605227172dab"),
         ("SEC_FILES_META", "3b2d8691fda29b1d7e603b1a1de27634"),
         ("SEC_PATH_CONTEXTS", "1a2120289cb52ed8941f2f3ca2d113bd"),
         ("SEC_CHANGESET", "cd4aa364ddd4b26f8d7084647667e379"),
@@ -1390,8 +1390,8 @@ mod messages {
         ("engine/Violations", "f005e96d660282529bc762e98ae139ad"),
         ("engine/Outcomes", "fa410b286cfa15a308009623d2246a86"),
         ("engine/Flows", "10b11ae40f0142293332090ec485275f"),
-        ("host-info/Embedded", "d43e1f0760bd5b0f3c09a05aed31e31e"),
-        ("host-info/ThinSdk", "3396f35431b99277afae3982bb561ac5"),
+        ("host-info/Embedded", "c3fc9fdb319b3e26e47a75e0861d78b6"),
+        ("host-info/ThinSdk", "d5f9a91ff7e6d3d06ee287dec9b8f87f"),
     ];
 
     fn evidence() -> StructuredEvidenceV1 {

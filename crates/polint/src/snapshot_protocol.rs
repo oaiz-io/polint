@@ -51,7 +51,7 @@ use crate::sdk::policy::{
 };
 
 pub(crate) const HOST_INFO_MAGIC: &str = "polint-host-info-v1";
-pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 1;
+pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 2;
 /// Hidden `polint` subcommand a thin-SDK rule host asks before it delegates a
 /// directly invoked `check`, so it never hands work to an engine that cannot
 /// run it.
@@ -1967,7 +1967,7 @@ mod snapshot_encode_tests {
         let digest = crate::bin_codec::fast_hash_128_hex(b"snapshot-wire-format", &bytes);
         assert_eq!(
             (SNAPSHOT_PROTOCOL_VERSION, digest.as_str()),
-            (1, "2d59fe2107ae96826390ad10ae59a897"),
+            (2, "229906e6960a4616af946ea422079268"),
             "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin"
         );
     }
