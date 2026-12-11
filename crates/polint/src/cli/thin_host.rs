@@ -81,11 +81,12 @@ pub(super) fn probe_thin_sdk_host(
     binary: &Path,
     cache_layout: &CacheLayout,
     cargo_env: Option<&[(OsString, OsString)]>,
+    use_probe_cache: bool,
 ) -> Result<Option<HostInfo>> {
     // A host given cargo's environment may register rules by it; it is probed
-    // with that environment, and not cached by binary identity alone.
-    let identity = cargo_env
-        .is_none()
+    // with that environment, and not cached by binary identity alone. A run
+    // without caches (`--no-cache`) asks the host itself too.
+    let identity = (use_probe_cache && cargo_env.is_none())
         .then(|| binary_identity(binary))
         .flatten();
     let mut command = host_command(root, binary, cargo_env, cache_layout);
