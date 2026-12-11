@@ -14930,8 +14930,7 @@ fn main() -> ExitCode {
         without_host_path(&thin_inspect),
         "a directly run thin host inspects as `polint inspect rule` does"
     );
-    // A rule added to the pack after a check is planned on the next one: the
-    // rebuilt host is probed again rather than answered from the probe cache.
+    // A rule added to the pack after a check is planned on the next one.
     let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
     let source = std::fs::read_to_string(&main_rs).unwrap();
     let source = source.replace(
@@ -14982,7 +14981,8 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         if with_variable {
             command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
         }
-        // With caches on, so the probe cache answers when it may.
+        // With caches on: no cache stands between a host and the rules it
+        // registers.
         stdout_string(
             command
                 .args(["check", "--format", "json", "--fail-on", "none"])
@@ -14998,21 +14998,14 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     );
     assert!(!registered(false), "and its absence unregisters it again");
 
-    // A pack may register a rule by a repository file, which no probe-cache
-    // key covers; a run without caches asks the host itself.
+    // A pack may register a rule by a repository file; the next check, with
+    // its caches on, plans it as an embedded host would.
     let registered_from_file = || {
         stdout_string(
             polint_cmd()
                 .current_dir(thin_dir.path())
                 .env("POLINT_RULES_TARGET_DIR", thin_target.path())
-                .args([
-                    "check",
-                    "--format",
-                    "json",
-                    "--fail-on",
-                    "none",
-                    "--no-cache",
-                ])
+                .args(["check", "--format", "json", "--fail-on", "none"])
                 .assert()
                 .success(),
         )
@@ -15022,7 +15015,7 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     std::fs::write(thin_dir.path().join("register-from-file"), "").unwrap();
     assert!(
         registered_from_file(),
-        "`--no-cache` probes the host again and plans the rule the file registers"
+        "the rule the file registers is planned on the next check"
     );
 
     let missing = direct(&thin_dir.path().join("no-such-polint")).failure();

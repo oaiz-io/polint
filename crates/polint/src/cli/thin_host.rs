@@ -16,7 +16,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
@@ -24,7 +24,6 @@ use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
 use crate::cache::CacheLayout;
 use crate::cache::rule_timings::{read_rule_timings, write_rule_timings};
-use crate::cache::rules_store;
 use crate::core::{AnalysisDb, RuleKind};
 use crate::diagnostics::{Diagnostic, RunSummary, apply_report_filters};
 use crate::ignores::apply_ignores;
@@ -40,46 +39,6 @@ use super::{CheckArgs, apply_local_rule_host_env, forward_rule_host_stderr, rule
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CachedHostProbe {
-    canonical_path: String,
-    file_len: u64,
-    mtime_nanos: u128,
-    /// The environment the host was probed with: a host may register rules
-    /// by it, so another environment asks the host again.
-    environment: String,
-    info: Option<HostInfo>,
-}
-
-/// A digest of the environment `command` starts its host with: what it
-/// inherits, with the variables the command sets or removes applied.
-fn host_environment_digest(command: &ProcessCommand) -> String {
-    // Windows matches variable names without regard to case, so `PATH` set or
-    // removed on the command is the inherited `Path`.
-    let name = |key: &std::ffi::OsStr| -> OsString {
-        if cfg!(windows) {
-            key.to_string_lossy().to_uppercase().into()
-        } else {
-            key.to_os_string()
-        }
-    };
-    let mut environment = std::env::vars_os()
-        .map(|(key, value)| (name(&key), value))
-        .collect::<BTreeMap<_, _>>();
-    for (key, value) in command.get_envs() {
-        match value {
-            Some(value) => environment.insert(name(key), value.to_os_string()),
-            None => environment.remove(&name(key)),
-        };
-    }
-    let variables = environment
-        .iter()
-        .map(|(key, value)| format!("{}={}", key.to_string_lossy(), value.to_string_lossy()))
-        .collect::<Vec<_>>();
-    let parts = variables.iter().map(String::as_str).collect::<Vec<_>>();
-    crate::internal_core::stable_hash(&parts)
-}
-
 /// Probes whether `binary` is a thin-SDK rule host, returning its [`HostInfo`]
 /// when it speaks the current snapshot protocol in [`HostExecutionMode::ThinSdk`].
 ///
@@ -92,27 +51,16 @@ pub(super) fn probe_thin_sdk_host(
     binary: &Path,
     cache_layout: &CacheLayout,
     cargo_env: Option<&[(OsString, OsString)]>,
-    use_probe_cache: bool,
 ) -> Result<Option<HostInfo>> {
-    // A host given cargo's environment may register rules by it; it is probed
-    // with that environment, and not cached by binary identity alone. A run
-    // without caches (`--no-cache`) asks the host itself too.
-    let identity = (use_probe_cache && cargo_env.is_none())
-        .then(|| binary_identity(binary))
-        .flatten();
+    // Asked on every run, as an embedded host registers its rules on every run:
+    // a host may register rules by anything it reads (its environment, a file
+    // in the repository), and starting it to ask costs a few milliseconds.
     let mut command = host_command(root, binary, cargo_env, cache_layout);
     command
         .arg("__polint-host-info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let environment = host_environment_digest(&command);
-    if let Some((ref canonical, len, mtime_nanos)) = identity
-        && let Some(cached) =
-            read_cached_probe(cache_layout, canonical, len, mtime_nanos, &environment)
-    {
-        return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
-    }
 
     let Ok(output) = command.output() else {
         return Ok(None);
@@ -149,101 +97,7 @@ pub(super) fn probe_thin_sdk_host(
             info.magic == HOST_INFO_MAGIC && info.protocol_version == SNAPSHOT_PROTOCOL_VERSION
         });
 
-    if let Some((canonical, len, mtime_nanos)) = identity {
-        write_cached_probe(
-            cache_layout,
-            canonical,
-            len,
-            mtime_nanos,
-            &environment,
-            probed.as_ref(),
-        );
-    }
-
     Ok(probed.filter(|info| info.mode == HostExecutionMode::ThinSdk))
-}
-
-fn binary_identity(binary: &Path) -> Option<(String, u64, u128)> {
-    let canonical = fs::canonicalize(binary).ok()?;
-    let meta = fs::metadata(&canonical).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((canonical.to_string_lossy().into_owned(), meta.len(), mtime))
-}
-
-fn probe_cache_path(cache_layout: &CacheLayout, canonical_path: &str) -> PathBuf {
-    let key = crate::internal_core::stable_hash(&[
-        HOST_INFO_MAGIC,
-        env!("CARGO_PKG_VERSION"),
-        canonical_path,
-    ]);
-    cache_layout
-        .rules_target_dir()
-        .join("host-info")
-        .join(format!("{key}.bin"))
-}
-
-fn read_cached_probe(
-    cache_layout: &CacheLayout,
-    canonical_path: &str,
-    file_len: u64,
-    mtime_nanos: u128,
-    environment: &str,
-) -> Option<Option<HostInfo>> {
-    let path = probe_cache_path(cache_layout, canonical_path);
-    let bytes = fs::read(path).ok()?;
-    let cached: CachedHostProbe = crate::bin_codec::from_slice(&bytes).ok()?;
-    if cached.canonical_path == canonical_path
-        && cached.file_len == file_len
-        && cached.mtime_nanos == mtime_nanos
-        && cached.environment == environment
-    {
-        if let Some(info) = &cached.info
-            && (info.magic != HOST_INFO_MAGIC || info.protocol_version != SNAPSHOT_PROTOCOL_VERSION)
-        {
-            return None;
-        }
-        return Some(cached.info);
-    }
-    None
-}
-
-fn write_cached_probe(
-    cache_layout: &CacheLayout,
-    canonical_path: String,
-    file_len: u64,
-    mtime_nanos: u128,
-    environment: &str,
-    info: Option<&HostInfo>,
-) {
-    let path = probe_cache_path(cache_layout, &canonical_path);
-    if let Some(parent) = path.parent() {
-        let _ = rules_store::create_dir_all_private(parent);
-    }
-    let record = CachedHostProbe {
-        canonical_path,
-        file_len,
-        mtime_nanos,
-        environment: environment.to_string(),
-        info: info.cloned(),
-    };
-    let Ok(bytes) = crate::bin_codec::to_vec(&record) else {
-        return;
-    };
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
 }
 
 /// Runs analysis in-process inside the prebuilt `polint` engine and executes
@@ -816,70 +670,7 @@ fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SnapshotTempFile, host_environment_digest, read_cached_probe, write_cached_probe};
-    use crate::cache::CacheLayout;
-    use crate::snapshot_protocol::{HostExecutionMode, HostInfo};
-
-    /// The probe cache is keyed by the environment the host is started with,
-    /// including what polint sets for it (such as the job count), not only by
-    /// what polint inherited.
-    #[test]
-    fn the_probe_environment_includes_what_polint_sets_for_the_host() {
-        let host = |jobs: Option<&str>| {
-            let mut command = std::process::Command::new("host");
-            if let Some(jobs) = jobs {
-                command.env("POLINT_TEST_PROBE_JOBS", jobs);
-            }
-            host_environment_digest(&command)
-        };
-        assert_eq!(host(Some("2")), host(Some("2")));
-        assert_ne!(host(Some("1")), host(Some("2")));
-        assert_ne!(host(None), host(Some("1")));
-        let mut removed = std::process::Command::new("host");
-        removed.env_remove("PATH");
-        assert_ne!(host_environment_digest(&removed), host(None));
-    }
-
-    /// A probe is reused only for the binary it was taken of: a rebuilt host
-    /// (another length or modification time) is probed again, so a rule added
-    /// to the pack is planned.
-    #[test]
-    fn a_cached_probe_answers_only_for_the_same_binary_identity() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let layout = CacheLayout::from_root(temp.path());
-        let info = HostInfo::collect(&[], HostExecutionMode::ThinSdk);
-        let path = "/repo/.polint/cache/rules-target/release/host";
-        write_cached_probe(&layout, path.to_string(), 100, 7, "env", Some(&info));
-
-        let cached = read_cached_probe(&layout, path, 100, 7, "env").expect("same binary hits");
-        assert_eq!(
-            cached.map(|info| info.protocol_version),
-            Some(info.protocol_version)
-        );
-        assert!(
-            read_cached_probe(&layout, path, 101, 7, "env").is_none(),
-            "length changed"
-        );
-        assert!(
-            read_cached_probe(&layout, path, 100, 8, "env").is_none(),
-            "mtime changed"
-        );
-        assert!(
-            read_cached_probe(&layout, path, 100, 7, "another env").is_none(),
-            "a host may register rules by its environment, so another one probes again"
-        );
-        assert!(
-            read_cached_probe(&layout, "/other/host", 100, 7, "env").is_none(),
-            "another binary"
-        );
-
-        write_cached_probe(&layout, path.to_string(), 100, 9, "env", None);
-        assert_eq!(
-            read_cached_probe(&layout, path, 100, 9, "env").map(|info| info.is_some()),
-            Some(false),
-            "a binary that is not a thin host is remembered as such"
-        );
-    }
+    use super::SnapshotTempFile;
 
     use crate::core::AnalysisDb;
     use crate::snapshot_protocol::snapshot_layout;
