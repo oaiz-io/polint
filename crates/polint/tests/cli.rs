@@ -14583,6 +14583,7 @@ include = ["**/*.ts"]
 id = "local/thin-import-and-guard"
 severity = "error"
 banned_prefix = "legacy/"
+review_after = 2026-03-01T04:05:06Z
 "#,
         );
         write_file(
@@ -14615,6 +14616,7 @@ default-run = "polint-thin-sdk-test-{pkg_suffix}"
 
 [dependencies]
 polint = {{ path = "{polint_path}"{features_clause} }}
+rayon = "1"
 {extra_dependencies}
 [workspace]
 "#
@@ -14696,10 +14698,13 @@ fn thin_import_and_guard(
     if std::env::var("POLINT_TEST_CARGO_ENV").as_deref() != Ok("from-cargo-config") {
         problems.push("the cargo [env] table did not reach the rule host");
     }
-    if let Ok(forced) = std::env::var("POLINT_TEST_CARGO_FORCES_JOBS")
-        && std::env::var("POLINT_JOBS").as_deref() != Ok(forced.as_str())
-    {
-        problems.push("a value the cargo [env] table forces did not reach the rule host");
+    if let Ok(forced) = std::env::var("POLINT_TEST_CARGO_FORCES_JOBS") {
+        if std::env::var("POLINT_JOBS").as_deref() != Ok(forced.as_str()) {
+            problems.push("a value the cargo [env] table forces did not reach the rule host");
+        }
+        if rayon::current_num_threads().to_string() != forced {
+            problems.push("the forced job count does not size the rule host's workers");
+        }
     }
     #[cfg(unix)]
     {
@@ -14748,8 +14753,20 @@ fn thin_registered_from_cargo_env(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -
     Ok(())
 }
 
+#[polint::rule(
+    id = "local/thin-panics",
+    description = "Panics while it runs; reported as an internal error",
+    severity = "warn"
+)]
+fn thin_panics(_ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if imports.edges().next().is_some() {
+        panic!("a rule body that panics");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    let mut rules = vec![thin_import_and_guard()];
+    let mut rules = vec![thin_import_and_guard(), thin_panics()];
     if std::env::var_os("POLINT_TEST_CARGO_ENV").is_some() {
         rules.push(thin_registered_from_cargo_env());
     }
@@ -14795,9 +14812,14 @@ fn main() -> ExitCode {
         thin_check.contains("rule registered from the cargo environment ran"),
         "the host is probed with the environment it runs in: {thin_check}"
     );
+    assert!(
+        thin_check.contains("local/thin-panics") && thin_check.contains("rule panicked"),
+        "a rule that panics in a thin host is reported as an internal error: {thin_check}"
+    );
     for problem in [
         "the cargo [env] table did not reach the rule host",
         "a value the cargo [env] table forces did not reach the rule host",
+        "the forced job count does not size the rule host's workers",
         "a process inheriting standard input failed",
     ] {
         assert!(!thin_check.contains(problem), "{problem}: {thin_check}");
@@ -14870,8 +14892,8 @@ fn main() -> ExitCode {
     let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
     let source = std::fs::read_to_string(&main_rs).unwrap();
     let source = source.replace(
-        "let mut rules = vec![thin_import_and_guard()];",
-        "let mut rules = vec![thin_import_and_guard(), thin_added_after_first_check()];",
+        "let mut rules = vec![thin_import_and_guard(), thin_panics()];",
+        "let mut rules = vec![thin_import_and_guard(), thin_panics(), thin_added_after_first_check()];",
     ) + r#"
 #[polint::rule(
     id = "local/thin-added-after-first-check",

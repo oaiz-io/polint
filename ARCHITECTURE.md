@@ -37,7 +37,7 @@ shared fact contracts, and frontend registry shapes while excluding the unused
 parser dependency family. A registered frontend whose feature is disabled
 returns a typed setup failure and `polint/capability` diagnostic when matching
 sources exist. It never publishes empty placeholder facts as successful
-analysis. Generated rule-pack manifests copy the CLI build's language-feature selection with default features disabled, preserving that boundary in the repo-local rule host. Existing rule-pack manifests are user-owned and require the same explicit dependency settings when migrated; the CLI does not rewrite them.
+analysis. Generated rule-pack manifests depend on `polint` with default features disabled and `features = ["sdk"]`: the repo-local rule host builds the thin SDK without the engine or any parser, and the installed `polint` engine, whose language features decide which languages are analysed, runs it over the snapshot protocol. Existing rule-pack manifests are user-owned and require the same explicit dependency settings when migrated; the CLI does not rewrite them.
 
 The former product-crate seams are private modules so they can evolve atomically
 without creating seven additional crates.io contracts:
