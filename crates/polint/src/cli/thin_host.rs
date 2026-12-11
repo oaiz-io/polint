@@ -54,11 +54,22 @@ struct CachedHostProbe {
 /// A digest of the environment `command` starts its host with: what it
 /// inherits, with the variables the command sets or removes applied.
 fn host_environment_digest(command: &ProcessCommand) -> String {
-    let mut environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+    // Windows matches variable names without regard to case, so `PATH` set or
+    // removed on the command is the inherited `Path`.
+    let name = |key: &std::ffi::OsStr| -> OsString {
+        if cfg!(windows) {
+            key.to_string_lossy().to_uppercase().into()
+        } else {
+            key.to_os_string()
+        }
+    };
+    let mut environment = std::env::vars_os()
+        .map(|(key, value)| (name(&key), value))
+        .collect::<BTreeMap<_, _>>();
     for (key, value) in command.get_envs() {
         match value {
-            Some(value) => environment.insert(key.to_os_string(), value.to_os_string()),
-            None => environment.remove(key),
+            Some(value) => environment.insert(name(key), value.to_os_string()),
+            None => environment.remove(&name(key)),
         };
     }
     let variables = environment
