@@ -183,8 +183,11 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     // Step: project + normalize. The build is read-only; normalized() fixes the
     // stable-key order the digest is computed over.
     checkpoint("ts_object_model");
-    let ts_direct_binding_output_digest =
-        ts_direct_binding_output_digest(ts_direct_bindings.output(), interner);
+    let ts_direct_binding_output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output("polint.ts.direct_bindings")
+    } else {
+        ts_direct_binding_output_digest(ts_direct_bindings.output(), interner)
+    };
     let base_output = build_semantic_graph_with_ts_direct_binding_collection(
         db,
         &ts_direct_bindings,
@@ -218,26 +221,30 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     }
     // Step: digest over the stored stable KEYS (never dense IDs — see
     // `semantic_graph_output_digest`), with the empty-output sentinel.
-    let output_digest = semantic_graph_output_digest(
-        db,
-        manifest,
-        input_snapshot,
-        &calls_output_digest,
-        &identity_output_digest,
-        &abstract_domains_output_digest,
-        &entrypoints_output_digest,
-        &reachability_output_digest,
-        &type_value_alias_output_digest,
-        &symbol_output_digest,
-        &module_topology_output_digest,
-        &go_syntax_output_digest,
-        &ts_syntax_output_digest,
-        &semantic_mir_output_digest,
-        &ts_direct_binding_output_digest,
-        &adaptation_models.digest,
-        &go_semantic_output_digest,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        semantic_graph_output_digest(
+            db,
+            manifest,
+            input_snapshot,
+            &calls_output_digest,
+            &identity_output_digest,
+            &abstract_domains_output_digest,
+            &entrypoints_output_digest,
+            &reachability_output_digest,
+            &type_value_alias_output_digest,
+            &symbol_output_digest,
+            &module_topology_output_digest,
+            &go_syntax_output_digest,
+            &ts_syntax_output_digest,
+            &semantic_mir_output_digest,
+            &ts_direct_binding_output_digest,
+            &adaptation_models.digest,
+            &go_semantic_output_digest,
+            &output,
+        )
+    };
 
     // Step: store (assigns dense IDs + referentially validates inside
     // from_output). On store error the db keeps its prior state and the facts the

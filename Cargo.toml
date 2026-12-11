@@ -73,10 +73,10 @@ serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
 serde_norway = "0.9.42"
 sha2 = "0.10"
-syn = { version = "2.0.111", features = ["full", "parsing", "printing"] }
+syn = { version = "2.0.111", features = ["derive", "parsing", "printing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.18"
-toml = "1.1.2"
+toml = { version = "1.1.2", default-features = false, features = ["std", "serde"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tree-sitter = "=0.26.8"
@@ -85,7 +85,7 @@ windows-sys = "0.61.2"
 
 
 # Rule packs and tooling depend on the unified `polint` crate (path + version for publish).
-polint = { path = "crates/polint", version = "0.5.10" }
+polint = { path = "crates/polint", version = "0.5.10", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

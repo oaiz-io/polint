@@ -4,10 +4,11 @@
 
 use crate::core::FileId;
 use crate::diagnostics::{Diagnostic, StructuredEvidenceV1, TextRange};
+use serde::{Deserialize, Serialize};
 
 /// A kind of value a [`FlowSpec`] can declare unable to carry what it tracks: a
 /// value of such a kind never holds taint and never reaches a sink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FlowValueKind {
     /// `context.Context` values.
@@ -19,13 +20,13 @@ pub enum FlowValueKind {
 }
 
 /// Where tracked values come from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowSource {
     pub(crate) kind: FlowSourceKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum FlowSourceKind {
     Model(String),
     CallResult(String),
@@ -101,13 +102,13 @@ impl FlowSource {
 }
 
 /// Where tracked values must not arrive.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowSink {
     pub(crate) kind: FlowSinkKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum FlowSinkKind {
     Model(String),
     Call(String),
@@ -155,7 +156,7 @@ fn clamp(position: usize) -> u16 {
 
 /// A data-flow question: sources, sinks, sanitizers, and the kinds of values
 /// that cannot carry what is tracked.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowSpec {
     pub(crate) sources: Vec<FlowSource>,
@@ -210,7 +211,7 @@ impl FlowSpec {
 }
 
 /// How sure a flow is: its least certain step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FlowPrecision {
     /// Every call on the path has one known callee, and every library function
@@ -228,7 +229,7 @@ pub enum FlowPrecision {
 }
 
 /// What limited the analysis of part of the program.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FlowUnknown {
     /// A package used up its step budget; flows through it may be missing.
@@ -258,7 +259,7 @@ pub enum FlowUnknown {
 }
 
 /// A place on a flow's path.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowStep {
     /// The scanned file, when the place is in one.
@@ -275,7 +276,7 @@ pub struct FlowStep {
 }
 
 /// One flow from a source to a sink.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Flow {
     /// Where the source is read.
@@ -324,7 +325,7 @@ impl Flow {
 /// and what limited the search anywhere in the program. A flow a budget or the
 /// deadline cut off is missing from `flows`, and its cause is in `unknowns`;
 /// so is every flow of a program the frontend did not load.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlowAnswer {
     /// The flows, one per sink reached, ordered by sink.
@@ -432,7 +433,7 @@ pub(crate) fn flow_evidence(flow: &Flow) -> Result<StructuredEvidenceV1, String>
         .map(|step| step_label(step))
         .collect::<Vec<_>>()
         .join(" -> ");
-    let key = crate::cache::stable_hash(&[path_key.as_str()]);
+    let key = crate::internal_core::stable_hash(&[path_key.as_str()]);
     let value = serde_json::json!({
         "version": 1,
         "bundle": {
@@ -480,7 +481,7 @@ pub(crate) fn flow_evidence(flow: &Flow) -> Result<StructuredEvidenceV1, String>
     StructuredEvidenceV1::try_from_value(value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
 

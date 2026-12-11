@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use crate::analysis_api::{
-    AnalysisCache, Digest, FileCacheKeyParts, FileCacheReadOutcome, FileCacheReadStatus,
-    LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind, LayerCachePrecision,
-    LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
+    AnalysisCache, Digest, FileCacheBatch, FileCacheKeyParts, FileCacheReadOutcome,
+    FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
+    LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
 };
 
 use crate::analysis_kernel::incremental::{
@@ -13,7 +13,7 @@ use crate::analysis_kernel::incremental::{
     LayerCacheReadStatus as FacadeLayerReadStatus, LayerCacheWriteStatus as FacadeLayerWriteStatus,
     LayerKey, LayerKind, PrecisionTier, ShapeKind,
 };
-use crate::cache::{Cache, CacheKey, CacheReadStatus};
+use crate::cache::{BinaryFileCacheBatch, Cache, CacheKey, CacheReadStatus};
 
 /// Arc-wrapped adapter so [`crate::analysis_kernel::host::FacadeHostServices`] can share it.
 pub(crate) type SharedAnalysisCache = Arc<CacheAnalysisCache>;
@@ -67,6 +67,10 @@ impl AnalysisCache for CacheAnalysisCache {
             .write_json_bytes_with_status(&facade_key, bytes)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
+        Box::new(CacheBinaryFileBatch(self.cache.open_binary_batch()))
     }
 
     fn read_layer_json(
@@ -134,7 +138,7 @@ impl AnalysisCache for CacheAnalysisCache {
             Vec::new(),
         );
         let store = self.cache.layer_cache_store();
-        match store.write_json_bytes(&manifest, payload.to_vec()) {
+        match store.write_json_bytes(&manifest, payload) {
             Ok(FacadeLayerWriteStatus::Written) => Ok(LayerCacheWriteStatus::Written),
             Ok(FacadeLayerWriteStatus::BypassedDisabled) => {
                 Ok(LayerCacheWriteStatus::BypassedDisabled)
@@ -145,6 +149,49 @@ impl AnalysisCache for CacheAnalysisCache {
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
         crate::analysis_kernel::incremental::LayerCacheStore::payload_digest_for_json_bytes(payload)
+            .map_err(|error| error.to_string())
+    }
+}
+
+struct CacheBinaryFileBatch(BinaryFileCacheBatch);
+
+impl FileCacheBatch for CacheBinaryFileBatch {
+    fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+        let facade_key = CacheKey::for_file(
+            &key.relative_path,
+            &key.content_hash,
+            &key.config_hash,
+            &key.rule_hash,
+            &key.plan_hash,
+            &key.schema,
+            &key.parser_identity,
+        );
+        let read = self.0.read_bytes_with_status(&facade_key);
+        let status = match read.status {
+            CacheReadStatus::Disabled => FileCacheReadStatus::Disabled,
+            CacheReadStatus::Miss => FileCacheReadStatus::Miss,
+            CacheReadStatus::Hit => FileCacheReadStatus::Hit,
+            CacheReadStatus::InvalidEvicted => FileCacheReadStatus::InvalidEvicted,
+        };
+        FileCacheReadOutcome {
+            status,
+            value: read.value,
+        }
+    }
+
+    fn write_file(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String> {
+        let facade_key = CacheKey::for_file(
+            &key.relative_path,
+            &key.content_hash,
+            &key.config_hash,
+            &key.rule_hash,
+            &key.plan_hash,
+            &key.schema,
+            &key.parser_identity,
+        );
+        self.0
+            .write_bytes_with_status(&facade_key, bytes)
+            .map(|_| ())
             .map_err(|error| error.to_string())
     }
 }

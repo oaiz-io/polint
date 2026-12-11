@@ -275,6 +275,13 @@ pub struct AnalysisDb {
     /// their metadata is not recorded yet.
     deferred_metric_metadata: bool,
     defer_syntax_metadata: bool,
+    /// Whether deep in-memory derived providers skip recording per-fact
+    /// [`FactMeta`] rows (only set on rule checks when metadata validation,
+    /// semantic store, and local extensions are inactive).
+    skip_deep_fact_metadata: bool,
+    /// Whether deep in-memory derived providers skip computing full-graph
+    /// `output_digest`s that no downstream cache or report reads.
+    skip_in_memory_digests: bool,
     /// Whether the call facts were restored from the call-resolution cache, in
     /// which case no MIR was materialized: call sites keep the MIR body,
     /// operation and place ids of the run that computed them.
@@ -299,6 +306,8 @@ impl Clone for AnalysisDb {
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
             deferred_metric_metadata: self.deferred_metric_metadata,
             defer_syntax_metadata: self.defer_syntax_metadata,
+            skip_deep_fact_metadata: self.skip_deep_fact_metadata,
+            skip_in_memory_digests: self.skip_in_memory_digests,
             call_facts_without_mir: self.call_facts_without_mir,
             unavailable_capabilities: self.unavailable_capabilities.clone(),
         }
@@ -437,6 +446,8 @@ impl Default for AnalysisDb {
             deferred_syntax_metadata: Vec::new(),
             deferred_metric_metadata: false,
             defer_syntax_metadata: false,
+            skip_deep_fact_metadata: false,
+            skip_in_memory_digests: false,
             call_facts_without_mir: false,
             unavailable_capabilities: BTreeSet::new(),
         }
@@ -831,6 +842,10 @@ impl AnalysisDb {
     /// Returns the injected changeset, or `None` under `polint check`.
     pub(crate) fn changeset(&self) -> Option<&ReviewChangeset> {
         self.changeset.as_ref()
+    }
+
+    pub(crate) fn reserve_files(&mut self, additional: usize) {
+        self.files.reserve(additional);
     }
 
     pub fn add_file(&mut self, path: PathBuf, relative_path: String, source: String) -> FileId {
@@ -1243,8 +1258,11 @@ impl AnalysisDb {
     }
 
     fn refresh_identity_metadata(&mut self) {
-        let interner = self.stable_key_interner();
         self.fact_meta.remove_family(FactFamily::Identity);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
+        let interner = self.stable_key_interner();
         self.record_family_metadata(
             FactFamily::Identity,
             |db| db.identity_records(),
@@ -1394,6 +1412,17 @@ impl AnalysisDb {
     ) -> Result<(), AnalysisError> {
         let interner = self.stable_key_interner();
         let store = DataFlowStore::from_output(output, &interner)?;
+        *self.data_flow_store_mut() = store;
+        self.refresh_data_flow_metadata(&interner);
+        Ok(())
+    }
+
+    pub(crate) fn replace_normalized_data_flow_facts(
+        &mut self,
+        output: DataFlowOutput,
+    ) -> Result<(), AnalysisError> {
+        let interner = self.stable_key_interner();
+        let store = DataFlowStore::from_normalized_output(output, &interner)?;
         *self.data_flow_store_mut() = store;
         self.refresh_data_flow_metadata(&interner);
         Ok(())
@@ -2165,6 +2194,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::CallSite);
         self.fact_meta.remove_family(FactFamily::CallTarget);
         self.fact_meta.remove_family(FactFamily::UnresolvedCall);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::CallSite,
@@ -2194,6 +2226,9 @@ impl AnalysisDb {
 
     fn refresh_refined_call_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::RefinedCallEdge);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::RefinedCallEdge,
@@ -2213,6 +2248,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::DataFlowEdge);
         self.fact_meta.remove_family(FactFamily::DataFlowModel);
         self.fact_meta.remove_family(FactFamily::DataFlowBudget);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::DataFlowNode,
@@ -2263,6 +2301,9 @@ impl AnalysisDb {
             FactFamily::EvidenceReplayKey,
         ] {
             self.fact_meta.remove_family(family);
+        }
+        if self.skip_deep_fact_metadata {
+            return;
         }
 
         self.record_family_metadata(
@@ -2328,6 +2369,9 @@ impl AnalysisDb {
     fn refresh_abstract_domain_metadata(&mut self, interner: &crate::core::StableKeyInterner) {
         self.fact_meta.remove_family(FactFamily::DomainObservation);
         self.fact_meta.remove_family(FactFamily::DomainEvent);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::DomainObservation,
@@ -2350,6 +2394,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::SummaryMemory);
         self.fact_meta.remove_family(FactFamily::SummaryTito);
         self.fact_meta.remove_family(FactFamily::SummaryEvent);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let summaries = self.summary_facts().to_vec();
         let events = self.summary_events().to_vec();
@@ -2377,6 +2424,9 @@ impl AnalysisDb {
     )]
     fn refresh_extension_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::ExtensionFact);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let facts = self.extension_facts().to_vec();
         for (index, fact) in facts.iter().enumerate() {
@@ -2388,6 +2438,9 @@ impl AnalysisDb {
 
     fn refresh_adaptation_model_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::AdaptationModel);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let facts = self.adaptation_model_facts().to_vec();
         for (index, fact) in facts.iter().enumerate() {
@@ -2407,6 +2460,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::DispatchEdge);
         self.fact_meta
             .remove_family(FactFamily::UnresolvedFramework);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let entrypoints = self.entrypoint_facts().to_vec();
         let trust_boundaries = self.trust_boundary_facts().to_vec();
@@ -2449,6 +2505,9 @@ impl AnalysisDb {
             FactFamily::AliasAnswer,
         ] {
             self.fact_meta.remove_family(family);
+        }
+        if self.skip_deep_fact_metadata {
+            return;
         }
 
         self.record_family_metadata(
@@ -2859,6 +2918,9 @@ impl AnalysisDb {
             .remove_family(FactFamily::CfgControlDependence);
         self.fact_meta
             .remove_family(FactFamily::UnsupportedControlFlow);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::CfgFunction,
@@ -2942,6 +3004,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Place);
         self.fact_meta
             .remove_family(FactFamily::UnsupportedSemantic);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         self.record_family_metadata(
             FactFamily::MirBody,
@@ -3186,6 +3251,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Resolution);
         self.fact_meta.remove_family(FactFamily::GeneratedSymbol);
         self.fact_meta.remove_family(FactFamily::StableExport);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let scopes = self.scopes().to_vec();
         let semantic_imports = self.semantic_imports().to_vec();
@@ -3300,6 +3368,9 @@ impl AnalysisDb {
         self.fact_meta.remove_family(FactFamily::Symbol);
         self.fact_meta.remove_family(FactFamily::Definition);
         self.fact_meta.remove_family(FactFamily::Reference);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
 
         let symbols = self.symbols().to_vec();
         let definitions = self.definitions().to_vec();
@@ -4227,8 +4298,60 @@ impl AnalysisDb {
     }
 
     pub fn restore_file_facts(&mut self, file: FileId, facts: CachedFileFacts) {
-        let mut function_ids = BTreeMap::new();
-        let mut branch_ids = BTreeMap::new();
+        enum FunctionIdRemap {
+            Unused,
+            Contiguous { base: u64, len: u64 },
+            Table(BTreeMap<FunctionId, FunctionId>),
+        }
+
+        impl FunctionIdRemap {
+            fn insert(&mut self, cached_id: FunctionId, restored_id: FunctionId) {
+                match self {
+                    Self::Unused => {}
+                    Self::Contiguous { base, len } => {
+                        if *len == 0 && cached_id.0 == 0 {
+                            *base = restored_id.0;
+                            *len = 1;
+                        } else if cached_id.0 == *len && restored_id.0 == *base + *len {
+                            *len += 1;
+                        } else {
+                            let mut table = BTreeMap::new();
+                            for offset in 0..*len {
+                                table.insert(
+                                    FunctionId::from_raw(offset),
+                                    FunctionId::from_raw(*base + offset),
+                                );
+                            }
+                            table.insert(cached_id, restored_id);
+                            *self = Self::Table(table);
+                        }
+                    }
+                    Self::Table(table) => {
+                        table.insert(cached_id, restored_id);
+                    }
+                }
+            }
+
+            fn get(&self, cached_id: FunctionId) -> Option<FunctionId> {
+                match self {
+                    Self::Unused => None,
+                    Self::Contiguous { base, len } => {
+                        (cached_id.0 < *len).then(|| FunctionId::from_raw(*base + cached_id.0))
+                    }
+                    Self::Table(table) => table.get(&cached_id).copied(),
+                }
+            }
+        }
+
+        let needs_function_ids = !facts.branches.is_empty()
+            || !facts.tests.is_empty()
+            || !facts.ts_components.is_empty();
+        let mut function_ids = if needs_function_ids {
+            FunctionIdRemap::Contiguous { base: 0, len: 0 }
+        } else {
+            FunctionIdRemap::Unused
+        };
+        let mut branch_ids = (!facts.coverage.is_empty()).then(BTreeMap::new);
         let defer = self.defer_syntax_metadata;
         debug_assert!(
             !self.deferred_metric_metadata,
@@ -4276,7 +4399,7 @@ impl AnalysisDb {
             branch.file = file;
             branch.function = branch
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             branch.decision_span.file = file;
             let restored_id = if defer {
                 let id = self.go_syntax_store_mut().push_branch(branch);
@@ -4285,14 +4408,16 @@ impl AnalysisDb {
             } else {
                 self.push_branch(branch)
             };
-            branch_ids.insert(cached_id, restored_id);
+            if let Some(table) = branch_ids.as_mut() {
+                table.insert(cached_id, restored_id);
+            }
         }
 
         for mut test in facts.tests {
             test.file = file;
             test.function = test
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             test.span.file = file;
             if defer {
                 let run_id = self.go_syntax_store_mut().push_test(test);
@@ -4302,14 +4427,16 @@ impl AnalysisDb {
             }
         }
 
-        for mut coverage in facts.coverage {
-            if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
-                coverage.branch = branch;
-                if defer {
-                    let run_id = self.metrics_store_mut().push_coverage(coverage);
-                    self.defer_fact_metadata(FactFamily::Coverage, run_id);
-                } else {
-                    self.push_coverage(coverage);
+        if let Some(branch_ids) = branch_ids {
+            for mut coverage in facts.coverage {
+                if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
+                    coverage.branch = branch;
+                    if defer {
+                        let run_id = self.metrics_store_mut().push_coverage(coverage);
+                        self.defer_fact_metadata(FactFamily::Coverage, run_id);
+                    } else {
+                        self.push_coverage(coverage);
+                    }
                 }
             }
         }
@@ -4318,7 +4445,7 @@ impl AnalysisDb {
             component.file = file;
             component.function = component
                 .function
-                .and_then(|function| function_ids.get(&function).copied());
+                .and_then(|function| function_ids.get(function));
             component.span.file = file;
             if defer {
                 let run_id = self.ts_syntax_store_mut().push_ts_component(component);
@@ -4390,6 +4517,10 @@ impl AnalysisDb {
         !self.unavailable_capabilities.contains(capability)
     }
 
+    pub(crate) fn unavailable_capabilities(&self) -> &BTreeSet<String> {
+        &self.unavailable_capabilities
+    }
+
     pub(crate) fn mark_call_facts_restored_without_mir(&mut self) {
         self.call_facts_without_mir = true;
     }
@@ -4453,6 +4584,23 @@ impl AnalysisDb {
         if deferred_metrics {
             self.refresh_metric_metadata(interner);
         }
+    }
+
+    /// Enables the deep rule-check fast path: deep in-memory derived providers
+    /// skip per-fact `FactMeta` hashing and full-table `output_digest`
+    /// computation when neither validation, the semantic store, nor local
+    /// extensions read them.
+    pub(crate) fn enable_deep_rule_check_fast_path(&mut self) {
+        self.skip_deep_fact_metadata = true;
+        self.skip_in_memory_digests = true;
+    }
+
+    pub(crate) fn skip_in_memory_digests(&self) -> bool {
+        self.skip_in_memory_digests
+    }
+
+    pub(crate) fn is_syntax_metadata_deferred(&self) -> bool {
+        self.defer_syntax_metadata
     }
 
     /// Facts whose metadata is deferred and not yet recorded: the restored
@@ -6358,6 +6506,9 @@ fn option_file_path(db: &AnalysisDb, file: Option<FileId>) -> String {
 impl AnalysisDb {
     fn refresh_reachability_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::Reachability);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let roots = self.reachability_roots().to_vec();
         for root in &roots {
@@ -6417,6 +6568,9 @@ impl AnalysisDb {
 
     fn refresh_solver_metadata(&mut self) {
         self.fact_meta.remove_family(FactFamily::SolverDerivedEdge);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         self.record_family_metadata(
             FactFamily::SolverDerivedEdge,
@@ -6463,6 +6617,9 @@ impl AnalysisDb {
     fn refresh_semantic_graph_metadata(&mut self) {
         use rayon::prelude::*;
         self.fact_meta.remove_family(FactFamily::SemanticGraph);
+        if self.skip_deep_fact_metadata {
+            return;
+        }
         let interner = self.stable_key_interner();
         let mut stable_keys = self
             .semantic_nodes()
@@ -6581,6 +6738,14 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
         AnalysisDb::metadata_for(self, fact_ref)
     }
 
+    fn skip_in_memory_digests(&self) -> bool {
+        self.skip_in_memory_digests
+    }
+
+    fn skip_deep_fact_metadata(&self) -> bool {
+        self.skip_deep_fact_metadata
+    }
+
     fn replace_summary_facts(&mut self, output: SummaryOutput) {
         AnalysisDb::replace_summary_facts(self, output);
     }
@@ -6638,6 +6803,13 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
 
     fn replace_data_flow_facts(&mut self, output: DataFlowOutput) -> Result<(), AnalysisError> {
         AnalysisDb::replace_data_flow_facts(self, output)
+    }
+
+    fn replace_normalized_data_flow_facts(
+        &mut self,
+        output: DataFlowOutput,
+    ) -> Result<(), AnalysisError> {
+        AnalysisDb::replace_normalized_data_flow_facts(self, output)
     }
 
     fn replace_evidence_facts(&mut self, output: EvidenceOutput) -> Result<(), AnalysisError> {

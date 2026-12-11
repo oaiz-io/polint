@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 mod common;
 
 use assert_cmd::assert::Assert;
@@ -2432,6 +2434,52 @@ fn polint_test_runs_temp_repo_fixtures() {
     }
 }
 
+/// `polint test` starts a thin-SDK host through `cargo run`, and the host
+/// hands its check back to the engine that started it, not to another
+/// `polint` found first on `PATH`.
+#[cfg(unix)]
+#[test]
+fn polint_test_runs_a_thin_sdk_pack_through_the_engine_that_started_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    write_polint_test_rule_repo(temp.path(), "design token");
+    let manifest = temp.path().join(".polint/rules/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let thin = text.replace(
+        "\" }",
+        "\", default-features = false, features = [\"sdk\"] }",
+    );
+    assert_ne!(thin, text, "the pack depends on the thin SDK");
+    write_file(&manifest, &thin);
+
+    // An older `polint` first on `PATH`, which cannot run a thin host.
+    let stand_in = tempfile::tempdir().unwrap();
+    let old_polint = stand_in.path().join("polint");
+    write_file(
+        &old_polint,
+        "#!/bin/sh\necho '{\"diagnostics\":[]}'\nexit 0\n",
+    );
+    fs::set_permissions(&old_polint, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(stand_in.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    let stdout = stdout_string(
+        polint_cmd()
+            .current_dir(temp.path())
+            .env("PATH", path)
+            .env_remove("POLINT_ENGINE_BIN")
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("stdout was not test JSON: {error}\n{stdout}"));
+    assert_eq!(report["summary"]["total"], 1, "{stdout}");
+    assert_eq!(report["summary"]["failed"], 0, "{stdout}");
+}
+
 fn assert_rule_test_json_is_public(json: &str, root: &Path) {
     for marker in [
         "AnalysisDb",
@@ -3072,18 +3120,21 @@ fn syntax_layer_manifest_signatures(cache_root: &Path) -> BTreeSet<String> {
 }
 
 fn syntax_layer_manifest_signature(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let provider_id = json.pointer("/key/provider_id")?.as_str()?;
-    if !matches!(provider_id, "polint.go.syntax" | "polint.ts.syntax") {
+    let raw = fs::read(path).ok()?;
+    let lossy = String::from_utf8_lossy(&raw);
+    let provider_id = if lossy.contains("polint.go.syntax") {
+        "polint.go.syntax"
+    } else if lossy.contains("polint.ts.syntax") {
+        "polint.ts.syntax"
+    } else {
         return None;
-    }
-    let output_kind = json.pointer("/output_digest/kind")?.as_str()?;
-    let output_value = json.pointer("/output_digest/value")?.as_str()?;
+    };
     let file_name = path.file_name()?.to_string_lossy();
-    Some(format!(
-        "{provider_id}|{file_name}|{output_kind}:{output_value}"
-    ))
+    let hex = raw
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(format!("{provider_id}|{file_name}|{hex}"))
 }
 
 fn assert_layer_cache_vocabulary_is_internal(public_json: &str) {
@@ -7353,7 +7404,10 @@ fn collect_cache_json_paths(current: &Path, paths: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_cache_json_paths(&path, paths);
-        } else if path.extension().is_some_and(|ext| ext == "json") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "bin")
+        {
             paths.push(path);
         }
     }
@@ -7368,7 +7422,10 @@ fn collect_cache_json_file_names(root: &Path, current: &Path, names: &mut BTreeS
         let path = entry.path();
         if path.is_dir() {
             collect_cache_json_file_names(root, &path, names);
-        } else if path.extension().is_some_and(|ext| ext == "json") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "bin")
+        {
             let relative = path
                 .strip_prefix(root)
                 .unwrap_or_else(|_| panic!("cache path outside root: {}", path.display()));
@@ -7482,10 +7539,9 @@ fn new_rule_creates_skeleton() {
     );
     let manifest = fs::read_to_string(manifest_path).unwrap();
     assert!(manifest.contains("default-features = false"));
-    assert_eq!(manifest.contains(r#""lang-go""#), cfg!(feature = "lang-go"));
-    assert_eq!(
-        manifest.contains(r#""lang-typescript""#),
-        cfg!(feature = "lang-typescript")
+    assert!(
+        manifest.contains(r#"features = ["sdk"]"#),
+        "generated rule pack should depend on thin sdk feature:\n{manifest}"
     );
     assert!(
         temp.path()
@@ -12858,8 +12914,8 @@ fn check_cache_writes_fact_metadata() {
     );
 
     assert!(cache_json_count(temp.path()) >= 2);
-    let cache_entry =
-        fs::read_to_string(cache_json_paths(temp.path()).into_iter().next().unwrap()).unwrap();
+    let cache_bytes = fs::read(cache_json_paths(temp.path()).into_iter().next().unwrap()).unwrap();
+    let cache_entry = String::from_utf8_lossy(&cache_bytes);
     assert!(!cache_entry.contains("export function Button"));
     assert!(!cache_entry.contains("package payment"));
 }
@@ -14535,5 +14591,606 @@ fn enabled_typescript_feature_does_not_report_feature_disabled() {
             .all(|diagnostic| {
                 !diagnostic_has_evidence(diagnostic, "feature", "lang-typescript")
             })
+    );
+}
+
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    // Each pack also carries what a thin host must handle like an embedded
+    // one: a helper binary next to the host named by `default-run`, a rule that
+    // reads standard input before its first engine query, and (on Unix) a
+    // source file whose name is not UTF-8. The thin pack also builds
+    // `serde_json` with a feature the engine does not, so the structured
+    // evidence crossing between them must not depend on either build's
+    // features.
+    let run_pack = |features_clause: &str,
+                    pkg_suffix: &str|
+     -> (String, String, tempfile::TempDir, tempfile::TempDir) {
+        let extra_dependencies = if pkg_suffix == "thin" {
+            "serde_json = { version = \"1\", features = [\"arbitrary_precision\"] }\n"
+        } else {
+            ""
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        write_file(
+            &dir.path().join(".polint.toml"),
+            r#"
+[workspace]
+include = ["**/*.ts"]
+
+[[rules.config]]
+id = "local/thin-import-and-guard"
+severity = "error"
+banned_prefix = "legacy/"
+review_after = 2026-03-01T04:05:06Z
+limit = 3
+ratio = 0.5
+strict = true
+names = ["a", "b"]
+nested = { key = "value", deep = { n = 1 } }
+"#,
+        );
+        write_file(
+            &dir.path().join("src/service.ts"),
+            r#"
+import { oldHelper } from "legacy/helper";
+
+function authorize() {}
+function writeLedger() { oldHelper(); }
+
+export function allowed() {
+  authorize();
+  writeLedger();
+}
+
+export function missingGuard() {
+  writeLedger();
+}
+"#,
+        );
+        write_file(
+            &dir.path().join(".polint/rules/Cargo.toml"),
+            &format!(
+                r#"[package]
+name = "polint-thin-sdk-test-{pkg_suffix}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "polint-thin-sdk-test-{pkg_suffix}"
+
+[dependencies]
+polint = {{ path = "{polint_path}"{features_clause} }}
+rayon = "1"
+{extra_dependencies}
+[workspace]
+"#
+            ),
+        );
+        write_file(
+            &dir.path().join(".polint/rules/src/bin/helper.rs"),
+            "fn main() {}\n",
+        );
+        // Only `cargo run` applies a cargo `[env]` table, so the host must be
+        // started through cargo for the rule below to see it. A value the table
+        // forces wins over one polint sets for the host.
+        write_file(
+            &dir.path().join(".cargo/config.toml"),
+            "[env]\nPOLINT_TEST_CARGO_ENV = \"from-cargo-config\"\n\
+             POLINT_TEST_CARGO_FORCES_JOBS = \"3\"\n\
+             POLINT_JOBS = { value = \"3\", force = true }\n",
+        );
+        // A runner that closes every descriptor it did not open before it
+        // starts the host, as wrapper scripts commonly do.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runner = dir.path().join("close-fds-runner");
+            write_file(
+                &runner,
+                "#!/bin/sh\nfor fd in 3 4 5 6 7 8 9; do eval \"exec $fd>&-\"; done\nexec \"$@\"\n",
+            );
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let config = dir.path().join(".cargo/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            write_file(
+                &config,
+                &format!(
+                    "{text}\n[target.'cfg(unix)']\nrunner = \"{}\"\n",
+                    runner.display()
+                ),
+            );
+        }
+        // Linux file systems store names as bytes; macOS and Windows reject a
+        // name that is not valid Unicode.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            write_file(
+                &dir.path()
+                    .join("src")
+                    .join(std::ffi::OsStr::from_bytes(b"caf\xff.ts")),
+                "import { other } from \"legacy/other\";\nexport const value = other;\n",
+            );
+        }
+        write_file(
+            &dir.path().join(".polint/rules/src/main.rs"),
+            r#"
+use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/thin-import-and-guard",
+    description = "Verify snapshot views, custom settings, and RPC policy queries",
+    severity = "warn"
+)]
+fn thin_import_and_guard(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    imports: Imports<'_>,
+    call_graph: CallGraph<'_>,
+    control_flow: ControlFlow<'_>,
+) -> RuleResult {
+    if std::env::var_os("POLINT_TEST_RULE_EXITS_EARLY").is_some() {
+        std::process::exit(0);
+    }
+    if std::env::var_os("POLINT_TEST_RULE_PRINTS").is_some() {
+        println!("debug output from a rule");
+    }
+    let mut byte = [0_u8; 1];
+    let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
+    let mut problems = Vec::new();
+    if std::env::var("POLINT_TEST_CARGO_ENV").as_deref() != Ok("from-cargo-config") {
+        problems.push("the cargo [env] table did not reach the rule host");
+    }
+    if let Ok(forced) = std::env::var("POLINT_TEST_CARGO_FORCES_JOBS") {
+        if std::env::var("POLINT_JOBS").as_deref() != Ok(forced.as_str()) {
+            problems.push("a value the cargo [env] table forces did not reach the rule host");
+        }
+        if rayon::current_num_threads().to_string() != forced {
+            problems.push("the forced job count does not size the rule host's workers");
+        }
+    }
+    #[cfg(unix)]
+    {
+        let inherited = std::process::Command::new("cat").status();
+        if !inherited.is_ok_and(|status| status.success()) {
+            problems.push("a process inheriting standard input failed");
+        }
+    }
+    let prefix = ctx
+        .options()
+        .settings
+        .get("banned_prefix")
+        .and_then(|value| value.as_str())
+        .unwrap_or("legacy/")
+        .to_string();
+    if let Some((_, first)) = imports.edges().next() {
+        for problem in problems {
+            ctx.warn(&first.span, problem);
+        }
+        // Every setting as the rule reads it, so the thin and embedded reports
+        // compare the values themselves.
+        let settings = format!("settings {:?}", ctx.options().settings);
+        ctx.warn(&first.span, settings);
+    }
+    for (file, import) in imports.edges() {
+        if import.path.starts_with(&prefix) && files.get(file.id).is_some() {
+            ctx.warn(&import.span, format!("forbidden import `{}`", import.path));
+        }
+    }
+    let _edge_count = call_graph.edges().count();
+    let query = GuardQuery::new(
+        EventPattern::call("writeLedger"),
+        GuardPattern::call_any(["authorize"]),
+    );
+    for violation in control_flow.missing_guard(query) {
+        ctx.report(violation.diagnostic(ctx.rule_id(), "missing authorize guard"));
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/thin-registered-from-cargo-env",
+    description = "Registered only when the cargo [env] table reaches the host",
+    severity = "warn"
+)]
+fn thin_registered_from_cargo_env(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "rule registered from the cargo environment ran");
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/thin-panics",
+    description = "Panics while it runs; reported as an internal error",
+    severity = "warn"
+)]
+fn thin_panics(_ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if imports.edges().next().is_some() {
+        panic!("a rule body that panics");
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/thin-registered-from-file",
+    description = "Registered only when a repository file exists",
+    severity = "warn"
+)]
+fn thin_registered_from_file(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "rule registered from a repository file ran");
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let mut rules = vec![thin_import_and_guard(), thin_panics()];
+    if std::path::Path::new("register-from-file").exists() {
+        rules.push(thin_registered_from_file());
+    }
+    if std::env::var_os("POLINT_TEST_CARGO_ENV").is_some() {
+        rules.push(thin_registered_from_cargo_env());
+    }
+    polint::runner::run_cli(rules)
+}
+"#,
+        );
+
+        let check_out = stdout_string(
+            polint_cmd()
+                .current_dir(dir.path())
+                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
+                .env("POLINT_CACHE_STORE", "off")
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--no-cache",
+                ])
+                .assert()
+                .success(),
+        );
+        let inspect_out = stdout_string(
+            polint_cmd()
+                .current_dir(dir.path())
+                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
+                .env("POLINT_CACHE_STORE", "off")
+                .args(["inspect", "rule", "--format", "json"])
+                .assert()
+                .success(),
+        );
+        (check_out, inspect_out, dir, target_dir)
+    };
+
+    let (thin_check, thin_inspect, thin_dir, thin_target) =
+        run_pack(r#", default-features = false, features = ["sdk"]"#, "thin");
+    let (embedded_check, embedded_inspect, _embedded_dir, _embedded_target) =
+        run_pack("", "embedded");
+
+    assert!(
+        thin_check.contains("rule registered from the cargo environment ran"),
+        "the host is probed with the environment it runs in: {thin_check}"
+    );
+    for setting in [
+        "Integer(3)",
+        "Float(0.5)",
+        "Boolean(true)",
+        "year: 2026, month: 3, day: 1",
+        "offset: Some(Z)",
+        "Integer(1)",
+        "String(\\\"value\\\")",
+    ] {
+        assert!(
+            thin_check.contains(setting),
+            "the rule reads its `{setting}` setting in a thin host: {thin_check}"
+        );
+    }
+    assert!(
+        thin_check.contains("local/thin-panics") && thin_check.contains("rule panicked"),
+        "a rule that panics in a thin host is reported as an internal error: {thin_check}"
+    );
+    for problem in [
+        "the cargo [env] table did not reach the rule host",
+        "a value the cargo [env] table forces did not reach the rule host",
+        "the forced job count does not size the rule host's workers",
+        "a process inheriting standard input failed",
+    ] {
+        assert!(!thin_check.contains(problem), "{problem}: {thin_check}");
+    }
+    let thin_json: serde_json::Value = serde_json::from_str(&thin_check).unwrap();
+    let diagnostics = thin_json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("forbidden import")),
+        "thin SDK host must emit import diagnostic: {thin_check}"
+    );
+    assert!(
+        diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing authorize guard")),
+        "thin SDK host must emit ControlFlow RPC diagnostic: {thin_check}"
+    );
+    assert_eq!(
+        thin_check, embedded_check,
+        "thin SDK check JSON must match embedded engine byte-for-byte"
+    );
+    assert_eq!(
+        thin_inspect, embedded_inspect,
+        "thin SDK inspect JSON must match embedded engine byte-for-byte"
+    );
+
+    #[cfg(target_os = "linux")]
+    assert!(
+        thin_check.contains("legacy/other"),
+        "a file whose name is not UTF-8 is still checked: {thin_check}"
+    );
+
+    // Run directly, a thin host hands `check` to the installed engine, and only
+    // to one that speaks its protocol.
+    let host = thin_target.path().join("debug").join(format!(
+        "polint-thin-sdk-test-thin{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let direct = |engine: &std::path::Path| {
+        let mut command = assert_cmd::Command::new(&host);
+        command
+            .current_dir(thin_dir.path())
+            .env("POLINT_ENGINE_BIN", engine)
+            // Run without cargo, as a user would run the built binary; cargo
+            // would otherwise supply the `[env]` table.
+            .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_PROFILE", "dev")
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ]);
+        command.assert()
+    };
+    let delegated = stdout_string(direct(&assert_cmd::cargo::cargo_bin("polint")).success());
+    assert_eq!(
+        delegated, thin_check,
+        "a directly run thin host reports what `polint check` reports"
+    );
+    // Its `inspect rule` is the engine's too, with resolved settings and
+    // capability support.
+    let delegated_inspect = stdout_string(
+        assert_cmd::Command::new(&host)
+            .current_dir(thin_dir.path())
+            .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+            .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_PROFILE", "dev")
+            .args(["inspect", "rule", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    // Every field but `host_path`, which names the binary that was inspected.
+    let without_host_path = |text: &str| {
+        let mut report: serde_json::Value = serde_json::from_str(text).unwrap();
+        for rule in report["rules"].as_array_mut().unwrap() {
+            assert!(rule["host_path"].is_string(), "{rule}");
+            rule.as_object_mut().unwrap().remove("host_path");
+        }
+        report
+    };
+    assert_eq!(
+        without_host_path(&delegated_inspect),
+        without_host_path(&thin_inspect),
+        "a directly run thin host inspects as `polint inspect rule` does"
+    );
+    // A rule added to the pack after a check is planned on the next one.
+    let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
+    let source = std::fs::read_to_string(&main_rs).unwrap();
+    let source = source.replace(
+        "let mut rules = vec![thin_import_and_guard(), thin_panics()];",
+        "let mut rules = vec![thin_import_and_guard(), thin_panics(), thin_added_after_first_check()];",
+    ) + r#"
+#[polint::rule(
+    id = "local/thin-added-after-first-check",
+    description = "Registered after the pack's first check",
+    severity = "warn"
+)]
+fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "added rule ran");
+    }
+    Ok(())
+}
+"#;
+    std::fs::write(&main_rs, source).unwrap();
+    let after_edit = stdout_string(
+        polint_cmd()
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        after_edit.contains("added rule ran"),
+        "the rule added after the first check runs: {after_edit}"
+    );
+
+    // Without a cargo config, a rule a pack registers from its environment
+    // still follows that environment run to run.
+    std::fs::remove_file(thin_dir.path().join(".cargo/config.toml")).unwrap();
+    let registered = |with_variable: bool| {
+        let mut command = polint_cmd();
+        command
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path());
+        if with_variable {
+            command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
+        }
+        // With caches on: no cache stands between a host and the rules it
+        // registers.
+        stdout_string(
+            command
+                .args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        )
+        .contains("rule registered from the cargo environment ran")
+    };
+    assert!(!registered(false), "no variable, no rule");
+    assert!(
+        registered(true),
+        "the variable registers the rule on the next run"
+    );
+    assert!(!registered(false), "and its absence unregisters it again");
+
+    // A pack may register a rule by a repository file; the next check, with
+    // its caches on, plans it as an embedded host would.
+    let registered_from_file = || {
+        stdout_string(
+            polint_cmd()
+                .current_dir(thin_dir.path())
+                .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+                .args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        )
+        .contains("rule registered from a repository file ran")
+    };
+    assert!(!registered_from_file(), "no file, no rule");
+    std::fs::write(thin_dir.path().join("register-from-file"), "").unwrap();
+    assert!(
+        registered_from_file(),
+        "the rule the file registers is planned on the next check"
+    );
+
+    let missing = direct(&thin_dir.path().join("no-such-polint")).failure();
+    assert!(
+        String::from_utf8_lossy(&missing.get_output().stderr).contains("could not spawn"),
+        "a missing engine binary is named in the error"
+    );
+
+    // A host that stops before reporting, or writes into the reply stream,
+    // fails the check instead of hanging or passing.
+    for (variable, expected) in [
+        (
+            "POLINT_TEST_RULE_EXITS_EARLY",
+            "exited without sending results",
+        ),
+        ("POLINT_TEST_RULE_PRINTS", "protocol failed"),
+    ] {
+        let failed = polint_cmd()
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env(variable, "1")
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--no-cache",
+            ])
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains(expected),
+            "{variable}: expected `{expected}`, got: {stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // An engine that predates thin-SDK hosts ignores the delegation and
+        // reports a clean run.
+        let old_engine = thin_dir.path().join("old-polint");
+        std::fs::write(
+            &old_engine,
+            "#!/bin/sh\necho '{\"diagnostics\":[]}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = direct(&old_engine).failure();
+        let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains("cannot run it"),
+            "an engine without thin-SDK support is refused, got: {stderr}"
+        );
+
+        // An engine of another snapshot protocol is refused by name.
+        let other_engine = thin_dir.path().join("other-protocol-polint");
+        std::fs::write(
+            &other_engine,
+            "#!/bin/sh\nif [ \"$1\" = \"__polint-engine-info\" ]; then\n  echo '{\"magic\":\"polint-engine-info-v1\",\"protocol_version\":999,\"version\":\"9.9.9\"}'\n  exit 0\nfi\necho '{\"diagnostics\":[]}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&other_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = direct(&other_engine).failure();
+        let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains("(polint 9.9.9, protocol 999)"),
+            "an engine of another protocol is refused naming it, got: {stderr}"
+        );
+    }
+
+    // A host started by an engine it delegated to never delegates again.
+    let recursed = assert_cmd::Command::new(&host)
+        .current_dir(thin_dir.path())
+        .env("POLINT_DELEGATED_FROM_HOST", "1")
+        .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+        .args(["check", "--format", "json"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&recursed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("must be executed via `polint check`"),
+        "a delegated host does not delegate again, got: {stderr}"
+    );
+
+    // An engine that starts a thin host as an embedded one (with its private
+    // `--kind` argument) gets a clear error rather than a delegation it rejects.
+    let as_embedded = assert_cmd::Command::new(&host)
+        .current_dir(thin_dir.path())
+        .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+        .args([
+            "check",
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+            "--kind",
+            "check",
+        ])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&as_embedded.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("as an embedded one"),
+        "a thin host started as an embedded one says so, got: {stderr}"
     );
 }

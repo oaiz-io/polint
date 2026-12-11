@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::facts::{
     DataFlowBudgetFact, DataFlowBudgetReason, DataFlowEdgeFact, DataFlowEdgeKind,
@@ -16,6 +19,38 @@ pub struct DataFlowOutput {
     pub edges: Vec<DataFlowEdgeFact>,
     pub models: Vec<DataFlowModelFact>,
     pub budgets: Vec<DataFlowBudgetFact>,
+}
+
+enum IdRemap<Id> {
+    Dense(Vec<Option<Id>>),
+    Sparse(HashMap<u64, Id>),
+}
+
+impl<Id: Copy> IdRemap<Id> {
+    fn build<T>(items: &[T], raw_id: impl Fn(&T) -> u64, make_id: impl Fn(u64) -> Id) -> Self {
+        let max_id = items.iter().map(&raw_id).max().unwrap_or(0);
+        let dense_limit = (items.len() as u64).saturating_mul(2).max(64);
+        if max_id < dense_limit {
+            let mut table = vec![None; max_id as usize + 1];
+            for (index, item) in items.iter().enumerate() {
+                table[raw_id(item) as usize] = Some(make_id(index as u64));
+            }
+            Self::Dense(table)
+        } else {
+            let mut map = HashMap::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                map.insert(raw_id(item), make_id(index as u64));
+            }
+            Self::Sparse(map)
+        }
+    }
+
+    fn get(&self, raw: u64) -> Option<Id> {
+        match self {
+            Self::Dense(table) => table.get(raw as usize).copied().flatten(),
+            Self::Sparse(map) => map.get(&raw).copied(),
+        }
+    }
 }
 
 impl DataFlowOutput {
@@ -45,28 +80,13 @@ impl DataFlowOutput {
             |row| (row.reason, row.id),
         );
 
-        let node_remap = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (node.id, DataFlowNodeId(index as u64)))
-            .collect::<BTreeMap<_, _>>();
-        let model_remap = self
-            .models
-            .iter()
-            .enumerate()
-            .map(|(index, model)| (model.id, DataFlowModelId(index as u64)))
-            .collect::<BTreeMap<_, _>>();
-        let budget_remap = self
-            .budgets
-            .iter()
-            .enumerate()
-            .map(|(index, budget)| (budget.id, DataFlowBudgetId(index as u64)))
-            .collect::<BTreeMap<_, _>>();
+        let node_remap = IdRemap::build(&self.nodes, |node| node.id.0, DataFlowNodeId);
+        let model_remap = IdRemap::build(&self.models, |model| model.id.0, DataFlowModelId);
+        let budget_remap = IdRemap::build(&self.budgets, |budget| budget.id.0, DataFlowBudgetId);
 
         for (index, node) in self.nodes.iter_mut().enumerate() {
             node.id = DataFlowNodeId(index as u64);
-            if let Some(model) = node.model.and_then(|id| model_remap.get(&id).copied()) {
+            if let Some(model) = node.model.and_then(|id| model_remap.get(id.0)) {
                 node.model = Some(model);
             }
         }
@@ -82,16 +102,16 @@ impl DataFlowOutput {
             .into_iter()
             .map(DataFlowEdgeFact::normalized)
             .map(|mut edge| {
-                if let Some(remapped) = node_remap.get(&edge.from) {
-                    edge.from = *remapped;
+                if let Some(remapped) = node_remap.get(edge.from.0) {
+                    edge.from = remapped;
                 }
-                if let Some(remapped) = node_remap.get(&edge.to) {
-                    edge.to = *remapped;
+                if let Some(remapped) = node_remap.get(edge.to.0) {
+                    edge.to = remapped;
                 }
-                if let Some(model) = edge.model.and_then(|id| model_remap.get(&id).copied()) {
+                if let Some(model) = edge.model.and_then(|id| model_remap.get(id.0)) {
                     edge.model = Some(model);
                 }
-                if let Some(budget) = edge.budget.and_then(|id| budget_remap.get(&id).copied()) {
+                if let Some(budget) = edge.budget.and_then(|id| budget_remap.get(id.0)) {
                     edge.budget = Some(budget);
                 }
                 edge
@@ -110,8 +130,7 @@ impl DataFlowOutput {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct DataFlowStore {
-    output: DataFlowOutput,
+struct DataFlowIndexes {
     by_node_kind: BTreeMap<DataFlowNodeKind, Vec<usize>>,
     by_edge_kind: BTreeMap<DataFlowEdgeKind, Vec<usize>>,
     by_status: BTreeMap<DataFlowStatus, Vec<usize>>,
@@ -125,6 +144,12 @@ pub struct DataFlowStore {
     incoming: BTreeMap<DataFlowNodeId, Vec<usize>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DataFlowStore {
+    output: DataFlowOutput,
+    indexes: OnceLock<DataFlowIndexes>,
+}
+
 impl DataFlowStore {
     pub fn from_output(
         output: DataFlowOutput,
@@ -132,66 +157,103 @@ impl DataFlowStore {
     ) -> Result<Self, AnalysisError> {
         validate_references(&output, interner)?;
         let output = output.normalized(interner);
-        validate_references(&output, interner)?;
-        reject_duplicates(
+        Self::from_normalized_output(output, interner)
+    }
+
+    pub(crate) fn from_normalized_output(
+        output: DataFlowOutput,
+        interner: &StableKeyInterner,
+    ) -> Result<Self, AnalysisError> {
+        validate_normalized_references(&output, interner)?;
+        reject_adjacent_duplicate_keys(
             interner,
-            output.nodes.iter().map(|node| node.stable_key),
+            &output.nodes,
+            |node| node.stable_key,
             "data-flow node stable key",
         )?;
-        reject_duplicates(
+        reject_adjacent_duplicate_keys(
             interner,
-            output.edges.iter().map(|edge| edge.stable_key),
+            &output.edges,
+            |edge| edge.stable_key,
             "data-flow edge stable key",
         )?;
-        reject_duplicates(
+        reject_adjacent_duplicate_keys(
             interner,
-            output.models.iter().map(|model| model.stable_key),
+            &output.models,
+            |model| model.stable_key,
             "data-flow model stable key",
         )?;
-        reject_duplicates(
+        reject_adjacent_duplicate_keys(
             interner,
-            output.budgets.iter().map(|budget| budget.stable_key),
+            &output.budgets,
+            |budget| budget.stable_key,
             "data-flow budget stable key",
         )?;
 
-        let mut store = Self {
+        Ok(Self {
             output,
-            ..Self::default()
-        };
-        for (index, node) in store.output.nodes.iter().enumerate() {
-            store.by_node_kind.entry(node.kind).or_default().push(index);
-            if let Some(place) = node.place {
-                store.by_place.entry(place).or_default().push(index);
+            indexes: OnceLock::new(),
+        })
+    }
+
+    fn indexes(&self) -> &DataFlowIndexes {
+        self.indexes.get_or_init(|| {
+            let mut indexes = DataFlowIndexes::default();
+            for (index, node) in self.output.nodes.iter().enumerate() {
+                indexes
+                    .by_node_kind
+                    .entry(node.kind)
+                    .or_default()
+                    .push(index);
+                if let Some(place) = node.place {
+                    indexes.by_place.entry(place).or_default().push(index);
+                }
+                if let Some(operation) = node.operation {
+                    indexes
+                        .by_operation
+                        .entry(operation)
+                        .or_default()
+                        .push(index);
+                }
+                if let Some(call_site) = node.call_site {
+                    indexes
+                        .by_call_site
+                        .entry(call_site)
+                        .or_default()
+                        .push(index);
+                }
+                if let Some(function) = node.function {
+                    indexes.by_function.entry(function).or_default().push(index);
+                }
             }
-            if let Some(operation) = node.operation {
-                store.by_operation.entry(operation).or_default().push(index);
+            for (index, edge) in self.output.edges.iter().enumerate() {
+                indexes
+                    .by_edge_kind
+                    .entry(edge.kind)
+                    .or_default()
+                    .push(index);
+                indexes
+                    .by_status
+                    .entry(edge.status)
+                    .or_default()
+                    .push(index);
+                indexes
+                    .by_provenance
+                    .entry(edge.provenance)
+                    .or_default()
+                    .push(index);
+                indexes.outgoing.entry(edge.from).or_default().push(index);
+                indexes.incoming.entry(edge.to).or_default().push(index);
             }
-            if let Some(call_site) = node.call_site {
-                store.by_call_site.entry(call_site).or_default().push(index);
+            for (index, budget) in self.output.budgets.iter().enumerate() {
+                indexes
+                    .by_budget_reason
+                    .entry(budget.reason)
+                    .or_default()
+                    .push(index);
             }
-            if let Some(function) = node.function {
-                store.by_function.entry(function).or_default().push(index);
-            }
-        }
-        for (index, edge) in store.output.edges.iter().enumerate() {
-            store.by_edge_kind.entry(edge.kind).or_default().push(index);
-            store.by_status.entry(edge.status).or_default().push(index);
-            store
-                .by_provenance
-                .entry(edge.provenance)
-                .or_default()
-                .push(index);
-            store.outgoing.entry(edge.from).or_default().push(index);
-            store.incoming.entry(edge.to).or_default().push(index);
-        }
-        for (index, budget) in store.output.budgets.iter().enumerate() {
-            store
-                .by_budget_reason
-                .entry(budget.reason)
-                .or_default()
-                .push(index);
-        }
-        Ok(store)
+            indexes
+        })
     }
 
     pub fn nodes(&self) -> &[DataFlowNodeFact] {
@@ -211,27 +273,27 @@ impl DataFlowStore {
     }
 
     pub fn outgoing(&self, node: DataFlowNodeId) -> Vec<&DataFlowEdgeFact> {
-        self.edge_refs(self.outgoing.get(&node))
+        self.edge_refs(self.indexes().outgoing.get(&node))
     }
 
     pub fn by_place(&self, place: PlaceId) -> Vec<&DataFlowNodeFact> {
-        self.node_refs(self.by_place.get(&place))
+        self.node_refs(self.indexes().by_place.get(&place))
     }
 
     pub fn by_operation(&self, operation: MirOpId) -> Vec<&DataFlowNodeFact> {
-        self.node_refs(self.by_operation.get(&operation))
+        self.node_refs(self.indexes().by_operation.get(&operation))
     }
 
     pub fn by_edge_kind(&self, kind: DataFlowEdgeKind) -> Vec<&DataFlowEdgeFact> {
-        self.edge_refs(self.by_edge_kind.get(&kind))
+        self.edge_refs(self.indexes().by_edge_kind.get(&kind))
     }
 
     pub fn by_status(&self, status: DataFlowStatus) -> Vec<&DataFlowEdgeFact> {
-        self.edge_refs(self.by_status.get(&status))
+        self.edge_refs(self.indexes().by_status.get(&status))
     }
 
     pub fn budgets_by_reason(&self, reason: DataFlowBudgetReason) -> Vec<&DataFlowBudgetFact> {
-        self.budget_refs(self.by_budget_reason.get(&reason))
+        self.budget_refs(self.indexes().by_budget_reason.get(&reason))
     }
 
     fn node_refs(&self, indexes: Option<&Vec<usize>>) -> Vec<&DataFlowNodeFact> {
@@ -262,35 +324,25 @@ impl DataFlowStore {
     }
 }
 
-fn validate_references(
+pub(crate) fn validate_references(
     output: &DataFlowOutput,
     interner: &StableKeyInterner,
 ) -> Result<(), AnalysisError> {
-    reject_duplicate_ids(output.nodes.iter().map(|node| node.id), "data-flow node id")?;
-    reject_duplicate_ids(
+    let nodes = collect_unique_ids(
+        output.nodes.iter().map(|node| node.id),
+        output.nodes.len(),
+        "data-flow node id",
+    )?;
+    let models = collect_unique_ids(
         output.models.iter().map(|model| model.id),
+        output.models.len(),
         "data-flow model id",
     )?;
-    reject_duplicate_ids(
+    let budgets = collect_unique_ids(
         output.budgets.iter().map(|budget| budget.id),
+        output.budgets.len(),
         "data-flow budget id",
     )?;
-
-    let nodes = output
-        .nodes
-        .iter()
-        .map(|node| node.id)
-        .collect::<BTreeSet<_>>();
-    let models = output
-        .models
-        .iter()
-        .map(|model| model.id)
-        .collect::<BTreeSet<_>>();
-    let budgets = output
-        .budgets
-        .iter()
-        .map(|budget| budget.id)
-        .collect::<BTreeSet<_>>();
 
     for node in &output.nodes {
         if let Some(model) = node.model
@@ -357,14 +409,103 @@ fn validate_references(
     Ok(())
 }
 
-fn reject_duplicate_ids<T>(
+fn validate_normalized_references(
+    output: &DataFlowOutput,
+    interner: &StableKeyInterner,
+) -> Result<(), AnalysisError> {
+    let has_node = |id: DataFlowNodeId| {
+        output
+            .nodes
+            .get(id.0 as usize)
+            .is_some_and(|node| node.id == id)
+    };
+    let has_model = |id: DataFlowModelId| {
+        output
+            .models
+            .get(id.0 as usize)
+            .is_some_and(|model| model.id == id)
+    };
+    let has_budget = |id: DataFlowBudgetId| {
+        output
+            .budgets
+            .get(id.0 as usize)
+            .is_some_and(|budget| budget.id == id)
+    };
+
+    for node in &output.nodes {
+        if let Some(model) = node.model
+            && !has_model(model)
+        {
+            return Err(AnalysisError::InvalidFact {
+                provider: "polint.data_flow",
+                reason: format!(
+                    "data-flow node `{}` references missing model",
+                    interner.resolve(node.stable_key)
+                ),
+            });
+        }
+    }
+
+    for edge in &output.edges {
+        if !has_node(edge.from) || !has_node(edge.to) {
+            return Err(AnalysisError::InvalidFact {
+                provider: "polint.data_flow",
+                reason: format!(
+                    "data-flow edge `{}` references missing endpoint",
+                    interner.resolve(edge.stable_key)
+                ),
+            });
+        }
+        if let Some(model) = edge.model
+            && !has_model(model)
+        {
+            return Err(AnalysisError::InvalidFact {
+                provider: "polint.data_flow",
+                reason: format!(
+                    "data-flow edge `{}` references missing model",
+                    interner.resolve(edge.stable_key)
+                ),
+            });
+        }
+        if let Some(budget) = edge.budget
+            && !has_budget(budget)
+        {
+            return Err(AnalysisError::InvalidFact {
+                provider: "polint.data_flow",
+                reason: format!(
+                    "data-flow edge `{}` references missing budget",
+                    interner.resolve(edge.stable_key)
+                ),
+            });
+        }
+        if matches!(
+            edge.status,
+            DataFlowStatus::BudgetExceeded | DataFlowStatus::Unknown | DataFlowStatus::Unsupported
+        ) && edge.kind == DataFlowEdgeKind::BudgetTruncated
+            && edge.budget.is_none()
+        {
+            return Err(AnalysisError::InvalidFact {
+                provider: "polint.data_flow",
+                reason: format!(
+                    "data-flow edge `{}` is budget-linked but has no budget row",
+                    interner.resolve(edge.stable_key)
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_unique_ids<T>(
     ids: impl Iterator<Item = T>,
+    len: usize,
     label: &'static str,
-) -> Result<(), AnalysisError>
+) -> Result<HashSet<T>, AnalysisError>
 where
-    T: Copy + Ord + std::fmt::Debug,
+    T: Copy + Eq + std::hash::Hash + std::fmt::Debug,
 {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(len);
     for id in ids {
         if !seen.insert(id) {
             return Err(AnalysisError::InvalidFact {
@@ -373,20 +514,21 @@ where
             });
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
-fn reject_duplicates(
+fn reject_adjacent_duplicate_keys<T>(
     interner: &StableKeyInterner,
-    keys: impl Iterator<Item = StableKeyId>,
+    rows: &[T],
+    key: impl Fn(&T) -> StableKeyId,
     label: &'static str,
 ) -> Result<(), AnalysisError> {
-    let mut seen = BTreeSet::new();
-    for key in keys {
-        if !seen.insert(key) {
+    for pair in rows.windows(2) {
+        let left = key(&pair[0]);
+        if left == key(&pair[1]) {
             return Err(AnalysisError::InvalidFact {
                 provider: "polint.data_flow",
-                reason: format!("duplicate {label} `{}`", interner.resolve(key)),
+                reason: format!("duplicate {label} `{}`", interner.resolve(left)),
             });
         }
     }

@@ -3,6 +3,11 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// A handle to an interned stable key, valid within one analysis run.
+///
+/// The number depends on the order keys were interned in, which differs
+/// between a fresh run and one restored from the cache. A key's identity is its
+/// text, which the fact views' `stable_key` queries return; compare that.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
 )]
@@ -74,6 +79,84 @@ impl StableKeyInternerState {
             .iter()
             .find(|(other, id)| *other == hash && self.text(base, *id).as_ref() == key)
             .map(|(_, id)| *id)
+    }
+
+    /// Inserts `key` if absent under an already-held write lock, doing one
+    /// hash-table probe on the common non-colliding path.
+    fn intern_str(&mut self, base: u32, hash: u64, key: &str) -> StableKeyId {
+        match self.ids.entry(hash) {
+            Entry::Vacant(entry) => {
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(Arc::from(key));
+                entry.insert(id);
+                id
+            }
+            Entry::Occupied(entry) => {
+                let existing = *entry.get();
+                if self.text(base, existing).as_ref() == key {
+                    return existing;
+                }
+                if let Some(&(_, id)) = self
+                    .collided
+                    .iter()
+                    .find(|(other, id)| *other == hash && self.text(base, *id).as_ref() == key)
+                {
+                    return id;
+                }
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(Arc::from(key));
+                self.collided.push((hash, id));
+                id
+            }
+        }
+    }
+
+    /// Inserts an already-allocated `Arc<str>` if absent under an already-held
+    /// write lock, doing one hash-table probe on the common non-colliding path.
+    fn intern_arc(&mut self, base: u32, hash: u64, key: Arc<str>) -> StableKeyId {
+        match self.ids.entry(hash) {
+            Entry::Vacant(entry) => {
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(key);
+                entry.insert(id);
+                id
+            }
+            Entry::Occupied(entry) => {
+                let existing = *entry.get();
+                if self.text(base, existing).as_ref() == key.as_ref() {
+                    return existing;
+                }
+                if let Some(&(_, id)) = self.collided.iter().find(|(other, id)| {
+                    *other == hash && self.text(base, *id).as_ref() == key.as_ref()
+                }) {
+                    return id;
+                }
+                let id = StableKeyId(
+                    u32::try_from(self.keys.len())
+                        .ok()
+                        .and_then(|len| len.checked_add(base))
+                        .unwrap_or_else(|| panic!("stable-key interner exhausted u32 ids")),
+                );
+                self.keys.push(key);
+                self.collided.push((hash, id));
+                id
+            }
+        }
     }
 
     fn text(&self, base: u32, id: StableKeyId) -> &Arc<str> {
@@ -151,21 +234,41 @@ impl StableKeyInterner {
     /// allocating, so callers holding a `&str` pay nothing extra on the common
     /// path; the owned form is only materialized when the key is new.
     pub fn intern(&self, key: impl AsRef<str> + Into<String>) -> StableKeyId {
-        let hash = key_hash(key.as_ref());
-        if let Some(id) = self.parent_id(hash, key.as_ref()) {
+        let key_str = key.as_ref();
+        let hash = key_hash(key_str);
+        if let Some(id) = self.parent_id(hash, key_str) {
             return id;
         }
         let base = self.base();
-        if let Some(id) = self.read().find(base, hash, key.as_ref()) {
+        if let Some(id) = self.read().find(base, hash, key_str) {
             return id;
         }
 
-        let key = key.into();
         let mut state = self.write();
-        if let Some(id) = state.find(base, hash, &key) {
-            return id;
+        state.intern_str(base, hash, key_str)
+    }
+
+    /// Interns a slice of keys in order under a single write lock, pre-reserving
+    /// backing storage so bulk callers avoid repeated lock traffic and table
+    /// rehashes.
+    #[cfg(feature = "engine")]
+    pub(crate) fn intern_batch<S: AsRef<str>>(&self, keys: &[S]) -> Vec<StableKeyId> {
+        if keys.is_empty() {
+            return Vec::new();
         }
-        state.push_from(base, hash, key.into())
+        if self.parent.is_some() {
+            return keys.iter().map(|key| self.intern(key.as_ref())).collect();
+        }
+        let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let text = key.as_ref();
+            let hash = key_hash(text);
+            out.push(state.intern_str(0, hash, text));
+        }
+        out
     }
 
     /// A private interner for one task of a parallel stage.
@@ -211,13 +314,49 @@ impl StableKeyInterner {
             "an overlay is absorbed into the interner it was taken from"
         );
         let keys = overlay.read().keys.clone();
+        let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
+        let mut absorbed = Vec::with_capacity(keys.len());
+        for key in keys {
+            let hash = key_hash(key.as_ref());
+            absorbed.push(state.intern_arc(0, hash, key));
+        }
         StableKeyRemap {
             base: parent.base,
-            absorbed: keys
-                .into_iter()
-                .map(|key| self.intern(key.as_ref()))
-                .collect(),
+            absorbed,
         }
+    }
+
+    /// Interns every key collected in a standalone task-local interner under
+    /// one write lock, returning a dense id-to-id remap table.
+    ///
+    /// Unlike [`overlay`](Self::overlay), a standalone `StableKeyInterner::default()`
+    /// never reads the shared interner during parallel work, avoiding cross-thread
+    /// read-lock traffic altogether.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn absorb_local(&self, local: StableKeyInterner) -> Vec<StableKeyId> {
+        assert!(
+            self.parent.is_none(),
+            "a standalone interner must be absorbed into a root interner"
+        );
+        assert!(
+            local.parent.is_none(),
+            "use `absorb` for an overlay interner"
+        );
+        let keys = std::mem::take(&mut local.write().keys);
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.write();
+        state.keys.reserve(keys.len());
+        state.ids.reserve(keys.len());
+        let mut remap = Vec::with_capacity(keys.len());
+        for key in keys {
+            let hash = key_hash(key.as_ref());
+            remap.push(state.intern_arc(0, hash, key));
+        }
+        remap
     }
 
     fn base(&self) -> u32 {
@@ -311,18 +450,51 @@ impl StableKeyInterner {
     ///
     /// Equivalent to comparing `(resolve(key(row)), rest(row))` tuples, but
     /// reads every key under one read view instead of one lock and `Arc`
-    /// clone per comparison. Runs on the calling thread, so the view rules
-    /// of [`read_view`](Self::read_view) hold as long as `key` and `rest` do
-    /// not touch this interner.
+    /// clone per comparison. For large slices of wide rows, sorts compact
+    /// `(&str, usize)` pairs and applies the resulting permutation in place so
+    /// key text is resolved once per row and wide rows are moved at most once.
+    /// Runs on the calling thread, so the view rules of [`read_view`](Self::read_view)
+    /// hold as long as `key` and `rest` do not touch this interner.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn sort_by_key_text<T, R: Ord>(
         &self,
         rows: &mut [T],
         key: impl Fn(&T) -> StableKeyId,
         rest: impl Fn(&T) -> R,
     ) {
+        if rows.len() <= 1 {
+            return;
+        }
         let keys = self.read_view();
+        if rows.len() > 64 && std::mem::size_of::<T>() > 24 {
+            let mut order: Vec<(&str, usize)> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (keys.text(key(row)), index))
+                .collect();
+            order.sort_unstable_by(|&(left_text, left_index), &(right_text, right_index)| {
+                left_text
+                    .cmp(right_text)
+                    .then_with(|| rest(&rows[left_index]).cmp(&rest(&rows[right_index])))
+                    .then_with(|| left_index.cmp(&right_index))
+            });
+            for start in 0..rows.len() {
+                let mut dst = start;
+                let mut src = order[dst].1;
+                order[dst].1 = dst;
+                while src != start {
+                    rows.swap(dst, src);
+                    dst = src;
+                    src = order[dst].1;
+                    order[dst].1 = dst;
+                }
+            }
+            return;
+        }
         rows.sort_by(|left, right| {
-            (keys.text(key(left)), rest(left)).cmp(&(keys.text(key(right)), rest(right)))
+            keys.text(key(left))
+                .cmp(keys.text(key(right)))
+                .then_with(|| rest(left).cmp(&rest(right)))
         });
     }
 
@@ -346,6 +518,38 @@ impl StableKeyInterner {
             parent: None,
         }
     }
+
+    /// Exports all interned key strings in dense [`StableKeyId`] order.
+    #[cfg(feature = "engine")]
+    pub(crate) fn export_keys(&self) -> Vec<String> {
+        assert!(
+            self.parent.is_none(),
+            "only root stable-key interners can be exported"
+        );
+        self.read()
+            .keys
+            .iter()
+            .map(|key| key.as_ref().to_string())
+            .collect()
+    }
+
+    /// Reconstructs an interner whose ids match the dense index order of `keys`.
+    #[cfg(not(feature = "engine"))]
+    pub(crate) fn from_keys(keys: Vec<String>) -> Self {
+        let mut state = StableKeyInternerState {
+            keys: Vec::with_capacity(keys.len()),
+            ids: HashMap::with_capacity_and_hasher(keys.len(), BuildHasherDefault::default()),
+            collided: Vec::new(),
+        };
+        for key in keys {
+            let hash = key_hash(&key);
+            state.push_from(0, hash, Arc::from(key));
+        }
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            parent: None,
+        }
+    }
 }
 
 /// Interned key texts readable without a lock round trip per key.
@@ -357,6 +561,15 @@ pub(crate) struct StableKeyReadView<'a> {
 impl StableKeyReadView<'_> {
     /// The text of `id`, which must have been interned before the view was taken.
     pub(crate) fn text(&self, id: StableKeyId) -> &str {
+        self.slot(id)
+    }
+
+    /// Cheaply clones the shared `Arc<str>` backing `id` without allocating.
+    pub(crate) fn arc(&self, id: StableKeyId) -> Arc<str> {
+        Arc::clone(self.slot(id))
+    }
+
+    fn slot(&self, id: StableKeyId) -> &Arc<str> {
         let (keys, index) = match &self.parent {
             Some((parent, base)) if id.0 < *base => (&parent.keys, id.0),
             Some((_, base)) => (&self.state.keys, id.0 - base),
@@ -532,5 +745,57 @@ mod tests {
         assert_eq!(state.find(0, 7, "second"), Some(second));
         assert_eq!(state.find(0, 7, "third"), None);
         assert_eq!(state.find(0, 8, "first"), None);
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn absorb_local_remaps_keys_and_preserves_existing_ids() {
+        let shared = StableKeyInterner::default();
+        let existing = shared.intern("existing");
+
+        let local = StableKeyInterner::default();
+        let local_a = local.intern("a");
+        let local_existing = local.intern("existing");
+        let local_b = local.intern("b");
+
+        let remap = shared.absorb_local(local);
+        assert_eq!(remap[local_existing.0 as usize], existing);
+        assert_eq!(shared.resolve(remap[local_a.0 as usize]).as_ref(), "a");
+        assert_eq!(shared.resolve(remap[local_b.0 as usize]).as_ref(), "b");
+        assert_eq!(shared.intern("a"), remap[local_a.0 as usize]);
+        assert_eq!(shared.intern("b"), remap[local_b.0 as usize]);
+    }
+
+    #[test]
+    fn sort_by_key_text_preserves_stability_on_wide_rows() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct WideRow {
+            key: StableKeyId,
+            tie: u32,
+            seq: usize,
+            padding: [u64; 4],
+        }
+
+        assert!(std::mem::size_of::<WideRow>() > 24);
+        let interner = StableKeyInterner::default();
+        let keys: Vec<StableKeyId> = (0..17)
+            .map(|i| interner.intern(format!("k{:02}", (i * 7 + 3) % 17)))
+            .collect();
+        let mut actual: Vec<WideRow> = (0..140)
+            .map(|seq| WideRow {
+                key: keys[(seq * 5 + 1) % keys.len()],
+                tie: (seq % 3) as u32,
+                seq,
+                padding: [seq as u64; 4],
+            })
+            .collect();
+        let mut expected = actual.clone();
+
+        interner.sort_by_key_text(&mut actual, |row| row.key, |row| row.tie);
+        expected.sort_by(|left, right| {
+            (interner.resolve(left.key), left.tie).cmp(&(interner.resolve(right.key), right.tie))
+        });
+
+        assert_eq!(actual, expected);
     }
 }

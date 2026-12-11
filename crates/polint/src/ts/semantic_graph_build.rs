@@ -308,13 +308,29 @@ fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalys
         .filter(|file| file.language.is_ts_family())
         .collect::<Vec<_>>();
     // An Oxc tree cannot cross threads, so each file is analyzed on the thread
-    // that parses it.
-    files
+    // that parses it using a standalone task-local interner; the local keys
+    // are folded back into the shared interner in deterministic file order.
+    let per_file = files
         .par_iter()
         .map(|file| {
             let arena = Allocator::default();
             let parsed = parse_ts_file(&arena, file);
-            crate::ts::semantic_graph::analyze_parsed_ts_file(&interner, file, &parsed)
+            let local_interner = StableKeyInterner::default();
+            let analysis =
+                crate::ts::semantic_graph::analyze_parsed_ts_file(&local_interner, file, &parsed);
+            (analysis, local_interner)
+        })
+        .collect::<Vec<_>>();
+    per_file
+        .into_iter()
+        .map(|(mut analysis, local_interner)| {
+            let remap = interner.absorb_local(local_interner);
+            if !remap.is_empty() {
+                analysis.inventory.remap_stable_keys(&remap);
+                analysis.scope.remap_stable_keys(&remap);
+                analysis.object_model.remap_stable_keys(&remap);
+            }
+            analysis
         })
         .collect()
 }
@@ -934,9 +950,9 @@ fn ts_inventory_display_matches_function_name(display: Option<&str>, function_na
 
 struct TsObjectModelNodeContext<'a> {
     direct: TsDirectBindingNodeContext<'a>,
-    object_token_by_key: BTreeMap<Arc<str>, ObjectTokenId>,
-    place_by_stable_key: BTreeMap<Arc<str>, PlaceId>,
-    synthetic_place_by_key: BTreeMap<String, PlaceId>,
+    object_token_by_key: foldhash::HashMap<Arc<str>, ObjectTokenId>,
+    place_by_stable_key: foldhash::HashMap<Arc<str>, PlaceId>,
+    synthetic_place_by_key: foldhash::HashMap<String, PlaceId>,
 }
 
 impl<'a> TsObjectModelNodeContext<'a> {
@@ -947,54 +963,62 @@ impl<'a> TsObjectModelNodeContext<'a> {
         object_model: &TsObjectModelOutput,
     ) -> Self {
         let direct = TsDirectBindingNodeContext::new(interner, db, builder);
-        let object_token_by_key = object_model
-            .allocations
-            .iter()
-            .map(|allocation| interner.resolve(allocation.stable_key))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        let view = interner.read_view();
+        let mut unique_allocations = BTreeMap::new();
+        for allocation in &object_model.allocations {
+            unique_allocations
+                .entry(view.text(allocation.stable_key))
+                .or_insert(allocation.stable_key);
+        }
+        let object_token_by_key = unique_allocations
+            .into_values()
             .enumerate()
-            .map(|(index, stable_key)| (stable_key, ObjectTokenId(index as u64)))
+            .map(|(index, stable_key)| (view.arc(stable_key), ObjectTokenId(index as u64)))
             .collect();
         let place_by_stable_key = db
             .mir_places()
             .iter()
-            .map(|place| (interner.resolve(place.stable_key), place.id))
-            .collect::<BTreeMap<_, _>>();
+            .map(|place| (view.arc(place.stable_key), place.id))
+            .collect::<foldhash::HashMap<_, _>>();
 
         let mut synthetic_place_keys = BTreeSet::new();
         for allocation in &object_model.allocations {
             insert_synthetic_place_key(
                 &place_by_stable_key,
                 &mut synthetic_place_keys,
-                allocation_result_place_identity(&interner.resolve(allocation.stable_key)),
+                allocation_result_place_identity(view.text(allocation.stable_key)),
             );
         }
         for write in &object_model.property_writes {
+            let source_identity = write
+                .value_function_stable_key
+                .or(write.value_object_stable_key)
+                .unwrap_or(write.stable_key);
             insert_synthetic_place_key(
                 &place_by_stable_key,
                 &mut synthetic_place_keys,
-                property_write_source_place_identity(interner, write),
+                object_model_place_identity("property_write_source", view.text(source_identity)),
             );
         }
         for read in &object_model.property_reads {
             let key = read
                 .destination_stable_key
-                .map(|key| interner.resolve(key).to_string())
+                .map(|key| view.text(key).to_string())
                 .unwrap_or_else(|| {
-                    property_read_destination_place_identity(&interner.resolve(read.stable_key))
+                    property_read_destination_place_identity(view.text(read.stable_key))
                 });
             insert_synthetic_place_key(&place_by_stable_key, &mut synthetic_place_keys, key);
         }
         for binding in &object_model.receiver_bindings {
             let key = binding
                 .receiver_place_stable_key
-                .map(|key| interner.resolve(key).to_string())
+                .map(|key| view.text(key).to_string())
                 .unwrap_or_else(|| {
-                    receiver_destination_place_identity(&interner.resolve(binding.stable_key))
+                    receiver_destination_place_identity(view.text(binding.stable_key))
                 });
             insert_synthetic_place_key(&place_by_stable_key, &mut synthetic_place_keys, key);
         }
+        drop(view);
 
         let next_place_id = db
             .mir_places()
@@ -1145,7 +1169,7 @@ impl<'a> TsObjectModelNodeContext<'a> {
 }
 
 fn insert_synthetic_place_key(
-    place_by_stable_key: &BTreeMap<Arc<str>, PlaceId>,
+    place_by_stable_key: &foldhash::HashMap<Arc<str>, PlaceId>,
     synthetic_place_keys: &mut BTreeSet<String>,
     key: String,
 ) {

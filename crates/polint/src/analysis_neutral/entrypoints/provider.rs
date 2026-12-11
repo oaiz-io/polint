@@ -36,18 +36,22 @@ pub fn derive_entrypoints_with_cache_stats(
     // Run Go and TS/JS recognizers, derive trust boundaries, dispatch edges, merge unresolved
     let interner = db.stable_key_interner();
     let output = extract_entrypoints(db).normalized(&interner);
-    let output_digest = entrypoints_output_digest(
-        db,
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &symbol_output_digest,
-        &module_topology_output_digest,
-        &upstream_syntax_output_digests,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        entrypoints_output_digest(
+            db,
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &symbol_output_digest,
+            &module_topology_output_digest,
+            &upstream_syntax_output_digests,
+            &output,
+        )
+    };
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();
 

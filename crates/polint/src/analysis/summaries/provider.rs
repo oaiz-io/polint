@@ -54,21 +54,25 @@ pub(crate) fn derive_direct_summaries_with_cache_stats(
     let interner = &interner_handle;
     let output = DirectSummaryBuilder::build(interner, db);
     checkpoint("build");
-    let callable_keys = callable_stable_key_map(db);
-    let output_digest = direct_summaries_output_digest(
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &abstract_domains_output_digest,
-        &symbol_graph_output_digest,
-        &module_topology_output_digest,
-        &upstream_syntax_output_digests,
-        interner,
-        &callable_keys,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        let callable_keys = callable_stable_key_map(db);
+        direct_summaries_output_digest(
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &abstract_domains_output_digest,
+            &symbol_graph_output_digest,
+            &module_topology_output_digest,
+            &upstream_syntax_output_digests,
+            interner,
+            &callable_keys,
+            &output,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

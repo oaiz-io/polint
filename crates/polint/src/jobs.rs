@@ -6,10 +6,10 @@
 //! input: it must not change diagnostics.
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "engine")]
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use thiserror::Error;
 
 /// Environment override, same grammar as `--jobs`.
 pub(crate) const JOBS_ENV: &str = "POLINT_JOBS";
@@ -40,15 +40,30 @@ pub(crate) enum JobsSpec {
     Percent(u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobsError {
-    #[error(
-        "invalid --jobs value `{value}`: use a core count, a percentage such as `80%`, or `0` to use every available CPU"
-    )]
     Invalid { value: String },
-    #[error("invalid --jobs percentage `{value}`: use an integer from 0 to 100")]
     InvalidPercent { value: String },
 }
+
+impl std::fmt::Display for JobsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { value } => write!(
+                f,
+                "invalid --jobs value `{value}`: use a core count, a percentage such as `80%`, or `0` to use every available CPU"
+            ),
+            Self::InvalidPercent { value } => {
+                write!(
+                    f,
+                    "invalid --jobs percentage `{value}`: use an integer from 0 to 100"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for JobsError {}
 
 impl FromStr for JobsSpec {
     type Err = JobsError;
@@ -139,13 +154,14 @@ pub(crate) fn install_from_cli_flag(cli_jobs: Option<&str>) -> Result<usize> {
 pub(crate) fn install(spec: JobsSpec) -> usize {
     let count = resolve_job_count(spec, available_cpus());
     let count = *RESOLVED.get_or_init(|| count);
-    if let Err(error) = rayon::ThreadPoolBuilder::new()
+    if let Err(_error) = rayon::ThreadPoolBuilder::new()
         .num_threads(count)
         .stack_size(WORKER_STACK_BYTES)
         .build_global()
     {
+        #[cfg(feature = "engine")]
         tracing::debug!(
-            error = %error,
+            error = %_error,
             jobs = count,
             "rayon global pool already initialized"
         );
@@ -172,11 +188,13 @@ pub(crate) fn on_worker_stack<T: Send + 'static>(
     }
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn resolved_job_count() -> usize {
     *RESOLVED.get_or_init(|| resolve_job_count(JobsSpec::Auto, available_cpus()))
 }
 
 /// Caps Cargo, Go, Rayon, and nested polint processes at the resolved job count.
+#[cfg(feature = "engine")]
 pub(crate) fn apply_to_command(command: &mut Command) {
     let jobs = resolved_job_count().to_string();
     command

@@ -39,6 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod rules_host_error;
 mod skill;
+mod thin_host;
 
 const POLINT_CACHE_STATUS_JSON_SCHEMA_V1_URL: &str = "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-cache-status-v1.json";
 const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
@@ -650,6 +651,17 @@ pub(crate) fn run() -> Result<u8> {
         .try_init()
         .ok();
 
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            crate::snapshot_protocol::ENGINE_INFO_SUBCOMMAND,
+        ))
+    {
+        println!(
+            "{}",
+            serde_json::to_string(&crate::snapshot_protocol::EngineInfo::current())?
+        );
+        return Ok(0);
+    }
     let cli = Cli::parse();
     crate::jobs::install_from_cli_flag(cli.jobs.as_deref())?;
     match cli.command {
@@ -1130,30 +1142,16 @@ fn polint_deps_path_prefix(rules_dir: &Path) -> Option<String> {
     }
 }
 
-fn enabled_language_features() -> Vec<&'static str> {
-    [
-        #[cfg(feature = "lang-go")]
-        "lang-go",
-        #[cfg(feature = "lang-typescript")]
-        "lang-typescript",
-    ]
-    .into_iter()
-    .collect()
-}
-
 fn pack_cargo_toml(rules_dir: &Path) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let features = enabled_language_features()
-        .into_iter()
-        .map(|feature| format!(r#""{feature}""#))
-        .collect::<Vec<_>>()
-        .join(", ");
     let polint_dep_line = match polint_deps_path_prefix(rules_dir) {
         Some(prefix) => format!(
-            r#"polint = {{ path = "{prefix}polint", default-features = false, features = [{features}] }}"#
+            r#"polint = {{ path = "{prefix}polint", default-features = false, features = ["sdk"] }}"#
         ),
+        // The exact release: a thin host must speak this engine's snapshot
+        // protocol, which a later compatible release may change.
         None => format!(
-            r#"polint = {{ version = "{version}", default-features = false, features = [{features}] }}"#
+            r#"polint = {{ version = "={version}", default-features = false, features = ["sdk"] }}"#
         ),
     };
     format!(
@@ -4009,7 +4007,19 @@ fn check_path_pattern(root: &Path, path: &Path) -> String {
     }
 }
 
+fn delegated_host_binary() -> Option<PathBuf> {
+    let raw = std::env::var_os("POLINT_DELEGATED_HOST_BIN")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_file().then_some(path)
+}
+
 fn discover_local_rule_hosts(root: &Path) -> Result<Vec<PathBuf>> {
+    if let Some(binary) = delegated_host_binary() {
+        return Ok(vec![binary]);
+    }
     let config = load_config(root)?;
     let mut manifests = BTreeSet::new();
     for rule_path in &config.config.rules.paths {
@@ -4412,6 +4422,29 @@ fn run_local_rule_host_kind(
     kind: &str,
     changed_files: Option<&Path>,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        let cache_layout = CacheLayout::for_repo(root);
+        let host_args =
+            local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+        if let Some(result) = execute_compiled_rule_host(
+            root,
+            manifest,
+            manifest,
+            &cache_layout,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+            &host_args,
+            false,
+        ) {
+            return result;
+        }
+        anyhow::bail!(
+            "delegated rule host `{}` could not be executed",
+            manifest.display()
+        );
+    }
     let rules_target_dir = CacheLayout::for_repo(root).rules_target_dir();
     let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
     let result = run_leased_local_rule_host(
@@ -4444,14 +4477,31 @@ fn run_leased_local_rule_host(
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
     let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+    // A cargo `[env]` table or runner reaches the host only through `cargo run`.
+    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
+        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+    });
+    let execute = |binary: &Path| {
+        execute_compiled_rule_host(
+            root,
+            manifest,
+            binary,
+            &cache_layout,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+            &host_args,
+            through_cargo,
+        )
+    };
 
     if let Some(plan) = local_rule_host_plan(root, manifest, &cargo, &rules_target_dir) {
         // The host this checkout compiled last, when it is still the host these
         // inputs name. No Cargo build or run is needed.
         if let Some(binary) =
             rules_store::binary_recorded_by_stamp(&rules_target_dir, &plan.fingerprint.complete)
-            && let Some(result) =
-                run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
+            && let Some(result) = execute(&binary)
         {
             return result;
         }
@@ -4466,8 +4516,7 @@ fn run_leased_local_rule_host(
         if let Some(store) = store {
             if let Some(binary) =
                 rules_store::restore(store, &rules_target_dir, &plan.fingerprint.complete)
-                && let Some(result) =
-                    run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
+                && let Some(result) = execute(&binary)
             {
                 tracing::info!(target: "polint::rules", "rule host restored from store");
                 return result;
@@ -4480,16 +4529,104 @@ fn run_leased_local_rule_host(
                 build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
             {
                 record_built_rule_host(root, &plan, store, &rules_target_dir, &binary);
-                if let Some(result) =
-                    run_local_rule_host_binary(root, manifest, &binary, &cache_layout, &host_args)
-                {
+                if let Some(result) = execute(&binary) {
                     return result;
                 }
             }
+            return run_local_rule_host_through_cargo(
+                root,
+                manifest,
+                &cargo,
+                &cache_layout,
+                &host_args,
+            );
         }
     }
 
+    // Even when cross-checkout store sharing is disabled (for example local
+    // `path` dependencies or `POLINT_CACHE_STORE=off`), build the host binary
+    // separately so thin-SDK hosts execute directly via the snapshot protocol.
+    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
+        && let Some(result) = execute(&binary)
+    {
+        return result;
+    }
+
     run_local_rule_host_through_cargo(root, manifest, &cargo, &cache_layout, &host_args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_compiled_rule_host(
+    root: &Path,
+    manifest: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    args: &CheckArgs,
+    apply_ignore_comments: bool,
+    kind: &str,
+    changed_files: Option<&Path>,
+    host_args: &[OsString],
+    through_cargo: bool,
+) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
+    // A host that cannot report cargo's environment (an older SDK) runs through
+    // `cargo run`, as the caller's fallback does.
+    let cargo_env = match through_cargo {
+        true => Some(cargo_run_environment(root, manifest, cache_layout)?),
+        false => None,
+    };
+    let probed =
+        match thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env.as_deref()) {
+            Ok(probed) => probed,
+            Err(error) => return Some(Err(error)),
+        };
+    if let Some(host_info) = probed {
+        return Some(thin_host::run_thin_sdk_rule_host(
+            root,
+            manifest,
+            binary,
+            cache_layout,
+            &host_info,
+            args,
+            apply_ignore_comments,
+            kind,
+            changed_files,
+            cargo_env.as_deref(),
+        ));
+    }
+    // An embedded host runs through `cargo run` instead, as the caller's
+    // fallback does.
+    if through_cargo {
+        return None;
+    }
+    run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
+}
+
+/// The environment `cargo run` gives the rule host, as the host reports it.
+///
+/// Only cargo applies a config's `[env]` table (and the configs it includes),
+/// so polint asks cargo to start the host once to print its environment, then
+/// starts the host itself with that environment. The engine's snapshot and
+/// reply pipe then reach the host directly, whatever a cargo runner does with
+/// descriptors it did not open. `None` when the host cannot report it.
+fn cargo_run_environment(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<Vec<(OsString, OsString)>> {
+    let mut command = ProcessCommand::new(local_rule_host_cargo());
+    command.current_dir(root).args(["run", "--quiet"]);
+    apply_local_rule_host_profile(&mut command, root, manifest);
+    command
+        .args(["--manifest-path", manifest_path_argument(manifest).ok()?])
+        .args(["--", crate::snapshot_protocol::HOST_ENV_SUBCOMMAND])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    apply_local_rule_host_env(&mut command, cache_layout);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    crate::snapshot_protocol::decode_host_environment(&output.stdout)
 }
 
 /// The cargo binary polint builds repo-local Rust with.
@@ -4673,6 +4810,7 @@ fn apply_local_rule_host_env(command: &mut ProcessCommand, cache_layout: &CacheL
         .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
         .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
     crate::jobs::apply_to_command(command);
+    crate::snapshot_protocol::point_host_at_this_engine(command);
     if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
         && !toolchain.is_empty()
     {
@@ -4722,7 +4860,104 @@ fn build_local_rule_host_binary(
         &output.stdout,
         &cache_layout.rules_target_dir(),
         &LocalRuleHostProfile::from_env().target_subdirectory(),
+        manifest_default_run(manifest).as_deref(),
+        manifest_declares_several_binaries(manifest),
     ))
+}
+
+/// Whether a rule package declares more than one binary target, explicitly or
+/// through cargo's automatic discovery (`src/main.rs`, `src/bin/*.rs`,
+/// `src/bin/*/main.rs`). Without `default-run`, `cargo run` refuses such a
+/// package as ambiguous, and so does polint, whichever binary built. As cargo
+/// does, a discovered file that a `[[bin]]` entry already builds (under any
+/// name) is not counted again.
+fn manifest_declares_several_binaries(manifest: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Ok(document) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    let Some(package_dir) = manifest.parent() else {
+        return false;
+    };
+    let package = document.get("package");
+    let package_name = package
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str);
+    let mut names = BTreeSet::new();
+    let mut declared_paths = BTreeSet::new();
+    for bin in document
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = bin.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        names.insert(name.to_string());
+        match bin.get("path").and_then(toml::Value::as_str) {
+            Some(path) => {
+                declared_paths.insert(package_dir.join(path));
+            }
+            // Cargo's inferred path for a `[[bin]]` without one.
+            None => {
+                if Some(name) == package_name {
+                    declared_paths.insert(package_dir.join("src/main.rs"));
+                }
+                declared_paths.insert(package_dir.join("src/bin").join(format!("{name}.rs")));
+                declared_paths.insert(package_dir.join("src/bin").join(name).join("main.rs"));
+            }
+        }
+    }
+    let autobins = package
+        .and_then(|package| package.get("autobins"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    if autobins {
+        let mut discovered = Vec::new();
+        let main = package_dir.join("src/main.rs");
+        if main.is_file()
+            && let Some(name) = package_name
+        {
+            discovered.push((name.to_string(), main));
+        }
+        if let Ok(entries) = fs::read_dir(package_dir.join("src/bin")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let found = if path.is_dir() && path.join("main.rs").is_file() {
+                    path.file_name().map(|name| (name, path.join("main.rs")))
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    path.file_stem().map(|name| (name, path.clone()))
+                } else {
+                    None
+                };
+                if let Some((name, file)) = found
+                    && let Some(name) = name.to_str()
+                {
+                    discovered.push((name.to_string(), file));
+                }
+            }
+        }
+        for (name, file) in discovered {
+            if !declared_paths.contains(&file) {
+                names.insert(name);
+            }
+        }
+    }
+    names.len() > 1
+}
+
+/// The `package.default-run` binary name a rule package's manifest declares.
+fn manifest_default_run(manifest: &Path) -> Option<String> {
+    let text = fs::read_to_string(manifest).ok()?;
+    let document = text.parse::<toml::Table>().ok()?;
+    document
+        .get("package")?
+        .get("default-run")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// The one executable a rule-host build produced, or `None` when the build
@@ -4730,13 +4965,15 @@ fn build_local_rule_host_binary(
 ///
 /// A build script is an executable cargo builds and never the host, so only
 /// binary targets are considered, and only those under the profile directory of
-/// the target directory polint pinned. A package declaring several binaries is
-/// one `cargo run` could not have resolved either, so it is refused rather than
-/// guessed at.
+/// the target directory polint pinned. A package declaring several binaries
+/// names its host with `default-run`, as `cargo run` requires; without it the
+/// build is refused rather than guessed at.
 fn built_rule_host_binary(
     stdout: &[u8],
     rules_target_dir: &Path,
     profile_directory: &str,
+    default_run: Option<&str>,
+    several_declared: bool,
 ) -> Option<PathBuf> {
     let mut executables = std::str::from_utf8(stdout)
         .ok()?
@@ -4759,8 +4996,20 @@ fn built_rule_host_binary(
         .collect::<Vec<_>>();
     executables.sort();
     executables.dedup();
-    match executables.as_slice() {
-        [only] => Some(only.clone()),
+    // A declared `default-run` is the host even when it is the binary cargo
+    // skipped (for example for missing `required-features`): a helper that did
+    // build is never run in its place.
+    match (executables.as_slice(), default_run) {
+        (_, Some(name)) => {
+            let mut named = executables
+                .iter()
+                .filter(|executable| executable.file_stem().is_some_and(|stem| stem == name));
+            match (named.next(), named.next()) {
+                (Some(only), None) => Some(only.clone()),
+                _ => None,
+            }
+        }
+        ([only], None) if !several_declared => Some(only.clone()),
         _ => None,
     }
 }
@@ -4902,11 +5151,39 @@ fn merge_run_summary(summary: &mut crate::diagnostics::RunSummary) {
 }
 
 fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRuleReport> {
-    let cargo = std::env::var("POLINT_CARGO")
-        .or_else(|_| std::env::var("CARGO"))
-        .unwrap_or_else(|_| "cargo".to_string());
+    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
+    // A thin host run directly hands `inspect rule` here with its own binary.
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        let host_info = thin_host::probe_thin_sdk_host(root, manifest, &cache_layout, None)?
+            .with_context(|| {
+                format!(
+                    "delegated rule host `{}` could not be executed",
+                    manifest.display()
+                )
+            })?;
+        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+    }
     let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
+
+    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
+        && let Some(host_info) = thin_host::probe_thin_sdk_host(
+            root,
+            &binary,
+            &cache_layout,
+            manifest
+                .parent()
+                .is_some_and(|rule_package_dir| {
+                    rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+                })
+                .then(|| cargo_run_environment(root, manifest, &cache_layout))
+                .flatten()
+                .as_deref(),
+        )?
+    {
+        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+    }
+
     let mut command = ProcessCommand::new(&cargo);
     command.current_dir(root).args(["run", "--quiet"]);
     apply_local_rule_host_profile(&mut command, root, manifest);
@@ -4921,15 +5198,7 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
         "--format",
         "json",
     ]);
-    command
-        .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
-        .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
-    crate::jobs::apply_to_command(&mut command);
-    if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
-        && !toolchain.is_empty()
-    {
-        command.env("RUSTUP_TOOLCHAIN", toolchain);
-    }
+    apply_local_rule_host_env(&mut command, &cache_layout);
 
     let output = command.output().with_context(|| {
         format!(
@@ -5075,9 +5344,109 @@ fn sanitize_name(name: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
+    use super::{built_rule_host_binary, manifest_declares_several_binaries};
+    use std::path::{Path, PathBuf};
+
+    fn artifact(executable: &str) -> String {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": { "kind": ["bin"] },
+            "executable": executable,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn several_declared_binaries_are_counted_as_cargo_discovers_them() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let package = temp.path();
+        let manifest = package.join("Cargo.toml");
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(&manifest, "[package]\nname = \"rules\"\n");
+        write(&package.join("src/main.rs"), "fn main() {}\n");
+        assert!(!manifest_declares_several_binaries(&manifest), "one host");
+
+        write(&package.join("src/bin/helper.rs"), "fn main() {}\n");
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "an auto-discovered helper"
+        );
+
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\nautobins = false\n\n[[bin]]\nname = \"rules\"\npath = \"src/main.rs\"\n",
+        );
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "discovery off and one declared binary"
+        );
+
+        // A `[[bin]]` that builds `src/main.rs` under another name is the only
+        // binary: cargo does not discover that file again.
+        std::fs::remove_file(package.join("src/bin/helper.rs")).unwrap();
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\n\n[[bin]]\nname = \"host\"\npath = \"src/main.rs\"\n",
+        );
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "a renamed main binary"
+        );
+        // A `[[bin]]` without a path names the file cargo infers for it.
+        write(&package.join("src/bin/tool.rs"), "fn main() {}\n");
+        write(
+            &manifest,
+            "[package]\nname = \"rules\"\nautobins = true\n\n[[bin]]\nname = \"tool\"\n",
+        );
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "src/main.rs and the declared tool"
+        );
+        std::fs::remove_file(package.join("src/main.rs")).unwrap();
+        assert!(
+            !manifest_declares_several_binaries(&manifest),
+            "only the declared tool, found at its inferred path"
+        );
+        // A directory binary is discovered as cargo discovers it.
+        write(&package.join("src/bin/extra/main.rs"), "fn main() {}\n");
+        assert!(
+            manifest_declares_several_binaries(&manifest),
+            "the declared tool and a src/bin/extra/main.rs binary"
+        );
+    }
+
+    #[test]
+    fn the_built_host_is_the_declared_default_run_binary() {
+        let target = Path::new("/t");
+        let host = "/t/release/host";
+        let helper = "/t/release/helper";
+        let both = format!("{}\n{}\n", artifact(host), artifact(helper));
+        let helper_only = format!("{}\n", artifact(helper));
+        let pick = |stdout: &str, default_run| {
+            built_rule_host_binary(stdout.as_bytes(), target, "release", default_run, false)
+        };
+        assert_eq!(pick(&both, Some("host")), Some(PathBuf::from(host)));
+        assert_eq!(pick(&both, None), None, "two binaries and no default-run");
+        assert_eq!(
+            pick(&helper_only, Some("host")),
+            None,
+            "a helper never runs in place of a default-run host cargo did not build"
+        );
+        assert_eq!(pick(&helper_only, None), Some(PathBuf::from(helper)));
+        assert_eq!(
+            built_rule_host_binary(helper_only.as_bytes(), target, "release", None, true),
+            None,
+            "a package declaring several binaries without default-run is ambiguous, \
+             as `cargo run` finds it, whichever one built"
+        );
+    }
+
     use super::{
-        Cli, FactsListReport, LocalRuleHostProfile, enabled_language_features,
-        explain_derived_edge_provenance, public_fact_view,
+        Cli, FactsListReport, LocalRuleHostProfile, explain_derived_edge_provenance,
+        pack_cargo_toml, public_fact_view,
     };
     #[cfg(unix)]
     use super::{ScaffoldWrite, commit_new_rule_scaffold_with};
@@ -5122,12 +5491,19 @@ mod tests {
     }
 
     #[test]
-    fn rule_host_dependency_features_match_the_cli_build() {
-        let features = enabled_language_features();
-        assert_eq!(features.contains(&"lang-go"), cfg!(feature = "lang-go"));
-        assert_eq!(
-            features.contains(&"lang-typescript"),
-            cfg!(feature = "lang-typescript")
+    fn rule_host_dependency_uses_thin_sdk_feature() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manifest = pack_cargo_toml(temp.path());
+        assert!(
+            manifest.contains(r#"default-features = false, features = ["sdk"]"#),
+            "generated rule pack should depend on thin sdk feature:\n{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!(
+                r#"polint = {{ version = "={}","#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "a registry dependency pins the engine's own release:\n{manifest}"
         );
     }
 

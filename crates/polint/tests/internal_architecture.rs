@@ -1,3 +1,5 @@
+#![cfg(feature = "engine")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -240,11 +242,24 @@ fn language_features_are_isolated_and_default_to_both() {
     let features = parsed["features"].as_table().expect("features table");
     assert_eq!(
         features["default"],
-        toml::Value::Array(vec!["lang-go".into(), "lang-typescript".into()])
+        toml::Value::Array(vec![
+            "engine".into(),
+            "lang-go".into(),
+            "lang-typescript".into()
+        ])
     );
     assert_eq!(
         features["all-languages"],
-        toml::Value::Array(vec!["lang-go".into(), "lang-typescript".into()])
+        toml::Value::Array(vec![
+            "engine".into(),
+            "lang-go".into(),
+            "lang-typescript".into()
+        ])
+    );
+    assert_eq!(
+        features["sdk"],
+        toml::Value::Array(Vec::new()),
+        "thin sdk feature must not pull in engine or language parsers"
     );
 
     let dependencies = parsed["dependencies"]

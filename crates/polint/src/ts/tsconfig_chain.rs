@@ -10,7 +10,7 @@
 
 use crate::repo_fs::{
     TOPOLOGY_MANIFEST_MAX_BYTES, normalize_repo_relative, normalize_repo_relative_input,
-    read_repo_file_to_string_with_limit, repo_file_path, repo_relative_existing_path,
+    read_repo_file_to_string_with_limit, repo_file_path,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -66,6 +66,9 @@ pub(crate) fn extended_ts_config_candidates<'a>(
     root: &Path,
     initial_candidates: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
+    let Ok(canonical_root) = crate::repo_fs::canonical_repo_root(root) else {
+        return Vec::new();
+    };
     let mut discovered = BTreeSet::new();
     for candidate in initial_candidates {
         let file_name = Path::new(candidate)
@@ -74,7 +77,10 @@ pub(crate) fn extended_ts_config_candidates<'a>(
         if !matches!(file_name, Some("tsconfig.json" | "jsconfig.json")) {
             continue;
         }
-        let Some(start) = repo_relative_existing_path(root, &root.join(candidate)) else {
+        let Some(start) = crate::repo_fs::repo_relative_existing_path_under_canonical_root(
+            &canonical_root,
+            &canonical_root.join(candidate),
+        ) else {
             continue;
         };
         let chain = walk_tsconfig_chain(start, |config| {

@@ -235,21 +235,25 @@ pub fn derive_refined_calls_with_cache_stats(
     output = finalized_output(interner, output);
     checkpoint("normalize");
 
-    let output_digest = match refined_calls_output_digest(
-        db,
-        interner,
-        manifest,
-        input_snapshot,
-        &calls_output_digest,
-        &entrypoints_output_digest,
-        &direct_summaries_output_digest,
-        &type_value_alias_output_digest,
-        &extensions_output_digest,
-        &solver_output_digest,
-        &output,
-    ) {
-        Ok(digest) => digest,
-        Err(error) => return failed_provider_output(error.to_string()),
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        match refined_calls_output_digest(
+            db,
+            interner,
+            manifest,
+            input_snapshot,
+            &calls_output_digest,
+            &entrypoints_output_digest,
+            &direct_summaries_output_digest,
+            &type_value_alias_output_digest,
+            &extensions_output_digest,
+            &solver_output_digest,
+            &output,
+        ) {
+            Ok(digest) => digest,
+            Err(error) => return failed_provider_output(error.to_string()),
+        }
     };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();

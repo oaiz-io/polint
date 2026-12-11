@@ -153,22 +153,20 @@ pub fn derive_ts_symbols(
         return output;
     }
 
-    // Each file's semantic index depends only on that file, so the indexes are
-    // built on worker threads; the symbols and references go through the one
-    // builder in path order. An Oxc tree cannot cross threads, so the loop
-    // parses each file again.
-    let indexes = files
+    // Each file is parsed and analyzed once on a worker thread with a private
+    // stable-key interner; the extracted symbols, references, and semantic rows
+    // are then folded into the shared interner and builder in path order.
+    let extracted = files
         .par_iter()
-        .map(|file| derive_ts_file_semantic_index(interner, file, requests_references))
+        .map(|file| extract_ts_file_symbols(file, requests_references))
         .collect::<Vec<_>>();
-    let mut summaries = Vec::new();
-    for (file, index) in files.into_iter().zip(indexes) {
-        summaries.push(derive_ts_file_symbols(
+    let mut summaries = Vec::with_capacity(extracted.len());
+    for file_data in extracted {
+        summaries.push(commit_extracted_ts_file_symbols(
+            interner,
             builder,
             &mut output,
-            file,
-            index,
-            requests_references,
+            file_data,
         ));
     }
     if requests_references {
@@ -214,46 +212,50 @@ fn supported_language_support(
         .collect()
 }
 
-/// The semantic index of one file, or `None` when the file does not parse.
-fn derive_ts_file_semantic_index(
-    interner: &crate::internal_core::StableKeyInterner,
-    file: &SourceFile,
-    requests_references: bool,
-) -> Option<SemanticIndexOutput> {
-    let allocator = Allocator::default();
-    let parsed = parse_ts_file(&allocator, file);
-    if parsed.is_catastrophic() {
-        return None;
-    }
-    let semantic = SemanticBuilder::new()
-        .with_check_syntax_error(true)
-        .build(parsed.program())
-        .semantic;
-    Some(derive_ts_semantic_index(
-        interner,
-        file,
-        file.source.as_ref(),
-        parsed.program(),
-        semantic.scoping(),
-        semantic.nodes(),
-        requests_references,
-    ))
+struct ExtractedTsSymbol {
+    draft: SymbolDraft,
+    export_names: Vec<String>,
+    definitions: Vec<DefinitionDraft>,
 }
 
-fn derive_ts_file_symbols(
-    builder: &mut SymbolGraphBuilder,
-    output: &mut LanguageSymbolOutput,
-    file: &SourceFile,
-    index: Option<SemanticIndexOutput>,
-    requests_references: bool,
-) -> TsFileSymbolSummary {
+struct ExtractedTsFileSymbols {
+    file: FileId,
+    diagnostics: Vec<Diagnostic>,
+    semantic: Option<(SemanticIndexOutput, crate::internal_core::StableKeyInterner)>,
+    import_aliases: Vec<ImportAlias>,
+    re_exports: Vec<ReExport>,
+    namespace_member_calls: Vec<NamespaceMemberCall>,
+    symbols: Vec<ExtractedTsSymbol>,
+    resolved_references: Vec<(usize, ReferenceDraft)>,
+    unresolved_references: Vec<ReferenceDraft>,
+}
+
+impl ExtractedTsFileSymbols {
+    fn catastrophic(file: FileId) -> Self {
+        Self {
+            file,
+            diagnostics: Vec::new(),
+            semantic: None,
+            import_aliases: Vec::new(),
+            re_exports: Vec::new(),
+            namespace_member_calls: Vec::new(),
+            symbols: Vec::new(),
+            resolved_references: Vec::new(),
+            unresolved_references: Vec::new(),
+        }
+    }
+}
+
+/// Parses and extracts one file's semantic index, symbols, definitions, and
+/// references in a single pass with a task-local stable-key interner.
+fn extract_ts_file_symbols(file: &SourceFile, requests_references: bool) -> ExtractedTsFileSymbols {
     let source = file.source.as_ref();
     let allocator = Allocator::default();
     let parsed = parse_ts_file(&allocator, file);
     // Parser diagnostics are emitted only by the primary ts adapter.
 
     if parsed.is_catastrophic() {
-        return TsFileSymbolSummary::new(file.id);
+        return ExtractedTsFileSymbols::catastrophic(file.id);
     }
     let symbol_precision = if parsed.fully_parsed {
         SymbolPrecision::ExactLocal
@@ -266,18 +268,22 @@ fn derive_ts_file_symbols(
     let semantic_return = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .build(parsed.program());
-    output.diagnostics.extend(oxc_diagnostics(
-        file,
-        &semantic_return.errors,
-        "semantic/ts",
-    ));
+    let diagnostics = oxc_diagnostics(file, &semantic_return.errors, "semantic/ts");
 
     let semantic = semantic_return.semantic;
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
-    if let Some(index) = index {
-        output.semantic.extend(index);
-    }
+    let local_interner = crate::internal_core::StableKeyInterner::default();
+    let semantic_index = derive_ts_semantic_index(
+        &local_interner,
+        file,
+        source,
+        parsed.program(),
+        scoping,
+        nodes,
+        requests_references,
+    );
+
     let export_names = collect_export_names(parsed.program(), scoping);
     let parameter_symbols = collect_parameter_symbols(nodes);
     let namespace_member_calls = if requests_references {
@@ -285,25 +291,8 @@ fn derive_ts_file_symbols(
     } else {
         Vec::new()
     };
-    output
-        .semantic
-        .namespace_member_calls
-        .extend(
-            namespace_member_calls
-                .iter()
-                .map(|call| NamespaceMemberCallFact {
-                    call: call.call_span.clone(),
-                    property: call.property_span.clone(),
-                }),
-        );
-    let mut summary = TsFileSymbolSummary {
-        file: file.id,
-        import_aliases,
-        exports: BTreeMap::new(),
-        re_exports,
-        namespace_member_calls,
-    };
-    let mut symbol_ids = BTreeMap::<OxcSymbolId, PolintSymbolId>::new();
+
+    let mut symbol_indices = BTreeMap::<OxcSymbolId, usize>::new();
     let mut oxc_symbols = scoping.symbol_ids().collect::<Vec<_>>();
     oxc_symbols.sort_by(|left, right| {
         let left_span = scoping.symbol_span(*left);
@@ -322,6 +311,7 @@ fn derive_ts_file_symbols(
             ))
     });
 
+    let mut symbols = Vec::with_capacity(oxc_symbols.len());
     for oxc_symbol in oxc_symbols {
         let name = scoping.symbol_name(oxc_symbol).to_string();
         let flags = scoping.symbol_flags(oxc_symbol);
@@ -332,7 +322,7 @@ fn derive_ts_file_symbols(
         let primary_span = span_from_oxc(file, scoping.symbol_span(oxc_symbol));
         let is_exported = export_names.contains_key(&oxc_symbol);
 
-        let symbol = builder.add_symbol(SymbolDraft {
+        let draft = SymbolDraft {
             language: file.language,
             name: name.clone(),
             qualified_name: qualified_name.clone(),
@@ -349,34 +339,137 @@ fn derive_ts_file_symbols(
             primary_span: Some(primary_span),
             is_exported,
             precision: symbol_precision,
-        });
-        symbol_ids.insert(oxc_symbol, symbol);
-        if let Some(names) = export_names.get(&oxc_symbol) {
-            for export_name in names {
-                summary
-                    .exports
-                    .entry(export_name.clone())
-                    .or_default()
-                    .push(symbol);
-            }
-        }
-
-        add_symbol_definitions(
-            builder,
+        };
+        let symbol_export_names = export_names
+            .get(&oxc_symbol)
+            .map(|names| names.iter().cloned().collect())
+            .unwrap_or_default();
+        let definitions = collect_symbol_definitions(
             file,
-            source,
             scoping,
             oxc_symbol,
-            symbol,
             name,
             qualified_name,
             namespace,
             is_exported,
         );
+        let sym_index = symbols.len();
+        symbols.push(ExtractedTsSymbol {
+            draft,
+            export_names: symbol_export_names,
+            definitions,
+        });
+        symbol_indices.insert(oxc_symbol, sym_index);
     }
 
-    if requests_references {
-        add_ts_references(builder, file, source, scoping, nodes, &symbol_ids);
+    let (resolved_references, unresolved_references) = if requests_references {
+        collect_ts_references(file, source, scoping, nodes, &symbol_indices)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    ExtractedTsFileSymbols {
+        file: file.id,
+        diagnostics,
+        semantic: Some((semantic_index, local_interner)),
+        import_aliases,
+        re_exports,
+        namespace_member_calls,
+        symbols,
+        resolved_references,
+        unresolved_references,
+    }
+}
+
+fn remap_semantic_index_stable_keys(output: &mut SemanticIndexOutput, remap: &[StableKeyId]) {
+    let map = |id: &mut StableKeyId| {
+        *id = remap[id.0 as usize];
+    };
+    for scope in &mut output.scopes {
+        map(&mut scope.stable_key);
+    }
+    for import in &mut output.semantic_imports {
+        map(&mut import.stable_key);
+    }
+    for export in &mut output.exports {
+        map(&mut export.stable_key);
+    }
+    for alias in &mut output.aliases {
+        map(&mut alias.source_symbol_stable_key);
+        for target in &mut alias.target_symbol_stable_keys {
+            map(target);
+        }
+        map(&mut alias.stable_key);
+    }
+    for resolution in &mut output.resolutions {
+        map(&mut resolution.source_stable_key);
+        for target in &mut resolution.target_stable_keys {
+            map(target);
+        }
+        map(&mut resolution.stable_key);
+    }
+    for generated in &mut output.generated_symbols {
+        map(&mut generated.symbol_stable_key);
+        map(&mut generated.source_stable_key);
+        map(&mut generated.stable_key);
+    }
+    for export in &mut output.stable_exports {
+        map(&mut export.symbol_stable_key);
+        map(&mut export.stable_key);
+    }
+}
+
+fn commit_extracted_ts_file_symbols(
+    interner: &crate::internal_core::StableKeyInterner,
+    builder: &mut SymbolGraphBuilder,
+    output: &mut LanguageSymbolOutput,
+    extracted: ExtractedTsFileSymbols,
+) -> TsFileSymbolSummary {
+    let Some((mut semantic_index, local_interner)) = extracted.semantic else {
+        return TsFileSymbolSummary::new(extracted.file);
+    };
+    let remap = interner.absorb_local(local_interner);
+    remap_semantic_index_stable_keys(&mut semantic_index, &remap);
+    output.diagnostics.extend(extracted.diagnostics);
+    output.semantic.extend(semantic_index);
+    output
+        .semantic
+        .namespace_member_calls
+        .extend(
+            extracted
+                .namespace_member_calls
+                .iter()
+                .map(|call| NamespaceMemberCallFact {
+                    call: call.call_span.clone(),
+                    property: call.property_span.clone(),
+                }),
+        );
+
+    let mut summary = TsFileSymbolSummary {
+        file: extracted.file,
+        import_aliases: extracted.import_aliases,
+        exports: BTreeMap::new(),
+        re_exports: extracted.re_exports,
+        namespace_member_calls: extracted.namespace_member_calls,
+    };
+
+    let mut polint_ids = Vec::with_capacity(extracted.symbols.len());
+    for sym in extracted.symbols {
+        let symbol = builder.add_symbol(sym.draft);
+        polint_ids.push(symbol);
+        for export_name in sym.export_names {
+            summary.exports.entry(export_name).or_default().push(symbol);
+        }
+        for definition in sym.definitions {
+            builder.add_definition(symbol, definition);
+        }
+    }
+
+    for (sym_index, draft) in extracted.resolved_references {
+        builder.add_reference(polint_ids[sym_index], draft);
+    }
+    for draft in extracted.unresolved_references {
+        builder.add_unresolved_reference(draft);
     }
 
     summary
@@ -1802,15 +1895,14 @@ fn scope_path_segment(kind: AstKind<'_>) -> String {
     format!("{}@{}-{}", ast_kind_label(kind), span.start, span.end)
 }
 
-fn add_ts_references(
-    builder: &mut SymbolGraphBuilder,
+fn collect_ts_references(
     file: &SourceFile,
     source: &str,
     scoping: &Scoping,
     nodes: &AstNodes<'_>,
-    symbol_ids: &BTreeMap<OxcSymbolId, PolintSymbolId>,
-) {
-    let mut resolved = symbol_ids
+    symbol_indices: &BTreeMap<OxcSymbolId, usize>,
+) -> (Vec<(usize, ReferenceDraft)>, Vec<ReferenceDraft>) {
+    let mut resolved = symbol_indices
         .iter()
         .flat_map(|(oxc_symbol, target)| {
             scoping
@@ -1824,18 +1916,21 @@ fn add_ts_references(
             .cmp(&reference_order_key(scoping, nodes, right.0))
     });
 
-    for (reference_id, target) in resolved {
-        let reference = scoping.get_reference(reference_id);
-        let draft = reference_draft(
-            file,
-            source,
-            nodes,
-            reference,
-            reference_name(nodes, reference),
-            SymbolPrecision::ExactLocal,
-        );
-        builder.add_reference(target, draft);
-    }
+    let resolved_drafts = resolved
+        .into_iter()
+        .map(|(reference_id, target)| {
+            let reference = scoping.get_reference(reference_id);
+            let draft = reference_draft(
+                file,
+                source,
+                nodes,
+                reference,
+                reference_name(nodes, reference),
+                SymbolPrecision::ExactLocal,
+            );
+            (target, draft)
+        })
+        .collect::<Vec<_>>();
 
     let mut unresolved = scoping
         .root_unresolved_references_ids()
@@ -1846,18 +1941,22 @@ fn add_ts_references(
     });
     unresolved.dedup();
 
-    for reference_id in unresolved {
-        let reference = scoping.get_reference(reference_id);
-        let draft = reference_draft(
-            file,
-            source,
-            nodes,
-            reference,
-            reference_name(nodes, reference),
-            SymbolPrecision::Unresolved,
-        );
-        builder.add_unresolved_reference(draft);
-    }
+    let unresolved_drafts = unresolved
+        .into_iter()
+        .map(|reference_id| {
+            let reference = scoping.get_reference(reference_id);
+            reference_draft(
+                file,
+                source,
+                nodes,
+                reference,
+                reference_name(nodes, reference),
+                SymbolPrecision::Unresolved,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    (resolved_drafts, unresolved_drafts)
 }
 
 fn add_import_alias_references(
@@ -2274,45 +2373,35 @@ fn reference_namespace(flags: ReferenceFlags) -> SymbolNamespace {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "definition rows need the Oxc symbol context and normalized polint identity"
-)]
-fn add_symbol_definitions(
-    builder: &mut SymbolGraphBuilder,
+fn collect_symbol_definitions(
     file: &SourceFile,
-    _source: &str,
     scoping: &Scoping,
     oxc_symbol: OxcSymbolId,
-    symbol: PolintSymbolId,
     name: String,
     qualified_name: String,
     namespace: SymbolNamespace,
     is_exported: bool,
-) {
+) -> Vec<DefinitionDraft> {
     let redeclarations = scoping.symbol_redeclarations(oxc_symbol);
     if redeclarations.is_empty() {
         let flags = scoping.symbol_flags(oxc_symbol);
         let span = span_from_oxc(file, scoping.symbol_span(oxc_symbol));
-        builder.add_definition(
-            symbol,
-            definition_draft(
-                file,
-                name,
-                qualified_name,
-                namespace,
-                flags,
-                Some(span),
-                true,
-                is_exported,
-            ),
-        );
-        return;
+        return vec![definition_draft(
+            file,
+            name,
+            qualified_name,
+            namespace,
+            flags,
+            Some(span),
+            true,
+            is_exported,
+        )];
     }
 
-    for (index, redeclaration) in redeclarations.iter().enumerate() {
-        builder.add_definition(
-            symbol,
+    redeclarations
+        .iter()
+        .enumerate()
+        .map(|(index, redeclaration)| {
             definition_draft(
                 file,
                 name.clone(),
@@ -2322,9 +2411,9 @@ fn add_symbol_definitions(
                 Some(span_from_oxc(file, redeclaration.span)),
                 index == 0,
                 is_exported,
-            ),
-        );
-    }
+            )
+        })
+        .collect()
 }
 
 #[expect(

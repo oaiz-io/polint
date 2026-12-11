@@ -111,6 +111,7 @@ impl Rule {
         (self.capabilities)()
     }
 
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn manifest(&self, options: Option<&RuleOptions>) -> RuleManifest {
         RuleManifest::from_parts(
             self.meta(),
@@ -123,6 +124,28 @@ impl Rule {
     pub(crate) fn run(&self, db: &AnalysisDb, ctx: &mut RuleCtx<'_>) -> RuleResult {
         (self.run)(db, ctx)
     }
+
+    pub(crate) fn fact_views(&self) -> &[FactViewRequirement] {
+        &self.fact_views
+    }
+}
+
+thread_local! {
+    /// Operations policy queries on this thread have examined.
+    ///
+    /// Rules run one at a time per rayon worker, so a thread-local counter
+    /// attributes observations to the rule that made them without threading a
+    /// counter through every fact view. The runner resets it before each rule
+    /// and reads it after.
+    static OBSERVED_EVENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn observe_events(count: u64) {
+    OBSERVED_EVENTS.with(|observed| observed.set(observed.get().saturating_add(count)));
+}
+
+pub(crate) fn take_observed_events() -> u64 {
+    OBSERVED_EVENTS.with(|observed| observed.replace(0))
 }
 
 /// Resolved per-rule options from configuration.
@@ -282,13 +305,13 @@ impl<'a> RuleCtx<'a> {
 
 /// Test-only registry that exposes the [`Capabilities`]/[`Rule`] shape independent of `run_rules`.
 /// Production runs use [`run_rules`] directly with `&[Rule]`.
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 #[derive(Default)]
 pub(crate) struct RuleRegistry {
     rules: Vec<Rule>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 impl RuleRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -305,6 +328,7 @@ impl RuleRegistry {
 
 // Intentionally `pub` (not `pub(crate)`): `polint::_bench::core` glob-re-exports this for
 // `polint-bench`, an external crate. `unreachable_pub` does not follow that path.
+#[cfg(feature = "engine")]
 #[allow(unreachable_pub)]
 pub fn run_rules(
     db: &AnalysisDb,
@@ -337,6 +361,7 @@ impl<'a> RuleRuntimeViews<'a> {
     }
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn run_rules_with_capability_support(
     db: &AnalysisDb,
     rules: &[Rule],
@@ -351,6 +376,7 @@ pub(crate) fn run_rules_with_capability_support(
     run_rules_with_runtime_provider_blockers(db, rules, options, enabled, parallel, &runtime)
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn run_rules_with_runtime_provider_blockers(
     db: &AnalysisDb,
     rules: &[Rule],
@@ -402,6 +428,7 @@ pub(crate) struct RuleRunOutput {
     pub(crate) observed_events: BTreeMap<String, u64>,
     /// How long each rule that ran took, for ordering a later pass.
     pub(crate) timings: RuleTimings,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) start_order: RuleStartOrder,
 }
 
@@ -457,10 +484,11 @@ pub(crate) fn run_rules_observed(
         let started = Instant::now();
         // Rules run one at a time per worker, so the thread-local observation
         // counter belongs to this rule for the duration of its run.
-        let _ = crate::policy_queries::take_observed_events();
+        let _ = take_observed_events();
         let result = catch_unwind(AssertUnwindSafe(|| rule.run(db, &mut ctx)));
-        let observed = crate::policy_queries::take_observed_events();
+        let observed = take_observed_events();
         let elapsed = started.elapsed();
+        #[cfg(feature = "engine")]
         tracing::info!(
             target: "polint::rules",
             rule = %meta.id,
@@ -540,7 +568,10 @@ fn longest_first_order(rules: &[Rule], timings: &RuleTimings) -> Option<Vec<usiz
         return None;
     }
     let mut order: Vec<usize> = (0..rules.len()).collect();
-    order.sort_by_key(|&index| (recorded[index].is_some(), Reverse(recorded[index])));
+    crate::internal_core::sort_by_dyn(&mut order, |&left, &right| {
+        (recorded[left].is_some(), Reverse(recorded[left]))
+            .cmp(&(recorded[right].is_some(), Reverse(recorded[right])))
+    });
     Some(order)
 }
 
@@ -610,7 +641,7 @@ pub(crate) fn rule_id_matches(pattern: &str, rule_id: &str) -> bool {
     pattern == rule_id
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 pub(crate) fn span_from_byte_range(
     file: FileId,
     source: &str,
@@ -632,7 +663,7 @@ pub(crate) fn span_from_byte_range(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 pub(crate) fn line_col(source: &str, byte_offset: usize) -> (u32, u32) {
     let mut line = 1_u32;
     let mut col = 1_u32;
@@ -649,4 +680,18 @@ pub(crate) fn line_col(source: &str, byte_offset: usize) -> (u32, u32) {
         }
     }
     (line, col)
+}
+
+#[cfg(test)]
+mod rule_config_value_tests {
+    use super::RuleConfigValue;
+
+    /// Rules format their settings for messages; the thin SDK build must keep
+    /// the same `Display` the engine build has.
+    #[test]
+    fn rule_config_values_format_in_every_feature_set() {
+        let value = RuleConfigValue::from("strict");
+        assert_eq!(format!("{value}"), "\"strict\"");
+        assert_eq!(format!("{}", RuleConfigValue::from(3)), "3");
+    }
 }

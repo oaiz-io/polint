@@ -32,11 +32,6 @@ impl PointsToOutput {
 #[derive(Debug, Clone, Default)]
 pub struct PointsToStore {
     output: PointsToOutput,
-    constraints_by_status: BTreeMap<PointsToStatus, Vec<usize>>,
-    constraints_by_precision: BTreeMap<PointsToPrecision, Vec<usize>>,
-    sets_by_variable: BTreeMap<PtVarId, Vec<usize>>,
-    sets_by_object: BTreeMap<ObjectTokenId, Vec<usize>>,
-    sets_by_budget: BTreeMap<PointsToBudgetStatus, Vec<usize>>,
 }
 
 impl PointsToStore {
@@ -45,38 +40,7 @@ impl PointsToStore {
     }
 
     pub fn from_normalized_output(output: PointsToOutput) -> Self {
-        let mut store = Self {
-            output,
-            ..Self::default()
-        };
-        for (index, row) in store.output.constraints.iter().enumerate() {
-            store
-                .constraints_by_status
-                .entry(row.status)
-                .or_default()
-                .push(index);
-            store
-                .constraints_by_precision
-                .entry(row.precision)
-                .or_default()
-                .push(index);
-        }
-        for (index, row) in store.output.sets.iter().enumerate() {
-            store
-                .sets_by_variable
-                .entry(row.variable)
-                .or_default()
-                .push(index);
-            for object in &row.objects {
-                store.sets_by_object.entry(*object).or_default().push(index);
-            }
-            store
-                .sets_by_budget
-                .entry(row.budget)
-                .or_default()
-                .push(index);
-        }
-        store
+        Self { output }
     }
 
     pub fn constraints(&self) -> &[PointsToConstraintFact] {

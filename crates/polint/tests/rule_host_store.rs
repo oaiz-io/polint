@@ -10,7 +10,7 @@
 //!
 //! Unix only, like the neighboring rule-host tests: the stand-in cargo is a
 //! shell script.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "engine"))]
 
 use assert_cmd::Command;
 use std::fs;
@@ -528,4 +528,94 @@ fn a_check_over_the_rules_target_budget_evicts_only_hosts_nobody_holds() {
     );
     assert!(host(first.path()).is_file());
     assert!(!host(second.path()).exists());
+}
+
+/// Every generated rule pack has the same Cargo package name, so two checkouts
+/// that compiled into one target directory would share Cargo's fingerprints and
+/// output path. A checkout whose rule sources are older than another checkout's
+/// build would then run the other checkout's host. Without explicit target
+/// overrides each checkout builds under its own cache root, so each one runs
+/// its own rules.
+#[test]
+fn checkouts_with_identically_named_rule_packs_each_run_their_own_host() {
+    let user_cache = tempfile::tempdir().expect("create user cache root");
+    let passing = fixture_workspace();
+    let failing = fixture_workspace();
+    for workspace in [passing.path(), failing.path()] {
+        write_file(
+            &workspace.join(".polint/rules/Cargo.toml"),
+            "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\n\
+             edition = \"2024\"\n\n[workspace]\n",
+        );
+    }
+    write_file(
+        &failing.path().join(".polint/rules/src/main.rs"),
+        "fn main() {\n    eprintln!(\"failing checkout host\");\n    std::process::exit(17);\n}\n",
+    );
+    // The failing checkout's sources predate the passing checkout's build, the
+    // order in which a shared target would treat them as already compiled.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for file in ["Cargo.toml", "src/main.rs"] {
+        fs::File::options()
+            .write(true)
+            .open(failing.path().join(".polint/rules").join(file))
+            .and_then(|handle| handle.set_modified(past))
+            .expect("backdate rule source");
+    }
+
+    let check = |workspace: &Path| {
+        let mut command = polint_cmd();
+        command
+            .current_dir(workspace)
+            .env_remove("POLINT_RULES_TARGET_DIR")
+            .env_remove("POLINT_CACHE_DIR")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("POLINT_CACHE_STORE")
+            .env("XDG_CACHE_HOME", user_cache.path())
+            .env("HOME", user_cache.path())
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+    };
+    check(passing.path()).success();
+    let failed = check(failing.path()).failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("failing checkout host"),
+        "the second checkout must run its own host, got stderr: {stderr}"
+    );
+    for workspace in [passing.path(), failing.path()] {
+        assert!(
+            workspace.join(".polint/cache/rules-target").is_dir(),
+            "each checkout builds its rule host under its own cache root"
+        );
+    }
+}
+
+/// A thin-SDK host built for another snapshot protocol cannot be run by this
+/// engine; the check fails naming both sides instead of falling back to a path
+/// that cannot run it either.
+#[test]
+fn a_thin_host_of_another_protocol_fails_naming_both_versions() {
+    let workspace = fixture_workspace();
+    write_file(
+        &workspace.path().join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    if std::env::args().nth(1).as_deref() == Some("__polint-host-info") {
+        print!("{}\n", r#"{"magic":"polint-host-info-v1","protocol_version":999,"sdk_version":"9.9.9","mode":"ThinSdk","entries":[]}"#);
+        return;
+    }
+    print!("{}\n", r#"{"diagnostics":[]}"#);
+}
+"##,
+    );
+    let failed = polint_cmd()
+        .current_dir(workspace.path())
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("polint 9.9.9 SDK") && stderr.contains("protocol 999"),
+        "the error names the host's SDK and protocol, got: {stderr}"
+    );
 }

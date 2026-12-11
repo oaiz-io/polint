@@ -75,8 +75,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: thin SDK
+            args: --no-default-features --features sdk
           - name: no languages
-            args: --no-default-features
+            args: --no-default-features --features engine
           - name: Go only
             args: --no-default-features --features lang-go
           - name: TypeScript only
@@ -93,7 +95,9 @@ jobs:
         run: cargo clippy -p polint --all-targets ${{ matrix.args }} --locked -- -D warnings
       - name: cargo test (feature-aware library suite)
         run: cargo test -p polint --lib ${{ matrix.args }} --locked
+      # The CLI tests need the engine, which the thin-SDK lane leaves out.
       - name: cargo test (feature-specific CLI behavior)
+        if: matrix.name != 'thin SDK'
         run: |
           cargo test -p polint --test cli ${{ matrix.args }} --locked disabled_
           cargo test -p polint --test cli ${{ matrix.args }} --locked new_rule_creates_skeleton
@@ -104,7 +108,7 @@ jobs:
         run: |
           tree="$(cargo tree -p polint $FEATURE_ARGS --locked)"
           case "$FEATURE_NAME" in
-            "no languages")
+            "no languages"|"thin SDK")
               ! grep -Eq '(^| )(oxc_|tree-sitter)' <<<"$tree"
               ;;
             "Go only")
@@ -216,6 +220,11 @@ jobs:
 
       - name: cargo test (lib)
         run: cargo test -p polint --lib --all-features --locked
+
+      # Thin-SDK rule hosts receive their snapshot through a private temporary
+      # file on this platform; Linux uses an anonymous memory file instead.
+      - name: cargo test (thin-SDK host end to end)
+        run: cargo test -p polint --all-features --locked --test cli thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte
 
 
   # ── Quality gates consolidated ─────────────────────────────────────────────

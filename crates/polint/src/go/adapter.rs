@@ -1,6 +1,6 @@
 use crate::analysis_api::{
-    AnalysisCache, BranchObligation, CacheStats, CachedFileAnalysis, CachedFileFacts, Digest,
-    DigestKind, DisabledAnalysisCache, FactDatabase, FileCacheKeyParts, FileCacheReadStatus,
+    AnalysisCache, BranchObligation, CacheStats, CachedFileFacts, Digest, DigestKind,
+    DisabledAnalysisCache, FactDatabase, FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus,
     FunctionFact, GO_PARSER_BACKEND, GO_PARSER_GRAMMAR, GoTypeDeclFact, GoTypeDeclKind, ImportFact,
     LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind, LayerCachePrecision,
     LayerCacheReadStatus, LayerCacheWriteStatus, PackageFact, ProviderRunResult, SourceFile,
@@ -20,6 +20,10 @@ use tree_sitter::{Node, Parser};
 
 use crate::go::local_db::LocalFactDb;
 
+/// Names the layout of this cache's entries. They are stored in the positional
+/// binary format, which carries no field names: any change to the cached
+/// Go fact types (a field added, removed or reordered) changes this name,
+/// or an old entry decodes into the wrong fields.
 const GO_CACHE_SCHEMA: &str = "go-facts-v3";
 const GO_PROVIDER_ID: &str = "polint.go.syntax";
 const GO_SYNTAX_LAYER_SCHEMA: &str = "go-syntax-layer-v2";
@@ -129,7 +133,7 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
     let mut validated_payload: Option<SyntaxLayerPayload> = None;
     let read = {
         let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-            let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+            let Ok(payload) = decode_syntax_layer_payload(bytes) else {
                 return false;
             };
             if !validate_syntax_layer_payload(&payload, digests, GO_SYNTAX_LAYER_SCHEMA, files) {
@@ -220,20 +224,113 @@ struct GoFileAnalysis {
     output_digest: Option<Digest>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct SyntaxLayerPayload {
     schema: String,
-    #[serde(default)]
     output_digest: Option<Digest>,
     files: Vec<SyntaxLayerFile>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct SyntaxLayerFile {
     relative_path: String,
     content_hash: String,
     diagnostics: Vec<Diagnostic>,
     facts: Option<crate::analysis_api::CachedFileFacts>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SyntaxLayerHeader {
+    schema: String,
+    #[serde(default)]
+    output_digest: Option<Digest>,
+}
+
+#[derive(Serialize)]
+struct WireSyntaxLayerFileRef<'a> {
+    relative_path: &'a str,
+    content_hash: &'a str,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<&'a CachedFileFacts>,
+}
+
+#[derive(Deserialize)]
+struct WireSyntaxLayerFileOwned {
+    relative_path: String,
+    content_hash: String,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<CachedFileFacts>,
+}
+
+struct WireSyntaxChunk<'a>(&'a [SyntaxLayerFile]);
+
+impl Serialize for WireSyntaxChunk<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for file in self.0 {
+            let diagnostics_plb1 = if file.diagnostics.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::bin_codec::to_vec(&file.diagnostics)
+                        .map_err(serde::ser::Error::custom)?,
+                )
+            };
+            seq.serialize_element(&WireSyntaxLayerFileRef {
+                relative_path: &file.relative_path,
+                content_hash: &file.content_hash,
+                diagnostics_plb1,
+                facts: file.facts.as_ref(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+fn encode_syntax_layer_payload(payload: &SyntaxLayerPayload) -> crate::bin_codec::Result<Vec<u8>> {
+    let header = SyntaxLayerHeader {
+        schema: payload.schema.clone(),
+        output_digest: payload.output_digest.clone(),
+    };
+    crate::bin_codec::encode_chunked_fast_with(&header, &payload.files, |chunk| {
+        crate::bin_codec::fast_to_vec_with_capacity(
+            &WireSyntaxChunk(chunk),
+            chunk.len().saturating_mul(256),
+        )
+    })
+}
+
+fn decode_syntax_layer_payload(bytes: &[u8]) -> crate::bin_codec::Result<SyntaxLayerPayload> {
+    let (header, files) = crate::bin_codec::decode_chunked_fast_with::<
+        SyntaxLayerHeader,
+        SyntaxLayerFile,
+        _,
+    >(bytes, |chunk_bytes| {
+        let raw: Vec<WireSyntaxLayerFileOwned> = crate::bin_codec::fast_from_slice(chunk_bytes)?;
+        raw.into_iter()
+            .map(|file| {
+                let diagnostics = match file.diagnostics_plb1 {
+                    None => Vec::new(),
+                    Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
+                };
+                Ok(SyntaxLayerFile {
+                    relative_path: file.relative_path,
+                    content_hash: file.content_hash,
+                    diagnostics,
+                    facts: file.facts,
+                })
+            })
+            .collect()
+    })?;
+    Ok(SyntaxLayerPayload {
+        schema: header.schema,
+        output_digest: header.output_digest,
+        files,
+    })
 }
 
 fn go_syntax_layer_key(files: &[&SourceFile], config_hash: &str) -> LayerCacheKeyParts {
@@ -347,15 +444,20 @@ fn parse_go_syntax_layer_payload(
     plan_digest: &str,
     parallel: bool,
 ) -> SyntaxLayerPayload {
+    let batch = cache.open_file_cache_batch();
     let mut results = if parallel {
         files
             .par_iter()
-            .map(|file| analyze_go_source_file(file, cache, config_hash, rule_hash, plan_digest))
+            .map(|file| {
+                analyze_go_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            })
             .collect::<Vec<_>>()
     } else {
         files
             .iter()
-            .map(|file| analyze_go_source_file(file, cache, config_hash, rule_hash, plan_digest))
+            .map(|file| {
+                analyze_go_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            })
             .collect::<Vec<_>>()
     };
     results.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -419,7 +521,7 @@ fn write_syntax_layer_payload(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Digest> {
     let output_digest = payload.output_digest.clone()?;
-    let payload_bytes = match serde_json::to_vec(payload) {
+    let payload_bytes = match encode_syntax_layer_payload(payload) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(cache_write_diagnostic(
@@ -466,10 +568,48 @@ fn write_syntax_layer_payload(
 }
 
 #[derive(Serialize)]
-struct CachedFileOutput<'a> {
+struct WireCachedFileRef<'a> {
     schema: &'a str,
-    diagnostics: &'a [Diagnostic],
+    diagnostics_plb1: Option<Vec<u8>>,
     facts: Option<&'a CachedFileFacts>,
+}
+
+#[derive(Deserialize)]
+struct WireCachedFileOwned {
+    schema: String,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<CachedFileFacts>,
+}
+
+fn encode_cached_file_binary(
+    schema: &str,
+    diagnostics: &[Diagnostic],
+    facts: Option<&CachedFileFacts>,
+) -> crate::bin_codec::Result<Vec<u8>> {
+    let diagnostics_plb1 = if diagnostics.is_empty() {
+        None
+    } else {
+        Some(crate::bin_codec::to_vec(diagnostics)?)
+    };
+    crate::bin_codec::fast_to_vec_with_capacity(
+        &WireCachedFileRef {
+            schema,
+            diagnostics_plb1,
+            facts,
+        },
+        256,
+    )
+}
+
+fn decode_cached_file_binary(
+    bytes: &[u8],
+) -> crate::bin_codec::Result<(String, Vec<Diagnostic>, Option<CachedFileFacts>)> {
+    let decoded: WireCachedFileOwned = crate::bin_codec::fast_from_slice(bytes)?;
+    let diagnostics = match decoded.diagnostics_plb1 {
+        None => Vec::new(),
+        Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
+    };
+    Ok((decoded.schema, diagnostics, decoded.facts))
 }
 
 fn go_file_output_digest_from_bytes(
@@ -477,11 +617,17 @@ fn go_file_output_digest_from_bytes(
     content_hash: &str,
     cached_file_bytes: &[u8],
 ) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "go-syntax-file-output-v1");
-    digest.field("path", relative_path);
-    digest.field("content-hash", content_hash);
-    digest.bytes_field("cached-file", cached_file_bytes);
-    digest.finish()
+    let mut domain = String::with_capacity(
+        "go-syntax-file-output-v2|".len() + relative_path.len() + 1 + content_hash.len(),
+    );
+    domain.push_str("go-syntax-file-output-v2|");
+    domain.push_str(relative_path);
+    domain.push('|');
+    domain.push_str(content_hash);
+    Digest {
+        kind: DigestKind::ProviderOutput,
+        value: crate::bin_codec::fast_hash_128_hex(domain.as_bytes(), cached_file_bytes),
+    }
 }
 
 fn go_file_output_digest(
@@ -490,12 +636,7 @@ fn go_file_output_digest(
     diagnostics: &[Diagnostic],
     facts: Option<&CachedFileFacts>,
 ) -> Option<Digest> {
-    let bytes = serde_json::to_vec(&CachedFileOutput {
-        schema: GO_CACHE_SCHEMA,
-        diagnostics,
-        facts,
-    })
-    .ok()?;
+    let bytes = encode_cached_file_binary(GO_CACHE_SCHEMA, diagnostics, facts).ok()?;
     Some(go_file_output_digest_from_bytes(
         relative_path,
         content_hash,
@@ -532,17 +673,17 @@ fn go_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<D
 
 fn analyze_go_source_file(
     file: &SourceFile,
-    cache: &dyn AnalysisCache,
+    cache: &dyn FileCacheBatch,
     config_hash: &str,
     rule_hash: &str,
     plan_hash: &str,
 ) -> GoFileAnalysis {
     let key = go_file_cache_key(file, config_hash, rule_hash, plan_hash);
-    let read = cache.read_file_json(&key);
+    let read = cache.read_file(&key);
     if read.status == FileCacheReadStatus::Hit
         && let Some(bytes) = read.value
-        && let Ok(cached) = serde_json::from_slice::<CachedFileAnalysis>(&bytes)
-        && cached.schema == GO_CACHE_SCHEMA
+        && let Ok((schema, diagnostics, Some(facts))) = decode_cached_file_binary(&bytes)
+        && schema == GO_CACHE_SCHEMA
     {
         let output_digest = Some(go_file_output_digest_from_bytes(
             &file.relative_path,
@@ -552,8 +693,8 @@ fn analyze_go_source_file(
         return GoFileAnalysis {
             relative_path: file.relative_path.clone(),
             content_hash: file.content_hash.clone(),
-            diagnostics: cached.diagnostics,
-            facts: Some(cached.facts),
+            diagnostics,
+            facts: Some(facts),
             output_digest,
         };
     }
@@ -581,19 +722,14 @@ fn analyze_go_source_file(
         }
     };
     let facts = local_db.facts_for_file(local_file);
-    let cached = CachedFileAnalysis {
-        schema: GO_CACHE_SCHEMA.to_string(),
-        diagnostics: diagnostics.clone(),
-        facts: facts.clone(),
-    };
     let mut output_digest = None;
-    if let Ok(bytes) = serde_json::to_vec(&cached) {
+    if let Ok(bytes) = encode_cached_file_binary(GO_CACHE_SCHEMA, &diagnostics, Some(&facts)) {
         output_digest = Some(go_file_output_digest_from_bytes(
             &file.relative_path,
             &file.content_hash,
             &bytes,
         ));
-        if let Err(error) = cache.write_file_json(&key, &bytes) {
+        if let Err(error) = cache.write_file(&key, &bytes) {
             diagnostics.push(cache_write_diagnostic(
                 file.relative_path.as_str(),
                 anyhow::anyhow!(error),
@@ -659,11 +795,7 @@ fn parse_go_file(db: &mut dyn FactDatabase, file_id: FileId) -> Result<Vec<Diagn
         diagnostics.push(parser_error_diagnostic(db, file_id, root));
     }
 
-    extract_package(db, file_id, source, root);
-    extract_imports(db, file_id, source, root);
-    extract_string_literals(db, file_id, source, root);
-    extract_functions(db, file_id, source, root);
-    extract_go_types(db, file_id, source, root);
+    extract_go_file_facts_single_pass(db, file_id, source, root);
     Ok(diagnostics)
 }
 
@@ -680,13 +812,510 @@ fn parser_error_diagnostic(db: &dyn FactDatabase, file_id: FileId, root: Node<'_
     )
 }
 
-fn extract_package(db: &mut dyn FactDatabase, file: FileId, source: &str, root: Node<'_>) {
-    let Some(package_clause) =
-        first_named_descendant(root, &|node| node.kind() == "package_clause")
-    else {
-        return;
-    };
+#[derive(Clone, Copy)]
+enum GoWalkFrameKind {
+    Other,
+    SourceFile,
+    TypeDeclaration {
+        start_byte: u32,
+        is_grouped: bool,
+        is_top_level: bool,
+    },
+    TypeSpec {
+        suppressed_struct: bool,
+    },
+    CompositeLiteral {
+        start_byte: usize,
+    },
+}
 
+struct GoWalkFrame {
+    kind: GoWalkFrameKind,
+    entered_import: bool,
+    ends_fn_body: bool,
+    ends_function: bool,
+}
+
+impl GoWalkFrame {
+    const fn plain() -> Self {
+        Self {
+            kind: GoWalkFrameKind::Other,
+            entered_import: false,
+            ends_fn_body: false,
+            ends_function: false,
+        }
+    }
+}
+
+struct ActiveGoTestState {
+    evidence_terms: std::collections::BTreeSet<String>,
+    assertion_count: u32,
+    subtest_count: u32,
+    subtest_names: Vec<String>,
+    table_rows: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl ActiveGoTestState {
+    fn new() -> Self {
+        Self {
+            evidence_terms: std::collections::BTreeSet::new(),
+            assertion_count: 0,
+            subtest_count: 0,
+            subtest_names: Vec::new(),
+            table_rows: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+struct ActiveGoFunction {
+    name: String,
+    span: Span,
+    is_test: bool,
+    is_exported: bool,
+    returns_error: bool,
+    body_node_id: Option<usize>,
+    in_body: bool,
+    complexity: u32,
+    calls: Vec<String>,
+    branches: Vec<BranchObligation>,
+    test_state: Option<ActiveGoTestState>,
+}
+
+/// Extracts packages, imports, string literals, functions, branches, tests, and
+/// Go type declarations in one linear `TreeCursor` pass over `root`.
+///
+/// Walking with a single cursor avoids the quadratic `Node::named_child(i)` scan
+/// and keeps parent context on a lightweight frame stack so type and table-test
+/// extractors never walk back up to the root via `Node::parent()`.
+fn extract_go_file_facts_single_pass(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    source: &str,
+    root: Node<'_>,
+) {
+    let file_path = db.path_for(file);
+    let mut cursor = root.walk();
+    let mut stack: Vec<GoWalkFrame> = Vec::with_capacity(64);
+    let mut found_package = false;
+    let mut in_import_depth: usize = 0;
+    let mut fn_stack: Vec<ActiveGoFunction> = Vec::with_capacity(2);
+
+    loop {
+        let node = cursor.node();
+        let (frame, descend) = if !node.is_named() {
+            (GoWalkFrame::plain(), false)
+        } else {
+            let mut frame = GoWalkFrame::plain();
+            let mut descend = true;
+            let kind = node.kind();
+
+            if let Some(active) = fn_stack.last_mut()
+                && !active.in_body
+                && active.body_node_id == Some(node.id())
+            {
+                active.in_body = true;
+                frame.ends_fn_body = true;
+            }
+
+            let mut pre_unquoted_string: Option<Option<String>> = None;
+
+            match kind {
+                "source_file" => {
+                    frame.kind = GoWalkFrameKind::SourceFile;
+                }
+                "package_clause" if !found_package => {
+                    found_package = true;
+                    push_package_from_clause(db, file, source, node);
+                }
+                "import_declaration" => {
+                    extract_import_declaration(db, file, source, node);
+                    if !node.has_error() {
+                        descend = false;
+                    } else {
+                        in_import_depth += 1;
+                        frame.entered_import = true;
+                    }
+                }
+                "import_spec" => {
+                    in_import_depth += 1;
+                    frame.entered_import = true;
+                }
+                "interpreted_string_literal" | "raw_string_literal" => {
+                    let unquoted = unquote_go_string_literal(source, node);
+                    if in_import_depth == 0
+                        && let Some(value) = unquoted.as_ref()
+                    {
+                        db.push_string_literal(StringLiteralFact::new(
+                            file,
+                            value.clone(),
+                            node_span(db, file, node),
+                            Language::Go,
+                        ));
+                    }
+                    pre_unquoted_string = Some(unquoted);
+                }
+                "function_declaration" | "method_declaration" => {
+                    if let Some(simple_name) = declaration_name(source, node) {
+                        let body_node = node.child_by_field_name("body");
+                        let name = if kind == "method_declaration" {
+                            receiver_type_name(source, node)
+                                .map(|receiver| format!("{receiver}.{simple_name}"))
+                                .unwrap_or_else(|| simple_name.clone())
+                        } else {
+                            simple_name.clone()
+                        };
+                        let span = node_span(db, file, node);
+                        let is_test = is_go_test_entry(&file_path, &simple_name, node, source);
+                        let is_exported =
+                            simple_name.chars().next().is_some_and(char::is_uppercase);
+                        let returns_error =
+                            body_node.is_some() && function_result_contains_error(source, node);
+                        fn_stack.push(ActiveGoFunction {
+                            name,
+                            span,
+                            is_test,
+                            is_exported,
+                            returns_error,
+                            body_node_id: body_node.map(|body| body.id()),
+                            in_body: false,
+                            complexity: 1,
+                            calls: Vec::new(),
+                            branches: Vec::new(),
+                            test_state: (is_test && body_node.is_some())
+                                .then(ActiveGoTestState::new),
+                        });
+                        frame.ends_function = true;
+                    }
+                }
+                "type_declaration" => {
+                    let is_top_level = matches!(
+                        stack.last().map(|parent| parent.kind),
+                        Some(GoWalkFrameKind::SourceFile)
+                    );
+                    let is_grouped = is_grouped_go_declaration(node);
+                    frame.kind = GoWalkFrameKind::TypeDeclaration {
+                        start_byte: node.start_byte() as u32,
+                        is_grouped,
+                        is_top_level,
+                    };
+                }
+                "type_spec" | "type_alias" => {
+                    let is_alias = kind == "type_alias";
+                    match stack.last().map(|parent| parent.kind) {
+                        Some(GoWalkFrameKind::TypeDeclaration {
+                            start_byte,
+                            is_grouped,
+                            is_top_level,
+                        }) => {
+                            push_named_go_type_with_decl(
+                                db,
+                                file,
+                                source,
+                                node,
+                                is_alias,
+                                is_grouped,
+                                is_top_level,
+                                start_byte,
+                            );
+                            frame.kind = GoWalkFrameKind::TypeSpec {
+                                suppressed_struct: !is_alias && is_top_level && !is_grouped,
+                            };
+                        }
+                        _ => {
+                            if let Some((is_grouped, is_top_level)) =
+                                push_named_go_type_fallback(db, file, source, node, is_alias)
+                            {
+                                frame.kind = GoWalkFrameKind::TypeSpec {
+                                    suppressed_struct: !is_alias && is_top_level && !is_grouped,
+                                };
+                            }
+                        }
+                    }
+                }
+                "struct_type" => {
+                    let suppressed = matches!(
+                        stack.last().map(|parent| parent.kind),
+                        Some(GoWalkFrameKind::TypeSpec {
+                            suppressed_struct: true
+                        })
+                    );
+                    if !suppressed {
+                        push_anonymous_go_struct(db, file, node);
+                    }
+                }
+                "composite_literal"
+                    if fn_stack
+                        .iter()
+                        .any(|active| active.in_body && active.test_state.is_some()) =>
+                {
+                    frame.kind = GoWalkFrameKind::CompositeLiteral {
+                        start_byte: node.start_byte(),
+                    };
+                }
+                _ => {}
+            }
+
+            // Visit body facts for every active function whose body contains `node`.
+            // In valid Go `fn_stack` has length at most 1.
+            let parent_kind = stack.last().map(|parent| parent.kind);
+            for active in &mut fn_stack {
+                if !active.in_body {
+                    continue;
+                }
+                visit_go_function_body_node(
+                    db,
+                    file,
+                    &file_path,
+                    source,
+                    node,
+                    kind,
+                    parent_kind,
+                    pre_unquoted_string.as_ref().and_then(|opt| opt.as_deref()),
+                    active,
+                );
+            }
+
+            (frame, descend)
+        };
+
+        if descend && cursor.goto_first_child() {
+            stack.push(frame);
+            continue;
+        }
+
+        finish_go_walk_frame(db, file, frame, &mut in_import_depth, &mut fn_stack);
+
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+            if let Some(parent_frame) = stack.pop() {
+                finish_go_walk_frame(db, file, parent_frame, &mut in_import_depth, &mut fn_stack);
+            }
+        }
+    }
+}
+
+fn finish_go_walk_frame(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    frame: GoWalkFrame,
+    in_import_depth: &mut usize,
+    fn_stack: &mut Vec<ActiveGoFunction>,
+) {
+    if frame.entered_import {
+        *in_import_depth = in_import_depth.saturating_sub(1);
+    }
+    if frame.ends_fn_body
+        && let Some(active) = fn_stack.last_mut()
+    {
+        active.in_body = false;
+    }
+    if frame.ends_function
+        && let Some(mut active) = fn_stack.pop()
+    {
+        active.calls.sort();
+        active.calls.dedup();
+        let fact = FunctionFact::new(
+            FunctionId::from_raw(0),
+            file,
+            active.name.clone(),
+            active.span.clone(),
+            Language::Go,
+            active.is_test,
+            active.is_exported,
+            active.complexity,
+            active.calls,
+        );
+        let function_id = db.push_function(fact);
+        for mut branch in active.branches {
+            branch.function = Some(function_id);
+            db.push_branch(branch);
+        }
+        if let Some(test_state) = active.test_state {
+            db.push_test(TestFact::new(
+                file,
+                Some(function_id),
+                active.name,
+                active.span,
+                test_state.evidence_terms.into_iter().collect(),
+                test_state.assertion_count,
+                test_state.subtest_count,
+                test_state.subtest_names,
+                test_state.table_rows.len() as u32,
+            ));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Single-pass body visitor threads active function state and pre-extracted literals without extra walks."
+)]
+fn visit_go_function_body_node(
+    db: &dyn FactDatabase,
+    file: FileId,
+    file_path: &str,
+    source: &str,
+    node: Node<'_>,
+    kind: &str,
+    parent_kind: Option<GoWalkFrameKind>,
+    pre_unquoted_string: Option<&str>,
+    active: &mut ActiveGoFunction,
+) {
+    match kind {
+        "if_statement" => {
+            active.complexity += 1;
+            let cond_opt = if_condition_text(source, node);
+            push_if_branches_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                active.returns_error,
+                source,
+                node,
+                cond_opt,
+            );
+            if let Some(test_state) = active.test_state.as_mut()
+                && let Some(condition) = cond_opt
+            {
+                if is_simple_assertion_condition_text(condition) {
+                    test_state.assertion_count += 1;
+                }
+                if condition.contains("nil") {
+                    test_state.evidence_terms.insert("nil".to_string());
+                }
+            }
+        }
+        "for_statement" => {
+            active.complexity += 1;
+            push_for_branch_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                active.returns_error,
+                source,
+                node,
+            );
+        }
+        "expression_switch_statement" | "type_switch_statement" => {
+            push_switch_branch_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                source,
+                node,
+            );
+        }
+        "expression_case" | "type_case" | "communication_case" => {
+            active.complexity += 1;
+            push_case_branch_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                active.returns_error,
+                source,
+                node,
+                "case",
+            );
+        }
+        "default_case" => {
+            active.complexity += 1;
+            push_case_branch_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                active.returns_error,
+                source,
+                node,
+                "default",
+            );
+        }
+        "select_statement" => {
+            push_select_branch_into(
+                db,
+                &mut active.branches,
+                file,
+                file_path,
+                &active.name,
+                node,
+            );
+        }
+        "binary_expression" => {
+            active.complexity += boolean_operator_count(node);
+        }
+        "call_expression" => {
+            if let Some(callee) = call_callee(source, node) {
+                if let Some(test_state) = active.test_state.as_mut() {
+                    if callee == "t.Run" {
+                        test_state.subtest_count += 1;
+                        if let Some(args) = node.child_by_field_name("arguments")
+                            && let Some(first) = args.named_child(0)
+                            && let Some(name) = unquote_go_string_literal(source, first)
+                        {
+                            test_state.subtest_names.push(name);
+                        }
+                    }
+                    if is_go_assertion_callee(&callee) {
+                        test_state.assertion_count += 1;
+                    }
+                }
+                active.calls.push(callee);
+            }
+        }
+        "identifier" | "field_identifier" | "package_identifier" => {
+            if let Some(test_state) = active.test_state.as_mut()
+                && let Some(text) = node_text(source, node)
+                && let Some(word) = go_evidence_word_canonical(text)
+            {
+                test_state.evidence_terms.insert(word.to_string());
+            }
+        }
+        "interpreted_string_literal" | "raw_string_literal" => {
+            if let Some(test_state) = active.test_state.as_mut() {
+                if let Some(text) = pre_unquoted_string {
+                    add_string_evidence(&mut test_state.evidence_terms, source, node, text);
+                } else if let Some(text) = unquote_go_string_literal(source, node) {
+                    add_string_evidence(&mut test_state.evidence_terms, source, node, &text);
+                }
+            }
+        }
+        "nil" => {
+            if let Some(test_state) = active.test_state.as_mut() {
+                test_state.evidence_terms.insert("nil".to_string());
+            }
+        }
+        "literal_value" => {
+            if let Some(test_state) = active.test_state.as_mut()
+                && let Some(GoWalkFrameKind::CompositeLiteral { start_byte }) = parent_kind
+                && is_anonymous_struct_table_prefix(source, start_byte, node.start_byte())
+            {
+                collect_table_rows_from_literal(source, node, &mut test_state.table_rows);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_package_from_clause(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    source: &str,
+    package_clause: Node<'_>,
+) {
     let Some(identifier) =
         first_named_descendant(package_clause, &|node| node.kind() == "package_identifier")
     else {
@@ -720,75 +1349,75 @@ fn node_text<'source>(source: &'source str, node: Node<'_>) -> Option<&'source s
     source.get(node.start_byte()..node.end_byte())
 }
 
-fn first_error_node(node: Node<'_>) -> Option<Node<'_>> {
-    if node.is_error() || node.is_missing() {
-        return Some(node);
-    }
-
-    for index in 0..node.named_child_count() as u32 {
-        let Some(child) = node.named_child(index) else {
+fn first_error_node(root: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() && (node.is_error() || node.is_missing()) {
+            return Some(node);
+        }
+        if node.is_named() && cursor.goto_first_child() {
             continue;
-        };
-        if let Some(error) = first_error_node(child) {
-            return Some(error);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
         }
     }
-    None
 }
 
-fn first_named_descendant<'tree, F>(node: Node<'tree>, predicate: &F) -> Option<Node<'tree>>
+fn first_named_descendant<'tree, F>(root: Node<'tree>, predicate: &F) -> Option<Node<'tree>>
 where
     F: Fn(Node<'tree>) -> bool,
 {
-    if predicate(node) {
-        return Some(node);
-    }
-
-    walk_named_children(node, |child| {
-        if let Some(descendant) = first_named_descendant(child, predicate) {
-            return Some(descendant);
-        }
-        None
-    })
-}
-
-fn walk_named_children<'tree, F>(node: Node<'tree>, mut visit: F) -> Option<Node<'tree>>
-where
-    F: FnMut(Node<'tree>) -> Option<Node<'tree>>,
-{
-    for index in 0..node.named_child_count() as u32 {
-        let Some(child) = node.named_child(index) else {
-            continue;
-        };
-        if let Some(found) = visit(child) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn extract_imports(db: &mut dyn FactDatabase, file: FileId, source: &str, root: Node<'_>) {
-    visit_named_descendants(root, &mut |node| {
-        if node.kind() != "import_declaration" {
-            return;
-        }
-
-        let mut specs = Vec::new();
-        visit_named_descendants(node, &mut |descendant| {
-            if descendant.kind() == "import_spec" {
-                specs.push(descendant);
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            if predicate(node) {
+                return Some(node);
             }
-        });
-
-        if specs.is_empty() {
-            push_import_from_node(db, file, source, node);
-            return;
+            if cursor.goto_first_child() {
+                continue;
+            }
         }
-
-        for spec in specs {
-            push_import_from_node(db, file, source, spec);
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
         }
-    });
+    }
+}
+
+fn extract_import_declaration(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    source: &str,
+    import_decl: Node<'_>,
+) {
+    let mut found_spec = false;
+    let mut cursor = import_decl.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            if node.kind() == "import_spec" {
+                found_spec = true;
+                push_import_from_node(db, file, source, node);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                if !found_spec {
+                    push_import_from_node(db, file, source, import_decl);
+                }
+                return;
+            }
+        }
+    }
 }
 
 fn push_import_from_node(db: &mut dyn FactDatabase, file: FileId, source: &str, node: Node<'_>) {
@@ -847,106 +1476,24 @@ fn is_go_string_literal(node: Node<'_>) -> bool {
     )
 }
 
-fn extract_string_literals(db: &mut dyn FactDatabase, file: FileId, source: &str, root: Node<'_>) {
-    visit_named_descendants_pruned(root, &mut |node| {
-        // Import paths are imports, not string literals: nothing inside an
-        // import declaration is reported. Pruning the walk there answers the
-        // question for every literal at once; asking `Node::parent` per
-        // literal re-descends from the root of the tree for every ancestor.
-        if matches!(node.kind(), "import_spec" | "import_declaration") {
-            return false;
-        }
-        if is_go_string_literal(node)
-            && let Some(value) = unquote_go_string_literal(source, node)
-        {
-            db.push_string_literal(StringLiteralFact::new(
-                file,
-                value,
-                node_span(db, file, node),
-                Language::Go,
-            ));
-        }
-        true
-    });
-}
-
-fn extract_functions(db: &mut dyn FactDatabase, file: FileId, source: &str, root: Node<'_>) {
-    let file_path = db.path_for(file);
-    visit_named_descendants(root, &mut |node| {
-        if !matches!(node.kind(), "function_declaration" | "method_declaration") {
-            return;
-        }
-
-        let Some(simple_name) = declaration_name(source, node) else {
-            return;
-        };
-        let body_node = node.child_by_field_name("body");
-        let name = if node.kind() == "method_declaration" {
-            receiver_type_name(source, node)
-                .map(|receiver| format!("{receiver}.{simple_name}"))
-                .unwrap_or_else(|| simple_name.clone())
-        } else {
-            simple_name.clone()
-        };
-        let span = node_span(db, file, node);
-        let is_test = is_go_test_entry(&file_path, &simple_name, node, source);
-        let fact = FunctionFact::new(
-            FunctionId::from_raw(0),
-            file,
-            name.clone(),
-            span.clone(),
-            Language::Go,
-            is_test,
-            simple_name.chars().next().is_some_and(char::is_uppercase),
-            body_node
-                .map(|body| go_cyclomatic_complexity(source, body))
-                .unwrap_or(1),
-            body_node
-                .map(|body| extract_calls(source, body))
-                .unwrap_or_default(),
-        );
-        let function_id = db.push_function(fact);
-
-        if let Some(body) = body_node {
-            extract_branches(
-                db,
-                file,
-                function_id,
-                &name,
-                function_result_contains_error(source, node),
-                source,
-                body,
-            );
-        }
-        if is_test && let Some(body) = body_node {
-            db.push_test(go_test_fact(file, function_id, name, span, source, body));
-        }
-    });
-}
-
-/// Extracts typed Go structural facts: one row per named `type_spec`/`type_alias`
-/// plus one row per anonymous `struct_type` occurrence that is not the body of a
-/// top-level, non-grouped, non-alias declaration (those are fully described by their
-/// named row, mirroring the line-anchored `^type NAME struct {` shape consumers
-/// historically matched).
-fn extract_go_types(db: &mut dyn FactDatabase, file: FileId, source: &str, root: Node<'_>) {
-    visit_named_descendants(root, &mut |node| match node.kind() {
-        "type_spec" | "type_alias" => push_named_go_type(db, file, source, node),
-        "struct_type" if !is_suppressed_named_struct(node) => {
-            push_anonymous_go_struct(db, file, node);
-        }
-        _ => {}
-    });
-}
-
-fn push_named_go_type(db: &mut dyn FactDatabase, file: FileId, source: &str, spec: Node<'_>) {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Threads precomputed enclosing type_declaration properties to avoid Node::parent() walks."
+)]
+fn push_named_go_type_with_decl(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    source: &str,
+    spec: Node<'_>,
+    is_alias: bool,
+    is_grouped: bool,
+    is_top_level: bool,
+    declaration_start_byte: u32,
+) {
     let Some(name_node) = spec.child_by_field_name("name") else {
         return;
     };
     let Some(type_node) = spec.child_by_field_name("type") else {
-        return;
-    };
-    let Some(declaration) = spec.parent() else {
         return;
     };
     let Some(name) = node_text(source, name_node).map(str::to_string) else {
@@ -959,17 +1506,40 @@ fn push_named_go_type(db: &mut dyn FactDatabase, file: FileId, source: &str, spe
         node_span(db, file, name_node),
         Some(name),
         kind,
-        spec.kind() == "type_alias",
-        is_grouped_go_declaration(declaration),
-        declaration
-            .parent()
-            .is_some_and(|grand| grand.kind() == "source_file"),
+        is_alias,
+        is_grouped,
+        is_top_level,
         spec.child_by_field_name("type_parameters").is_some(),
         direct_name,
         body_range,
-        declaration.start_byte() as u32,
+        declaration_start_byte,
     );
     db.push_go_type(fact);
+}
+
+fn push_named_go_type_fallback(
+    db: &mut dyn FactDatabase,
+    file: FileId,
+    source: &str,
+    spec: Node<'_>,
+    is_alias: bool,
+) -> Option<(bool, bool)> {
+    let declaration = spec.parent()?;
+    let is_grouped = is_grouped_go_declaration(declaration);
+    let is_top_level = declaration
+        .parent()
+        .is_some_and(|grand| grand.kind() == "source_file");
+    push_named_go_type_with_decl(
+        db,
+        file,
+        source,
+        spec,
+        is_alias,
+        is_grouped,
+        is_top_level,
+        declaration.start_byte() as u32,
+    );
+    Some((is_grouped, is_top_level))
 }
 
 fn push_anonymous_go_struct(db: &mut dyn FactDatabase, file: FileId, node: Node<'_>) {
@@ -991,24 +1561,6 @@ fn push_anonymous_go_struct(db: &mut dyn FactDatabase, file: FileId, node: Node<
         node.start_byte() as u32,
     );
     db.push_go_type(fact);
-}
-
-/// A `struct_type` directly under a top-level, non-grouped, non-alias declaration is
-/// already represented by that declaration's named row, so it gets no anonymous row.
-fn is_suppressed_named_struct(node: Node<'_>) -> bool {
-    let Some(spec) = node.parent() else {
-        return false;
-    };
-    if !matches!(spec.kind(), "type_spec" | "type_alias") || spec.kind() == "type_alias" {
-        return false;
-    }
-    let Some(declaration) = spec.parent() else {
-        return false;
-    };
-    declaration
-        .parent()
-        .is_some_and(|grand| grand.kind() == "source_file")
-        && !is_grouped_go_declaration(declaration)
 }
 
 fn go_type_shape(
@@ -1159,22 +1711,6 @@ fn is_go_test_entry(path: &str, name: &str, node: Node<'_>, source: &str) -> boo
             })
 }
 
-fn extract_calls(source: &str, body: Node<'_>) -> Vec<String> {
-    let mut calls = Vec::new();
-    visit_named_descendants(body, &mut |node| {
-        if node.kind() != "call_expression" {
-            return;
-        }
-        let Some(call) = call_callee(source, node) else {
-            return;
-        };
-        calls.push(call);
-    });
-    calls.sort();
-    calls.dedup();
-    calls
-}
-
 fn call_callee(source: &str, node: Node<'_>) -> Option<String> {
     let function_node = node
         .child_by_field_name("function")
@@ -1183,85 +1719,28 @@ fn call_callee(source: &str, node: Node<'_>) -> Option<String> {
 }
 
 fn stable_call_name(source: &str, node: Node<'_>) -> Option<String> {
-    let text = node_text(source, node)?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("");
+    let raw = node_text(source, node)?;
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .any(|byte| is_split_whitespace_ascii(byte) || byte >= 0x80)
+    {
+        if raw.starts_with("func") {
+            return None;
+        }
+        return Some(raw.to_string());
+    }
+    let mut text = String::with_capacity(raw.len());
+    for part in raw.split_whitespace() {
+        text.push_str(part);
+    }
     if text.is_empty() || text.starts_with("func") {
         None
     } else {
         Some(text)
     }
-}
-
-fn go_test_fact(
-    file: FileId,
-    function: FunctionId,
-    name: String,
-    span: Span,
-    source: &str,
-    body: Node<'_>,
-) -> TestFact {
-    TestFact::new(
-        file,
-        Some(function),
-        name,
-        span,
-        go_test_evidence_terms(source, body),
-        go_assertion_count(source, body),
-        go_subtest_count(source, body),
-        go_subtest_literal_names(source, body),
-        go_table_rows(source, body),
-    )
-}
-
-fn go_subtest_count(source: &str, body: Node<'_>) -> u32 {
-    let mut count = 0;
-    visit_named_descendants(body, &mut |node| {
-        if node.kind() == "call_expression" && call_callee(source, node).as_deref() == Some("t.Run")
-        {
-            count += 1;
-        }
-    });
-    count
-}
-
-fn go_subtest_literal_names(source: &str, body: Node<'_>) -> Vec<String> {
-    let mut names = Vec::new();
-    visit_named_descendants(body, &mut |node| {
-        if node.kind() != "call_expression" {
-            return;
-        }
-        if call_callee(source, node).as_deref() != Some("t.Run") {
-            return;
-        }
-        let Some(args) = node.child_by_field_name("arguments") else {
-            return;
-        };
-        let Some(first) = args.named_child(0) else {
-            return;
-        };
-        if let Some(name) = unquote_go_string_literal(source, first) {
-            names.push(name);
-        }
-    });
-    names
-}
-
-fn go_assertion_count(source: &str, body: Node<'_>) -> u32 {
-    let mut count = 0;
-    visit_named_descendants(body, &mut |node| match node.kind() {
-        "call_expression"
-            if call_callee(source, node).is_some_and(|callee| is_go_assertion_callee(&callee)) =>
-        {
-            count += 1;
-        }
-        "if_statement" if is_simple_assertion_condition(source, node) => {
-            count += 1;
-        }
-        _ => {}
-    });
-    count
 }
 
 fn is_go_assertion_callee(callee: &str) -> bool {
@@ -1270,19 +1749,21 @@ fn is_go_assertion_callee(callee: &str) -> bool {
         || callee.starts_with("assert.")
 }
 
-fn is_simple_assertion_condition(source: &str, node: Node<'_>) -> bool {
-    let Some(condition) = if_condition_text(source, node) else {
-        return false;
-    };
-    let normalized = condition
-        .trim()
-        .trim_matches('(')
-        .trim_matches(')')
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>();
-
-    matches!(normalized.as_str(), "err==nil" | "err!=nil" | "got!=want")
+fn is_simple_assertion_condition_text(condition: &str) -> bool {
+    let trimmed = condition.trim().trim_matches('(').trim_matches(')');
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() || len >= buf.len() {
+            return false;
+        }
+        buf[len] = ch as u8;
+        len += 1;
+    }
+    matches!(&buf[..len], b"err==nil" | b"err!=nil" | b"got!=want")
 }
 
 fn if_condition_text<'source>(source: &'source str, node: Node<'_>) -> Option<&'source str> {
@@ -1295,42 +1776,12 @@ fn if_condition_text<'source>(source: &'source str, node: Node<'_>) -> Option<&'
     condition.rsplit(';').next().map(str::trim)
 }
 
-fn go_table_rows(source: &str, body: Node<'_>) -> u32 {
-    let mut rows = std::collections::BTreeSet::new();
-    visit_named_descendants(body, &mut |node| {
-        if node.kind() != "literal_value" || !is_anonymous_struct_table(source, node) {
-            return;
-        }
-
-        for index in 0..node.named_child_count() as u32 {
-            let Some(row) = node.named_child(index) else {
-                continue;
-            };
-            let Some(text) = node_text(source, row).map(str::trim) else {
-                continue;
-            };
-            if matches!(
-                row.kind(),
-                "literal_element" | "keyed_element" | "literal_value"
-            ) && text.starts_with('{')
-                && text.ends_with('}')
-                && text.contains(':')
-            {
-                rows.insert((row.start_byte(), row.end_byte()));
-            }
-        }
-    });
-    rows.len() as u32
-}
-
-fn is_anonymous_struct_table(source: &str, literal_value: Node<'_>) -> bool {
-    let Some(parent) = literal_value
-        .parent()
-        .filter(|parent| parent.kind() == "composite_literal")
-    else {
-        return false;
-    };
-    let Some(type_text) = source.get(parent.start_byte()..literal_value.start_byte()) else {
+fn is_anonymous_struct_table_prefix(
+    source: &str,
+    composite_start: usize,
+    literal_start: usize,
+) -> bool {
+    let Some(type_text) = source.get(composite_start..literal_start) else {
         return false;
     };
     let compact = type_text
@@ -1340,40 +1791,45 @@ fn is_anonymous_struct_table(source: &str, literal_value: Node<'_>) -> bool {
     compact.contains("[]struct") || compact.contains("[...]struct")
 }
 
-fn go_test_evidence_terms(source: &str, body: Node<'_>) -> Vec<String> {
-    let mut terms = std::collections::BTreeSet::new();
-    visit_named_descendants(body, &mut |node| match node.kind() {
-        "identifier" | "field_identifier" | "package_identifier" => {
-            if let Some(text) = node_text(source, node) {
-                add_identifier_evidence(&mut terms, text);
-            }
-        }
-        "interpreted_string_literal" | "raw_string_literal" => {
-            if let Some(text) = unquote_go_string_literal(source, node) {
-                add_string_evidence(&mut terms, source, node, &text);
-            }
-        }
-        "nil" => {
-            terms.insert("nil".to_string());
-        }
-        _ => {}
-    });
-
-    visit_named_descendants(body, &mut |node| {
-        if node.kind() == "if_statement"
-            && if_condition_text(source, node).is_some_and(|condition| condition.contains("nil"))
+fn collect_table_rows_from_literal(
+    source: &str,
+    literal_value: Node<'_>,
+    rows: &mut std::collections::BTreeSet<(usize, usize)>,
+) {
+    let mut cursor = literal_value.walk();
+    for row in literal_value.named_children(&mut cursor) {
+        let Some(text) = node_text(source, row).map(str::trim) else {
+            continue;
+        };
+        if matches!(
+            row.kind(),
+            "literal_element" | "keyed_element" | "literal_value"
+        ) && text.starts_with('{')
+            && text.ends_with('}')
+            && text.contains(':')
         {
-            terms.insert("nil".to_string());
+            rows.insert((row.start_byte(), row.end_byte()));
         }
-    });
-
-    terms.into_iter().collect()
+    }
 }
 
-fn add_identifier_evidence(terms: &mut std::collections::BTreeSet<String>, text: &str) {
-    let lower = text.to_ascii_lowercase();
-    if is_go_evidence_word(&lower) {
-        terms.insert(lower);
+fn go_evidence_word_canonical(text: &str) -> Option<&'static str> {
+    if text.eq_ignore_ascii_case("allowed") {
+        Some("allowed")
+    } else if text.eq_ignore_ascii_case("denied") {
+        Some("denied")
+    } else if text.eq_ignore_ascii_case("err") {
+        Some("err")
+    } else if text.eq_ignore_ascii_case("error") {
+        Some("error")
+    } else if text.eq_ignore_ascii_case("fail") {
+        Some("fail")
+    } else if text.eq_ignore_ascii_case("invalid") {
+        Some("invalid")
+    } else if text.eq_ignore_ascii_case("nil") {
+        Some("nil")
+    } else {
+        None
     }
 }
 
@@ -1419,25 +1875,10 @@ fn string_literal_looks_like_test_case_name(source: &str, node: Node<'_>) -> boo
     prefix.contains("name:") || prefix.contains("t.Run(")
 }
 
-fn go_cyclomatic_complexity(_source: &str, body: Node<'_>) -> u32 {
-    let mut complexity = 1;
-    visit_named_descendants(body, &mut |node| match node.kind() {
-        "if_statement" | "for_statement" => complexity += 1,
-        "expression_case" | "type_case" | "communication_case" | "default_case" => {
-            complexity += 1;
-        }
-        "binary_expression" => complexity += boolean_operator_count(node),
-        _ => {}
-    });
-    complexity
-}
-
 fn boolean_operator_count(node: Node<'_>) -> u32 {
     let mut count = 0;
-    for index in 0..node.child_count() as u32 {
-        let Some(child) = node.child(index) else {
-            continue;
-        };
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
         if matches!(child.kind(), "&&" | "||") {
             count += 1;
         }
@@ -1445,119 +1886,29 @@ fn boolean_operator_count(node: Node<'_>) -> u32 {
     count
 }
 
-fn visit_named_descendants<'tree, F>(node: Node<'tree>, visit: &mut F)
-where
-    F: FnMut(Node<'tree>),
-{
-    visit(node);
-    for index in 0..node.named_child_count() as u32 {
-        let Some(child) = node.named_child(index) else {
-            continue;
-        };
-        visit_named_descendants(child, visit);
-    }
-}
-
-/// [`visit_named_descendants`], descending below a node only when `visit`
-/// returns `true` for it.
-fn visit_named_descendants_pruned<'tree, F>(node: Node<'tree>, visit: &mut F)
-where
-    F: FnMut(Node<'tree>) -> bool,
-{
-    if !visit(node) {
-        return;
-    }
-    for index in 0..node.named_child_count() as u32 {
-        let Some(child) = node.named_child(index) else {
-            continue;
-        };
-        visit_named_descendants_pruned(child, visit);
-    }
-}
-
 fn first_named_child<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
-    for index in 0..node.named_child_count() as u32 {
-        let Some(child) = node.named_child(index) else {
-            continue;
-        };
-        if child.kind() == kind {
-            return Some(child);
-        }
-    }
-    None
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == kind)
 }
 
-fn extract_branches(
-    db: &mut dyn FactDatabase,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Feeds precomputed condition text and output buffer to avoid duplicate walks."
+)]
+fn push_if_branches_into(
+    db: &dyn FactDatabase,
+    out: &mut Vec<BranchObligation>,
     file: FileId,
-    function: FunctionId,
-    function_name: &str,
-    function_returns_error: bool,
-    source: &str,
-    body: Node<'_>,
-) {
-    visit_named_descendants(body, &mut |node| match node.kind() {
-        "if_statement" => push_if_branches(
-            db,
-            file,
-            function,
-            function_name,
-            function_returns_error,
-            source,
-            node,
-        ),
-        "expression_switch_statement" | "type_switch_statement" => {
-            push_switch_branch(db, file, function, function_name, source, node);
-        }
-        "expression_case" | "type_case" | "communication_case" => push_case_branch(
-            db,
-            BranchTarget {
-                file,
-                function,
-                function_name,
-            },
-            function_returns_error,
-            source,
-            node,
-            "case",
-        ),
-        "default_case" => push_case_branch(
-            db,
-            BranchTarget {
-                file,
-                function,
-                function_name,
-            },
-            function_returns_error,
-            source,
-            node,
-            "default",
-        ),
-        "for_statement" => push_for_branch(
-            db,
-            file,
-            function,
-            function_name,
-            function_returns_error,
-            source,
-            node,
-        ),
-        "select_statement" => push_select_branch(db, file, function, function_name, node),
-        _ => {}
-    });
-}
-
-fn push_if_branches(
-    db: &mut dyn FactDatabase,
-    file: FileId,
-    function: FunctionId,
+    file_path: &str,
     function_name: &str,
     function_returns_error: bool,
     source: &str,
     node: Node<'_>,
+    cond_opt: Option<&str>,
 ) {
     let decision = node.child_by_field_name("condition").unwrap_or(node);
-    let condition = if_condition_text(source, node)
+    let condition = cond_opt
         .or_else(|| node_text(source, decision))
         .unwrap_or("if")
         .trim()
@@ -1571,25 +1922,21 @@ fn push_if_branches(
         || condition_implies_error_edge(&condition, "true");
     let false_is_error_path = branch_body_returns_error(source, false_body, function_returns_error)
         || condition_implies_error_edge(&condition, "false");
-    push_branch(
-        db,
-        BranchTarget {
-            file,
-            function,
-            function_name,
-        },
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         span.clone(),
         condition.clone(),
         "true",
         true_is_error_path,
     );
-    push_branch(
-        db,
-        BranchTarget {
-            file,
-            function,
-            function_name,
-        },
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         span,
         condition,
         "false",
@@ -1597,10 +1944,11 @@ fn push_if_branches(
     );
 }
 
-fn push_switch_branch(
-    db: &mut dyn FactDatabase,
+fn push_switch_branch_into(
+    db: &dyn FactDatabase,
+    out: &mut Vec<BranchObligation>,
     file: FileId,
-    function: FunctionId,
+    file_path: &str,
     function_name: &str,
     source: &str,
     node: Node<'_>,
@@ -1612,23 +1960,29 @@ fn push_switch_branch(
         .unwrap_or("switch")
         .to_string();
     let decision_span = trimmed_span(db, file, source, start, end);
-    push_branch(
-        db,
-        BranchTarget {
-            file,
-            function,
-            function_name,
-        },
+    let is_error = is_go_error_path_heuristic(source, &condition, Some(node), false);
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         decision_span,
-        condition.clone(),
+        condition,
         "switch",
-        is_go_error_path_heuristic(source, &condition, Some(node), false),
+        is_error,
     );
 }
 
-fn push_case_branch(
-    db: &mut dyn FactDatabase,
-    target: BranchTarget<'_>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Builds a buffered BranchObligation during the single-pass Go walk."
+)]
+fn push_case_branch_into(
+    db: &dyn FactDatabase,
+    out: &mut Vec<BranchObligation>,
+    file: FileId,
+    file_path: &str,
+    function_name: &str,
     function_returns_error: bool,
     source: &str,
     node: Node<'_>,
@@ -1646,21 +2000,30 @@ fn push_case_branch(
             .unwrap_or("case")
             .to_string()
     };
-    let decision_span = trimmed_span(db, target.file, source, start, end);
-    push_branch(
-        db,
-        target,
+    let decision_span = trimmed_span(db, file, source, start, end);
+    let is_error =
+        is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error);
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         decision_span,
-        condition.clone(),
+        condition,
         edge_label,
-        is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error),
+        is_error,
     );
 }
 
-fn push_for_branch(
-    db: &mut dyn FactDatabase,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Builds a buffered BranchObligation during the single-pass Go walk."
+)]
+fn push_for_branch_into(
+    db: &dyn FactDatabase,
+    out: &mut Vec<BranchObligation>,
     file: FileId,
-    function: FunctionId,
+    file_path: &str,
     function_name: &str,
     function_returns_error: bool,
     source: &str,
@@ -1672,17 +2035,17 @@ fn push_for_branch(
             .trim()
             .to_string();
         let decision_span = node_span(db, file, range);
-        push_branch(
-            db,
-            BranchTarget {
-                file,
-                function,
-                function_name,
-            },
+        let is_error =
+            is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error);
+        push_branch_into(
+            out,
+            file,
+            file_path,
+            function_name,
             decision_span,
-            condition.clone(),
+            condition,
             "range",
-            is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error),
+            is_error,
         );
         return;
     }
@@ -1692,17 +2055,17 @@ fn push_for_branch(
         .unwrap_or("for")
         .to_string();
     let decision_span = trimmed_span(db, file, source, start, end);
-    push_branch(
-        db,
-        BranchTarget {
-            file,
-            function,
-            function_name,
-        },
+    let is_error =
+        is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error);
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         decision_span,
-        condition.clone(),
+        condition,
         "loop",
-        is_go_error_path_heuristic(source, &condition, Some(node), function_returns_error),
+        is_error,
     );
 }
 
@@ -1712,22 +2075,21 @@ fn direct_range_clause(node: Node<'_>) -> Option<Node<'_>> {
         .or_else(|| first_named_child(node, "range_clause"))
 }
 
-fn push_select_branch(
-    db: &mut dyn FactDatabase,
+fn push_select_branch_into(
+    db: &dyn FactDatabase,
+    out: &mut Vec<BranchObligation>,
     file: FileId,
-    function: FunctionId,
+    file_path: &str,
     function_name: &str,
     node: Node<'_>,
 ) {
     let end = node.start_byte().saturating_add("select".len());
     let decision_span = indexed_span(db, file, node.start_byte(), end);
-    push_branch(
-        db,
-        BranchTarget {
-            file,
-            function,
-            function_name,
-        },
+    push_branch_into(
+        out,
+        file,
+        file_path,
+        function_name,
         decision_span,
         "select".to_string(),
         "select",
@@ -1867,49 +2229,72 @@ fn trimmed_span(
     indexed_span(db, file, start + leading, end - trailing)
 }
 
-#[derive(Clone, Copy)]
-struct BranchTarget<'name> {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Constructs one buffered BranchObligation during single-pass Go extraction."
+)]
+fn push_branch_into(
+    out: &mut Vec<BranchObligation>,
     file: FileId,
-    function: FunctionId,
-    function_name: &'name str,
-}
-
-fn push_branch(
-    db: &mut dyn FactDatabase,
-    target: BranchTarget<'_>,
+    file_path: &str,
+    function_name: &str,
     decision_span: Span,
     condition_text: String,
     edge_label: &str,
     is_error_path: bool,
-) -> BranchId {
+) {
     let start_line = decision_span.start_line.to_string();
     let start_col = decision_span.start_col.to_string();
     let normalized_condition = normalize_branch_condition(&condition_text);
     let stable_fingerprint = fingerprint(&[
-        &db.path_for(target.file),
-        target.function_name,
+        file_path,
+        function_name,
         &start_line,
         &start_col,
         &normalized_condition,
         edge_label,
     ]);
-    db.push_branch(BranchObligation::new(
+    out.push(BranchObligation::new(
         BranchId::from_raw(0),
-        Some(target.function),
-        target.file,
+        None,
+        file,
         decision_span,
         condition_text,
         edge_label.to_string(),
         is_error_path,
         stable_fingerprint,
-    ))
+    ));
 }
 
-fn normalize_branch_condition(condition_text: &str) -> String {
-    condition_text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// ASCII bytes that `str::split_whitespace` splits on. Unlike
+/// `u8::is_ascii_whitespace`, this includes the vertical tab (`0x0B`), which
+/// Unicode `White_Space` covers.
+fn is_split_whitespace_ascii(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0x0B
+}
+
+fn normalize_branch_condition(condition_text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = condition_text.as_bytes();
+    let needs_normalize = bytes
+        .first()
+        .copied()
+        .is_some_and(is_split_whitespace_ascii)
+        || bytes.last().copied().is_some_and(is_split_whitespace_ascii)
+        || bytes
+            .iter()
+            .any(|&b| b >= 0x80 || (is_split_whitespace_ascii(b) && b != b' '))
+        || bytes.windows(2).any(|w| w == b"  ");
+    if !needs_normalize {
+        return std::borrow::Cow::Borrowed(condition_text);
+    }
+    let mut normalized = String::with_capacity(condition_text.len());
+    for (index, part) in condition_text.split_whitespace().enumerate() {
+        if index > 0 {
+            normalized.push(' ');
+        }
+        normalized.push_str(part);
+    }
+    std::borrow::Cow::Owned(normalized)
 }
 
 fn function_result_contains_error(source: &str, node: Node<'_>) -> bool {
@@ -1942,11 +2327,20 @@ fn is_go_error_path_heuristic(
 }
 
 fn condition_implies_error_edge(condition_text: &str, edge_label: &str) -> bool {
-    let compact = condition_text
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
+    // Every matching pattern (`err!=nil`, `err==nil`, `errors.is(`, `errors.as(`,
+    // `error`) contains an ASCII `'e'`/`'E'`.
+    if !condition_text
+        .bytes()
+        .any(|byte| byte == b'e' || byte == b'E')
+    {
+        return false;
+    }
+    let mut compact = String::with_capacity(condition_text.len());
+    for ch in condition_text.chars() {
+        if !ch.is_whitespace() {
+            compact.push(ch.to_ascii_lowercase());
+        }
+    }
     match edge_label {
         "true" => {
             compact.contains("err!=nil")
@@ -1968,15 +2362,24 @@ fn branch_body_returns_error(
         && branch_node.is_some_and(|node| subtree_returns_error_looking_value(source, node))
 }
 
-fn subtree_returns_error_looking_value(source: &str, node: Node<'_>) -> bool {
-    let mut returns_error = false;
-    visit_named_descendants(node, &mut |descendant| {
-        if returns_error || descendant.kind() != "return_statement" {
-            return;
+fn subtree_returns_error_looking_value(source: &str, root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            if node.kind() == "return_statement" && return_statement_looks_error(source, node) {
+                return true;
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
         }
-        returns_error = return_statement_looks_error(source, descendant);
-    });
-    returns_error
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
 }
 
 fn return_statement_looks_error(source: &str, node: Node<'_>) -> bool {
@@ -1995,6 +2398,9 @@ fn return_statement_looks_error(source: &str, node: Node<'_>) -> bool {
 }
 
 fn error_value_looks_error(value: &str) -> bool {
+    if !value.bytes().any(|byte| byte == b'e' || byte == b'E') {
+        return false;
+    }
     let lower = value.to_ascii_lowercase();
     let trimmed = lower.trim_matches(|character: char| !character.is_ascii_alphanumeric());
     !matches!(trimmed, "" | "nil" | "true" | "false")
@@ -2150,8 +2556,7 @@ mod layer_digest_tests {
         let mut validated_digest = None;
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let payload = serde_json::from_slice::<SyntaxLayerPayload>(bytes)
-                    .expect("written payload parses");
+                let payload = decode_syntax_layer_payload(bytes).expect("written payload parses");
                 let recorded = payload
                     .output_digest
                     .clone()
@@ -2197,23 +2602,23 @@ mod layer_digest_tests {
         .expect("layer cache write records an output digest");
 
         let (_, other) = payload_for("package main\nfunc other() {}\n");
-        let payload_bytes = serde_json::to_vec(&payload).expect("payload serializes");
+        let payload_bytes = encode_syntax_layer_payload(&payload).expect("payload serializes");
         let payload_digest = DisabledAnalysisCache
             .payload_digest_for_json_bytes(&payload_bytes)
             .expect("payload digest");
         let blob = cache_root
             .join("layers")
             .join("blobs")
-            .join(format!("{}.json", payload_digest.value));
+            .join(format!("{}.bin", payload_digest.value));
         std::fs::write(
             &blob,
-            serde_json::to_vec(&other).expect("substitute payload serializes"),
+            encode_syntax_layer_payload(&other).expect("substitute payload serializes"),
         )
         .expect("write substituted blob");
 
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+                let Ok(payload) = decode_syntax_layer_payload(bytes) else {
                     return false;
                 };
                 validate_syntax_layer_payload(&payload, digests, GO_SYNTAX_LAYER_SCHEMA, &files)
@@ -2338,3 +2743,9 @@ mod deferred_metadata_tests {
         assert_eq!(metadata_rows(&db), metadata_rows(&restore(false)));
     }
 }
+
+#[cfg(test)]
+mod multi_pass_reference;
+
+#[cfg(test)]
+mod single_pass_oracle_tests;

@@ -126,7 +126,10 @@ fn cache_json_count_in(path: &Path) -> usize {
             let path = entry.path();
             if path.is_dir() {
                 cache_json_count_in(&path)
-            } else if path.extension().is_some_and(|ext| ext == "json") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "bin")
+            {
                 1
             } else {
                 0
@@ -325,6 +328,7 @@ fn example_rule_cmd(package: &'static str) -> Command {
         .join("debug")
         .join(format!("{package}{}", std::env::consts::EXE_SUFFIX));
     let mut command = Command::new(executable);
+    command.env("POLINT_ENGINE_BIN", env!("CARGO_BIN_EXE_polint"));
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");

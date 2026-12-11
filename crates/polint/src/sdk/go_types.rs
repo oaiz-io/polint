@@ -2,11 +2,11 @@
 //! struct fields, generic instantiations, method sets and interface
 //! satisfaction.
 
-use crate::core::{AnalysisDb, FileId, FunctionId, Span};
-use crate::go::semantic::facts::{
+use crate::core::go_semantic_facts::{
     GoGenericKind, GoSemanticFieldFact, GoSemanticImplementsFact, GoSemanticInstantiationFact,
     GoSemanticParamFact,
 };
+use crate::core::{AnalysisDb, FileId, FunctionId, Span};
 
 /// Go type fact view. Requesting this view maps to the `go_types` capability.
 ///

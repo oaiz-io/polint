@@ -64,7 +64,10 @@ fn first_layer_file(cache_root: &Path, category: &str) -> PathBuf {
 fn layer_cache_text(cache_root: &Path) -> String {
     collect_files(&cache_root.join("layers"))
         .into_iter()
-        .map(|path| fs::read_to_string(path).expect("read layer cache file"))
+        .map(|path| {
+            let bytes = fs::read(path).expect("read layer cache file");
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -72,12 +75,12 @@ fn layer_cache_text(cache_root: &Path) -> String {
 fn corrupt_first_manifest_output_digest(cache_root: &Path) {
     let manifest_path = first_layer_file(cache_root, "manifests");
     let mut manifest_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
-            .expect("manifest json");
+        crate::bin_codec::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("manifest decodes");
     manifest_json["output_digest"]["value"] = serde_json::json!("deadbeef");
     fs::write(
         manifest_path,
-        serde_json::to_vec(&manifest_json).expect("manifest serializes"),
+        crate::bin_codec::to_vec(&manifest_json).expect("manifest serializes"),
     )
     .expect("write manifest");
 }

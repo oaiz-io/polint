@@ -146,18 +146,22 @@ pub fn derive_calls_with_cache_stats(
     }
     .normalized(&db.stable_key_interner());
     checkpoint("unresolved_normalize");
-    let output_digest = calls_output_digest(
-        db,
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &symbol_graph_output_digest,
-        &module_topology_output_digest,
-        &upstream_syntax_output_digests,
-        &typed.output_digest,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        calls_output_digest(
+            db,
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &symbol_graph_output_digest,
+            &module_topology_output_digest,
+            &upstream_syntax_output_digests,
+            &typed.output_digest,
+            &output,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

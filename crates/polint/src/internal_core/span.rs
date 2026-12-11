@@ -22,7 +22,8 @@ pub(crate) struct SourceTextIndex {
 
 impl SourceTextIndex {
     pub(crate) fn new(source: &str) -> Self {
-        let mut line_starts = vec![0];
+        let mut line_starts = Vec::with_capacity(source.len() / 32 + 1);
+        line_starts.push(0);
         line_starts.extend(
             source
                 .bytes()

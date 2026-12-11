@@ -1,10 +1,10 @@
 use crate::analysis_api::{
-    AnalysisCache, CacheStats, CachedFileAnalysis, CachedFileFacts, Digest, DigestKind,
-    DisabledAnalysisCache, FactDatabase, FileCacheKeyParts, FileCacheReadStatus, FunctionFact,
-    ImportFact, ImportSyntax, JsxAttributeFact, LayerCacheEntryDigests, LayerCacheKeyParts,
-    LayerCacheKind, LayerCachePrecision, LayerCacheReadStatus, LayerCacheWriteStatus,
-    ProviderRunResult, SourceFile, StringLiteralFact, TS_JS_MODULE_FUNCTION_NAME,
-    TS_PARSER_BACKEND, TsClassFact, TsComponentFact,
+    AnalysisCache, CacheStats, CachedFileFacts, Digest, DigestKind, DisabledAnalysisCache,
+    FactDatabase, FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus, FunctionFact, ImportFact,
+    ImportSyntax, JsxAttributeFact, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
+    LayerCachePrecision, LayerCacheReadStatus, LayerCacheWriteStatus, ProviderRunResult,
+    SourceFile, StringLiteralFact, TS_JS_MODULE_FUNCTION_NAME, TS_PARSER_BACKEND, TsClassFact,
+    TsComponentFact,
 };
 use crate::internal_core::{
     Diagnostic, DiagnosticRange as TextRange, FileId, FunctionId, Language, Span,
@@ -29,6 +29,10 @@ use std::sync::Arc;
 use crate::ts::local_db::LocalFactDb;
 use crate::ts::parse::{parse_ts_source, source_type};
 
+/// Names the layout of this cache's entries. They are stored in the positional
+/// binary format, which carries no field names: any change to the cached
+/// TypeScript fact types (a field added, removed or reordered) changes this name,
+/// or an old entry decodes into the wrong fields.
 const TS_CACHE_SCHEMA: &str = "ts-facts-v16";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
 const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v12";
@@ -151,7 +155,7 @@ pub fn analyze_files_with_plan_options_and_cache_stats(
     let mut validated_payload: Option<SyntaxLayerPayload> = None;
     let read = {
         let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-            let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+            let Ok(payload) = decode_syntax_layer_payload(bytes) else {
                 return false;
             };
             if !validate_syntax_layer_payload(&payload, digests, TS_SYNTAX_LAYER_SCHEMA, files) {
@@ -242,20 +246,113 @@ struct TsFileAnalysis {
     output_digest: Option<Digest>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct SyntaxLayerPayload {
     schema: String,
-    #[serde(default)]
     output_digest: Option<Digest>,
     files: Vec<SyntaxLayerFile>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct SyntaxLayerFile {
     relative_path: String,
     content_hash: String,
     diagnostics: Vec<Diagnostic>,
     facts: Option<crate::analysis_api::CachedFileFacts>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SyntaxLayerHeader {
+    schema: String,
+    #[serde(default)]
+    output_digest: Option<Digest>,
+}
+
+#[derive(Serialize)]
+struct WireSyntaxLayerFileRef<'a> {
+    relative_path: &'a str,
+    content_hash: &'a str,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<&'a CachedFileFacts>,
+}
+
+#[derive(Deserialize)]
+struct WireSyntaxLayerFileOwned {
+    relative_path: String,
+    content_hash: String,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<CachedFileFacts>,
+}
+
+struct WireSyntaxChunk<'a>(&'a [SyntaxLayerFile]);
+
+impl Serialize for WireSyntaxChunk<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for file in self.0 {
+            let diagnostics_plb1 = if file.diagnostics.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::bin_codec::to_vec(&file.diagnostics)
+                        .map_err(serde::ser::Error::custom)?,
+                )
+            };
+            seq.serialize_element(&WireSyntaxLayerFileRef {
+                relative_path: &file.relative_path,
+                content_hash: &file.content_hash,
+                diagnostics_plb1,
+                facts: file.facts.as_ref(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+fn encode_syntax_layer_payload(payload: &SyntaxLayerPayload) -> crate::bin_codec::Result<Vec<u8>> {
+    let header = SyntaxLayerHeader {
+        schema: payload.schema.clone(),
+        output_digest: payload.output_digest.clone(),
+    };
+    crate::bin_codec::encode_chunked_fast_with(&header, &payload.files, |chunk| {
+        crate::bin_codec::fast_to_vec_with_capacity(
+            &WireSyntaxChunk(chunk),
+            chunk.len().saturating_mul(256),
+        )
+    })
+}
+
+fn decode_syntax_layer_payload(bytes: &[u8]) -> crate::bin_codec::Result<SyntaxLayerPayload> {
+    let (header, files) = crate::bin_codec::decode_chunked_fast_with::<
+        SyntaxLayerHeader,
+        SyntaxLayerFile,
+        _,
+    >(bytes, |chunk_bytes| {
+        let raw: Vec<WireSyntaxLayerFileOwned> = crate::bin_codec::fast_from_slice(chunk_bytes)?;
+        raw.into_iter()
+            .map(|file| {
+                let diagnostics = match file.diagnostics_plb1 {
+                    None => Vec::new(),
+                    Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
+                };
+                Ok(SyntaxLayerFile {
+                    relative_path: file.relative_path,
+                    content_hash: file.content_hash,
+                    diagnostics,
+                    facts: file.facts,
+                })
+            })
+            .collect()
+    })?;
+    Ok(SyntaxLayerPayload {
+        schema: header.schema,
+        output_digest: header.output_digest,
+        files,
+    })
 }
 
 fn ts_syntax_layer_key(files: &[&SourceFile], config_hash: &str) -> LayerCacheKeyParts {
@@ -353,15 +450,20 @@ fn parse_ts_syntax_layer_payload(
     plan_digest: &str,
     parallel: bool,
 ) -> SyntaxLayerPayload {
+    let batch = cache.open_file_cache_batch();
     let mut results = if parallel {
         files
             .par_iter()
-            .map(|file| analyze_ts_source_file(file, cache, config_hash, rule_hash, plan_digest))
+            .map(|file| {
+                analyze_ts_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            })
             .collect::<Vec<_>>()
     } else {
         files
             .iter()
-            .map(|file| analyze_ts_source_file(file, cache, config_hash, rule_hash, plan_digest))
+            .map(|file| {
+                analyze_ts_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            })
             .collect::<Vec<_>>()
     };
     results.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -424,7 +526,7 @@ fn write_syntax_layer_payload(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Digest> {
     let output_digest = payload.output_digest.clone()?;
-    let payload_bytes = match serde_json::to_vec(payload) {
+    let payload_bytes = match encode_syntax_layer_payload(payload) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(cache_write_diagnostic(
@@ -471,10 +573,48 @@ fn write_syntax_layer_payload(
 }
 
 #[derive(Serialize)]
-struct CachedFileOutput<'a> {
+struct WireCachedFileRef<'a> {
     schema: &'a str,
-    diagnostics: &'a [Diagnostic],
+    diagnostics_plb1: Option<Vec<u8>>,
     facts: Option<&'a CachedFileFacts>,
+}
+
+#[derive(Deserialize)]
+struct WireCachedFileOwned {
+    schema: String,
+    diagnostics_plb1: Option<Vec<u8>>,
+    facts: Option<CachedFileFacts>,
+}
+
+fn encode_cached_file_binary(
+    schema: &str,
+    diagnostics: &[Diagnostic],
+    facts: Option<&CachedFileFacts>,
+) -> crate::bin_codec::Result<Vec<u8>> {
+    let diagnostics_plb1 = if diagnostics.is_empty() {
+        None
+    } else {
+        Some(crate::bin_codec::to_vec(diagnostics)?)
+    };
+    crate::bin_codec::fast_to_vec_with_capacity(
+        &WireCachedFileRef {
+            schema,
+            diagnostics_plb1,
+            facts,
+        },
+        256,
+    )
+}
+
+fn decode_cached_file_binary(
+    bytes: &[u8],
+) -> crate::bin_codec::Result<(String, Vec<Diagnostic>, Option<CachedFileFacts>)> {
+    let decoded: WireCachedFileOwned = crate::bin_codec::fast_from_slice(bytes)?;
+    let diagnostics = match decoded.diagnostics_plb1 {
+        None => Vec::new(),
+        Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
+    };
+    Ok((decoded.schema, diagnostics, decoded.facts))
 }
 
 fn ts_file_output_digest_from_bytes(
@@ -482,11 +622,17 @@ fn ts_file_output_digest_from_bytes(
     content_hash: &str,
     cached_file_bytes: &[u8],
 ) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "ts-syntax-file-output-v1");
-    digest.field("path", relative_path);
-    digest.field("content-hash", content_hash);
-    digest.bytes_field("cached-file", cached_file_bytes);
-    digest.finish()
+    let mut domain = String::with_capacity(
+        "ts-syntax-file-output-v2|".len() + relative_path.len() + 1 + content_hash.len(),
+    );
+    domain.push_str("ts-syntax-file-output-v2|");
+    domain.push_str(relative_path);
+    domain.push('|');
+    domain.push_str(content_hash);
+    Digest {
+        kind: DigestKind::ProviderOutput,
+        value: crate::bin_codec::fast_hash_128_hex(domain.as_bytes(), cached_file_bytes),
+    }
 }
 
 fn ts_file_output_digest(
@@ -495,12 +641,7 @@ fn ts_file_output_digest(
     diagnostics: &[Diagnostic],
     facts: Option<&CachedFileFacts>,
 ) -> Option<Digest> {
-    let bytes = serde_json::to_vec(&CachedFileOutput {
-        schema: TS_CACHE_SCHEMA,
-        diagnostics,
-        facts,
-    })
-    .ok()?;
+    let bytes = encode_cached_file_binary(TS_CACHE_SCHEMA, diagnostics, facts).ok()?;
     Some(ts_file_output_digest_from_bytes(
         relative_path,
         content_hash,
@@ -554,17 +695,17 @@ fn ts_file_cache_key(
 
 fn analyze_ts_source_file(
     file: &SourceFile,
-    cache: &dyn AnalysisCache,
+    cache: &dyn FileCacheBatch,
     config_hash: &str,
     rule_hash: &str,
     plan_hash: &str,
 ) -> TsFileAnalysis {
     let key = ts_file_cache_key(file, config_hash, rule_hash, plan_hash);
-    let read = cache.read_file_json(&key);
+    let read = cache.read_file(&key);
     if read.status == FileCacheReadStatus::Hit
         && let Some(bytes) = read.value
-        && let Ok(cached) = serde_json::from_slice::<CachedFileAnalysis>(&bytes)
-        && cached.schema == TS_CACHE_SCHEMA
+        && let Ok((schema, diagnostics, Some(facts))) = decode_cached_file_binary(&bytes)
+        && schema == TS_CACHE_SCHEMA
     {
         let output_digest = Some(ts_file_output_digest_from_bytes(
             &file.relative_path,
@@ -574,8 +715,8 @@ fn analyze_ts_source_file(
         return TsFileAnalysis {
             relative_path: file.relative_path.clone(),
             content_hash: file.content_hash.clone(),
-            diagnostics: cached.diagnostics,
-            facts: Some(cached.facts),
+            diagnostics,
+            facts: Some(facts),
             output_digest,
         };
     }
@@ -603,19 +744,14 @@ fn analyze_ts_source_file(
         }
     };
     let facts = local_db.facts_for_file(local_file);
-    let cached = CachedFileAnalysis {
-        schema: TS_CACHE_SCHEMA.to_string(),
-        diagnostics: diagnostics.clone(),
-        facts: facts.clone(),
-    };
     let mut output_digest = None;
-    if let Ok(bytes) = serde_json::to_vec(&cached) {
+    if let Ok(bytes) = encode_cached_file_binary(TS_CACHE_SCHEMA, &diagnostics, Some(&facts)) {
         output_digest = Some(ts_file_output_digest_from_bytes(
             &file.relative_path,
             &file.content_hash,
             &bytes,
         ));
-        if let Err(error) = cache.write_file_json(&key, &bytes) {
+        if let Err(error) = cache.write_file(&key, &bytes) {
             diagnostics.push(cache_write_diagnostic(
                 file.relative_path.as_str(),
                 anyhow::anyhow!(error),
@@ -4766,8 +4902,7 @@ mod layer_digest_tests {
         let mut validated_digest = None;
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let payload = serde_json::from_slice::<SyntaxLayerPayload>(bytes)
-                    .expect("written payload parses");
+                let payload = decode_syntax_layer_payload(bytes).expect("written payload parses");
                 let recorded = payload
                     .output_digest
                     .clone()
@@ -4813,23 +4948,23 @@ mod layer_digest_tests {
         .expect("layer cache write records an output digest");
 
         let (_, other) = payload_for("export function other() {}\n");
-        let payload_bytes = serde_json::to_vec(&payload).expect("payload serializes");
+        let payload_bytes = encode_syntax_layer_payload(&payload).expect("payload serializes");
         let payload_digest = DisabledAnalysisCache
             .payload_digest_for_json_bytes(&payload_bytes)
             .expect("payload digest");
         let blob = cache_root
             .join("layers")
             .join("blobs")
-            .join(format!("{}.json", payload_digest.value));
+            .join(format!("{}.bin", payload_digest.value));
         std::fs::write(
             &blob,
-            serde_json::to_vec(&other).expect("substitute payload serializes"),
+            encode_syntax_layer_payload(&other).expect("substitute payload serializes"),
         )
         .expect("write substituted blob");
 
         let read = {
             let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let Ok(payload) = serde_json::from_slice::<SyntaxLayerPayload>(bytes) else {
+                let Ok(payload) = decode_syntax_layer_payload(bytes) else {
                     return false;
                 };
                 validate_syntax_layer_payload(&payload, digests, TS_SYNTAX_LAYER_SCHEMA, &files)

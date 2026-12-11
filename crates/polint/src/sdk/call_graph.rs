@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::analysis_neutral::calls::facts::{CallAlgorithm, CallPrecision};
+use serde::{Deserialize, Serialize};
+
 use crate::core::view_index::IndexedCallEdge;
 use crate::core::{AnalysisDb, FileId, FunctionId, Span, SymbolId};
 
@@ -49,7 +50,7 @@ pub enum CallGraphCallee<'a> {
 }
 
 /// How certain a call edge is, from most to least precise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CallEdgePrecision {
     /// The callee is fixed by the program text and its types.
@@ -73,7 +74,7 @@ impl CallEdgePrecision {
 }
 
 /// How a call edge was resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CallEdgeAlgorithm {
     /// A static call: the callee is named directly.
@@ -212,7 +213,7 @@ impl<'a> CallGraph<'a> {
     /// Every call edge, in deterministic order.
     pub fn edges(self) -> impl Iterator<Item = CallGraphEdge<'a>> + 'a {
         let db = self.db;
-        let count = db.call_graph_index().edges.len();
+        let count = db.call_graph_index().len();
         (0..count)
             .map(move |edge| edge_at(db, u32::try_from(edge).expect("fewer than 2^32 call edges")))
     }
@@ -326,8 +327,8 @@ fn edge_at(db: &AnalysisDb, edge: u32) -> CallGraphEdge<'_> {
         callee: callee(&edge),
         file: edge.file,
         span: edge.span,
-        precision: precision(edge.precision),
-        algorithm: algorithm(edge.algorithm),
+        precision: edge.sdk_precision(),
+        algorithm: edge.sdk_algorithm(),
     }
 }
 
@@ -339,34 +340,4 @@ fn callee<'a>(edge: &IndexedCallEdge<'a>) -> CallGraphCallee<'a> {
         return CallGraphCallee::Symbol(symbol);
     }
     CallGraphCallee::External(edge.label)
-}
-
-fn precision(precision: CallPrecision) -> CallEdgePrecision {
-    match precision {
-        CallPrecision::Exact => CallEdgePrecision::Exact,
-        CallPrecision::SetupAware => CallEdgePrecision::SetupAware,
-        CallPrecision::Conservative | CallPrecision::Ambiguous => CallEdgePrecision::Conservative,
-        CallPrecision::Heuristic | CallPrecision::Unknown | CallPrecision::Unsupported => {
-            CallEdgePrecision::Heuristic
-        }
-    }
-}
-
-fn algorithm(algorithm: CallAlgorithm) -> CallEdgeAlgorithm {
-    match algorithm {
-        CallAlgorithm::GoStatic => CallEdgeAlgorithm::Static,
-        CallAlgorithm::GoVta => CallEdgeAlgorithm::VariableTypeAnalysis,
-        CallAlgorithm::GoCha | CallAlgorithm::GoRta => CallEdgeAlgorithm::ClassHierarchy,
-        CallAlgorithm::TypeHierarchy => CallEdgeAlgorithm::TypeHierarchy,
-        CallAlgorithm::PointsTo => CallEdgeAlgorithm::PointsTo,
-        CallAlgorithm::SummaryAssisted => CallEdgeAlgorithm::Summary,
-        CallAlgorithm::FrameworkModel | CallAlgorithm::RepoModel => CallEdgeAlgorithm::Model,
-        CallAlgorithm::SyntaxOnly
-        | CallAlgorithm::DirectReference
-        | CallAlgorithm::ImportBinding
-        | CallAlgorithm::ConstructorBinding
-        | CallAlgorithm::StaticMember
-        | CallAlgorithm::DirectMember
-        | CallAlgorithm::Unsupported => CallEdgeAlgorithm::Syntactic,
-    }
 }

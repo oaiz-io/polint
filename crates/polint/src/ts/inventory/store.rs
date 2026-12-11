@@ -17,29 +17,40 @@ pub struct TsInventoryOutput {
 
 impl TsInventoryOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        self.functions.sort_by_cached_key(|function| {
-            (
-                interner.resolve(function.stable_key),
-                function.span.start_byte,
-                function.span.end_byte,
-            )
-        });
+        interner.sort_by_key_text(
+            &mut self.functions,
+            |function| function.stable_key,
+            |function| (function.span.start_byte, function.span.end_byte),
+        );
         for (index, function) in self.functions.iter_mut().enumerate() {
             function.id = TsInventoryFunctionId(index as u64);
         }
 
-        self.callsites.sort_by_cached_key(|callsite| {
-            (
-                interner.resolve(callsite.stable_key),
-                callsite.span.start_byte,
-                callsite.span.end_byte,
-            )
-        });
+        interner.sort_by_key_text(
+            &mut self.callsites,
+            |callsite| callsite.stable_key,
+            |callsite| (callsite.span.start_byte, callsite.span.end_byte),
+        );
         for (index, callsite) in self.callsites.iter_mut().enumerate() {
             callsite.id = TsInventoryCallsiteId(index as u64);
         }
 
         self
+    }
+
+    pub(crate) fn remap_stable_keys(&mut self, remap: &[StableKeyId]) {
+        for function in &mut self.functions {
+            function.stable_key = remap[function.stable_key.0 as usize];
+            if let Some(parent) = &mut function.lexical_parent_key {
+                *parent = remap[parent.0 as usize];
+            }
+        }
+        for callsite in &mut self.callsites {
+            callsite.stable_key = remap[callsite.stable_key.0 as usize];
+            if let Some(parent) = &mut callsite.lexical_parent_key {
+                *parent = remap[parent.0 as usize];
+            }
+        }
     }
 }
 

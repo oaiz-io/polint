@@ -57,7 +57,11 @@ cargo install polint --no-default-features --features lang-typescript
 
 If a repository contains a language whose feature is disabled, polint reports a
 `polint/capability` diagnostic instead of running rules against placeholder
-facts. See [docs/CONSUMER-SETUP.md](docs/CONSUMER-SETUP.md) for the full matrix.
+facts. The `polint` CLI needs the `engine` feature, which each language feature
+enables; a CLI without either language is
+`cargo install polint --no-default-features --features engine`, because
+`--no-default-features` alone selects the rule-authoring SDK without the engine.
+See [docs/CONSUMER-SETUP.md](docs/CONSUMER-SETUP.md) for the full matrix.
 
 ## Quick start
 
@@ -124,10 +128,15 @@ Rule packs live in your repository:
 
 ```text
 .polint.toml
-.polint/rules/Cargo.toml
+.polint/rules/Cargo.toml           # depends on polint with `default-features = false, features = ["sdk"]`
 .polint/rules/src/main.rs          # calls polint::runner::run_cli(vec![...])
 .polint/rules/src/no_raw_colors.rs
 ```
+
+`polint new-rule` depends on `polint` with `default-features = false, features = ["sdk"]`,
+so rule packs compile only the rule-authoring SDK while the prebuilt `polint`
+binary runs discovery, parsing, caching, and analysis. Existing packs using
+default features continue to work unchanged.
 
 `polint new-rule <go|ts|js|generic> <name>` scaffolds a module and wires it into
 `main.rs`, with positive and negative fixtures under `.polint/tests/rules/`. Use

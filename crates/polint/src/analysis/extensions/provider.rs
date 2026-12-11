@@ -187,10 +187,15 @@ pub(crate) fn derive_extension_provider_outputs_with_cache_stats(
     });
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        extension_output_digest(manifest, input_snapshot, db)
+    };
     ExtensionProviderOutput {
         diagnostics,
         cache_stats,
-        output_digest: Some(extension_output_digest(manifest, input_snapshot, db)),
+        output_digest: Some(output_digest),
         execution: Default::default(),
     }
 }

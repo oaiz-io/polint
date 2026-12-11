@@ -45,6 +45,26 @@ pub(crate) fn derive_requested_metrics_with_cache_stats(
         return Ok(MetricsDerivation::default());
     }
 
+    // On syntax-level rule checks, no downstream provider or report reads the
+    // metrics layer digest, and deriving metric rows in memory is far faster
+    // than hashing inputs and reading or writing a multi-megabyte layer blob.
+    if db.is_syntax_metadata_deferred() {
+        let output = crate::analysis_neutral::metrics::derive_requested_metrics_direct(db);
+        db.replace_metric_facts(
+            output.file_metrics,
+            output.function_metrics,
+            output.complexity_metrics,
+        );
+        let mut cache_stats = CacheStats::default();
+        cache_stats.record_recompute();
+        return Ok(MetricsDerivation {
+            cache_stats,
+            diagnostics: Vec::new(),
+            output_digest: Some(Digest::skipped_in_memory_output(manifest.id)),
+            execution: ProviderExecution::Succeeded,
+        });
+    }
+
     let store = cache.layer_cache_store();
     let memo_inputs = metrics_inputs_digest(db, manifest);
     let memo_key = metrics_inputs_memo_key(&memo_inputs);

@@ -1,18 +1,211 @@
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
 use syn::{
-    Expr, FnArg, GenericArgument, Ident, ItemFn, Lit, Meta, Pat, PatIdent, PathArguments,
-    PathSegment, ReturnType, Signature, Type, parse_macro_input, spanned::Spanned,
+    Abi, Attribute, Expr, GenericArgument, Generics, Ident, Lifetime, Lit, Meta, PathArguments,
+    PathSegment, ReturnType, Token, Type, Visibility, WhereClause,
+    parse::{Parse, ParseStream},
+    parse_macro_input,
+    punctuated::Punctuated,
+    spanned::Spanned,
 };
 
 #[proc_macro_attribute]
 pub fn rule(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(args with syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated);
-    let input = parse_macro_input!(input as ItemFn);
+    let args = parse_macro_input!(args with Punctuated::<Meta, Token![,]>::parse_terminated);
+    let input = parse_macro_input!(input as RuleFn);
 
     match expand_rule(args.into_iter().collect(), input) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
+    }
+}
+
+struct RuleFn {
+    attrs: Vec<Attribute>,
+    vis: Visibility,
+    sig: RuleSignature,
+    body: proc_macro2::TokenStream,
+}
+
+impl Parse for RuleFn {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let vis = input.parse::<Visibility>()?;
+        let sig = input.parse::<RuleSignature>()?;
+        let content;
+        let _brace = syn::braced!(content in input);
+        let body = content.parse::<proc_macro2::TokenStream>()?;
+        Ok(Self {
+            attrs,
+            vis,
+            sig,
+            body,
+        })
+    }
+}
+
+struct RuleSignature {
+    constness: Option<Token![const]>,
+    asyncness: Option<Token![async]>,
+    unsafety: Option<Token![unsafe]>,
+    abi: Option<Abi>,
+    fn_token: Token![fn],
+    ident: Ident,
+    generics: Generics,
+    inputs: Punctuated<RuleFnArg, Token![,]>,
+    variadic: bool,
+    output: ReturnType,
+}
+
+impl Parse for RuleSignature {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let constness = input.parse::<Option<Token![const]>>()?;
+        let asyncness = input.parse::<Option<Token![async]>>()?;
+        let unsafety = input.parse::<Option<Token![unsafe]>>()?;
+        let abi = if input.peek(Token![extern]) {
+            Some(input.parse::<Abi>()?)
+        } else {
+            None
+        };
+        let fn_token = input.parse::<Token![fn]>()?;
+        let ident = input.parse::<Ident>()?;
+        let mut generics = input.parse::<Generics>()?;
+
+        let params_buf;
+        let _paren = syn::parenthesized!(params_buf in input);
+        let mut inputs = Punctuated::new();
+        let mut variadic = false;
+        while !params_buf.is_empty() {
+            if params_buf.peek(Token![...]) {
+                let _dots = params_buf.parse::<Token![...]>()?;
+                variadic = true;
+                let _comma = params_buf.parse::<Option<Token![,]>>()?;
+                break;
+            }
+            let arg = params_buf.parse::<RuleFnArg>()?;
+            if matches!(arg, RuleFnArg::Variadic) {
+                variadic = true;
+            } else {
+                inputs.push_value(arg);
+            }
+            if params_buf.is_empty() {
+                break;
+            }
+            let comma = params_buf.parse::<Token![,]>()?;
+            if !variadic {
+                inputs.push_punct(comma);
+            }
+        }
+
+        let output = input.parse::<ReturnType>()?;
+        generics.where_clause = input.parse::<Option<WhereClause>>()?;
+        Ok(Self {
+            constness,
+            asyncness,
+            unsafety,
+            abi,
+            fn_token,
+            ident,
+            generics,
+            inputs,
+            variadic,
+            output,
+        })
+    }
+}
+
+enum RuleFnArg {
+    Receiver(proc_macro2::Span),
+    Variadic,
+    Typed(Box<RulePatType>),
+}
+
+struct RulePatType {
+    attrs: Vec<Attribute>,
+    mutability: Option<Token![mut]>,
+    ident: Option<Ident>,
+    pat_tokens: proc_macro2::TokenStream,
+    ty: Type,
+}
+
+impl ToTokens for RuleFnArg {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        if let Self::Typed(pat_type) = self {
+            let attrs = &pat_type.attrs;
+            let pat_tokens = &pat_type.pat_tokens;
+            let ty = &pat_type.ty;
+            tokens.extend(quote! { #(#attrs)* #pat_tokens: #ty });
+        }
+    }
+}
+
+fn is_receiver_arg(input: ParseStream<'_>) -> bool {
+    let fork = input.fork();
+    if fork.peek(Token![&]) {
+        let _ = fork.parse::<Token![&]>();
+        if fork.peek(Lifetime) {
+            let _ = fork.parse::<Lifetime>();
+        }
+        if fork.peek(Token![mut]) {
+            let _ = fork.parse::<Token![mut]>();
+        }
+        return fork.peek(Token![self]);
+    }
+    if fork.peek(Token![mut]) {
+        let _ = fork.parse::<Token![mut]>();
+    }
+    fork.peek(Token![self])
+}
+
+impl Parse for RuleFnArg {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        if is_receiver_arg(input) {
+            let span = input.span();
+            while !input.is_empty() && !input.peek(Token![,]) {
+                let _ = input.parse::<proc_macro2::TokenTree>()?;
+            }
+            return Ok(Self::Receiver(span));
+        }
+
+        let (mutability, ident, pat_tokens) = if input.peek(Ident) && input.peek2(Token![:]) {
+            let ident = input.parse::<Ident>()?;
+            let tokens = quote! { #ident };
+            (None, Some(ident), tokens)
+        } else if input.peek(Token![ref]) && input.peek2(Ident) && input.peek3(Token![:]) {
+            // `ref name` binds the view by reference, as a plain identifier
+            // pattern may.
+            let by_ref = input.parse::<Token![ref]>()?;
+            let ident = input.parse::<Ident>()?;
+            let tokens = quote! { #by_ref #ident };
+            (None, Some(ident), tokens)
+        } else if input.peek(Token![mut]) && input.peek2(Ident) && input.peek3(Token![:]) {
+            let mutability = input.parse::<Token![mut]>()?;
+            let ident = input.parse::<Ident>()?;
+            let tokens = quote! { #mutability #ident };
+            (Some(mutability), Some(ident), tokens)
+        } else {
+            let mut tokens = proc_macro2::TokenStream::new();
+            while !input.is_empty() && !input.peek(Token![:]) {
+                let tt = input.parse::<proc_macro2::TokenTree>()?;
+                tokens.extend(std::iter::once(tt));
+            }
+            (None, None, tokens)
+        };
+
+        let _colon = input.parse::<Token![:]>()?;
+        if input.peek(Token![...]) {
+            let _dots = input.parse::<Token![...]>()?;
+            return Ok(Self::Variadic);
+        }
+        let ty = input.parse::<Type>()?;
+        Ok(Self::Typed(Box::new(RulePatType {
+            attrs,
+            mutability,
+            ident,
+            pat_tokens,
+            ty,
+        })))
     }
 }
 
@@ -37,12 +230,12 @@ struct ViewParam {
     optional: bool,
 }
 
-fn expand_rule(args: Vec<Meta>, input: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+fn expand_rule(args: Vec<Meta>, input: RuleFn) -> syn::Result<proc_macro2::TokenStream> {
     let rule_args = parse_rule_args(args)?;
-    let vis = input.vis.clone();
+    let vis = input.vis;
     let fn_name = input.sig.ident.clone();
     let run_name = format_ident!("__polint_run_{fn_name}");
-    let block = input.block;
+    let body = input.body;
     let attrs = input.attrs;
     let output = input.sig.output.clone();
     validate_signature_shape(&input.sig)?;
@@ -51,14 +244,14 @@ fn expand_rule(args: Vec<Meta>, input: ItemFn) -> syn::Result<proc_macro2::Token
     let mut inputs = input.sig.inputs.iter();
     let Some(first) = inputs.next() else {
         return Err(syn::Error::new(
-            input.sig.span(),
+            input.sig.fn_token.span(),
             "polint rules must take a mutable RuleCtx reference as the first parameter",
         ));
     };
     let ctx_ident = parse_ctx_param(first)?;
     let mut view_params = Vec::new();
-    for input in inputs {
-        view_params.push(parse_view_param(input)?);
+    for param in inputs {
+        view_params.push(parse_view_param(param)?);
     }
     let capability_methods = view_params
         .iter()
@@ -96,9 +289,7 @@ fn expand_rule(args: Vec<Meta>, input: ItemFn) -> syn::Result<proc_macro2::Token
             )
         }
     });
-    let run_inputs = std::iter::once(first.clone())
-        .chain(input.sig.inputs.iter().skip(1).cloned())
-        .collect::<syn::punctuated::Punctuated<FnArg, syn::Token![,]>>();
+    let run_inputs = &input.sig.inputs;
     let id = rule_args.id;
     let description = rule_args.description;
     let severity = rule_args.severity;
@@ -129,21 +320,21 @@ fn expand_rule(args: Vec<Meta>, input: ItemFn) -> syn::Result<proc_macro2::Token
         }
 
         #(#attrs)*
-        fn #run_name(#run_inputs) #output #block
+        fn #run_name(#run_inputs) #output { #body }
     })
 }
 
-fn validate_signature_shape(sig: &Signature) -> syn::Result<()> {
+fn validate_signature_shape(sig: &RuleSignature) -> syn::Result<()> {
     if sig.constness.is_some()
         || sig.asyncness.is_some()
         || sig.unsafety.is_some()
         || sig.abi.is_some()
-        || sig.variadic.is_some()
+        || sig.variadic
         || !sig.generics.params.is_empty()
         || sig.generics.where_clause.is_some()
     {
         return Err(syn::Error::new(
-            sig.span(),
+            sig.fn_token.span(),
             "polint rule functions must be plain non-generic sync functions",
         ));
     }
@@ -254,17 +445,21 @@ fn validate_return_type(output: &ReturnType) -> syn::Result<()> {
     Ok(())
 }
 
-fn parse_ctx_param(arg: &FnArg) -> syn::Result<Ident> {
-    let FnArg::Typed(pat_type) = arg else {
-        return Err(syn::Error::new(arg.span(), "methods are not supported"));
+fn parse_ctx_param(arg: &RuleFnArg) -> syn::Result<Ident> {
+    let RuleFnArg::Typed(pat_type) = arg else {
+        let span = match arg {
+            RuleFnArg::Receiver(span) => *span,
+            RuleFnArg::Variadic | RuleFnArg::Typed(_) => proc_macro2::Span::call_site(),
+        };
+        return Err(syn::Error::new(span, "methods are not supported"));
     };
-    let Pat::Ident(PatIdent { ident, .. }) = pat_type.pat.as_ref() else {
+    let Some(ident) = &pat_type.ident else {
         return Err(syn::Error::new(
-            pat_type.pat.span(),
+            pat_type.pat_tokens.span(),
             "the RuleCtx parameter must be a simple identifier",
         ));
     };
-    let Type::Reference(reference) = pat_type.ty.as_ref() else {
+    let Type::Reference(reference) = &pat_type.ty else {
         return Err(syn::Error::new(
             pat_type.ty.span(),
             "the first parameter must be a mutable RuleCtx reference",
@@ -300,28 +495,29 @@ fn parse_ctx_param(arg: &FnArg) -> syn::Result<Ident> {
     Ok(ident.clone())
 }
 
-fn parse_view_param(arg: &FnArg) -> syn::Result<ViewParam> {
-    let FnArg::Typed(pat_type) = arg else {
-        return Err(syn::Error::new(arg.span(), "methods are not supported"));
+fn parse_view_param(arg: &RuleFnArg) -> syn::Result<ViewParam> {
+    let RuleFnArg::Typed(pat_type) = arg else {
+        let span = match arg {
+            RuleFnArg::Receiver(span) => *span,
+            RuleFnArg::Variadic | RuleFnArg::Typed(_) => proc_macro2::Span::call_site(),
+        };
+        return Err(syn::Error::new(span, "methods are not supported"));
     };
-    let Pat::Ident(PatIdent {
-        ident, mutability, ..
-    }) = pat_type.pat.as_ref()
-    else {
+    let Some(ident) = &pat_type.ident else {
         return Err(syn::Error::new(
-            pat_type.pat.span(),
+            pat_type.pat_tokens.span(),
             "fact-view parameters must use simple identifiers",
         ));
     };
-    if mutability.is_some() {
+    if pat_type.mutability.is_some() {
         return Err(syn::Error::new(
-            pat_type.pat.span(),
+            pat_type.pat_tokens.span(),
             "fact-view parameters cannot be `mut`",
         ));
     }
-    let (view_ty, optional) = match optional_inner_type(pat_type.ty.as_ref()) {
+    let (view_ty, optional) = match optional_inner_type(&pat_type.ty) {
         Some(inner) => (inner, true),
-        None => (pat_type.ty.as_ref(), false),
+        None => (&pat_type.ty, false),
     };
     let (view_type, capability_method, capability_name, canonical_path) =
         capability_for_type(view_ty)?;
@@ -342,7 +538,7 @@ fn parse_view_param(arg: &FnArg) -> syn::Result<ViewParam> {
     };
     Ok(ViewParam {
         ident: ident.clone(),
-        ty: (*pat_type.ty).clone(),
+        ty: pat_type.ty.clone(),
         view_type,
         capability_method,
         capability_name,
@@ -515,18 +711,18 @@ mod tests {
         capability_for_type(&ty).unwrap().3
     }
 
-    fn first_arg(source: &str) -> FnArg {
-        syn::parse_str::<FnArg>(source).unwrap()
+    fn first_arg(source: &str) -> RuleFnArg {
+        syn::parse_str::<RuleFnArg>(source).unwrap()
     }
 
     fn return_type(source: &str) -> ReturnType {
-        syn::parse_str::<syn::Signature>(&format!("fn rule() {source}"))
+        syn::parse_str::<RuleSignature>(&format!("fn rule() {source}"))
             .unwrap()
             .output
     }
 
-    fn signature(source: &str) -> Signature {
-        syn::parse_str::<syn::Signature>(source).unwrap()
+    fn signature(source: &str) -> RuleSignature {
+        syn::parse_str::<RuleSignature>(source).unwrap()
     }
 
     fn rule_args(source: &str) -> syn::Result<RuleArgs> {
@@ -568,6 +764,19 @@ mod tests {
                 .to_string()
                 .contains("kind must be `check` or `review`")
         );
+    }
+
+    /// Identifier patterns a rule may bind a fact view with, as before the
+    /// signature parser became hand-written.
+    #[test]
+    fn fact_view_parameters_accept_plain_and_ref_bindings() {
+        for source in ["files: SourceFiles<'_>", "ref files: SourceFiles<'_>"] {
+            let arg = syn::parse_str::<RuleFnArg>(source).expect("parse parameter");
+            let view = parse_view_param(&arg).expect("fact-view parameter");
+            assert_eq!(view.ident, "files", "{source}");
+        }
+        let arg = syn::parse_str::<RuleFnArg>("mut files: SourceFiles<'_>").expect("parse");
+        assert!(parse_view_param(&arg).is_err(), "`mut` stays rejected");
     }
 
     #[test]

@@ -229,7 +229,17 @@ fn function_or_symbol_key(
 ) -> String {
     function
         .map(|function| metadata_key(db, FactFamily::Function, function.0, ""))
-        .or_else(|| symbol.map(|symbol| metadata_key(db, FactFamily::Symbol, symbol.0, "")))
+        .or_else(|| {
+            symbol.map(|symbol| {
+                let fallback = db
+                    .symbols()
+                    .iter()
+                    .find(|fact| fact.id == symbol)
+                    .map(|fact| db.resolve_stable_key(fact.stable_key).to_string())
+                    .unwrap_or_default();
+                metadata_key(db, FactFamily::Symbol, symbol.0, &fallback)
+            })
+        })
         .unwrap_or_else(|| "none".to_string())
 }
 

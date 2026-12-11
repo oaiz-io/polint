@@ -101,15 +101,16 @@ fn dump_tree(
     let rule_digest = crate::cache::keys::rule_hash(&[], None, &BTreeMap::new());
     let cache = crate::cache::Cache::default_for_repo(tree, false);
     let plan = crate::analysis_plan::AnalysisPlan::from_capability_names(capabilities);
-    let output =
-        crate::analysis_kernel::AnalysisKernel::run(crate::analysis_kernel::KernelInput {
+    let output = crate::analysis_kernel::AnalysisKernel::run_for_rule_check(
+        crate::analysis_kernel::KernelInput {
             loaded: &loaded,
             cache: &cache,
             config_digest: &config_digest,
             rule_digest: &rule_digest,
             plan: &plan,
             parallel: true,
-        })?;
+        },
+    )?;
     let mut document = Dump::new(&output.db).document(capabilities);
     // Whether the TypeScript type tier ran is part of the result: a typed run
     // whose sidecar could not start must read as that, not as a typed answer.

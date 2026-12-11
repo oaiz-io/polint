@@ -79,8 +79,11 @@ When upgrading the `polint` dependency in `.polint/rules/`, align rule code with
 
 `release.yml` takes a `bump_level` input. It defaults to `patch`.
 
-Below `1.0`, a caret requirement on `0.1.x` resolves to `>=0.1.x, <0.2.0`. `polint init` generates
-`polint = "0.1.x"` into every rule pack, so **a patch release reaches every existing consumer on
-their next `cargo update`.** Choose `minor` whenever a release removes or narrows anything on the
-public SDK surface — a removed item, a field made private, or a type gaining `#[non_exhaustive]` —
-so existing pins stay where they are until their owner chooses to move.
+`polint new-rule` generates an exact requirement on the CLI's own release
+(`polint = { version = "=X.Y.Z", default-features = false, features = ["sdk"] }`): a thin-SDK
+rule host must speak the installed engine's snapshot protocol, so a pack moves to a new release
+when its owner updates the requirement together with the CLI, not on `cargo update`. Packs that
+keep a caret requirement (`polint = "0.1.x"`, which resolves to `>=0.1.x, <0.2.0`) still take a
+patch release on their next `cargo update`. Choose `minor` whenever a release removes or narrows
+anything on the public SDK surface — a removed item, a field made private, or a type gaining
+`#[non_exhaustive]` — so existing pins stay where they are until their owner chooses to move.

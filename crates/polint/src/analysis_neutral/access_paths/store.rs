@@ -22,10 +22,6 @@ impl AccessPathOutput {
 #[derive(Debug, Clone, Default)]
 pub struct AccessPathStore {
     output: AccessPathOutput,
-    by_language: BTreeMap<Language, Vec<usize>>,
-    by_function: BTreeMap<FunctionId, Vec<usize>>,
-    by_base: BTreeMap<PlaceId, Vec<usize>>,
-    by_status: BTreeMap<AccessPathStatus, Vec<usize>>,
 }
 
 impl AccessPathStore {
@@ -34,23 +30,7 @@ impl AccessPathStore {
     }
 
     pub fn from_normalized_output(output: AccessPathOutput) -> Self {
-        let mut store = Self {
-            output,
-            ..Self::default()
-        };
-        for (index, row) in store.output.access_paths.iter().enumerate() {
-            store
-                .by_language
-                .entry(row.language)
-                .or_default()
-                .push(index);
-            if let Some(function) = row.function {
-                store.by_function.entry(function).or_default().push(index);
-            }
-            store.by_base.entry(row.base).or_default().push(index);
-            store.by_status.entry(row.status).or_default().push(index);
-        }
-        store
+        Self { output }
     }
 
     pub fn access_paths(&self) -> &[AccessPathFact] {

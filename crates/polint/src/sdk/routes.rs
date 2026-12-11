@@ -2,10 +2,10 @@
 //! framework, each with its handler and the middleware a request passes
 //! through first.
 
-use crate::core::{AnalysisDb, FileId, FunctionId, Span};
-use crate::go::semantic::facts::{
+use crate::core::go_semantic_facts::{
     GoRouteFunction, GoRouteFunctionKind, GoRouteTransport, GoSemanticRouteFact,
 };
+use crate::core::{AnalysisDb, FileId, FunctionId, Span};
 
 /// Route fact view. Requesting this view maps to the `routes` capability.
 ///

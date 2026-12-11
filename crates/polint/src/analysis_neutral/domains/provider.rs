@@ -124,10 +124,12 @@ fn derive_abstract_domains_with_materialization(
         DomainMaterialization::Skipped => None,
     };
     checkpoint("solve");
-    let body_keys = body_stable_key_map(db);
-    let block_keys = block_stable_key_map(db);
-    let operation_keys = operation_stable_key_map(db);
-    let place_keys = place_stable_key_map(db);
+    let skip_digest = db.skip_in_memory_digests();
+    let place_keys = if result.is_some() || !skip_digest {
+        place_stable_key_map(db)
+    } else {
+        std::collections::BTreeMap::new()
+    };
     checkpoint("key_maps");
     let output = match &result {
         Some(result) => DomainOutput::from_results_with_materialization(
@@ -139,23 +141,30 @@ fn derive_abstract_domains_with_materialization(
         None => DomainOutput::empty(),
     };
     checkpoint("materialize");
-    let output_digest = abstract_domains_output_digest(
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &symbol_graph_output_digest,
-        &module_topology_output_digest,
-        &upstream_syntax_output_digests,
-        &body_keys,
-        &block_keys,
-        &operation_keys,
-        &place_keys,
-        interner,
-        &output,
-        materialization,
-    );
+    let output_digest = if skip_digest {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        let body_keys = body_stable_key_map(db);
+        let block_keys = block_stable_key_map(db);
+        let operation_keys = operation_stable_key_map(db);
+        abstract_domains_output_digest(
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &symbol_graph_output_digest,
+            &module_topology_output_digest,
+            &upstream_syntax_output_digests,
+            &body_keys,
+            &block_keys,
+            &operation_keys,
+            &place_keys,
+            interner,
+            &output,
+            materialization,
+        )
+    };
     checkpoint("digest");
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();

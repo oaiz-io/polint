@@ -1,3 +1,4 @@
+#[cfg(feature = "engine")]
 pub(crate) use crate::analysis_api::CachedFileFacts;
 pub use crate::analysis_api::{
     BranchObligation, ComplexityMetricFact, CoverageFact, DefinitionFact, DefinitionKind,
@@ -7,5 +8,5 @@ pub use crate::analysis_api::{
     SourceFile, StringLiteralFact, SymbolFact, SymbolKind, SymbolNamespace, SymbolPrecision,
     SymbolResolutionStatus, TestFact, TsClassFact, TsComponentFact, UnresolvedReason,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 pub(crate) use crate::analysis_api::{CachedFileAnalysis, TS_JS_MODULE_FUNCTION_NAME};

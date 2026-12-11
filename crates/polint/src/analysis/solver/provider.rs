@@ -20,12 +20,15 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(test)]
 use crate::analysis::ids::SemanticNodeId;
 use crate::analysis::solver::budget::{BudgetStatus, SolverBudget};
 use crate::analysis::solver::engine::SolverEngine;
 use crate::analysis::solver::policy::{GoRtaPolicy, SolverPolicy, TsPointsToPolicy};
 use crate::analysis::solver::store::{SOLVER_PROVIDER_ID, SolverOutput};
-use crate::analysis::solver::validate::{detect_solver_summary_cycle, validate_derived_edges};
+use crate::analysis::solver::validate::{
+    detect_solver_summary_cycle, validate_derived_edges_with_nodes,
+};
 use crate::analysis_api::{ProviderExecution, ProviderFailureReason, ProviderFailureStage};
 use crate::analysis_kernel::ProviderManifest;
 use crate::analysis_kernel::incremental::{CacheStats, Digest, InputSnapshot};
@@ -107,31 +110,38 @@ pub(crate) fn derive_solver_with_go_points_to(
     //
     // The TS policy projects the semantic graph into the shared Andersen domain and
     // is the only indirect-call resolver for JavaScript and TypeScript.
-    let constraints = db.semantic_constraints().to_vec();
     let engine = SolverEngine::new(solver_policies(db, &budget, go_points_to), budget);
     checkpoint("policies");
-    let output = engine.run_to_solver_output(interner, &constraints);
+    let constraints = db.semantic_constraints();
+    let output = engine.run_to_solver_output(interner, constraints);
     checkpoint("engine");
 
     // Step: digest over the stored stable KEYS + upstream digests + the budget.
-    let output_digest = solver_output_digest(
-        interner,
-        manifest,
-        input_snapshot,
-        &budget,
-        &semantic_graph_output_digest,
-        &type_value_alias_output_digest,
-        &go_semantic_output_digest,
-        &output,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        solver_output_digest(
+            interner,
+            manifest,
+            input_snapshot,
+            &budget,
+            &semantic_graph_output_digest,
+            &type_value_alias_output_digest,
+            &go_semantic_output_digest,
+            &output,
+        )
+    };
 
     // Step: validate the derived edges + the D-12 cycle-detection check. These are
     // surfaced as diagnostics; the store performs the hard referential rejection.
     let mut diagnostics = Vec::new();
-    let node_ids: BTreeSet<SemanticNodeId> =
-        db.semantic_nodes().iter().map(|node| node.id).collect();
-    validate_derived_edges(interner, &output.derived_edges, &node_ids, &mut diagnostics);
-    detect_solver_summary_cycle(&constraints, &mut diagnostics);
+    validate_derived_edges_with_nodes(
+        interner,
+        &output.derived_edges,
+        db.semantic_nodes(),
+        &mut diagnostics,
+    );
+    detect_solver_summary_cycle(constraints, &mut diagnostics);
     // Surface budget exhaustion as an honest diagnostic (D-06): when the solver
     // truncated any source's closure under the per-source step budget, the run is
     // flagged rather than presenting a silently-truncated edge set as complete.

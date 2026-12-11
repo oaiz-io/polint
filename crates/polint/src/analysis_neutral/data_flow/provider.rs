@@ -70,28 +70,43 @@ pub fn derive_data_flow_with_cache_stats(
         checkpoint("models");
     }
     let interner = db.stable_key_interner();
+    let mut cache_stats = CacheStats::default();
+    cache_stats.record_recompute();
+    if let Err(error) = super::store::validate_references(&output, &interner) {
+        return DataFlowProviderOutput {
+            diagnostics: vec![provider_error_diagnostic(error.to_string())],
+            cache_stats,
+            output_digest: None,
+            execution: ProviderExecution::Failed {
+                stage: ProviderFailureStage::Validation,
+                reason: ProviderFailureReason::ValidationRejected,
+            },
+        };
+    }
     output = output.normalized(&interner);
     checkpoint("normalize");
 
-    let output_digest = data_flow_output_digest(
-        manifest,
-        input_snapshot,
-        &semantic_mir_output_digest,
-        &cfg_output_digest,
-        &calls_output_digest,
-        &refined_calls_output_digest,
-        &direct_summaries_output_digest,
-        &type_value_alias_output_digest,
-        &entrypoints_output_digest,
-        &extensions_output_digest,
-        &output,
-        &interner,
-    );
+    let output_digest = if db.skip_in_memory_digests() {
+        Digest::skipped_in_memory_output(manifest.id)
+    } else {
+        data_flow_output_digest(
+            manifest,
+            input_snapshot,
+            &semantic_mir_output_digest,
+            &cfg_output_digest,
+            &calls_output_digest,
+            &refined_calls_output_digest,
+            &direct_summaries_output_digest,
+            &type_value_alias_output_digest,
+            &entrypoints_output_digest,
+            &extensions_output_digest,
+            &output,
+            &interner,
+        )
+    };
     checkpoint("digest");
-    let mut cache_stats = CacheStats::default();
-    cache_stats.record_recompute();
 
-    match db.replace_data_flow_facts(output) {
+    match db.replace_normalized_data_flow_facts(output) {
         Ok(()) => {
             checkpoint("store_metadata");
             DataFlowProviderOutput {

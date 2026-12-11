@@ -35,7 +35,11 @@
 //! over copies within a level. Merging changes how often objects are carried,
 //! not the sets the solve ends with.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use foldhash::{HashMap as FastHashMap, HashMapExt as _, HashSet as FastHashSet, HashSetExt as _};
 
 use super::facts::{
     PointsToBudgetStatus, PointsToConstraintFact, PointsToConstraintKind, PointsToPrecision,
@@ -131,7 +135,7 @@ pub struct PointsToSolveStats {
 
 /// One call-rule copy: the call that made it and the signature place it
 /// bound (a parameter, `this`, or the return the result reads).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallBinding {
     pub call: StableKeyId,
     pub place: StableKeyId,
@@ -154,6 +158,9 @@ pub struct PointsToCall {
     pub spread_from: Option<usize>,
     pub result: Option<PtVarId>,
     pub precision: PointsToPrecision,
+    /// Function objects the call runs a copy of: where its callee holds the
+    /// first, it binds the signature of the second.
+    pub copies: Vec<(ObjectTokenId, ObjectTokenId)>,
 }
 
 /// One place of a function's signature.
@@ -325,9 +332,11 @@ type Edge = (u32, PointsToPrecision);
 #[derive(Debug, Default)]
 struct Var {
     set: ObjectSet,
-    /// Objects received and not yet propagated; `Some` exactly while the
-    /// variable is on the queue.
-    pending: Option<Vec<u32>>,
+    /// Objects received and not yet propagated; non-empty while `queued` is true.
+    /// Kept as a reusable `Vec` to avoid heap churn on repeated worklist pops.
+    pending: Vec<u32>,
+    /// True exactly while the variable is on the worklist queue.
+    queued: bool,
     /// Objects received for the next level; `Some` exactly while the
     /// variable is on the deferred list.
     deferred: Option<Vec<u32>>,
@@ -345,8 +354,8 @@ struct Var {
     /// The calls whose callee set this is.
     calls: Vec<u32>,
     identity: Vec<IdentityPart>,
-    /// The call-rule copies into the variable.
-    bindings: BTreeSet<CallBinding>,
+    /// The call-rule copies into the variable (deduped when collecting reached bindings).
+    bindings: Vec<CallBinding>,
     /// A budget event cut the variable's propagation short.
     interrupted: bool,
     /// The depth bound dropped objects the variable would have received.
@@ -410,6 +419,8 @@ struct Call {
     spread_from: Option<usize>,
     result: Option<u32>,
     precision: PointsToPrecision,
+    /// By object: the function objects whose copy the call runs, with the copy.
+    copies: Vec<(u32, u32)>,
 }
 
 impl Call {
@@ -429,14 +440,14 @@ struct Solver<'a> {
     interner: &'a crate::internal_core::StableKeyInterner,
     budget: PointsToBudget,
     var_ids: Vec<PtVarId>,
-    var_index: HashMap<PtVarId, u32>,
+    var_index: FastHashMap<PtVarId, u32>,
     vars: Vec<Var>,
     /// The representative of each variable's copy cycle, the variable itself
     /// when it is on none. A representative holds the set, the pending and
     /// the deferred objects of its whole cycle.
     reps: Vec<u32>,
     /// Copy edges already queued for a cycle check.
-    checked: HashSet<(u32, u32)>,
+    checked: FastHashSet<(u32, u32)>,
     /// Copy edges to check for a cycle at the next walk.
     candidates: Vec<(u32, u32)>,
     /// The step from which the next cycle walk may run: a walk waits for as
@@ -444,10 +455,10 @@ struct Solver<'a> {
     /// more than the propagation between walks.
     next_walk: usize,
     objects: Vec<Object>,
-    object_index: HashMap<ObjectTokenId, u32>,
+    object_index: FastHashMap<ObjectTokenId, u32>,
     fields: Vec<String>,
-    field_index: HashMap<String, u32>,
-    slots: HashMap<(u32, u32), u32>,
+    field_index: FastHashMap<String, u32>,
+    slots: FastHashMap<(u32, u32), u32>,
     slots_by_field: Vec<Vec<u32>>,
     /// Calls sorted by stable key text.
     calls: Vec<Call>,
@@ -472,7 +483,7 @@ struct Solver<'a> {
     held: Vec<Held>,
     /// By callee variable of a call: its objects and precision once the
     /// solve settled without heuristic inputs.
-    settled: HashMap<u32, (Vec<u32>, PointsToPrecision)>,
+    settled: FastHashMap<u32, (Vec<u32>, PointsToPrecision)>,
 }
 
 /// A heuristic input of the solve, held back until the rest settles.
@@ -498,17 +509,17 @@ impl<'a> Solver<'a> {
             interner,
             budget,
             var_ids: Vec::new(),
-            var_index: HashMap::new(),
+            var_index: FastHashMap::new(),
             vars: Vec::new(),
             reps: Vec::new(),
-            checked: HashSet::new(),
+            checked: FastHashSet::new(),
             candidates: Vec::new(),
             next_walk: 0,
             objects: Vec::new(),
-            object_index: HashMap::new(),
+            object_index: FastHashMap::new(),
             fields: Vec::new(),
-            field_index: HashMap::new(),
-            slots: HashMap::new(),
+            field_index: FastHashMap::new(),
+            slots: FastHashMap::new(),
             slots_by_field: Vec::new(),
             calls: Vec::new(),
             signatures: Vec::new(),
@@ -524,7 +535,7 @@ impl<'a> Solver<'a> {
             // they come.
             holding: budget.max_indirection_depth.is_none(),
             held: Vec::new(),
-            settled: HashMap::new(),
+            settled: FastHashMap::new(),
         }
     }
 
@@ -561,31 +572,40 @@ impl<'a> Solver<'a> {
 
     fn initialize(&mut self, constraints: &[PointsToConstraintFact]) {
         use PointsToConstraintKind as Kind;
-        let mut sorted = constraints
-            .iter()
-            .map(|constraint| (self.interner.resolve(constraint.stable_key), constraint))
-            .collect::<Vec<_>>();
-        sorted.sort_by(|(left_key, left), (right_key, right)| {
-            left_key
-                .cmp(right_key)
+        let view = self.interner.read_view();
+        let mut sorted: Vec<&PointsToConstraintFact> = constraints.iter().collect();
+        sorted.sort_by(|left, right| {
+            view.text(left.stable_key)
+                .cmp(view.text(right.stable_key))
                 .then_with(|| left.kind.cmp(&right.kind))
                 .then_with(|| left.precision.cmp(&right.precision))
         });
-        let mut objects = BTreeSet::new();
-        let mut fields = BTreeSet::new();
-        for (_, constraint) in &sorted {
+        drop(view);
+        let mut objects: Vec<ObjectTokenId> = Vec::new();
+        let mut fields: Vec<String> = Vec::new();
+        let mut seen_fields: FastHashSet<Cow<'_, str>> = FastHashSet::new();
+        for constraint in &sorted {
             match &constraint.kind {
                 Kind::AddressOf { object, .. } => {
-                    objects.insert(*object);
+                    objects.push(*object);
                 }
                 Kind::CallReturn { value, .. } => {
-                    objects.insert(vars::value_fact_object(*value));
+                    objects.push(vars::value_fact_object(*value));
                 }
                 kind => {
-                    fields.extend(projection_field(kind));
+                    if let Some(field) = projection_field(kind)
+                        && seen_fields.insert(field.clone())
+                    {
+                        fields.push(field.into_owned());
+                    }
                 }
             }
         }
+        objects.sort_unstable();
+        objects.dedup();
+        fields.sort_unstable();
+        self.object_index.reserve(objects.len());
+        self.objects.reserve(objects.len());
         for (index, id) in objects.into_iter().enumerate() {
             self.object_index.insert(id, index as u32);
             self.objects.push(Object {
@@ -596,12 +616,15 @@ impl<'a> Solver<'a> {
                 outside_read_only: false,
             });
         }
+        self.field_index.reserve(fields.len());
+        self.fields.reserve(fields.len());
+        self.slots_by_field.reserve(fields.len());
         for (index, name) in fields.into_iter().enumerate() {
             self.field_index.insert(name.clone(), index as u32);
             self.fields.push(name);
             self.slots_by_field.push(Vec::new());
         }
-        for (_, constraint) in sorted {
+        for constraint in sorted {
             let key = constraint.stable_key;
             let precision = constraint.precision;
             match &constraint.kind {
@@ -635,7 +658,8 @@ impl<'a> Solver<'a> {
                     self.add_load(pointer, self.field(CONTENTS_SLOT), dst, precision);
                 }
                 Kind::FieldLoad { dst, base, .. } | Kind::ElementLoad { dst, base, .. } => {
-                    let field = self.field(&projection_field(&constraint.kind).expect("load"));
+                    let field =
+                        self.field(projection_field(&constraint.kind).expect("load").as_ref());
                     let dst = self.name_var(*dst, key, "projection_load_destination");
                     let base = self.name_var(*base, key, "projection_load_base");
                     self.add_load(base, field, dst, precision);
@@ -646,7 +670,8 @@ impl<'a> Solver<'a> {
                     self.add_store(pointer, self.field(CONTENTS_SLOT), src, precision);
                 }
                 Kind::FieldStore { base, src, .. } | Kind::ElementStore { base, src, .. } => {
-                    let field = self.field(&projection_field(&constraint.kind).expect("store"));
+                    let field =
+                        self.field(projection_field(&constraint.kind).expect("store").as_ref());
                     let base = self.name_var(*base, key, "projection_store_base");
                     let src = self.name_var(*src, key, "projection_store_source");
                     self.add_store(base, field, src, precision);
@@ -656,16 +681,16 @@ impl<'a> Solver<'a> {
     }
 
     fn initialize_calls(&mut self, inputs: &PointsToCallInputs) {
-        let mut calls = inputs
-            .calls
-            .iter()
-            .map(|call| (self.interner.resolve(call.stable_key), call))
-            .collect::<Vec<_>>();
-        calls.sort_by(|(left_key, left), (right_key, right)| {
-            left_key.cmp(right_key).then_with(|| left.cmp(right))
+        let view = self.interner.read_view();
+        let mut calls: Vec<&PointsToCall> = inputs.calls.iter().collect();
+        calls.sort_by(|left, right| {
+            view.text(left.stable_key)
+                .cmp(view.text(right.stable_key))
+                .then_with(|| left.cmp(right))
         });
-        calls.dedup_by(|(_, left), (_, right)| left == right);
-        for (index, (_, call)) in calls.into_iter().enumerate() {
+        drop(view);
+        calls.dedup();
+        for (index, call) in calls.into_iter().enumerate() {
             let key = call.stable_key;
             let callee = self.name_var(call.callee, key, "call_callee");
             let receiver = call
@@ -689,6 +714,16 @@ impl<'a> Solver<'a> {
                 result
             });
             self.vars[callee as usize].calls.push(index as u32);
+            let copies = call
+                .copies
+                .iter()
+                .filter_map(|(function, copy)| {
+                    Some((
+                        *self.object_index.get(function)?,
+                        *self.object_index.get(copy)?,
+                    ))
+                })
+                .collect();
             self.calls.push(Call {
                 stable_key: key,
                 callee,
@@ -697,6 +732,7 @@ impl<'a> Solver<'a> {
                 spread_from: call.spread_from,
                 result,
                 precision: call.precision,
+                copies,
             });
         }
         for (object, signature) in &inputs.signatures {
@@ -850,12 +886,22 @@ impl<'a> Solver<'a> {
             self.queue.pop_front();
             self.steps += 1;
             let var = self.reps[var as usize];
-            let mut delta = self.vars[var as usize].pending.take().unwrap_or_default();
-            delta.sort_unstable();
-            delta.dedup();
+            let data = &mut self.vars[var as usize];
+            data.queued = false;
+            let mut delta = std::mem::take(&mut data.pending);
+            if delta.len() > 1 {
+                delta.sort_unstable();
+                delta.dedup();
+            }
             new.clear();
-            self.vars[var as usize].set.missing(&delta, &mut new);
+            data.set.missing_sorted(&delta, &mut new);
             self.process(var, &new);
+            // Return the cleared buffer so future enqueues reuse its allocation.
+            let slot = &mut self.vars[var as usize].pending;
+            if slot.capacity() == 0 {
+                delta.clear();
+                *slot = delta;
+            }
             if self.halted {
                 break;
             }
@@ -970,11 +1016,11 @@ impl<'a> Solver<'a> {
             low: u32,
             on_stack: bool,
         }
-        let mut visits: HashMap<u32, Visit> = HashMap::new();
+        let mut visits: FastHashMap<u32, Visit> = FastHashMap::new();
         let mut stack = Vec::new();
         let mut frames: Vec<(u32, Vec<u32>, usize)> = Vec::new();
         let mut cycles = Vec::new();
-        let open = |var: u32, visits: &mut HashMap<u32, Visit>, stack: &mut Vec<u32>| {
+        let open = |var: u32, visits: &mut FastHashMap<u32, Visit>, stack: &mut Vec<u32>| {
             let index = visits.len() as u32;
             visits.insert(
                 var,
@@ -1070,14 +1116,15 @@ impl<'a> Solver<'a> {
                     .all(|var| self.vars[*var as usize].set.contains(*object))
             })
             .collect::<Vec<_>>();
-        let queued = self.vars[rep as usize].pending.is_some();
+        let queued = self.vars[rep as usize].queued;
         let listed = self.vars[rep as usize].deferred.is_some();
         let mut held = Vec::new();
         let mut deferred: Option<Vec<u32>> = None;
         for var in &cycle {
             let data = &mut self.vars[*var as usize];
             held.extend(data.set.iter());
-            held.extend(data.pending.take().into_iter().flatten());
+            held.append(&mut data.pending);
+            data.queued = false;
             if let Some(objects) = data.deferred.take() {
                 deferred.get_or_insert_default().extend(objects);
             }
@@ -1099,10 +1146,14 @@ impl<'a> Solver<'a> {
         let data = &mut self.vars[rep as usize];
         data.set = set;
         if !held.is_empty() {
-            data.pending = Some(held);
+            data.pending = held;
+            data.queued = true;
             if !queued {
                 self.queue.push_back(rep);
             }
+        } else if queued {
+            // `rep` is already on `self.queue`; keep `queued = true` until `drain` pops it.
+            data.queued = true;
         }
         if let Some(objects) = deferred {
             data.deferred = Some(objects);
@@ -1139,6 +1190,11 @@ impl<'a> Solver<'a> {
             // from the claimed tiers, since it merges callers and positions.
             let spread_precision = PointsToPrecision::Heuristic;
             for object in new {
+                let object = self.calls[index]
+                    .copies
+                    .iter()
+                    .find(|(function, _)| function == object)
+                    .map_or(object, |(_, copy)| copy);
                 let Some(signature) = self.objects[*object as usize].signature else {
                     continue;
                 };
@@ -1172,7 +1228,7 @@ impl<'a> Solver<'a> {
                 }
                 if let (Some(result), Some(ret)) = (result, self.signatures[signature].ret) {
                     self.add_copy_edge(ret.var, result, precision);
-                    self.vars[result as usize].bindings.insert(CallBinding {
+                    self.vars[result as usize].bindings.push(CallBinding {
                         call: self.calls[index].stable_key,
                         place: ret.stable_key,
                     });
@@ -1196,7 +1252,7 @@ impl<'a> Solver<'a> {
             precision,
         );
         self.add_copy_edge(src, place.var, precision);
-        self.vars[place.var as usize].bindings.insert(CallBinding {
+        self.vars[place.var as usize].bindings.push(CallBinding {
             call: key,
             place: place.stable_key,
         });
@@ -1251,8 +1307,16 @@ impl<'a> Solver<'a> {
     /// Queues the objects of `objects` that `dst` does not hold yet.
     fn enqueue(&mut self, dst: u32, objects: &[u32]) {
         let dst = self.reps[dst as usize];
-        let Var { set, pending, .. } = &mut self.vars[dst as usize];
-        if hold_missing(set, pending, objects) {
+        let Var {
+            set,
+            pending,
+            queued,
+            ..
+        } = &mut self.vars[dst as usize];
+        let before = pending.len();
+        set.missing(objects, pending);
+        if !*queued && pending.len() > before {
+            *queued = true;
             self.queue.push_back(dst);
         }
     }
@@ -1309,7 +1373,9 @@ impl<'a> Solver<'a> {
     /// too; likewise a call through an incomplete callee that passes values
     /// may reach any function, so every parameter and `this` is incomplete.
     fn incomplete_variables(&self) -> Vec<bool> {
-        self.reach(|var| var.pending.is_some() || var.deferred.is_some() || var.interrupted)
+        self.reach(|var| {
+            (var.queued && !var.pending.is_empty()) || var.deferred.is_some() || var.interrupted
+        })
     }
 
     /// Variables that may lack values the depth bound stopped: the ones it
@@ -1568,51 +1634,130 @@ impl<'a> Solver<'a> {
         &self,
         selected: impl Fn(usize) -> bool,
     ) -> BTreeMap<PtVarId, Vec<CallBinding>> {
-        let text = |binding: &CallBinding| {
-            (
-                self.interner.resolve(binding.call),
-                self.interner.resolve(binding.place),
-            )
-        };
-        let merge = |held: &mut Vec<CallBinding>, incoming: &[CallBinding]| -> bool {
-            let before = held.clone();
-            held.extend(incoming.iter().copied());
-            held.sort_by_cached_key(text);
-            held.dedup();
-            held.truncate(MAX_BINDINGS_PER_VAR);
-            *held != before
-        };
-        let mut reached = vec![Vec::new(); self.vars.len()];
+        let mut unique: Vec<CallBinding> = Vec::new();
+        for data in &self.vars {
+            unique.extend(data.bindings.iter().copied());
+        }
+        if unique.is_empty() {
+            return BTreeMap::new();
+        }
+        unique.sort_unstable();
+        unique.dedup();
+        {
+            let view = self.interner.read_view();
+            unique.sort_by(|left, right| {
+                view.text(left.call)
+                    .cmp(view.text(right.call))
+                    .then_with(|| view.text(left.place).cmp(view.text(right.place)))
+            });
+        }
+        let mut rank_of: FastHashMap<CallBinding, u32> = FastHashMap::with_capacity(unique.len());
+        for (rank, &binding) in unique.iter().enumerate() {
+            rank_of.insert(binding, rank as u32);
+        }
+
+        #[inline]
+        fn merge_ranks(
+            dst: &mut [u32; MAX_BINDINGS_PER_VAR],
+            dst_len: &mut u8,
+            src: &[u32],
+        ) -> bool {
+            let cur_len = *dst_len as usize;
+            if src.is_empty() {
+                return false;
+            }
+            if cur_len == MAX_BINDINGS_PER_VAR && src[0] >= dst[MAX_BINDINGS_PER_VAR - 1] {
+                return false;
+            }
+            let mut out = [0u32; MAX_BINDINGS_PER_VAR];
+            let mut out_len = 0usize;
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while out_len < MAX_BINDINGS_PER_VAR && (i < cur_len || j < src.len()) {
+                let next = if j >= src.len() {
+                    let v = dst[i];
+                    i += 1;
+                    v
+                } else if i >= cur_len {
+                    let v = src[j];
+                    j += 1;
+                    v
+                } else if dst[i] < src[j] {
+                    let v = dst[i];
+                    i += 1;
+                    v
+                } else if src[j] < dst[i] {
+                    let v = src[j];
+                    j += 1;
+                    v
+                } else {
+                    let v = dst[i];
+                    i += 1;
+                    j += 1;
+                    v
+                };
+                if out_len == 0 || out[out_len - 1] != next {
+                    out[out_len] = next;
+                    out_len += 1;
+                }
+            }
+            if out_len == cur_len && out[..out_len] == dst[..cur_len] {
+                return false;
+            }
+            *dst = out;
+            *dst_len = out_len as u8;
+            true
+        }
+
+        let n_vars = self.vars.len();
+        let mut reached = vec![[0u32; MAX_BINDINGS_PER_VAR]; n_vars];
+        let mut reached_len = vec![0u8; n_vars];
+        let mut in_work = vec![false; n_vars];
         let mut work = VecDeque::new();
+        let mut seed_ranks = Vec::new();
         for (var, data) in self.vars.iter().enumerate() {
             if data.bindings.is_empty() {
                 continue;
             }
-            let bindings = data.bindings.iter().copied().collect::<Vec<_>>();
-            if merge(&mut reached[var], &bindings) {
+            seed_ranks.clear();
+            seed_ranks.extend(data.bindings.iter().map(|binding| rank_of[binding]));
+            seed_ranks.sort_unstable();
+            seed_ranks.dedup();
+            seed_ranks.truncate(MAX_BINDINGS_PER_VAR);
+            if merge_ranks(&mut reached[var], &mut reached_len[var], &seed_ranks) {
+                in_work[var] = true;
                 work.push_back(var);
             }
         }
         while let Some(var) = work.pop_front() {
-            let from = reached[var].clone();
+            in_work[var] = false;
+            let from_arr = reached[var];
+            let from_len = reached_len[var] as usize;
+            let from = &from_arr[..from_len];
             for (dst, _) in &self.vars[var].copies {
                 let dst = *dst as usize;
                 if self.set(dst).is_empty() {
                     continue;
                 }
-                if merge(&mut reached[dst], &from) {
+                if merge_ranks(&mut reached[dst], &mut reached_len[dst], from) && !in_work[dst] {
+                    in_work[dst] = true;
                     work.push_back(dst);
                 }
             }
         }
-        reached
-            .into_iter()
-            .enumerate()
-            .filter(|(var, bindings)| {
-                !bindings.is_empty() && !self.set(*var).is_empty() && selected(*var)
-            })
-            .map(|(var, bindings)| (self.var_ids[var], bindings))
-            .collect()
+        let mut out = BTreeMap::new();
+        for var in 0..n_vars {
+            let len = reached_len[var] as usize;
+            if len == 0 || self.set(var).is_empty() || !selected(var) {
+                continue;
+            }
+            let bindings = reached[var][..len]
+                .iter()
+                .map(|&rank| unique[rank as usize])
+                .collect();
+            out.insert(self.var_ids[var], bindings);
+        }
+        out
     }
 
     /// The weakest precision of the inputs that reached each set, carried
@@ -1647,31 +1792,38 @@ impl<'a> Solver<'a> {
         precision
     }
 
-    fn object_identity(&self, object: u32) -> String {
+    fn object_identity(
+        &self,
+        object: u32,
+        view: &crate::internal_core::StableKeyReadView<'_>,
+    ) -> String {
         let object = &self.objects[object as usize];
         assert!(
             !object.identity.is_empty(),
             "points-to object must originate in an address or call-return constraint"
         );
-        semantic_relation_identity(
-            &object
-                .identity
-                .iter()
-                .map(|(key, role)| self.relation_fragment(*key, role))
-                .collect(),
-        )
+        let mut fragments = Vec::with_capacity(object.identity.len());
+        for (key, role) in &object.identity {
+            fragments.push(relation_fragment(view, *key, role));
+        }
+        semantic_relation_identity(fragments)
     }
 
-    fn variable_identity(&self, var: usize, objects: &HashMap<u32, String>) -> String {
+    fn variable_identity(
+        &self,
+        var: usize,
+        objects: &FastHashMap<u32, String>,
+        view: &crate::internal_core::StableKeyReadView<'_>,
+    ) -> String {
         let parts = &self.vars[var].identity;
         assert!(
             !parts.is_empty(),
             "points-to set variable must originate in a constraint or object slot"
         );
-        let fragments = parts
-            .iter()
-            .map(|part| match part {
-                IdentityPart::Relation(key, role) => self.relation_fragment(*key, role),
+        let mut fragments = Vec::with_capacity(parts.len());
+        for part in parts {
+            let fragment = match part {
+                IdentityPart::Relation(key, role) => relation_fragment(view, *key, role),
                 IdentityPart::Slot { object, field } => stable_key_text_from_parts(
                     FactFamily::PointsToSet,
                     &[
@@ -1679,19 +1831,10 @@ impl<'a> Solver<'a> {
                         ("slot", self.fields[*field as usize].as_str()),
                     ],
                 ),
-            })
-            .collect();
-        semantic_relation_identity(&fragments)
-    }
-
-    fn relation_fragment(&self, key: StableKeyId, role: &str) -> String {
-        stable_key_text_from_parts(
-            FactFamily::PointsToSet,
-            &[
-                ("relation", self.interner.resolve(key).to_string()),
-                ("role", role.to_string()),
-            ],
-        )
+            };
+            fragments.push(fragment);
+        }
+        semantic_relation_identity(fragments)
     }
 
     fn into_result(self, selected: Option<&HashSet<PtVarId>>) -> PointsToSolveResult {
@@ -1740,39 +1883,76 @@ impl<'a> Solver<'a> {
             })
             .collect::<Vec<_>>();
         variables.sort_by_key(|var| self.var_ids[*var]);
-        // Identities are written in parallel and interned in variable order, so
-        // the interner sees the same keys in the same order as a sequential pass.
-        let object_identities = variables
+        // Identities are written in parallel in chunks (each chunk holds a short
+        // read view with no nested Rayon work, preventing RwLock/work-stealing
+        // deadlocks) and interned in variable order, so the interner sees the
+        // same keys in the same order as a sequential pass.
+        let budget_label = points_to_budget_status_label(budget_status);
+        let mut slot_objects: Vec<u32> = variables
             .iter()
             .flat_map(|var| &self.vars[*var].identity)
             .filter_map(|part| match part {
                 IdentityPart::Slot { object, .. } => Some(*object),
                 IdentityPart::Relation(..) => None,
             })
-            .collect::<BTreeSet<_>>()
-            .into_par_iter()
-            .map(|object| (object, self.object_identity(object)))
-            .collect::<HashMap<_, _>>();
-        let budget_label = points_to_budget_status_label(budget_status);
-        let keys = variables
-            .par_iter()
-            .map(|&var| {
-                stable_key_text_from_parts(
-                    FactFamily::PointsToSet,
-                    &[
-                        (
-                            "variable",
-                            self.variable_identity(var, &object_identities).as_str(),
-                        ),
-                        ("budget", budget_label),
-                    ],
-                )
-            })
-            .collect::<Vec<_>>();
+            .collect();
+        slot_objects.sort_unstable();
+        slot_objects.dedup();
+        let object_identities: FastHashMap<u32, String> = if slot_objects.len() < 8_192 {
+            let view = self.interner.read_view();
+            slot_objects
+                .into_iter()
+                .map(|object| (object, self.object_identity(object, &view)))
+                .collect()
+        } else {
+            slot_objects
+                .par_chunks(512)
+                .map(|chunk| {
+                    let view = self.interner.read_view();
+                    chunk
+                        .iter()
+                        .map(|&object| (object, self.object_identity(object, &view)))
+                        .collect::<Vec<_>>()
+                })
+                .flatten()
+                .collect()
+        };
+        let keys: Vec<String> = if variables.len() < 16_384 {
+            let view = self.interner.read_view();
+            variables
+                .iter()
+                .map(|&var| {
+                    let var_id = self.variable_identity(var, &object_identities, &view);
+                    stable_key_text_from_parts(
+                        FactFamily::PointsToSet,
+                        &[("variable", var_id.as_str()), ("budget", budget_label)],
+                    )
+                })
+                .collect()
+        } else {
+            variables
+                .par_chunks(512)
+                .map(|chunk| {
+                    let view = self.interner.read_view();
+                    chunk
+                        .iter()
+                        .map(|&var| {
+                            let var_id = self.variable_identity(var, &object_identities, &view);
+                            stable_key_text_from_parts(
+                                FactFamily::PointsToSet,
+                                &[("variable", var_id.as_str()), ("budget", budget_label)],
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .flatten()
+                .collect()
+        };
+        let interned_keys = self.interner.intern_batch(&keys);
         let sets = variables
             .into_iter()
-            .zip(keys)
-            .map(|(var, key)| PointsToSetFact {
+            .zip(interned_keys)
+            .map(|(var, stable_key)| PointsToSetFact {
                 id: PointsToSetId(0),
                 variable: self.var_ids[var],
                 objects: self
@@ -1789,7 +1969,7 @@ impl<'a> Solver<'a> {
                 },
                 precision: precisions[var],
                 budget: budget_status,
-                stable_key: self.interner.intern(key),
+                stable_key,
             })
             .collect();
         let set_sizes = (0..self.vars.len())
@@ -1821,13 +2001,15 @@ impl<'a> Solver<'a> {
 }
 
 /// The field a load or store projects, by name.
-fn projection_field(kind: &PointsToConstraintKind) -> Option<String> {
+fn projection_field(kind: &PointsToConstraintKind) -> Option<Cow<'_, str>> {
     use PointsToConstraintKind as Kind;
     match kind {
-        Kind::Load { .. } | Kind::Store { .. } => Some(CONTENTS_SLOT.to_string()),
-        Kind::FieldLoad { field, .. } | Kind::FieldStore { field, .. } => Some(field.clone()),
+        Kind::Load { .. } | Kind::Store { .. } => Some(Cow::Borrowed(CONTENTS_SLOT)),
+        Kind::FieldLoad { field, .. } | Kind::FieldStore { field, .. } => {
+            Some(Cow::Borrowed(field.as_str()))
+        }
         Kind::ElementLoad { index, .. } | Kind::ElementStore { index, .. } => {
-            Some(format!("[{index}]"))
+            Some(Cow::Owned(format!("[{index}]")))
         }
         _ => None,
     }
@@ -1907,11 +2089,28 @@ fn slot_hash(object: ObjectTokenId, field: &str) -> u64 {
         })
 }
 
-fn semantic_relation_identity(fragments: &BTreeSet<String>) -> String {
-    fragments
-        .iter()
-        .map(|fragment| format!("{}:{fragment}", fragment.len()))
-        .collect()
+fn relation_fragment(
+    view: &crate::internal_core::StableKeyReadView<'_>,
+    key: StableKeyId,
+    role: &str,
+) -> String {
+    stable_key_text_from_parts(
+        FactFamily::PointsToSet,
+        &[("relation", view.text(key)), ("role", role)],
+    )
+}
+
+fn semantic_relation_identity(mut fragments: Vec<String>) -> String {
+    if fragments.len() > 1 {
+        fragments.sort_unstable();
+        fragments.dedup();
+    }
+    let total_len: usize = fragments.iter().map(|fragment| fragment.len() + 12).sum();
+    let mut out = String::with_capacity(total_len);
+    for fragment in &fragments {
+        let _ = write!(out, "{}:{fragment}", fragment.len());
+    }
+    out
 }
 
 fn points_to_budget_status_label(status: PointsToBudgetStatus) -> &'static str {

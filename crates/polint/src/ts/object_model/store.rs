@@ -25,68 +25,110 @@ pub struct TsObjectModelOutput {
 
 impl TsObjectModelOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        normalize_rows(&mut self.allocations, |allocation| {
-            (
-                interner.resolve(allocation.stable_key),
-                allocation.span.start_byte,
-                allocation.span.end_byte,
-            )
-        });
+        normalize_rows(
+            interner,
+            &mut self.allocations,
+            |allocation| allocation.stable_key,
+            |allocation| (allocation.span.start_byte, allocation.span.end_byte),
+        );
         for (index, allocation) in self.allocations.iter_mut().enumerate() {
             allocation.id = TsObjectAllocationId(index as u64);
         }
 
-        normalize_rows(&mut self.property_writes, |write| {
-            (
-                interner.resolve(write.stable_key),
-                write.span.start_byte,
-                write.span.end_byte,
-            )
-        });
+        normalize_rows(
+            interner,
+            &mut self.property_writes,
+            |write| write.stable_key,
+            |write| (write.span.start_byte, write.span.end_byte),
+        );
         for (index, write) in self.property_writes.iter_mut().enumerate() {
             write.id = TsPropertyWriteId(index as u64);
         }
 
-        normalize_rows(&mut self.property_reads, |read| {
-            (
-                interner.resolve(read.stable_key),
-                read.span.start_byte,
-                read.span.end_byte,
-            )
-        });
+        normalize_rows(
+            interner,
+            &mut self.property_reads,
+            |read| read.stable_key,
+            |read| (read.span.start_byte, read.span.end_byte),
+        );
         for (index, read) in self.property_reads.iter_mut().enumerate() {
             read.id = TsPropertyReadId(index as u64);
         }
 
-        normalize_rows(&mut self.receiver_bindings, |binding| {
-            (
-                interner.resolve(binding.stable_key),
-                binding.span.start_byte,
-                binding.span.end_byte,
-            )
-        });
+        normalize_rows(
+            interner,
+            &mut self.receiver_bindings,
+            |binding| binding.stable_key,
+            |binding| (binding.span.start_byte, binding.span.end_byte),
+        );
         for (index, binding) in self.receiver_bindings.iter_mut().enumerate() {
             binding.id = TsReceiverBindingId(index as u64);
         }
 
-        normalize_rows(&mut self.prototype_links, |link| {
-            (
-                interner.resolve(link.stable_key),
-                link.span.start_byte,
-                link.span.end_byte,
-            )
-        });
+        normalize_rows(
+            interner,
+            &mut self.prototype_links,
+            |link| link.stable_key,
+            |link| (link.span.start_byte, link.span.end_byte),
+        );
         for (index, link) in self.prototype_links.iter_mut().enumerate() {
             link.id = TsPrototypeLinkId(index as u64);
         }
 
         self
     }
+
+    pub(crate) fn remap_stable_keys(&mut self, remap: &[StableKeyId]) {
+        let map = |id: &mut StableKeyId| {
+            *id = remap[id.0 as usize];
+        };
+        let map_opt = |opt: &mut Option<StableKeyId>| {
+            if let Some(id) = opt {
+                *id = remap[id.0 as usize];
+            }
+        };
+        for allocation in &mut self.allocations {
+            map(&mut allocation.stable_key);
+            map_opt(&mut allocation.lexical_parent_key);
+            map_opt(&mut allocation.inventory_function_stable_key);
+            map_opt(&mut allocation.inventory_callsite_stable_key);
+        }
+        for write in &mut self.property_writes {
+            map(&mut write.stable_key);
+            map(&mut write.base_object_stable_key);
+            map_opt(&mut write.value_function_stable_key);
+            map_opt(&mut write.value_object_stable_key);
+        }
+        for read in &mut self.property_reads {
+            map(&mut read.stable_key);
+            map(&mut read.base_object_stable_key);
+            map_opt(&mut read.destination_stable_key);
+            map_opt(&mut read.callsite_stable_key);
+        }
+        for binding in &mut self.receiver_bindings {
+            map(&mut binding.stable_key);
+            map_opt(&mut binding.callsite_stable_key);
+            map_opt(&mut binding.callee_function_stable_key);
+            map_opt(&mut binding.receiver_object_stable_key);
+            map_opt(&mut binding.receiver_place_stable_key);
+            map_opt(&mut binding.lexical_parent_key);
+        }
+        for link in &mut self.prototype_links {
+            map(&mut link.stable_key);
+            map(&mut link.object_stable_key);
+            map(&mut link.prototype_stable_key);
+        }
+    }
 }
 
-fn normalize_rows<T>(rows: &mut Vec<T>, key: impl Fn(&T) -> (std::sync::Arc<str>, u32, u32)) {
-    rows.sort_by_cached_key(&key);
-    rows.dedup_by(|left, right| key(left).0 == key(right).0);
+fn normalize_rows<T>(
+    interner: &StableKeyInterner,
+    rows: &mut Vec<T>,
+    key: impl Fn(&T) -> StableKeyId,
+    span: impl Fn(&T) -> (u32, u32),
+) {
+    interner.sort_by_key_text(rows, &key, span);
+    rows.dedup_by(|left, right| key(left) == key(right));
 }
 
 #[derive(Debug, Clone, Default)]

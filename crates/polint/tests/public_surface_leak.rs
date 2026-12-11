@@ -28,6 +28,8 @@
 //   3. Did the probe crate's dependency on polint break? Restore the probe's
 //      `#![no_implicit_prelude]` and single `use ::polint::sdk::prelude::*;` import.
 
+#![cfg(feature = "engine")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;

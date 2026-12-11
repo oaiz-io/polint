@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use foldhash::HashMap;
@@ -52,6 +51,34 @@ impl SemanticGraphBuilder {
                 id,
                 kind,
                 // A derived graph node starts with conservative precision.
+                precision: SemanticPrecision::Conservative,
+                stable_key,
+            });
+            id
+        })
+    }
+
+    /// Interns a value-flow synthetic place node using the builder's reusable
+    /// key scratch buffer and a single interner + map lookup.
+    pub(crate) fn intern_value_flow_place(
+        &mut self,
+        interner: &StableKeyInterner,
+        next_place: &mut u64,
+        identity: &str,
+    ) -> SemanticNodeId {
+        write_stable_key_text(
+            &mut self.key_text,
+            FactFamily::Scope,
+            &mut [("node_kind", "value_flow"), ("identity", identity)],
+        );
+        let stable_key = interner.intern(self.key_text.as_str());
+        *self.node_by_key.entry(stable_key).or_insert_with(|| {
+            let place = PlaceId(*next_place);
+            *next_place += 1;
+            let id = SemanticNodeId(self.nodes.len() as u64);
+            self.nodes.push(SemanticNodeFact {
+                id,
+                kind: NodeKind::Place(place),
                 precision: SemanticPrecision::Conservative,
                 stable_key,
             });
@@ -173,19 +200,21 @@ impl SemanticGraphBuilder {
                 text
             })
             .collect::<Vec<_>>();
-        for ((kind, _), key) in constraints.into_iter().zip(keys) {
+        let interned = interner.intern_batch(&keys);
+        self.constraints.reserve(constraints.len());
+        for ((kind, _), stable_key) in constraints.into_iter().zip(interned) {
             self.constraints.push(ConstraintFact {
                 id: Default::default(),
                 kind,
                 status: PointsToStatus::Present,
                 precision: PointsToPrecision::FlowInsensitive,
-                stable_key: interner.intern(key),
+                stable_key,
             });
         }
     }
 
     /// Node IDs are indices into the builder's insertion-ordered table.
-    fn node_key_for(&self, id: SemanticNodeId) -> StableKeyId {
+    pub(crate) fn node_key_for(&self, id: SemanticNodeId) -> StableKeyId {
         self.nodes[id.0 as usize].stable_key
     }
 
@@ -201,6 +230,11 @@ impl SemanticGraphBuilder {
     /// The constraints projected so far, in projection order.
     pub(crate) fn constraints(&self) -> &[ConstraintFact] {
         &self.constraints
+    }
+
+    /// The constraints projected so far, to rewrite in place.
+    pub(crate) fn constraints_mut(&mut self) -> &mut Vec<ConstraintFact> {
+        &mut self.constraints
     }
 
     /// Keeps only the constraints `keep` accepts: a later projection that
@@ -283,7 +317,7 @@ impl SemanticGraphBuilder {
         let interner = &interner_handle;
         // Map FunctionId -> its node id by walking functions once. Functions that
         // were not interned as nodes are simply absent (no sentinel).
-        let func_node: BTreeMap<_, _> = db
+        let func_node: HashMap<_, _> = db
             .functions()
             .iter()
             .filter_map(|function| {
@@ -291,17 +325,20 @@ impl SemanticGraphBuilder {
                     .map(|node| (function.id, node))
             })
             .collect();
-        let place_key_by_id: BTreeMap<PlaceId, Arc<str>> = db
-            .mir_places()
-            .iter()
-            .map(|place| (place.id, interner.resolve(place.stable_key)))
-            .collect();
+        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
+            let view = interner.read_view();
+            db.mir_places()
+                .iter()
+                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
+                .collect()
+        };
 
         for site in db.call_sites() {
             if !self.projects(site.language) {
                 continue;
             }
-            let site_key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
+            let site_stable_key = interner.resolve(site.stable_key);
+            let site_key = node_key_from_identity("callsite", &site_stable_key);
             let Some(&callsite_node) = self.node_by_key.get(&interner.intern(site_key)) else {
                 continue;
             };
@@ -316,7 +353,7 @@ impl SemanticGraphBuilder {
             } else {
                 ConstraintKind::call_at(callsite_node)
             };
-            self.push_constraint(interner, constraint, &interner.resolve(site.stable_key));
+            self.push_constraint(interner, constraint, &site_stable_key);
         }
     }
 
@@ -327,7 +364,7 @@ impl SemanticGraphBuilder {
     fn ts_call_constraint(
         &mut self,
         interner: &StableKeyInterner,
-        place_key_by_id: &BTreeMap<PlaceId, Arc<str>>,
+        place_key_by_id: &HashMap<PlaceId, Arc<str>>,
         site: &CallSiteFact,
         callsite: SemanticNodeId,
     ) -> ConstraintKind {
@@ -384,7 +421,7 @@ impl SemanticGraphBuilder {
 
     pub fn project_member_of_edges(&mut self, db: &impl AnalysisHost) {
         let interner = db.stable_key_interner();
-        let package_nodes: BTreeMap<_, _> = db
+        let package_nodes: HashMap<_, _> = db
             .packages()
             .iter()
             .filter_map(|package| {
@@ -428,11 +465,13 @@ impl SemanticGraphBuilder {
         // copy chains through a shared place. A place absent from the MIR place table
         // has no honest stable identity at this layer, so its copy is skipped rather
         // than fabricated (D-07), mirroring the Alloc/Field deferrals.
-        let place_key_by_id: BTreeMap<PlaceId, Arc<str>> = db
-            .mir_places()
-            .iter()
-            .map(|place| (place.id, interner.resolve(place.stable_key)))
-            .collect();
+        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
+            let view = interner.read_view();
+            db.mir_places()
+                .iter()
+                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
+                .collect()
+        };
 
         for value in db.value_facts() {
             // Only project where the value's subject is a concrete place — that is the

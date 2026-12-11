@@ -1,3 +1,7 @@
+// A thin rule host reads only the fact-view requirements here; the manifest
+// and inspect report are built by the engine.
+#![cfg_attr(not(feature = "engine"), allow(dead_code))]
+
 use crate::core::{
     Capabilities, CapabilitySupportStatus, CapabilitySupportView, Language, RuleMeta, RuleOptions,
 };
@@ -71,7 +75,7 @@ impl RuleManifest {
         mut fact_views: Vec<FactViewRequirement>,
         options: Option<&RuleOptions>,
     ) -> Self {
-        fact_views.sort();
+        crate::internal_core::sort_dyn(&mut fact_views);
 
         let mut views_by_capability = BTreeMap::<String, Vec<String>>::new();
         for fact_view in &fact_views {
@@ -81,7 +85,7 @@ impl RuleManifest {
                 .push(fact_view.view_type.clone());
         }
         for view_types in views_by_capability.values_mut() {
-            view_types.sort();
+            crate::internal_core::sort_dyn(view_types);
             view_types.dedup();
         }
 
@@ -93,7 +97,9 @@ impl RuleManifest {
                 status: "requested".to_string(),
             })
             .collect::<Vec<_>>();
-        capability_rows.sort_by(|left, right| left.name.cmp(&right.name));
+        crate::internal_core::sort_by_dyn(&mut capability_rows, |left, right| {
+            left.name.cmp(&right.name)
+        });
 
         Self {
             schema_version: RULE_MANIFEST_INTERNAL_SCHEMA.to_string(),
@@ -220,7 +226,7 @@ impl InspectRuleReport {
         tool_version: impl Into<String>,
         mut rules: Vec<RuleManifestWire>,
     ) -> Self {
-        rules.sort_by(|left, right| {
+        crate::internal_core::sort_by_dyn(&mut rules, |left, right| {
             (
                 left.rule_id.as_str(),
                 left.host_path.as_deref().unwrap_or_default(),
@@ -262,7 +268,7 @@ impl RuleManifestWire {
                 docs_path: entry.docs_path.clone(),
             })
             .collect::<Vec<_>>();
-        capability_support.sort_by(|left, right| {
+        crate::internal_core::sort_by_dyn(&mut capability_support, |left, right| {
             (left.capability.as_str(), left.status.as_str())
                 .cmp(&(right.capability.as_str(), right.status.as_str()))
         });
@@ -301,6 +307,7 @@ impl RuleManifestWire {
         }
     }
 
+    #[cfg(feature = "engine")]
     pub(crate) fn with_host_path(mut self, host_path: String) -> Self {
         self.host_path = Some(host_path);
         self

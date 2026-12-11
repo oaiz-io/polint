@@ -114,6 +114,24 @@ pub enum ConstraintKind {
     /// it. A module namespace object is one: its fields are the module's own
     /// export bindings, and an assignment to one throws.
     OutsideReadOnly { object: SemanticNodeId },
+    /// `copy` is a copy of the function `function`, made for the calls of
+    /// one call site: a callee value that holds it calls `function`, and a
+    /// call binds the copy's own parameters, rest, `this` and return.
+    FunctionCopy {
+        copy: SemanticNodeId,
+        function: SemanticNodeId,
+        params: Vec<SemanticNodeId>,
+        rest: Option<SemanticNodeId>,
+        this: SemanticNodeId,
+        ret: SemanticNodeId,
+    },
+    /// Where the callee of the call at `callsite` is `function`, the call
+    /// binds the places of `copy`, a [`ConstraintKind::FunctionCopy`] of it.
+    CopyCall {
+        callsite: SemanticNodeId,
+        function: SemanticNodeId,
+        copy: SemanticNodeId,
+    },
 }
 
 impl ConstraintKind {
@@ -141,6 +159,8 @@ impl ConstraintKind {
             Self::TypeConstraint { .. } => "type_constraint",
             Self::Invocation { .. } => "invocation",
             Self::OutsideReadOnly { .. } => "outside_read_only",
+            Self::FunctionCopy { .. } => "function_copy",
+            Self::CopyCall { .. } => "copy_call",
         }
     }
 
@@ -194,6 +214,24 @@ impl ConstraintKind {
                 construct: _,
             } => vec![*node],
             Self::OutsideReadOnly { object } => vec![*object],
+            Self::FunctionCopy {
+                copy,
+                function,
+                params,
+                rest,
+                this,
+                ret,
+            } => [*copy, *function]
+                .into_iter()
+                .chain(params.iter().copied())
+                .chain(*rest)
+                .chain([*this, *ret])
+                .collect(),
+            Self::CopyCall {
+                callsite,
+                function,
+                copy,
+            } => vec![*callsite, *function, *copy],
         }
     }
 
@@ -267,6 +305,31 @@ impl ConstraintKind {
             }
             Self::OutsideReadOnly { object } => {
                 *object = map(*object);
+            }
+            Self::FunctionCopy {
+                copy,
+                function,
+                params,
+                rest,
+                this,
+                ret,
+            } => {
+                for node in [copy, function, this, ret]
+                    .into_iter()
+                    .chain(params.iter_mut())
+                    .chain(rest.iter_mut())
+                {
+                    *node = map(*node);
+                }
+            }
+            Self::CopyCall {
+                callsite,
+                function,
+                copy,
+            } => {
+                *callsite = map(*callsite);
+                *function = map(*function);
+                *copy = map(*copy);
             }
         }
     }
@@ -407,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn constraint_kind_has_exactly_9_variants() {
+    fn constraint_kind_has_exactly_11_variants() {
         // Compile-time exhaustive match over every arm; the array length lock fails
         // to compile if a variant is added without updating this test.
         fn assert_all(kind: &ConstraintKind) -> &'static str {
@@ -421,6 +484,8 @@ mod tests {
                 ConstraintKind::TypeConstraint { .. } => "type_constraint",
                 ConstraintKind::Invocation { .. } => "invocation",
                 ConstraintKind::OutsideReadOnly { .. } => "outside_read_only",
+                ConstraintKind::FunctionCopy { .. } => "function_copy",
+                ConstraintKind::CopyCall { .. } => "copy_call",
             }
         }
         let variants = [
@@ -456,8 +521,21 @@ mod tests {
             assert_all(&ConstraintKind::OutsideReadOnly {
                 object: SemanticNodeId(0),
             }),
+            assert_all(&ConstraintKind::FunctionCopy {
+                copy: SemanticNodeId(0),
+                function: SemanticNodeId(1),
+                params: vec![SemanticNodeId(2)],
+                rest: None,
+                this: SemanticNodeId(3),
+                ret: SemanticNodeId(4),
+            }),
+            assert_all(&ConstraintKind::CopyCall {
+                callsite: SemanticNodeId(0),
+                function: SemanticNodeId(1),
+                copy: SemanticNodeId(2),
+            }),
         ];
-        assert_eq!(variants.len(), 9);
+        assert_eq!(variants.len(), 11);
     }
 
     #[test]

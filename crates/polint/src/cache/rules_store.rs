@@ -161,7 +161,7 @@ pub(crate) struct TargetLock {
 
 impl TargetLock {
     pub(crate) fn acquire(target_dir: &Path) -> Option<Self> {
-        std::fs::create_dir_all(target_dir).ok()?;
+        create_dir_all_private(target_dir).ok()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -560,7 +560,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// runs. A directory that already exists keeps whatever mode it has — that one
 /// is the user's own to choose.
 #[cfg(unix)]
-fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     std::fs::DirBuilder::new()
@@ -570,7 +570,7 @@ fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
@@ -856,15 +856,25 @@ pub(crate) fn build_fingerprint(
     ] {
         digest.line(key, &optional_file_digest(&repo_root.join(relative))?);
     }
-    for (index, config) in
-        cargo_config_files(rule_pkg_dir, repo_root, environment.cargo_home.clone())
-            .iter()
-            .enumerate()
-    {
+    for name in CARGO_CONFIG_NAMES {
+        let path = rule_pkg_dir.join(".cargo").join(name);
         digest.line(
-            &format!("cargo_config_{index:03}"),
-            &optional_file_digest(config)?,
+            &format!("package_cargo_config_{name}"),
+            &optional_file_digest(&path)?,
         );
+    }
+    for (index, (name, config)) in ancestor_cargo_config_files(repo_root)?.iter().enumerate() {
+        digest.line(
+            &format!("ancestor_cargo_config_{index:03}_{name}"),
+            &file_digest(config).ok()?,
+        );
+    }
+    for name in CARGO_CONFIG_NAMES {
+        let value = match &environment.cargo_home {
+            Some(home) => optional_file_digest(&home.join(name))?,
+            None => ABSENT.to_string(),
+        };
+        digest.line(&format!("cargo_home_cargo_config_{name}"), &value);
     }
     for (index, manifest) in ancestor_files(rule_pkg_dir, "Cargo.toml")?
         .iter()
@@ -1059,6 +1069,32 @@ fn package_files(rule_pkg_dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Option<Ve
         }
     }
     Some(out)
+}
+
+/// Existing `.cargo/config*` files from `repo_root` through every ancestor.
+///
+/// Only existing files are included so two checkouts at different directory
+/// depths with no ancestor Cargo configs produce the same fingerprint, while an
+/// unreadable or non-regular entry fails closed.
+fn ancestor_cargo_config_files(repo_root: &Path) -> Option<Vec<(&'static str, PathBuf)>> {
+    let mut files = Vec::new();
+    for ancestor in repo_root.ancestors() {
+        let dot_cargo = ancestor.join(".cargo");
+        for name in CARGO_CONFIG_NAMES {
+            let path = dot_cargo.join(name);
+            match std::fs::metadata(&path) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+                Ok(metadata) if metadata.is_file() => files.push((name, path)),
+                Ok(_) => return None,
+            }
+        }
+    }
+    Some(files)
 }
 
 /// Existing Cargo files from the package directory through every ancestor.
@@ -1467,6 +1503,48 @@ fn env_path(variable: &str) -> Option<PathBuf> {
 ///
 /// A file that is not there redirects nothing — nor does a location where cargo
 /// could not keep one, such as a `.cargo` that is a file rather than a directory.
+/// Whether a cargo config or variable that applies to this build sets the
+/// runtime environment (`[env]`) or a runner (`target.<..>.runner`), or
+/// includes another config that may.
+///
+/// Only `cargo run` applies those to the process it starts, so a host such a
+/// config shapes is started through cargo rather than executed directly. A
+/// config file that exists and cannot be read or parsed counts as shaping it.
+pub(crate) fn cargo_config_shapes_runtime(rule_pkg_dir: &Path, repo_root: &Path) -> bool {
+    std::env::vars_os().any(|(name, _)| {
+        name.to_str()
+            .is_some_and(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"))
+    }) || cargo_config_files(rule_pkg_dir, repo_root, cargo_home())
+        .iter()
+        .any(|path| cargo_config_sets_runtime(path))
+}
+
+fn cargo_config_sets_runtime(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(metadata) if !metadata.is_file() => return true,
+        Ok(_) => {}
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(config) = toml::from_str::<toml::Value>(&text) else {
+        return true;
+    };
+    // An included file may set either; its content is not followed here.
+    config.get("env").is_some()
+        || config.get("include").is_some()
+        || config
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|targets| {
+                targets
+                    .values()
+                    .any(|target| target.get("runner").is_some())
+            })
+}
+
 /// A file that IS there and cannot be read or parsed is treated as if it did
 /// redirect: the store may only ever make a run faster, so a config whose effect
 /// this run could not establish is never one it claims to have proven.
@@ -2457,6 +2535,54 @@ mod tests {
 
         std::fs::remove_file(&binary).expect("remove the host");
         assert_eq!(binary_recorded_by_stamp(&built, &"ab".repeat(32)), None);
+    }
+
+    #[test]
+    fn identical_repos_at_different_directory_depths_share_one_key() {
+        let temp = temp_dir("checkout-depth");
+        let shallow_root = temp.path().join("a/repo");
+        let deep_root = temp.path().join("a/b/c/d/e/repo");
+        let shallow_pkg = rule_package(&shallow_root);
+        let deep_pkg = rule_package(&deep_root);
+        let environment = release_environment();
+
+        let shallow_fp =
+            build_fingerprint(&shallow_root, &shallow_pkg, &environment).expect("shallow fp");
+        let deep_fp = build_fingerprint(&deep_root, &deep_pkg, &environment).expect("deep fp");
+        assert_eq!(
+            shallow_fp, deep_fp,
+            "absent ancestor .cargo/config* files must not depend on directory depth"
+        );
+
+        write(
+            &temp.path().join("a/b/.cargo/config.toml"),
+            "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+        );
+        let deep_with_config =
+            build_fingerprint(&deep_root, &deep_pkg, &environment).expect("deep fp with config");
+        assert_ne!(
+            deep_fp, deep_with_config,
+            "an existing ancestor .cargo/config.toml must still change the fingerprint"
+        );
+    }
+
+    /// Configs that only `cargo run` applies to the process it starts: an
+    /// `[env]` table, a runner, an include that may hold either, and a file
+    /// whose content cannot be read.
+    #[test]
+    fn configs_that_shape_the_host_process_are_recognised() {
+        let temp = temp_dir("runtime-config");
+        let config = temp.path().join("config.toml");
+        let shapes = |text: &str| {
+            write(&config, text);
+            cargo_config_sets_runtime(&config)
+        };
+        assert!(shapes("[env]\nKEY = \"value\"\n"));
+        assert!(shapes("include = [\"env.toml\"]\n"));
+        assert!(shapes("[target.'cfg(unix)']\nrunner = \"wrapper\"\n"));
+        assert!(shapes("not toml ["));
+        assert!(!shapes("[build]\njobs = 2\n"));
+        assert!(!cargo_config_sets_runtime(&temp.path().join("absent.toml")));
     }
 
     #[test]

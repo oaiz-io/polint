@@ -95,10 +95,34 @@ pub enum LayerCachePrecision {
     Exact,
 }
 
+/// Batch handle for repeated per-file cache operations inside a single layer
+/// build. Implementations may verify the cache directory once at batch open and
+/// reuse that verified handle across parallel worker threads.
+pub trait FileCacheBatch: Send + Sync {
+    fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome;
+    fn write_file(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String>;
+}
+
+struct FallbackFileCacheBatch<'a, C: AnalysisCache + ?Sized>(&'a C);
+
+impl<C: AnalysisCache + ?Sized> FileCacheBatch for FallbackFileCacheBatch<'_, C> {
+    fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+        self.0.read_file_json(key)
+    }
+
+    fn write_file(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String> {
+        self.0.write_file_json(key, bytes)
+    }
+}
+
 /// Object-safe analysis cache used by language frontends.
 pub trait AnalysisCache: Send + Sync {
     fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome;
     fn write_file_json(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String>;
+
+    fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
+        Box::new(FallbackFileCacheBatch(self))
+    }
 
     fn read_layer_json(
         &self,
@@ -162,12 +186,9 @@ impl AnalysisCache for DisabledAnalysisCache {
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
         use crate::analysis_api::digest::DigestKind;
-        let payload = std::str::from_utf8(payload)
-            .map_err(|_| "layer cache payload was not UTF-8".to_string())?;
-        Ok(Digest::from_parts(
-            DigestKind::LayerOutput,
-            "layer_cache_payload",
-            &[payload],
-        ))
+        Ok(Digest {
+            kind: DigestKind::LayerOutput,
+            value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
+        })
     }
 }

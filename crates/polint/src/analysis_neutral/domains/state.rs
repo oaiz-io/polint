@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::ops::Index;
 
 use super::core::{
     ConstantDomain, ConstantLiteral, InitializednessDomain, NilnessDomain, ReachabilityDomain,
@@ -7,14 +9,176 @@ use super::core::{
 use super::lattice::{AbstractDomain, Changed, TopReason, WidenFuel, WidenSite};
 use crate::analysis_neutral::ids::PlaceId;
 
+/// Compact sorted map keyed by [`PlaceId`].
+///
+/// Abstract domain states are cloned, joined, and pruned across every CFG edge
+/// and transfer step; storing entries in a single sorted `Vec` eliminates
+/// `BTreeMap` node allocations and lets joins, order checks, and widenings
+/// stream linearly in `O(n + m)` while keeping exact ascending `PlaceId` order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceMap<D> {
+    entries: Vec<(PlaceId, D)>,
+}
+
+impl<D> Default for PlaceMap<D> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<D> PlaceMap<D> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, place: &PlaceId) -> bool {
+        self.entries
+            .binary_search_by_key(place, |(key, _)| *key)
+            .is_ok()
+    }
+
+    pub fn get(&self, place: &PlaceId) -> Option<&D> {
+        let index = self
+            .entries
+            .binary_search_by_key(place, |(key, _)| *key)
+            .ok()?;
+        Some(&self.entries[index].1)
+    }
+
+    pub fn get_mut(&mut self, place: &PlaceId) -> Option<&mut D> {
+        let index = self
+            .entries
+            .binary_search_by_key(place, |(key, _)| *key)
+            .ok()?;
+        Some(&mut self.entries[index].1)
+    }
+
+    pub fn insert(&mut self, place: PlaceId, value: D) -> Option<D> {
+        if let Some(last) = self.entries.last_mut() {
+            match place.cmp(&last.0) {
+                Ordering::Greater => {
+                    self.entries.push((place, value));
+                    return None;
+                }
+                Ordering::Equal => {
+                    return Some(std::mem::replace(&mut last.1, value));
+                }
+                Ordering::Less => {}
+            }
+        }
+        match self.entries.binary_search_by_key(&place, |(key, _)| *key) {
+            Ok(index) => Some(std::mem::replace(&mut self.entries[index].1, value)),
+            Err(index) => {
+                self.entries.insert(index, (place, value));
+                None
+            }
+        }
+    }
+
+    pub fn entry(&mut self, place: PlaceId) -> PlaceEntry<'_, D> {
+        match self.entries.binary_search_by_key(&place, |(key, _)| *key) {
+            Ok(index) => PlaceEntry::Occupied {
+                entries: &mut self.entries,
+                index,
+            },
+            Err(index) => PlaceEntry::Vacant {
+                entries: &mut self.entries,
+                index,
+                place,
+            },
+        }
+    }
+
+    pub fn remove(&mut self, place: &PlaceId) -> Option<D> {
+        let index = self
+            .entries
+            .binary_search_by_key(place, |(key, _)| *key)
+            .ok()?;
+        Some(self.entries.remove(index).1)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&PlaceId, &mut D) -> bool) {
+        self.entries.retain_mut(|(place, value)| keep(place, value));
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &PlaceId> {
+        self.entries.iter().map(|(place, _)| place)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&PlaceId, &D)> {
+        self.entries.iter().map(|(place, value)| (place, value))
+    }
+}
+
+pub enum PlaceEntry<'a, D> {
+    Occupied {
+        entries: &'a mut Vec<(PlaceId, D)>,
+        index: usize,
+    },
+    Vacant {
+        entries: &'a mut Vec<(PlaceId, D)>,
+        index: usize,
+        place: PlaceId,
+    },
+}
+
+impl<'a, D> PlaceEntry<'a, D> {
+    pub fn or_insert(self, default: D) -> &'a mut D {
+        match self {
+            Self::Occupied { entries, index } => &mut entries[index].1,
+            Self::Vacant {
+                entries,
+                index,
+                place,
+            } => {
+                entries.insert(index, (place, default));
+                &mut entries[index].1
+            }
+        }
+    }
+}
+
+impl<D> Index<&PlaceId> for PlaceMap<D> {
+    type Output = D;
+
+    fn index(&self, place: &PlaceId) -> &Self::Output {
+        self.get(place).expect("no entry found for place")
+    }
+}
+
+impl<'a, D> IntoIterator for &'a PlaceMap<D> {
+    type Item = (&'a PlaceId, &'a D);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (PlaceId, D)>,
+        fn(&'a (PlaceId, D)) -> (&'a PlaceId, &'a D),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn split<D>(pair: &(PlaceId, D)) -> (&PlaceId, &D) {
+            (&pair.0, &pair.1)
+        }
+        self.entries.iter().map(split)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreDomains {
     pub reachability: ReachabilityDomain,
-    pub nilness: BTreeMap<PlaceId, NilnessDomain>,
-    pub truthiness: BTreeMap<PlaceId, TruthinessDomain>,
-    pub constants: BTreeMap<PlaceId, ConstantDomain>,
-    pub strings: BTreeMap<PlaceId, StringDomain>,
-    pub initializedness: BTreeMap<PlaceId, InitializednessDomain>,
+    pub nilness: PlaceMap<NilnessDomain>,
+    pub truthiness: PlaceMap<TruthinessDomain>,
+    pub constants: PlaceMap<ConstantDomain>,
+    pub strings: PlaceMap<StringDomain>,
+    pub initializedness: PlaceMap<InitializednessDomain>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,11 +194,11 @@ impl CoreDomains {
     fn bottom() -> Self {
         Self {
             reachability: ReachabilityDomain::bottom(),
-            nilness: BTreeMap::new(),
-            truthiness: BTreeMap::new(),
-            constants: BTreeMap::new(),
-            strings: BTreeMap::new(),
-            initializedness: BTreeMap::new(),
+            nilness: PlaceMap::new(),
+            truthiness: PlaceMap::new(),
+            constants: PlaceMap::new(),
+            strings: PlaceMap::new(),
+            initializedness: PlaceMap::new(),
         }
     }
 
@@ -177,11 +341,21 @@ impl ProductState {
     }
 
     pub fn widen(&self, next: &Self, site: WidenSite, fuel: WidenFuel) -> Self {
-        let mut widened = self.clone();
-        widened.core.reachability =
-            self.core
-                .reachability
-                .widen(&next.core.reachability, site.clone(), fuel);
+        let mut widened = Self {
+            core: CoreDomains {
+                reachability: self.core.reachability.widen(
+                    &next.core.reachability,
+                    site.clone(),
+                    fuel,
+                ),
+                nilness: PlaceMap::new(),
+                truthiness: PlaceMap::new(),
+                constants: PlaceMap::new(),
+                strings: PlaceMap::new(),
+                initializedness: PlaceMap::new(),
+            },
+            extension_slots: self.extension_slots.clone(),
+        };
         widen_place_map(
             &mut widened.core.nilness,
             &self.core.nilness,
@@ -221,17 +395,22 @@ impl ProductState {
     }
 
     pub fn reduce_value_only(&mut self, max_rounds: u32) -> Changed {
+        if max_rounds == 0 || self.core.constants.is_empty() {
+            return Changed::No;
+        }
+        // `reduce_constant` reads only `constants` and joins derived facts into
+        // `nilness`, `truthiness`, and `strings`, so one pass reaches the fixed
+        // point without cloning `constants`.
+        let core = &mut self.core;
         let mut total_changed = Changed::No;
-        for _ in 0..max_rounds {
-            let constants = self.core.constants.clone();
-            let mut round_changed = Changed::No;
-            for (place, constant) in constants {
-                round_changed |= self.reduce_constant(place, &constant);
-            }
-            total_changed |= round_changed;
-            if round_changed == Changed::No {
-                break;
-            }
+        for (place, constant) in &core.constants {
+            total_changed |= reduce_constant_into(
+                *place,
+                constant,
+                &mut core.nilness,
+                &mut core.truthiness,
+                &mut core.strings,
+            );
         }
         total_changed
     }
@@ -253,34 +432,40 @@ impl ProductState {
         parts.extend(self.extension_slots.stable_digest_parts());
         parts
     }
+}
 
-    fn reduce_constant(&mut self, place: PlaceId, constant: &ConstantDomain) -> Changed {
-        let mut changed = Changed::No;
-        let ConstantDomain::Values(values) = constant else {
-            return changed;
-        };
+fn reduce_constant_into(
+    place: PlaceId,
+    constant: &ConstantDomain,
+    nilness_map: &mut PlaceMap<NilnessDomain>,
+    truthiness_map: &mut PlaceMap<TruthinessDomain>,
+    strings_map: &mut PlaceMap<StringDomain>,
+) -> Changed {
+    let mut changed = Changed::No;
+    let ConstantDomain::Values(values) = constant else {
+        return changed;
+    };
 
-        let mut nilness = NilnessDomain::bottom();
-        let mut truthiness = TruthinessDomain::bottom();
-        let mut strings = StringDomain::bottom();
+    let mut nilness = NilnessDomain::bottom();
+    let mut truthiness = TruthinessDomain::bottom();
+    let mut strings = StringDomain::bottom();
 
-        for literal in values {
-            if let Some(value) = nilness_from_literal(literal) {
-                nilness.join_into(&value);
-            }
-            if let Some(value) = truthiness_from_literal(literal) {
-                truthiness.join_into(&value);
-            }
-            if let ConstantLiteral::String(value) = literal {
-                strings.join_into(&StringDomain::from_literal(value));
-            }
+    for literal in values {
+        if let Some(value) = nilness_from_literal(literal) {
+            nilness.join_into(&value);
         }
-
-        changed |= join_single(&mut self.core.nilness, place, &nilness);
-        changed |= join_single(&mut self.core.truthiness, place, &truthiness);
-        changed |= join_single(&mut self.core.strings, place, &strings);
-        changed
+        if let Some(value) = truthiness_from_literal(literal) {
+            truthiness.join_into(&value);
+        }
+        if let ConstantLiteral::String(value) = literal {
+            strings.join_into(&StringDomain::from_literal(value));
+        }
     }
+
+    changed |= join_single(nilness_map, place, &nilness);
+    changed |= join_single(truthiness_map, place, &truthiness);
+    changed |= join_single(strings_map, place, &strings);
+    changed
 }
 
 impl ExtensionDomainSlots {
@@ -289,20 +474,112 @@ impl ExtensionDomainSlots {
     }
 }
 
-fn join_place_map<D>(target: &mut BTreeMap<PlaceId, D>, incoming: &BTreeMap<PlaceId, D>) -> Changed
+fn join_place_map<D>(target: &mut PlaceMap<D>, incoming: &PlaceMap<D>) -> Changed
 where
     D: AbstractDomain,
 {
-    let mut changed = Changed::No;
-    for (place, incoming_value) in incoming {
-        changed |= join_single(target, *place, incoming_value);
+    if incoming.entries.is_empty() {
+        return Changed::No;
     }
+    if target.entries.is_empty() {
+        target.entries.reserve(incoming.entries.len());
+        for (place, value) in &incoming.entries {
+            if !value.is_bottom() {
+                target.entries.push((*place, value.clone()));
+            }
+        }
+        return if target.entries.is_empty() {
+            Changed::No
+        } else {
+            Changed::Yes
+        };
+    }
+
+    let mut changed = Changed::No;
+    let mut ti = 0usize;
+    let mut ii = 0usize;
+    let mut needs_insert = false;
+    while ti < target.entries.len() && ii < incoming.entries.len() {
+        let (inc_place, inc_val) = &incoming.entries[ii];
+        if inc_val.is_bottom() {
+            ii += 1;
+            continue;
+        }
+        match target.entries[ti].0.cmp(inc_place) {
+            Ordering::Less => ti += 1,
+            Ordering::Equal => {
+                changed |= target.entries[ti].1.join_into(inc_val);
+                ti += 1;
+                ii += 1;
+            }
+            Ordering::Greater => {
+                needs_insert = true;
+                break;
+            }
+        }
+    }
+    if !needs_insert {
+        while ii < incoming.entries.len() {
+            if !incoming.entries[ii].1.is_bottom() {
+                needs_insert = true;
+                break;
+            }
+            ii += 1;
+        }
+    }
+    if !needs_insert {
+        return changed;
+    }
+
+    // Merge remaining keys in linear `O(n + m)` time without per-element shifts.
+    let old = std::mem::take(&mut target.entries);
+    let mut merged = Vec::with_capacity(old.len() + (incoming.entries.len() - ii));
+    let mut old_iter = old.into_iter();
+    for _ in 0..ti {
+        if let Some(entry) = old_iter.next() {
+            merged.push(entry);
+        }
+    }
+    let mut next_old = old_iter.next();
+    while ii < incoming.entries.len() {
+        let (inc_place, inc_val) = &incoming.entries[ii];
+        if inc_val.is_bottom() {
+            ii += 1;
+            continue;
+        }
+        match next_old.as_ref() {
+            Some((old_place, _)) if *old_place < *inc_place => {
+                if let Some(entry) = next_old.take() {
+                    merged.push(entry);
+                }
+                next_old = old_iter.next();
+            }
+            Some((old_place, _)) if *old_place == *inc_place => {
+                if let Some(mut entry) = next_old.take() {
+                    changed |= entry.1.join_into(inc_val);
+                    merged.push(entry);
+                }
+                next_old = old_iter.next();
+                ii += 1;
+            }
+            _ => {
+                merged.push((*inc_place, inc_val.clone()));
+                changed = Changed::Yes;
+                ii += 1;
+            }
+        }
+    }
+    if let Some(entry) = next_old {
+        merged.push(entry);
+    }
+    merged.extend(old_iter);
+    target.entries = merged;
     changed
 }
 
 fn copy_slot<D: Clone>(
-    target_map: &mut BTreeMap<PlaceId, D>,
-    source_map: &BTreeMap<PlaceId, D>,
+    target_map: &mut PlaceMap<D>,
+    source_map: &PlaceMap<D>,
     target: PlaceId,
     source: PlaceId,
 ) {
@@ -311,54 +588,97 @@ fn copy_slot<D: Clone>(
     }
 }
 
-fn place_map_leq<D>(left: &BTreeMap<PlaceId, D>, right: &BTreeMap<PlaceId, D>) -> bool
+fn place_map_leq<D>(left: &PlaceMap<D>, right: &PlaceMap<D>) -> bool
 where
     D: AbstractDomain,
 {
-    left.iter().all(|(place, left_value)| {
-        let right_value = right.get(place).cloned().unwrap_or_else(D::bottom);
-        left_value.leq(&right_value)
-    })
+    let mut ri = 0usize;
+    let right_entries = &right.entries;
+    for (left_place, left_value) in &left.entries {
+        while ri < right_entries.len() && right_entries[ri].0 < *left_place {
+            ri += 1;
+        }
+        if ri < right_entries.len() && right_entries[ri].0 == *left_place {
+            if !left_value.leq(&right_entries[ri].1) {
+                return false;
+            }
+            ri += 1;
+        } else if !left_value.leq(&D::bottom()) {
+            return false;
+        }
+    }
+    true
 }
 
-fn join_single<D>(target: &mut BTreeMap<PlaceId, D>, place: PlaceId, incoming: &D) -> Changed
+fn join_single<D>(target: &mut PlaceMap<D>, place: PlaceId, incoming: &D) -> Changed
 where
     D: AbstractDomain,
 {
     if incoming.is_bottom() {
         return Changed::No;
     }
-    match target.get_mut(&place) {
-        Some(current) => current.join_into(incoming),
-        None => {
-            target.insert(place, incoming.clone());
+    match target.entries.binary_search_by_key(&place, |(key, _)| *key) {
+        Ok(index) => target.entries[index].1.join_into(incoming),
+        Err(index) => {
+            target.entries.insert(index, (place, incoming.clone()));
             Changed::Yes
         }
     }
 }
 
 fn widen_place_map<D>(
-    output: &mut BTreeMap<PlaceId, D>,
-    current: &BTreeMap<PlaceId, D>,
-    next: &BTreeMap<PlaceId, D>,
+    output: &mut PlaceMap<D>,
+    current: &PlaceMap<D>,
+    next: &PlaceMap<D>,
     site: &WidenSite,
     fuel: WidenFuel,
 ) where
     D: AbstractDomain,
 {
-    *output = current.clone();
-    for (place, next_value) in next {
-        let current_value = current.get(place).cloned().unwrap_or_else(D::bottom);
-        let widened = current_value.widen(next_value, site.clone(), fuel);
-        if widened.is_bottom() {
-            output.remove(place);
-        } else {
-            output.insert(*place, widened);
+    let mut merged = Vec::with_capacity(current.entries.len().max(next.entries.len()));
+    let mut ci = 0usize;
+    let mut ni = 0usize;
+    while ci < current.entries.len() && ni < next.entries.len() {
+        let (cur_place, cur_val) = &current.entries[ci];
+        let (next_place, next_val) = &next.entries[ni];
+        match cur_place.cmp(next_place) {
+            Ordering::Less => {
+                merged.push((*cur_place, cur_val.clone()));
+                ci += 1;
+            }
+            Ordering::Equal => {
+                let widened = cur_val.widen(next_val, site.clone(), fuel);
+                if !widened.is_bottom() {
+                    merged.push((*cur_place, widened));
+                }
+                ci += 1;
+                ni += 1;
+            }
+            Ordering::Greater => {
+                let widened = D::bottom().widen(next_val, site.clone(), fuel);
+                if !widened.is_bottom() {
+                    merged.push((*next_place, widened));
+                }
+                ni += 1;
+            }
         }
     }
+    while ci < current.entries.len() {
+        merged.push(current.entries[ci].clone());
+        ci += 1;
+    }
+    while ni < next.entries.len() {
+        let (next_place, next_val) = &next.entries[ni];
+        let widened = D::bottom().widen(next_val, site.clone(), fuel);
+        if !widened.is_bottom() {
+            merged.push((*next_place, widened));
+        }
+        ni += 1;
+    }
+    output.entries = merged;
 }
 
-fn push_map_parts<D>(slot: &str, values: &BTreeMap<PlaceId, D>, parts: &mut Vec<String>)
+fn push_map_parts<D>(slot: &str, values: &PlaceMap<D>, parts: &mut Vec<String>)
 where
     D: AbstractDomain,
 {

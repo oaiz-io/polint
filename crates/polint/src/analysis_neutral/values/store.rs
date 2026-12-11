@@ -57,11 +57,6 @@ fn remap_value_allocation_refs(
 #[derive(Debug, Clone, Default)]
 pub struct ValueStore {
     output: ValueOutput,
-    by_language: BTreeMap<Language, Vec<usize>>,
-    by_function: BTreeMap<FunctionId, Vec<usize>>,
-    by_status: BTreeMap<ValueStatus, Vec<usize>>,
-    allocations_by_kind: BTreeMap<AllocationKind, Vec<usize>>,
-    by_place: BTreeMap<PlaceId, Vec<usize>>,
 }
 
 impl ValueStore {
@@ -70,32 +65,7 @@ impl ValueStore {
     }
 
     pub fn from_normalized_output(output: ValueOutput) -> Self {
-        let mut store = Self {
-            output,
-            ..Self::default()
-        };
-        for (index, row) in store.output.values.iter().enumerate() {
-            store
-                .by_language
-                .entry(row.language)
-                .or_default()
-                .push(index);
-            if let Some(function) = row.function {
-                store.by_function.entry(function).or_default().push(index);
-            }
-            if let super::facts::ValueSubject::Place(place) = row.subject {
-                store.by_place.entry(place).or_default().push(index);
-            }
-            store.by_status.entry(row.status).or_default().push(index);
-        }
-        for (index, row) in store.output.allocations.iter().enumerate() {
-            store
-                .allocations_by_kind
-                .entry(row.kind)
-                .or_default()
-                .push(index);
-        }
-        store
+        Self { output }
     }
 
     pub fn values(&self) -> &[ValueFact] {

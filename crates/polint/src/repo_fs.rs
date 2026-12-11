@@ -162,11 +162,24 @@ pub(crate) fn normalize_repo_relative_input(path: impl AsRef<Path>) -> Option<Pa
     Some(normalized)
 }
 
+pub(crate) fn canonical_repo_root(root: &Path) -> Result<PathBuf, RepoFileReadError> {
+    root.canonicalize()
+        .map_err(|_| RepoFileReadError::RootUnavailable)
+}
+
 pub(crate) fn repo_file_path(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<PathBuf, RepoFileReadError> {
-    let target = canonical_repo_target(root, relative_path)?;
+    let canonical_root = canonical_repo_root(root)?;
+    repo_file_path_under_canonical_root(&canonical_root, relative_path)
+}
+
+pub(crate) fn repo_file_path_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> Result<PathBuf, RepoFileReadError> {
+    let target = canonical_repo_target_with_root(canonical_root, relative_path)?;
     let metadata = fs::metadata(&target).map_err(|_| RepoFileReadError::Metadata)?;
     if !metadata.is_file() {
         return Err(RepoFileReadError::NotFile);
@@ -190,6 +203,13 @@ pub(crate) fn repo_file_exists(root: &Path, relative_path: impl AsRef<Path>) -> 
     repo_file_path(root, relative_path).is_ok()
 }
 
+pub(crate) fn repo_file_exists_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> bool {
+    repo_file_path_under_canonical_root(canonical_root, relative_path).is_ok()
+}
+
 pub(crate) fn read_repo_file(
     root: &Path,
     relative_path: impl AsRef<Path>,
@@ -210,6 +230,18 @@ pub(crate) fn read_repo_file_with_limit(
     read_file_with_limit(&target, max_bytes)
 }
 
+pub(crate) fn read_repo_file_with_limit_under_canonical_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, RepoFileReadError> {
+    let target = repo_file_path_under_canonical_root(canonical_root, relative_path)?;
+    if max_bytes == u64::MAX {
+        return fs::read(target).map_err(|_| RepoFileReadError::Read);
+    }
+    read_file_with_limit(&target, max_bytes)
+}
+
 pub(crate) fn read_file_with_limit(
     target: &Path,
     max_bytes: u64,
@@ -219,7 +251,8 @@ pub(crate) fn read_file_with_limit(
         return Err(RepoFileReadError::TooLarge { max_bytes });
     }
     let mut file = fs::File::open(target).map_err(|_| RepoFileReadError::Read)?;
-    let mut bytes = Vec::new();
+    let initial_cap = usize::try_from(metadata.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
     std::io::Read::by_ref(&mut file)
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -248,9 +281,22 @@ pub(crate) fn read_repo_file_to_string_with_limit(
 }
 
 pub(crate) fn repo_relative_existing_path(root: &Path, path: &Path) -> Option<String> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
     let root = root.canonicalize().ok()?;
+    repo_relative_existing_path_under_canonical_root(&root, path)
+}
+
+pub(crate) fn repo_relative_existing_path_under_canonical_root(
+    canonical_root: &Path,
+    path: &Path,
+) -> Option<String> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
     let path = path.canonicalize().ok()?;
-    let relative = path.strip_prefix(root).ok()?;
+    let relative = path.strip_prefix(canonical_root).ok()?;
     normalize_repo_relative(relative.to_string_lossy())
 }
 
@@ -1156,6 +1202,279 @@ pub(crate) fn write_file_atomic_no_symlink(
     write_file_atomic_in_existing_dir(parent, path, contents, false, None).map(|_| ())
 }
 
+/// A symlink-checked directory handle held for one batch of direct-child reads
+/// and atomic writes. On Unix, every operation uses `openat`/`renameat`/`unlinkat`
+/// relative to the opened directory file descriptor with `O_NOFOLLOW`, avoiding
+/// repeated ancestor `stat`/`readlink`/`canonicalize` traversal per file.
+pub(crate) struct VerifiedDir {
+    #[cfg(unix)]
+    dir: fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl VerifiedDir {
+    /// Verifies `dir` (and checks it stays inside `repo_root` when provided) and
+    /// opens a directory handle if it already exists. Returns `Ok(None)` when
+    /// `dir` does not exist yet.
+    pub(crate) fn open_existing(
+        dir: &Path,
+        repo_root: Option<&Path>,
+    ) -> Result<Option<Self>, RepoFileReadError> {
+        verify_cache_dir_ancestors(dir, repo_root, false)?;
+        let metadata = match fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(RepoFileReadError::NotDirectory);
+            }
+            Err(_) => return Err(RepoFileReadError::Metadata),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(RepoFileReadError::EscapesRepo);
+        }
+        if !metadata.is_dir() {
+            return Err(RepoFileReadError::NotDirectory);
+        }
+        Self::open_verified(dir).map(Some)
+    }
+
+    /// Creates `dir` safely (rejecting symlink ancestors or repo escapes) and
+    /// opens a directory handle pinned to the verified directory.
+    pub(crate) fn create_and_open(
+        dir: &Path,
+        repo_root: Option<&Path>,
+    ) -> Result<Self, RepoFileReadError> {
+        verify_cache_dir_ancestors(dir, repo_root, true)?;
+        Self::open_verified(dir)
+    }
+
+    #[cfg(unix)]
+    fn open_verified(dir: &Path) -> Result<Self, RepoFileReadError> {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::LOOP {
+                RepoFileReadError::EscapesRepo
+            } else if error == rustix::io::Errno::NOTDIR {
+                RepoFileReadError::NotDirectory
+            } else {
+                RepoFileReadError::Metadata
+            }
+        })?;
+        Ok(Self {
+            dir: fs::File::from(fd),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open_verified(dir: &Path) -> Result<Self, RepoFileReadError> {
+        let canonical = dir
+            .canonicalize()
+            .map_err(|_| RepoFileReadError::Metadata)?;
+        Ok(Self { path: canonical })
+    }
+
+    pub(crate) fn read_file_with_limit(
+        &self,
+        file_name: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, RepoFileReadError> {
+        validate_direct_child_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+
+            let fd = match rustix::fs::openat(
+                &self.dir,
+                file_name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+                Err(error) if error == rustix::io::Errno::LOOP => {
+                    return Err(RepoFileReadError::EscapesRepo);
+                }
+                Err(_) => return Err(RepoFileReadError::Read),
+            };
+            let mut file = fs::File::from(fd);
+            let metadata = file.metadata().map_err(|_| RepoFileReadError::Metadata)?;
+            if !metadata.is_file() {
+                return Err(RepoFileReadError::NotFile);
+            }
+            if metadata.len() > max_bytes {
+                return Err(RepoFileReadError::TooLarge { max_bytes });
+            }
+            let initial_cap = usize::try_from(metadata.len().min(max_bytes)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(initial_cap);
+            std::io::Read::by_ref(&mut file)
+                .take(max_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|_| RepoFileReadError::Read)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(RepoFileReadError::TooLarge { max_bytes });
+            }
+            Ok(Some(bytes))
+        }
+        #[cfg(not(unix))]
+        {
+            let target = self.path.join(file_name);
+            let metadata = match fs::symlink_metadata(&target) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(RepoFileReadError::Metadata),
+            };
+            if metadata.file_type().is_symlink() {
+                return Err(RepoFileReadError::EscapesRepo);
+            }
+            if !metadata.is_file() {
+                return Err(RepoFileReadError::NotFile);
+            }
+            read_file_with_limit(&target, max_bytes).map(Some)
+        }
+    }
+
+    pub(crate) fn write_file_atomic(
+        &self,
+        file_name: &str,
+        contents: &[u8],
+    ) -> Result<(), RepoFileReadError> {
+        validate_direct_child_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            use rustix::fs::{AtFlags, Mode, OFlags};
+
+            static NEXT_BATCH_TEMP: AtomicU64 = AtomicU64::new(0);
+
+            let (temp_name, temp_fd) = (0..128)
+                .find_map(|_| {
+                    let suffix = NEXT_BATCH_TEMP.fetch_add(1, Ordering::Relaxed);
+                    let name = format!(".polint-btmp-{}-{suffix}", std::process::id());
+                    match rustix::fs::openat(
+                        &self.dir,
+                        name.as_str(),
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::RUSR | Mode::WUSR,
+                    ) {
+                        Ok(fd) => Some(Ok((name, fd))),
+                        Err(error) if error == rustix::io::Errno::EXIST => None,
+                        Err(_) => Some(Err(RepoFileReadError::Write)),
+                    }
+                })
+                .unwrap_or(Err(RepoFileReadError::Write))?;
+            let mut temp_file = fs::File::from(temp_fd);
+            let write_result = (|| {
+                temp_file
+                    .write_all(contents)
+                    .map_err(|_| RepoFileReadError::Write)?;
+                rustix::fs::renameat(&self.dir, temp_name.as_str(), &self.dir, file_name)
+                    .map_err(|_| RepoFileReadError::Persist)
+            })();
+            if write_result.is_err() {
+                let _ = rustix::fs::unlinkat(&self.dir, temp_name.as_str(), AtFlags::empty());
+            }
+            write_result
+        }
+        #[cfg(not(unix))]
+        {
+            let target = self.path.join(file_name);
+            write_file_atomic_in_existing_dir(&self.path, &target, contents, false, None)
+                .map(|_| ())
+        }
+    }
+
+    pub(crate) fn remove_file(&self, file_name: &str) {
+        if validate_direct_child_name(file_name).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::AtFlags;
+            let _ = rustix::fs::unlinkat(&self.dir, file_name, AtFlags::empty());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(self.path.join(file_name));
+        }
+    }
+}
+
+fn validate_direct_child_name(file_name: &str) -> Result<(), RepoFileReadError> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err(RepoFileReadError::EscapesRepo);
+    }
+    Ok(())
+}
+
+fn verify_cache_dir_ancestors(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    create: bool,
+) -> Result<(), RepoFileReadError> {
+    if let Some(repo_root) = repo_root {
+        let relative = dir
+            .strip_prefix(repo_root)
+            .ok()
+            .and_then(normalize_repo_relative_input)
+            .ok_or(RepoFileReadError::EscapesRepo)?;
+        if create {
+            let _ = ensure_repo_dir(repo_root, &relative)?;
+        } else {
+            let canonical_root = canonical_repo_root(repo_root)?;
+            let mut current = canonical_root.clone();
+            for component in relative.components() {
+                let Component::Normal(segment) = component else {
+                    return Err(RepoFileReadError::EscapesRepo);
+                };
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(RepoFileReadError::EscapesRepo);
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(RepoFileReadError::NotDirectory);
+                    }
+                    Ok(_) => {
+                        let canonical_current = current
+                            .canonicalize()
+                            .map_err(|_| RepoFileReadError::Metadata)?;
+                        if !canonical_current.starts_with(&canonical_root) {
+                            return Err(RepoFileReadError::EscapesRepo);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(RepoFileReadError::NotDirectory);
+                    }
+                    Err(_) => return Err(RepoFileReadError::Metadata),
+                }
+            }
+        }
+    } else if create {
+        create_dir_all_no_symlink(dir)?;
+    } else {
+        ensure_no_symlink_ancestors(dir)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn managed_existing_file(
     root: &Path,
     managed_dir: &Path,
@@ -1654,12 +1973,25 @@ fn canonical_repo_target(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<PathBuf, RepoFileReadError> {
+    let canonical_root = canonical_repo_root(root)?;
+    canonical_repo_target_with_root(&canonical_root, relative_path)
+}
+
+fn canonical_repo_target_with_root(
+    canonical_root: &Path,
+    relative_path: impl AsRef<Path>,
+) -> Result<PathBuf, RepoFileReadError> {
     let relative_path =
         normalize_repo_relative_input(relative_path).ok_or(RepoFileReadError::AbsolutePath)?;
-    let root = root
-        .canonicalize()
-        .map_err(|_| RepoFileReadError::RootUnavailable)?;
-    let joined = root.join(relative_path);
+    let joined = canonical_root.join(relative_path);
+    // Avoid per-component canonicalize/readlink walks when the candidate entry
+    // does not exist at all; existing entries and symlinks still canonicalize
+    // and check containment against `canonical_root`.
+    if let Err(error) = fs::symlink_metadata(&joined)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(RepoFileReadError::NotFound);
+    }
     let target = joined.canonicalize().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             RepoFileReadError::NotFound
@@ -1667,7 +1999,7 @@ fn canonical_repo_target(
             RepoFileReadError::Metadata
         }
     })?;
-    if !target.starts_with(&root) {
+    if !target.starts_with(canonical_root) {
         return Err(RepoFileReadError::EscapesRepo);
     }
     Ok(target)

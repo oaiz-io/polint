@@ -101,37 +101,51 @@ impl CfgOutput {
     }
 
     pub fn normalized(mut self, interner: &crate::internal_core::StableKeyInterner) -> Self {
+        let keys = interner.read_view();
         self.functions
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
-        self.nodes.sort_by_cached_key(|row| {
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
+        self.nodes.sort_by(|left, right| {
             (
-                row.cfg_function,
-                row.operation_ordinal,
-                interner.resolve(row.stable_key),
+                left.cfg_function,
+                left.operation_ordinal,
+                keys.text(left.stable_key),
             )
+                .cmp(&(
+                    right.cfg_function,
+                    right.operation_ordinal,
+                    keys.text(right.stable_key),
+                ))
         });
         self.blocks
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
-        self.edges.sort_by_cached_key(|row| {
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
+        self.edges.sort_by(|left, right| {
             (
-                row.cfg_function,
-                row.view,
-                row.from_block,
-                row.to_block,
-                row.kind,
-                interner.resolve(row.stable_key),
+                left.cfg_function,
+                left.view,
+                left.from_block,
+                left.to_block,
+                left.kind,
+                keys.text(left.stable_key),
             )
+                .cmp(&(
+                    right.cfg_function,
+                    right.view,
+                    right.from_block,
+                    right.to_block,
+                    right.kind,
+                    keys.text(right.stable_key),
+                ))
         });
         self.reachability
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.dominators
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.postdominators
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.control_dependence
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.unsupported
-            .sort_by_cached_key(|row| interner.resolve(row.stable_key));
+            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self
     }
 }

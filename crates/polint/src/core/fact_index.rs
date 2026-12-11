@@ -40,7 +40,12 @@ impl DenseFileIndex {
         let mut index = Self::build(file_count, facts, file_for);
         for positions in &mut index.by_file {
             let mut fact_indexes = positions.iter().collect::<Vec<_>>();
+            #[cfg(feature = "engine")]
             fact_indexes.sort_by(|left, right| compare(&facts[*left], &facts[*right]));
+            #[cfg(not(feature = "engine"))]
+            crate::internal_core::sort_by_dyn(&mut fact_indexes, |left, right| {
+                compare(&facts[*left], &facts[*right])
+            });
             *positions = FilePositions::from_indexes(fact_indexes);
         }
         index

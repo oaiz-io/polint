@@ -20,7 +20,7 @@ anyhow.workspace = true
 polint = { workspace = true, features = ["bench"] }
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
+toml = { workspace = true, features = ["parse", "display"] }
 
 [dev-dependencies]
 tempfile.workspace = true

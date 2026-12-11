@@ -38,85 +38,143 @@ pub(super) fn normalize_scope_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [ScopeFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_semantic_import_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [SemanticImportFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key =
-                crate::symbol_graph::semantic::semantic_import_computed_stable_key(fact, interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key =
+                    crate::symbol_graph::semantic::semantic_import_computed_stable_key(
+                        fact, interner,
+                    );
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_export_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [ExportFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_alias_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [AliasFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_resolution_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [ResolutionFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_generated_symbol_facts(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [GeneratedSymbolFact],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn normalize_stable_export_identities(
     interner: &crate::core::StableKeyInterner,
     facts: &mut [StableExportIdentity],
 ) {
-    for fact in facts.iter_mut() {
-        if interner.resolve(fact.stable_key).is_empty() {
-            fact.stable_key = fact.computed_stable_key(interner);
+    let needs_fill = {
+        let view = interner.read_view();
+        facts
+            .iter()
+            .any(|fact| view.text(fact.stable_key).is_empty())
+    };
+    if needs_fill {
+        for fact in facts.iter_mut() {
+            if interner.resolve(fact.stable_key).is_empty() {
+                fact.stable_key = fact.computed_stable_key(interner);
+            }
         }
     }
-    facts.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    interner.sort_by_key_text(facts, |fact| fact.stable_key, |_| ());
 }
 
 pub(super) fn source_file_metadata(

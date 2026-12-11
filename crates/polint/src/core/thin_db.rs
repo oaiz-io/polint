@@ -1,0 +1,913 @@
+//! Lightweight read-only [`AnalysisDb`] compiled into thin-SDK rule hosts
+//! (`polint` without the `engine` feature).
+//!
+//! Hydrates directly from a [`SnapshotRequest`] produced by the `polint`
+//! engine binary and routes policy/data-flow queries over [`SnapshotRpcClient`]
+//! only when a rule invokes them.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
+
+use super::fact_index::{DenseFileIndex, DenseIdIndex};
+use super::go_semantic_facts::{
+    GoSemanticFieldFact, GoSemanticFunctionFact, GoSemanticImplementsFact,
+    GoSemanticInstantiationFact, GoSemanticMethodSetFact, GoSemanticParamFact, GoSemanticRouteFact,
+    GoSemanticRouteServeFact,
+};
+use super::view_index::{CallGraphIndex, GoTypesIndex};
+use super::{
+    BranchObligation, ComplexityMetricFact, CoverageFact, DefinitionFact, FileId, FileMetricFact,
+    FunctionFact, FunctionId, FunctionMetricFact, GoTypeDeclFact, ImportFact, JsxAttributeFact,
+    ModuleEdge, ModuleNode, PackageFact, ReferenceFact, ResolvedImportFact, ReviewChangeset,
+    SourceFile, StableKeyId, StableKeyInterner, StringLiteralFact, SymbolFact, SymbolId, TestFact,
+    TsClassFact, TsComponentFact,
+};
+use crate::path_context::PathContextIndex;
+use crate::sdk::facts::{FlowAnswer, FlowSpec};
+use crate::sdk::policy::{
+    EventPattern, FlowQuery, GuardQuery, LifecycleQuery, PolicyResult, PolicyViolation, ReachQuery,
+};
+use crate::snapshot_protocol::{
+    EngineQueryRequest, EngineQueryResponse, SnapshotCallEdge, SnapshotData, SnapshotHeader,
+    SnapshotRpcClient,
+};
+
+#[derive(Debug, Default)]
+struct ThinIndexes {
+    functions_by_file: OnceLock<DenseFileIndex>,
+    imports_by_file: OnceLock<DenseFileIndex>,
+    resolved_imports_by_file: OnceLock<DenseFileIndex>,
+    module_node_by_file: OnceLock<DenseIdIndex>,
+    symbols_by_file: OnceLock<DenseFileIndex>,
+    symbol_by_id: OnceLock<HashMap<SymbolId, usize>>,
+    definitions_by_file: OnceLock<DenseFileIndex>,
+    definitions_by_symbol: OnceLock<HashMap<SymbolId, Vec<usize>>>,
+    references_by_file: OnceLock<DenseFileIndex>,
+    branches_by_file: OnceLock<DenseFileIndex>,
+    tests_by_file: OnceLock<DenseFileIndex>,
+    go_types_by_file: OnceLock<DenseFileIndex>,
+    ts_components_by_file: OnceLock<DenseFileIndex>,
+    ts_classes_by_file: OnceLock<DenseFileIndex>,
+    string_literals_by_file: OnceLock<DenseFileIndex>,
+    jsx_attributes_by_file: OnceLock<DenseFileIndex>,
+    file_metric_by_file: OnceLock<DenseIdIndex>,
+    function_metrics_by_file: OnceLock<DenseFileIndex>,
+    function_metric_by_function: OnceLock<DenseIdIndex>,
+    complexity_metrics_by_file: OnceLock<DenseFileIndex>,
+    complexity_metric_by_function: OnceLock<DenseIdIndex>,
+    call_graph: OnceLock<CallGraphIndex>,
+    go_types: OnceLock<GoTypesIndex>,
+}
+
+/// Read-only fact database backing SDK fact views inside a thin-SDK rule host.
+pub struct AnalysisDb {
+    files: Vec<SourceFile>,
+    path_contexts: Option<PathContextIndex>,
+    changeset: Option<ReviewChangeset>,
+    unavailable_capabilities: BTreeSet<String>,
+    packages: Vec<PackageFact>,
+    functions: Vec<FunctionFact>,
+    file_metrics: Vec<FileMetricFact>,
+    function_metrics: Vec<FunctionMetricFact>,
+    complexity_metrics: Vec<ComplexityMetricFact>,
+    imports: Vec<ImportFact>,
+    resolved_imports: Vec<ResolvedImportFact>,
+    module_nodes: Vec<ModuleNode>,
+    module_edges: Vec<ModuleEdge>,
+    stable_keys: StableKeyInterner,
+    symbols: Vec<SymbolFact>,
+    definitions: Vec<DefinitionFact>,
+    references: Vec<ReferenceFact>,
+    branches: Vec<BranchObligation>,
+    tests: Vec<TestFact>,
+    go_types: Vec<GoTypeDeclFact>,
+    ts_components: Vec<TsComponentFact>,
+    ts_classes: Vec<TsClassFact>,
+    string_literals: Vec<StringLiteralFact>,
+    jsx_attributes: Vec<JsxAttributeFact>,
+    coverage: Vec<CoverageFact>,
+    call_graph_edges: Vec<SnapshotCallEdge>,
+    go_semantic_functions: Vec<GoSemanticFunctionFact>,
+    go_semantic_params: Vec<GoSemanticParamFact>,
+    go_semantic_fields: Vec<GoSemanticFieldFact>,
+    go_semantic_instantiations: Vec<GoSemanticInstantiationFact>,
+    go_semantic_method_sets: Vec<GoSemanticMethodSetFact>,
+    go_semantic_implements: Vec<GoSemanticImplementsFact>,
+    go_semantic_routes: Vec<GoSemanticRouteFact>,
+    go_semantic_route_serves: Vec<GoSemanticRouteServeFact>,
+    go_semantic_route_budget_steps: Option<u64>,
+    indexes: ThinIndexes,
+    rpc: Option<Arc<SnapshotRpcClient>>,
+}
+
+impl Default for AnalysisDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AnalysisDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnalysisDb")
+            .field("files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnalysisDb {
+    #[allow(dead_code, unreachable_pub)]
+    pub fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            path_contexts: None,
+            changeset: None,
+            unavailable_capabilities: BTreeSet::new(),
+            packages: Vec::new(),
+            functions: Vec::new(),
+            file_metrics: Vec::new(),
+            function_metrics: Vec::new(),
+            complexity_metrics: Vec::new(),
+            imports: Vec::new(),
+            resolved_imports: Vec::new(),
+            module_nodes: Vec::new(),
+            module_edges: Vec::new(),
+            stable_keys: StableKeyInterner::default(),
+            symbols: Vec::new(),
+            definitions: Vec::new(),
+            references: Vec::new(),
+            branches: Vec::new(),
+            tests: Vec::new(),
+            go_types: Vec::new(),
+            ts_components: Vec::new(),
+            ts_classes: Vec::new(),
+            string_literals: Vec::new(),
+            jsx_attributes: Vec::new(),
+            coverage: Vec::new(),
+            call_graph_edges: Vec::new(),
+            go_semantic_functions: Vec::new(),
+            go_semantic_params: Vec::new(),
+            go_semantic_fields: Vec::new(),
+            go_semantic_instantiations: Vec::new(),
+            go_semantic_method_sets: Vec::new(),
+            go_semantic_implements: Vec::new(),
+            go_semantic_routes: Vec::new(),
+            go_semantic_route_serves: Vec::new(),
+            go_semantic_route_budget_steps: None,
+            indexes: ThinIndexes::default(),
+            rpc: None,
+        }
+    }
+
+    pub(crate) fn from_snapshot_parts(
+        header: &SnapshotHeader,
+        data: SnapshotData,
+        rpc: Option<Arc<SnapshotRpcClient>>,
+    ) -> Self {
+        let stable_keys = if data.stable_keys.is_empty() {
+            StableKeyInterner::default()
+        } else {
+            StableKeyInterner::from_keys(data.stable_keys)
+        };
+        Self {
+            files: data.files,
+            path_contexts: data.path_contexts,
+            changeset: data.changeset,
+            unavailable_capabilities: header.unavailable_capabilities.clone(),
+            packages: data.packages,
+            functions: data.functions,
+            file_metrics: data.file_metrics,
+            function_metrics: data.function_metrics,
+            complexity_metrics: data.complexity_metrics,
+            imports: data.imports,
+            resolved_imports: data.resolved_imports,
+            module_nodes: data.module_nodes,
+            module_edges: data.module_edges,
+            stable_keys,
+            symbols: data.symbols,
+            definitions: data.definitions,
+            references: data.references,
+            branches: data.branches,
+            tests: data.tests,
+            go_types: data.go_types,
+            ts_components: data.ts_components,
+            ts_classes: data.ts_classes,
+            string_literals: data.string_literals,
+            jsx_attributes: data.jsx_attributes,
+            coverage: data.coverage,
+            call_graph_edges: data.call_graph_edges,
+            go_semantic_functions: data.go_semantic_functions,
+            go_semantic_params: data.go_semantic_params,
+            go_semantic_fields: data.go_semantic_fields,
+            go_semantic_instantiations: data.go_semantic_instantiations,
+            go_semantic_method_sets: data.go_semantic_method_sets,
+            go_semantic_implements: data.go_semantic_implements,
+            go_semantic_routes: data.go_semantic_routes,
+            go_semantic_route_serves: data.go_semantic_route_serves,
+            go_semantic_route_budget_steps: header.go_semantic_route_budget_steps,
+            indexes: ThinIndexes::default(),
+            rpc,
+        }
+    }
+
+    pub(crate) fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    pub(crate) fn file(&self, id: FileId) -> Option<&SourceFile> {
+        self.files.get(id.0 as usize)
+    }
+
+    pub(crate) fn path_for(&self, file: FileId) -> String {
+        self.file(file)
+            .map(|file| file.relative_path.clone())
+            .unwrap_or_else(|| "<unknown>".to_string())
+    }
+
+    pub(crate) fn path_context_related(&self, pair_name: &str, relative_path: &str) -> Vec<String> {
+        self.path_contexts
+            .as_ref()
+            .map(|index| index.related_paths(pair_name, relative_path))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn changeset(&self) -> Option<&ReviewChangeset> {
+        self.changeset.as_ref()
+    }
+
+    pub(crate) fn capability_available(&self, capability: &str) -> bool {
+        !self.unavailable_capabilities.contains(capability)
+    }
+
+    pub(crate) fn packages(&self) -> &[PackageFact] {
+        &self.packages
+    }
+
+    pub(crate) fn functions(&self) -> &[FunctionFact] {
+        &self.functions
+    }
+
+    pub(crate) fn functions_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &FunctionFact> + '_ {
+        self.indexes
+            .functions_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.functions, |fact| Some(fact.file))
+            })
+            .facts(file, &self.functions)
+    }
+
+    pub(crate) fn file_metrics(&self) -> &[FileMetricFact] {
+        &self.file_metrics
+    }
+
+    pub(crate) fn file_metric_for_file(&self, file: FileId) -> Option<&FileMetricFact> {
+        self.indexes
+            .file_metric_by_file
+            .get_or_init(|| {
+                DenseIdIndex::build(self.files.len(), &self.file_metrics, |metric| {
+                    Some(u64::from(metric.file.raw()))
+                })
+            })
+            .get(u64::from(file.raw()), &self.file_metrics)
+    }
+
+    pub(crate) fn function_metrics(&self) -> &[FunctionMetricFact] {
+        &self.function_metrics
+    }
+
+    pub(crate) fn function_metrics_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &FunctionMetricFact> + '_ {
+        self.indexes
+            .function_metrics_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.function_metrics, |metric| {
+                    Some(metric.file)
+                })
+            })
+            .facts(file, &self.function_metrics)
+    }
+
+    pub(crate) fn function_metric_for_function(
+        &self,
+        function: FunctionId,
+    ) -> Option<&FunctionMetricFact> {
+        self.indexes
+            .function_metric_by_function
+            .get_or_init(|| {
+                let count = max_dense_id(
+                    self.functions.len(),
+                    self.function_metrics
+                        .iter()
+                        .map(|metric| metric.function.raw()),
+                );
+                DenseIdIndex::build(count, &self.function_metrics, |metric| {
+                    Some(metric.function.raw())
+                })
+            })
+            .get(function.raw(), &self.function_metrics)
+    }
+
+    pub(crate) fn complexity_metrics(&self) -> &[ComplexityMetricFact] {
+        &self.complexity_metrics
+    }
+
+    pub(crate) fn complexity_metrics_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &ComplexityMetricFact> + '_ {
+        self.indexes
+            .complexity_metrics_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.complexity_metrics, |metric| {
+                    Some(metric.file)
+                })
+            })
+            .facts(file, &self.complexity_metrics)
+    }
+
+    pub(crate) fn complexity_metric_for_function(
+        &self,
+        function: FunctionId,
+    ) -> Option<&ComplexityMetricFact> {
+        self.indexes
+            .complexity_metric_by_function
+            .get_or_init(|| {
+                let count = max_dense_id(
+                    self.functions.len(),
+                    self.complexity_metrics
+                        .iter()
+                        .map(|metric| metric.function.raw()),
+                );
+                DenseIdIndex::build(count, &self.complexity_metrics, |metric| {
+                    Some(metric.function.raw())
+                })
+            })
+            .get(function.raw(), &self.complexity_metrics)
+    }
+
+    pub(crate) fn imports(&self) -> &[ImportFact] {
+        &self.imports
+    }
+
+    pub(crate) fn imports_for_file(&self, file: FileId) -> impl Iterator<Item = &ImportFact> + '_ {
+        self.indexes
+            .imports_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.imports, |fact| Some(fact.file))
+            })
+            .facts(file, &self.imports)
+    }
+
+    pub(crate) fn resolved_imports(&self) -> &[ResolvedImportFact] {
+        &self.resolved_imports
+    }
+
+    pub(crate) fn resolved_imports_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &ResolvedImportFact> + '_ {
+        self.indexes
+            .resolved_imports_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.resolved_imports, |fact| {
+                    Some(fact.from_file)
+                })
+            })
+            .facts(file, &self.resolved_imports)
+    }
+
+    pub(crate) fn module_nodes(&self) -> &[ModuleNode] {
+        &self.module_nodes
+    }
+
+    pub(crate) fn module_node_for_file(&self, file: FileId) -> Option<&ModuleNode> {
+        self.indexes
+            .module_node_by_file
+            .get_or_init(|| {
+                DenseIdIndex::build(self.files.len(), &self.module_nodes, |node| {
+                    node.file.map(|id| u64::from(id.raw()))
+                })
+            })
+            .get(u64::from(file.raw()), &self.module_nodes)
+    }
+
+    pub(crate) fn module_edges(&self) -> &[ModuleEdge] {
+        &self.module_edges
+    }
+
+    pub(crate) fn stable_key_interner(&self) -> StableKeyInterner {
+        self.stable_keys.clone()
+    }
+
+    pub(crate) fn resolve_stable_key(&self, id: StableKeyId) -> Arc<str> {
+        self.stable_keys.resolve(id)
+    }
+
+    pub(crate) fn symbols(&self) -> &[SymbolFact] {
+        &self.symbols
+    }
+
+    pub(crate) fn symbol_by_id(&self, id: SymbolId) -> Option<&SymbolFact> {
+        let map = self.indexes.symbol_by_id.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.symbols.len());
+            for (index, symbol) in self.symbols.iter().enumerate() {
+                map.entry(symbol.id).or_insert(index);
+            }
+            map
+        });
+        map.get(&id).and_then(|&index| self.symbols.get(index))
+    }
+
+    pub(crate) fn symbols_for_file(&self, file: FileId) -> impl Iterator<Item = &SymbolFact> + '_ {
+        self.indexes
+            .symbols_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.symbols, |symbol| symbol.file)
+            })
+            .facts(file, &self.symbols)
+    }
+
+    pub(crate) fn definitions_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &DefinitionFact> + '_ {
+        self.indexes
+            .definitions_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.definitions, |definition| {
+                    definition.file
+                })
+            })
+            .facts(file, &self.definitions)
+    }
+
+    pub(crate) fn definition_for_symbol(&self, symbol: SymbolId) -> Option<&DefinitionFact> {
+        let mut definitions = self.definitions_for_symbol(symbol);
+        let first = definitions.next();
+        first
+            .filter(|definition| definition.is_primary)
+            .or_else(|| definitions.find(|definition| definition.is_primary))
+            .or(first)
+    }
+
+    pub(crate) fn definitions_for_symbol(
+        &self,
+        symbol: SymbolId,
+    ) -> impl Iterator<Item = &DefinitionFact> + '_ {
+        let map = self.indexes.definitions_by_symbol.get_or_init(|| {
+            let mut map = HashMap::<SymbolId, Vec<usize>>::new();
+            for (index, definition) in self.definitions.iter().enumerate() {
+                map.entry(definition.symbol).or_default().push(index);
+            }
+            map
+        });
+        map.get(&symbol)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&index| self.definitions.get(index))
+    }
+
+    pub(crate) fn references(&self) -> &[ReferenceFact] {
+        &self.references
+    }
+
+    pub(crate) fn references_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &ReferenceFact> + '_ {
+        self.indexes
+            .references_by_file
+            .get_or_init(|| {
+                let interner = &self.stable_keys;
+                DenseFileIndex::build_sorted_by(
+                    self.files.len(),
+                    &self.references,
+                    |reference| reference.file,
+                    |left, right| {
+                        let left_key = interner.resolve(left.stable_key);
+                        let right_key = interner.resolve(right.stable_key);
+                        let left_span = left
+                            .primary_span
+                            .as_ref()
+                            .map(|span| (span.start_byte, span.end_byte))
+                            .unwrap_or((u32::MAX, u32::MAX));
+                        let right_span = right
+                            .primary_span
+                            .as_ref()
+                            .map(|span| (span.start_byte, span.end_byte))
+                            .unwrap_or((u32::MAX, u32::MAX));
+                        (left.id, left.name.as_str(), left_span, left_key.as_ref()).cmp(&(
+                            right.id,
+                            right.name.as_str(),
+                            right_span,
+                            right_key.as_ref(),
+                        ))
+                    },
+                )
+            })
+            .facts(file, &self.references)
+    }
+
+    pub(crate) fn branches(&self) -> &[BranchObligation] {
+        &self.branches
+    }
+
+    pub(crate) fn branches_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &BranchObligation> + '_ {
+        self.indexes
+            .branches_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.branches, |branch| Some(branch.file))
+            })
+            .facts(file, &self.branches)
+    }
+
+    pub(crate) fn tests(&self) -> &[TestFact] {
+        &self.tests
+    }
+
+    pub(crate) fn tests_for_file(&self, file: FileId) -> impl Iterator<Item = &TestFact> + '_ {
+        self.indexes
+            .tests_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.tests, |test| Some(test.file))
+            })
+            .facts(file, &self.tests)
+    }
+
+    pub(crate) fn go_types(&self) -> &[GoTypeDeclFact] {
+        &self.go_types
+    }
+
+    pub(crate) fn go_types_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &GoTypeDeclFact> + '_ {
+        self.indexes
+            .go_types_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.go_types, |fact| Some(fact.file))
+            })
+            .facts(file, &self.go_types)
+    }
+
+    pub(crate) fn ts_components(&self) -> &[TsComponentFact] {
+        &self.ts_components
+    }
+
+    pub(crate) fn ts_components_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &TsComponentFact> + '_ {
+        self.indexes
+            .ts_components_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.ts_components, |fact| {
+                    Some(fact.file)
+                })
+            })
+            .facts(file, &self.ts_components)
+    }
+
+    pub(crate) fn ts_classes(&self) -> &[TsClassFact] {
+        &self.ts_classes
+    }
+
+    pub(crate) fn ts_classes_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &TsClassFact> + '_ {
+        self.indexes
+            .ts_classes_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.ts_classes, |fact| Some(fact.file))
+            })
+            .facts(file, &self.ts_classes)
+    }
+
+    pub(crate) fn string_literals(&self) -> &[StringLiteralFact] {
+        &self.string_literals
+    }
+
+    pub(crate) fn string_literals_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &StringLiteralFact> + '_ {
+        self.indexes
+            .string_literals_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.string_literals, |fact| {
+                    Some(fact.file)
+                })
+            })
+            .facts(file, &self.string_literals)
+    }
+
+    pub(crate) fn jsx_attributes(&self) -> &[JsxAttributeFact] {
+        &self.jsx_attributes
+    }
+
+    pub(crate) fn jsx_attributes_for_file(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = &JsxAttributeFact> + '_ {
+        self.indexes
+            .jsx_attributes_by_file
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files.len(), &self.jsx_attributes, |fact| {
+                    Some(fact.file)
+                })
+            })
+            .facts(file, &self.jsx_attributes)
+    }
+
+    pub(crate) fn coverage(&self) -> &[CoverageFact] {
+        &self.coverage
+    }
+
+    pub(crate) fn snapshot_call_graph_edges(&self) -> &[SnapshotCallEdge] {
+        &self.call_graph_edges
+    }
+
+    pub(crate) fn call_graph_index(&self) -> &CallGraphIndex {
+        self.indexes
+            .call_graph
+            .get_or_init(|| CallGraphIndex::build(self))
+    }
+
+    pub(crate) fn go_types_index(&self) -> &GoTypesIndex {
+        self.indexes
+            .go_types
+            .get_or_init(|| GoTypesIndex::build(self))
+    }
+
+    pub(crate) fn go_semantic_functions(&self) -> &[GoSemanticFunctionFact] {
+        &self.go_semantic_functions
+    }
+
+    pub(crate) fn go_semantic_params(&self) -> &[GoSemanticParamFact] {
+        &self.go_semantic_params
+    }
+
+    pub(crate) fn go_semantic_fields(&self) -> &[GoSemanticFieldFact] {
+        &self.go_semantic_fields
+    }
+
+    pub(crate) fn go_semantic_instantiations(&self) -> &[GoSemanticInstantiationFact] {
+        &self.go_semantic_instantiations
+    }
+
+    pub(crate) fn go_semantic_method_sets(&self) -> &[GoSemanticMethodSetFact] {
+        &self.go_semantic_method_sets
+    }
+
+    pub(crate) fn go_semantic_implements(&self) -> &[GoSemanticImplementsFact] {
+        &self.go_semantic_implements
+    }
+
+    pub(crate) fn go_semantic_routes(&self) -> &[GoSemanticRouteFact] {
+        &self.go_semantic_routes
+    }
+
+    pub(crate) fn go_semantic_route_serves(&self) -> &[GoSemanticRouteServeFact] {
+        &self.go_semantic_route_serves
+    }
+
+    pub(crate) fn go_semantic_route_budget_steps(&self) -> Option<u64> {
+        self.go_semantic_route_budget_steps
+    }
+
+    fn query_violations(&self, request: EngineQueryRequest) -> Vec<PolicyViolation> {
+        let Some(rpc) = &self.rpc else {
+            return Vec::new();
+        };
+        match rpc.request(request) {
+            Ok(EngineQueryResponse::Violations {
+                items,
+                observed_events,
+            }) => {
+                super::rule::observe_events(observed_events);
+                items
+            }
+            Ok(_) => panic!("unexpected engine RPC response for violation query"),
+            Err(error) => panic!("engine RPC query failed: {error}"),
+        }
+    }
+
+    pub(crate) fn query_matching_events(&self, query: EventPattern) -> Vec<PolicyViolation> {
+        self.query_violations(EngineQueryRequest::EventsMatching(query))
+    }
+
+    pub(crate) fn query_forbidden_reachable(&self, query: ReachQuery) -> Vec<PolicyViolation> {
+        self.query_violations(EngineQueryRequest::CallsForbiddenReachable(query))
+    }
+
+    pub(crate) fn query_missing_guards(&self, query: GuardQuery) -> Vec<PolicyViolation> {
+        self.query_violations(EngineQueryRequest::ControlFlowMissingGuard(query))
+    }
+
+    pub(crate) fn query_guard_outcomes(&self, query: GuardQuery) -> Vec<PolicyResult> {
+        let Some(rpc) = &self.rpc else {
+            return Vec::new();
+        };
+        match rpc.request(EngineQueryRequest::ControlFlowGuardOutcomes(query)) {
+            Ok(EngineQueryResponse::Outcomes {
+                items,
+                observed_events,
+            }) => {
+                super::rule::observe_events(observed_events);
+                items
+            }
+            Ok(_) => panic!("unexpected engine RPC response for guard_outcomes query"),
+            Err(error) => panic!("engine RPC query failed: {error}"),
+        }
+    }
+
+    pub(crate) fn query_missing_cleanup(&self, query: LifecycleQuery) -> Vec<PolicyViolation> {
+        self.query_violations(EngineQueryRequest::ControlFlowMissingCleanup(query))
+    }
+
+    pub(crate) fn query_forbidden_flows(&self, query: FlowQuery) -> Vec<PolicyViolation> {
+        self.query_violations(EngineQueryRequest::DataFlowForbidden(query))
+    }
+
+    pub(crate) fn query_data_flows(&self, spec: &FlowSpec) -> FlowAnswer {
+        let Some(rpc) = &self.rpc else {
+            return FlowAnswer::default();
+        };
+        match rpc.request(EngineQueryRequest::DataFlowFlows(spec.clone())) {
+            Ok(EngineQueryResponse::Flows { answer }) => answer,
+            Ok(_) => panic!("unexpected engine RPC response for data-flow query"),
+            Err(error) => panic!("engine RPC query failed: {error}"),
+        }
+    }
+}
+
+fn max_dense_id(base: usize, ids: impl Iterator<Item = u64>) -> usize {
+    let mut max_len = base;
+    for id in ids {
+        if let Ok(index) = usize::try_from(id)
+            && let Some(needed) = index.checked_add(1)
+        {
+            max_len = max_len.max(needed);
+        }
+    }
+    max_len
+}
+
+#[cfg(test)]
+impl AnalysisDb {
+    pub(crate) fn add_file(
+        &mut self,
+        path: std::path::PathBuf,
+        relative_path: String,
+        source: String,
+    ) -> FileId {
+        let id = FileId::from_raw(self.files.len() as u32);
+        let language = super::Language::from_path(&path);
+        let content_hash = crate::internal_core::stable_hash(&[&source]);
+        self.files.push(SourceFile::new(
+            id,
+            path,
+            relative_path,
+            language,
+            Arc::from(source),
+            content_hash,
+        ));
+        self.indexes = ThinIndexes::default();
+        id
+    }
+
+    pub(crate) fn push_function(&mut self, mut fact: FunctionFact) -> FunctionId {
+        let id = FunctionId::from_raw(self.functions.len() as u64);
+        fact.id = id;
+        self.functions.push(fact);
+        self.indexes = ThinIndexes::default();
+        id
+    }
+
+    pub(crate) fn push_import(&mut self, mut fact: ImportFact) -> super::ImportId {
+        let id = super::ImportId::from_raw(self.imports.len() as u64);
+        fact.id = id;
+        self.imports.push(fact);
+        self.indexes = ThinIndexes::default();
+        id
+    }
+
+    pub(crate) fn push_branch(&mut self, mut fact: BranchObligation) -> super::BranchId {
+        let id = super::BranchId::from_raw(self.branches.len() as u64);
+        fact.id = id;
+        self.branches.push(fact);
+        self.indexes = ThinIndexes::default();
+        id
+    }
+
+    pub(crate) fn push_test(&mut self, fact: TestFact) {
+        self.tests.push(fact);
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn push_ts_component(&mut self, fact: TsComponentFact) {
+        self.ts_components.push(fact);
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn push_ts_class(&mut self, fact: TsClassFact) {
+        self.ts_classes.push(fact);
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn push_string_literal(&mut self, fact: StringLiteralFact) {
+        self.string_literals.push(fact);
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+        self.jsx_attributes.push(fact);
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn replace_metric_facts(
+        &mut self,
+        file_metrics: Vec<FileMetricFact>,
+        function_metrics: Vec<FunctionMetricFact>,
+        complexity_metrics: Vec<ComplexityMetricFact>,
+    ) {
+        self.file_metrics = file_metrics;
+        self.function_metrics = function_metrics;
+        self.complexity_metrics = complexity_metrics;
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn replace_module_graph_facts(
+        &mut self,
+        mut resolved_imports: Vec<ResolvedImportFact>,
+        mut module_nodes: Vec<ModuleNode>,
+        mut module_edges: Vec<ModuleEdge>,
+    ) {
+        let resolved_import_ids = resolved_imports
+            .iter()
+            .enumerate()
+            .map(|(index, fact)| (fact.id, super::ResolvedImportId::from_raw(index as u64)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let module_node_ids = module_nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id, super::ModuleNodeId::from_raw(index as u64)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (index, fact) in resolved_imports.iter_mut().enumerate() {
+            fact.id = super::ResolvedImportId::from_raw(index as u64);
+            if let Some(target_node) = fact.target_node
+                && let Some(remapped) = module_node_ids.get(&target_node)
+            {
+                fact.target_node = Some(*remapped);
+            }
+        }
+        for (index, node) in module_nodes.iter_mut().enumerate() {
+            node.id = super::ModuleNodeId::from_raw(index as u64);
+        }
+        for (index, edge) in module_edges.iter_mut().enumerate() {
+            edge.id = super::ModuleEdgeId::from_raw(index as u64);
+            if let Some(remapped) = module_node_ids.get(&edge.from) {
+                edge.from = *remapped;
+            }
+            if let Some(remapped) = module_node_ids.get(&edge.to) {
+                edge.to = *remapped;
+            }
+            if let Some(resolved_import) = edge.resolved_import
+                && let Some(remapped) = resolved_import_ids.get(&resolved_import)
+            {
+                edge.resolved_import = Some(*remapped);
+            }
+        }
+        self.resolved_imports = resolved_imports;
+        self.module_nodes = module_nodes;
+        self.module_edges = module_edges;
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn replace_symbol_graph_facts(
+        &mut self,
+        symbols: Vec<SymbolFact>,
+        definitions: Vec<DefinitionFact>,
+        references: Vec<ReferenceFact>,
+    ) {
+        self.symbols = symbols;
+        self.definitions = definitions;
+        self.references = references;
+        self.indexes = ThinIndexes::default();
+    }
+
+    pub(crate) fn set_changeset(&mut self, changeset: ReviewChangeset) {
+        self.changeset = Some(changeset);
+    }
+
+    pub(crate) fn finish_all_fact_meta_insertions(&mut self) {}
+}
