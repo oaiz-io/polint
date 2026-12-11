@@ -1148,8 +1148,10 @@ fn pack_cargo_toml(rules_dir: &Path) -> String {
         Some(prefix) => format!(
             r#"polint = {{ path = "{prefix}polint", default-features = false, features = ["sdk"] }}"#
         ),
+        // The exact release: a thin host must speak this engine's snapshot
+        // protocol, which a later compatible release may change.
         None => format!(
-            r#"polint = {{ version = "{version}", default-features = false, features = ["sdk"] }}"#
+            r#"polint = {{ version = "={version}", default-features = false, features = ["sdk"] }}"#
         ),
     };
     format!(
@@ -5495,6 +5497,13 @@ mod tests {
         assert!(
             manifest.contains(r#"default-features = false, features = ["sdk"]"#),
             "generated rule pack should depend on thin sdk feature:\n{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!(
+                r#"polint = {{ version = "={}","#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "a registry dependency pins the engine's own release:\n{manifest}"
         );
     }
 

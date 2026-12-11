@@ -98,7 +98,7 @@ Repo-local rules live in **one** Rust package under `.polint/rules/`:
 
 ```text
 .polint.toml
-.polint/rules/Cargo.toml           # polint = { version = "...", default-features = false, features = ["sdk"] }
+.polint/rules/Cargo.toml           # polint = { version = "=...", default-features = false, features = ["sdk"] }
 .polint/rules/src/main.rs          # calls polint::runner::run_cli(vec![...])
 .polint/rules/src/my_rule.rs       # one #[polint::rule] function per rule
 ```

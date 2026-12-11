@@ -11,7 +11,7 @@ analysis engine or language parsers:
 
 ```toml
 [dependencies]
-polint = { version = "...", default-features = false, features = ["sdk"] }
+polint = { version = "=...", default-features = false, features = ["sdk"] }
 ```
 
 When `polint check` runs a thin-SDK pack, the prebuilt `polint` CLI performs
@@ -24,7 +24,9 @@ A thin-SDK host must be run by a `polint` engine that speaks its snapshot
 protocol. `polint check` reports a host built for another protocol as an error
 naming both versions, and a host run directly (`cargo run -- check`) refuses to
 hand its run to an engine that cannot run it; keep the `polint` CLI and the rule
-pack's `polint` dependency on the same release.
+pack's `polint` dependency on the same release. `polint new-rule` writes that
+release as an exact requirement (`version = "=X.Y.Z"`), so a later release
+cannot be resolved into a new pack; update both together.
 
 The thin SDK keeps the SDK's types and signatures. It leaves out optional
 features of two dependencies that only the engine needs: `toml` parsing
@@ -33,6 +35,8 @@ features of two dependencies that only the engine needs: `toml` parsing
 that uses either adds it to its own manifest, for example
 `toml = { version = "1", features = ["parse"] }`, and Cargo enables it for
 `polint` too. Structured evidence is written in schema key order in both modes.
+Rule settings reach a thin host as the engine parsed them: tables in key order,
+whatever `toml` features the rule pack enables.
 A rule pack that depends on `polint` with `default-features = false` and no
 language or `engine` feature builds the thin SDK, as `features = ["sdk"]` does.
 
