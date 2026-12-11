@@ -14559,10 +14559,18 @@ fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
     // Each pack also carries what a thin host must handle like an embedded
     // one: a helper binary next to the host named by `default-run`, a rule that
     // reads standard input before its first engine query, and (on Unix) a
-    // source file whose name is not UTF-8.
+    // source file whose name is not UTF-8. The thin pack also builds
+    // `serde_json` with a feature the engine does not, so the structured
+    // evidence crossing between them must not depend on either build's
+    // features.
     let run_pack = |features_clause: &str,
                     pkg_suffix: &str|
      -> (String, String, tempfile::TempDir, tempfile::TempDir) {
+        let extra_dependencies = if pkg_suffix == "thin" {
+            "serde_json = { version = \"1\", features = [\"arbitrary_precision\"] }\n"
+        } else {
+            ""
+        };
         let dir = tempfile::tempdir().unwrap();
         let target_dir = tempfile::tempdir().unwrap();
         write_file(
@@ -14607,7 +14615,7 @@ default-run = "polint-thin-sdk-test-{pkg_suffix}"
 
 [dependencies]
 polint = {{ path = "{polint_path}"{features_clause} }}
-
+{extra_dependencies}
 [workspace]
 "#
             ),
@@ -14617,10 +14625,13 @@ polint = {{ path = "{polint_path}"{features_clause} }}
             "fn main() {}\n",
         );
         // Only `cargo run` applies a cargo `[env]` table, so the host must be
-        // started through cargo for the rule below to see it.
+        // started through cargo for the rule below to see it. A value the table
+        // forces wins over one polint sets for the host.
         write_file(
             &dir.path().join(".cargo/config.toml"),
-            "[env]\nPOLINT_TEST_CARGO_ENV = \"from-cargo-config\"\n",
+            "[env]\nPOLINT_TEST_CARGO_ENV = \"from-cargo-config\"\n\
+             POLINT_TEST_CARGO_FORCES_JOBS = \"3\"\n\
+             POLINT_JOBS = { value = \"3\", force = true }\n",
         );
         // A runner that closes every descriptor it did not open before it
         // starts the host, as wrapper scripts commonly do.
@@ -14684,6 +14695,11 @@ fn thin_import_and_guard(
     let mut problems = Vec::new();
     if std::env::var("POLINT_TEST_CARGO_ENV").as_deref() != Ok("from-cargo-config") {
         problems.push("the cargo [env] table did not reach the rule host");
+    }
+    if let Ok(forced) = std::env::var("POLINT_TEST_CARGO_FORCES_JOBS")
+        && std::env::var("POLINT_JOBS").as_deref() != Ok(forced.as_str())
+    {
+        problems.push("a value the cargo [env] table forces did not reach the rule host");
     }
     #[cfg(unix)]
     {
@@ -14781,6 +14797,7 @@ fn main() -> ExitCode {
     );
     for problem in [
         "the cargo [env] table did not reach the rule host",
+        "a value the cargo [env] table forces did not reach the rule host",
         "a process inheriting standard input failed",
     ] {
         assert!(!thin_check.contains(problem), "{problem}: {thin_check}");

@@ -772,6 +772,24 @@ pub(crate) struct KernelOutput {
     pub(crate) runtime_blocked_rules: BTreeSet<String>,
 }
 
+/// Whether a run may skip deep `FactMeta` rows and `InMemoryDerived` provider
+/// output digests. Rule checks read typed fact tables, not those; they stay
+/// eager whenever validation, the semantic store, or a local extension (whose
+/// facts are deduplicated against native metadata rows) reads them.
+fn deep_rule_check_fast_path_applies(
+    rule_check: bool,
+    validate_fact_metadata: bool,
+    semantic_store_enabled: bool,
+    extensions: &[crate::analysis_api::InputComponent],
+) -> bool {
+    rule_check
+        && !validate_fact_metadata
+        && !semantic_store_enabled
+        && extensions
+            .iter()
+            .all(|component| component.status == crate::analysis_api::InputComponentStatus::Absent)
+}
+
 impl AnalysisKernel {
     pub(crate) fn provider_manifests() -> &'static [ProviderManifest] {
         provider::provider_manifests()
@@ -865,18 +883,12 @@ impl AnalysisKernel {
         );
         let validate_fact_metadata =
             !skip_validation_for_test && validation::fact_metadata_validation_enabled();
-        let has_present_extensions = input_snapshot
-            .extensions
-            .iter()
-            .any(|component| component.status != crate::analysis_api::InputComponentStatus::Absent);
-        // Rule checks read typed fact tables, not deep `FactMeta` rows or
-        // `InMemoryDerived` provider output digests. Keep them eager whenever
-        // validation, the semantic store, or local extensions need them.
-        if rule_check
-            && !validate_fact_metadata
-            && !input.cache.semantic_store_enabled()
-            && !has_present_extensions
-        {
+        if deep_rule_check_fast_path_applies(
+            rule_check,
+            validate_fact_metadata,
+            input.cache.semantic_store_enabled(),
+            &input_snapshot.extensions,
+        ) {
             db.enable_deep_rule_check_fast_path();
         }
         let mut diagnostics = load_diagnostics;
@@ -3351,6 +3363,91 @@ mod tests {
                 "data_flow_edges mismatch for {capabilities:?}"
             );
         }
+    }
+
+    /// The fast path is taken only by a rule check that nothing else reads deep
+    /// metadata for: not with validation, not with the semantic store, and not
+    /// with a local extension, whose facts are deduplicated against native
+    /// metadata rows.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn the_fast_path_is_off_whenever_validation_the_store_or_an_extension_reads_metadata() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("app.ts"),
+            "export function helper(x: string) { return x; }\nexport function run() { return helper('a'); }\n",
+        )
+        .expect("write ts");
+        let loaded = load_config(temp.path()).expect("default config loads");
+        let plan = AnalysisPlan::from_capability_names_for_test(&["call_graph"]);
+        let fast_path_taken = |cache: &Cache| {
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            })
+            .expect("rule-check run")
+            .db
+            .skip_in_memory_digests()
+        };
+        assert!(fast_path_taken(&Cache::new("", false)));
+        assert!(
+            !fast_path_taken(
+                &Cache::default_for_repo(temp.path(), true).with_semantic_store_enabled_for_test()
+            ),
+            "the semantic store reads provider digests"
+        );
+
+        // A local extension the repository declares, as the input snapshot
+        // records it.
+        let extension = temp.path().join(".polint/extensions/demo");
+        std::fs::create_dir_all(extension.join("src")).expect("create extension");
+        std::fs::write(
+            extension.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write extension manifest");
+        std::fs::write(extension.join("src/main.rs"), "fn main() {}\n").expect("write extension");
+        let loaded = load_config(temp.path()).expect("config loads");
+        let (db, _) = crate::fs::load_analysis_files_scoped(&loaded, None).expect("load files");
+        let snapshot = incremental::input_snapshot_from_run_inputs(
+            &loaded,
+            &db,
+            "config",
+            "rules",
+            plan.digest(),
+            AnalysisKernel::provider_manifests(),
+        );
+        assert!(
+            snapshot
+                .extensions
+                .iter()
+                .any(|component| component.status
+                    != crate::analysis_api::InputComponentStatus::Absent),
+            "the fixture declares a present extension"
+        );
+        assert!(!deep_rule_check_fast_path_applies(
+            true,
+            false,
+            false,
+            &snapshot.extensions
+        ));
+        assert!(deep_rule_check_fast_path_applies(true, false, false, &[]));
+        assert!(
+            !deep_rule_check_fast_path_applies(true, true, false, &[]),
+            "validation"
+        );
+        assert!(
+            !deep_rule_check_fast_path_applies(true, false, true, &[]),
+            "semantic store"
+        );
+        assert!(
+            !deep_rule_check_fast_path_applies(false, false, false, &[]),
+            "not a rule check"
+        );
     }
 
     /// Fails naming the fact families (each line's first word) that differ.
