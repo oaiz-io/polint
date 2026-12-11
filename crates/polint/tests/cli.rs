@@ -14889,6 +14889,39 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         "the rule added after the first check runs: {after_edit}"
     );
 
+    // Without a cargo config the probe is cached, and a rule a pack registers
+    // from its environment still follows that environment run to run.
+    std::fs::remove_file(thin_dir.path().join(".cargo/config.toml")).unwrap();
+    let registered = |with_variable: bool| {
+        let mut command = polint_cmd();
+        command
+            .current_dir(thin_dir.path())
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path());
+        if with_variable {
+            command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
+        }
+        stdout_string(
+            command
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--no-cache",
+                ])
+                .assert()
+                .success(),
+        )
+        .contains("rule registered from the cargo environment ran")
+    };
+    assert!(!registered(false), "no variable, no rule");
+    assert!(
+        registered(true),
+        "the variable registers the rule on the next run"
+    );
+    assert!(!registered(false), "and its absence unregisters it again");
+
     let missing = direct(&thin_dir.path().join("no-such-polint")).failure();
     assert!(
         String::from_utf8_lossy(&missing.get_output().stderr).contains("could not spawn"),

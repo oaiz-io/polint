@@ -45,7 +45,20 @@ struct CachedHostProbe {
     canonical_path: String,
     file_len: u64,
     mtime_nanos: u128,
+    /// The environment the host was probed with: a host may register rules
+    /// by it, so another environment asks the host again.
+    environment: String,
     info: Option<HostInfo>,
+}
+
+/// A digest of the environment a probed host inherits.
+fn host_environment_digest() -> String {
+    let mut variables = std::env::vars_os()
+        .map(|(key, value)| format!("{}={}", key.to_string_lossy(), value.to_string_lossy()))
+        .collect::<Vec<_>>();
+    variables.sort();
+    let parts = variables.iter().map(String::as_str).collect::<Vec<_>>();
+    crate::internal_core::stable_hash(&parts)
 }
 
 /// Probes whether `binary` is a thin-SDK rule host, returning its [`HostInfo`]
@@ -67,8 +80,10 @@ pub(super) fn probe_thin_sdk_host(
         .is_none()
         .then(|| binary_identity(binary))
         .flatten();
+    let environment = host_environment_digest();
     if let Some((ref canonical, len, mtime_nanos)) = identity
-        && let Some(cached) = read_cached_probe(cache_layout, canonical, len, mtime_nanos)
+        && let Some(cached) =
+            read_cached_probe(cache_layout, canonical, len, mtime_nanos, &environment)
     {
         return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
     }
@@ -116,7 +131,14 @@ pub(super) fn probe_thin_sdk_host(
         });
 
     if let Some((canonical, len, mtime_nanos)) = identity {
-        write_cached_probe(cache_layout, canonical, len, mtime_nanos, probed.as_ref());
+        write_cached_probe(
+            cache_layout,
+            canonical,
+            len,
+            mtime_nanos,
+            &environment,
+            probed.as_ref(),
+        );
     }
 
     Ok(probed.filter(|info| info.mode == HostExecutionMode::ThinSdk))
@@ -151,6 +173,7 @@ fn read_cached_probe(
     canonical_path: &str,
     file_len: u64,
     mtime_nanos: u128,
+    environment: &str,
 ) -> Option<Option<HostInfo>> {
     let path = probe_cache_path(cache_layout, canonical_path);
     let bytes = fs::read(path).ok()?;
@@ -158,6 +181,7 @@ fn read_cached_probe(
     if cached.canonical_path == canonical_path
         && cached.file_len == file_len
         && cached.mtime_nanos == mtime_nanos
+        && cached.environment == environment
     {
         if let Some(info) = &cached.info
             && (info.magic != HOST_INFO_MAGIC || info.protocol_version != SNAPSHOT_PROTOCOL_VERSION)
@@ -174,6 +198,7 @@ fn write_cached_probe(
     canonical_path: String,
     file_len: u64,
     mtime_nanos: u128,
+    environment: &str,
     info: Option<&HostInfo>,
 ) {
     let path = probe_cache_path(cache_layout, &canonical_path);
@@ -184,6 +209,7 @@ fn write_cached_probe(
         canonical_path,
         file_len,
         mtime_nanos,
+        environment: environment.to_string(),
         info: info.cloned(),
     };
     let Ok(bytes) = crate::bin_codec::to_vec(&record) else {
@@ -779,29 +805,33 @@ mod tests {
         let layout = CacheLayout::from_root(temp.path());
         let info = HostInfo::collect(&[], HostExecutionMode::ThinSdk);
         let path = "/repo/.polint/cache/rules-target/release/host";
-        write_cached_probe(&layout, path.to_string(), 100, 7, Some(&info));
+        write_cached_probe(&layout, path.to_string(), 100, 7, "env", Some(&info));
 
-        let cached = read_cached_probe(&layout, path, 100, 7).expect("same binary hits");
+        let cached = read_cached_probe(&layout, path, 100, 7, "env").expect("same binary hits");
         assert_eq!(
             cached.map(|info| info.protocol_version),
             Some(info.protocol_version)
         );
         assert!(
-            read_cached_probe(&layout, path, 101, 7).is_none(),
+            read_cached_probe(&layout, path, 101, 7, "env").is_none(),
             "length changed"
         );
         assert!(
-            read_cached_probe(&layout, path, 100, 8).is_none(),
+            read_cached_probe(&layout, path, 100, 8, "env").is_none(),
             "mtime changed"
         );
         assert!(
-            read_cached_probe(&layout, "/other/host", 100, 7).is_none(),
+            read_cached_probe(&layout, path, 100, 7, "another env").is_none(),
+            "a host may register rules by its environment, so another one probes again"
+        );
+        assert!(
+            read_cached_probe(&layout, "/other/host", 100, 7, "env").is_none(),
             "another binary"
         );
 
-        write_cached_probe(&layout, path.to_string(), 100, 9, None);
+        write_cached_probe(&layout, path.to_string(), 100, 9, "env", None);
         assert_eq!(
-            read_cached_probe(&layout, path, 100, 9).map(|info| info.is_some()),
+            read_cached_probe(&layout, path, 100, 9, "env").map(|info| info.is_some()),
             Some(false),
             "a binary that is not a thin host is remembered as such"
         );
