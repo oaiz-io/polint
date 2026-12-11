@@ -39,7 +39,10 @@ language or `engine` feature builds the thin SDK, as `features = ["sdk"]` does.
 When a cargo config gives the rule host an `[env]` table (directly, through an
 `include`, or with a runner configured), `polint check` asks `cargo run` for the
 environment it would give the host and starts the host with that environment;
-the runner itself is not used to start it.
+the runner itself is not used to start it. That environment is the rule host's
+only: with the thin SDK the engine runs inside `polint`, so variables that steer
+analysis (such as `POLINT_GO_SYMBOLS` or `POLINT_GO_FRONTEND`) are read from the
+environment `polint` itself runs in, not from the rule pack's cargo config.
 
 If `polint check` fails while compiling `.polint/rules` with an MSRV error, align
 `rust-toolchain.toml` (or your CI image) with that MSRV, or pin the compiler for

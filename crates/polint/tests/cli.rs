@@ -14765,8 +14765,23 @@ fn thin_panics(_ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
     Ok(())
 }
 
+#[polint::rule(
+    id = "local/thin-registered-from-file",
+    description = "Registered only when a repository file exists",
+    severity = "warn"
+)]
+fn thin_registered_from_file(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "rule registered from a repository file ran");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut rules = vec![thin_import_and_guard(), thin_panics()];
+    if std::path::Path::new("register-from-file").exists() {
+        rules.push(thin_registered_from_file());
+    }
     if std::env::var_os("POLINT_TEST_CARGO_ENV").is_some() {
         rules.push(thin_registered_from_cargo_env());
     }
@@ -14887,6 +14902,34 @@ fn main() -> ExitCode {
         delegated, thin_check,
         "a directly run thin host reports what `polint check` reports"
     );
+    // Its `inspect rule` is the engine's too, with resolved settings and
+    // capability support.
+    let delegated_inspect = stdout_string(
+        assert_cmd::Command::new(&host)
+            .current_dir(thin_dir.path())
+            .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+            .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
+            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_PROFILE", "dev")
+            .args(["inspect", "rule", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    // Every field but `host_path`, which names the binary that was inspected.
+    let without_host_path = |text: &str| {
+        let mut report: serde_json::Value = serde_json::from_str(text).unwrap();
+        for rule in report["rules"].as_array_mut().unwrap() {
+            assert!(rule["host_path"].is_string(), "{rule}");
+            rule.as_object_mut().unwrap().remove("host_path");
+        }
+        report
+    };
+    assert_eq!(
+        without_host_path(&delegated_inspect),
+        without_host_path(&thin_inspect),
+        "a directly run thin host inspects as `polint inspect rule` does"
+    );
     // A rule added to the pack after a check is planned on the next one: the
     // rebuilt host is probed again rather than answered from the probe cache.
     let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
@@ -14939,16 +14982,10 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         if with_variable {
             command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
         }
+        // With caches on, so the probe cache answers when it may.
         stdout_string(
             command
-                .args([
-                    "check",
-                    "--format",
-                    "json",
-                    "--fail-on",
-                    "none",
-                    "--no-cache",
-                ])
+                .args(["check", "--format", "json", "--fail-on", "none"])
                 .assert()
                 .success(),
         )
@@ -14960,6 +14997,33 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         "the variable registers the rule on the next run"
     );
     assert!(!registered(false), "and its absence unregisters it again");
+
+    // A pack may register a rule by a repository file, which no probe-cache
+    // key covers; a run without caches asks the host itself.
+    let registered_from_file = || {
+        stdout_string(
+            polint_cmd()
+                .current_dir(thin_dir.path())
+                .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--no-cache",
+                ])
+                .assert()
+                .success(),
+        )
+        .contains("rule registered from a repository file ran")
+    };
+    assert!(!registered_from_file(), "no file, no rule");
+    std::fs::write(thin_dir.path().join("register-from-file"), "").unwrap();
+    assert!(
+        registered_from_file(),
+        "`--no-cache` probes the host again and plans the rule the file registers"
+    );
 
     let missing = direct(&thin_dir.path().join("no-such-polint")).failure();
     assert!(
