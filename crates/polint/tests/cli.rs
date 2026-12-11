@@ -14630,6 +14630,11 @@ id = "local/thin-import-and-guard"
 severity = "error"
 banned_prefix = "legacy/"
 review_after = 2026-03-01T04:05:06Z
+limit = 3
+ratio = 0.5
+strict = true
+names = ["a", "b"]
+nested = { key = "value", deep = { n = 1 } }
 "#,
         );
         write_file(
@@ -14770,6 +14775,10 @@ fn thin_import_and_guard(
         for problem in problems {
             ctx.warn(&first.span, problem);
         }
+        // Every setting as the rule reads it, so the thin and embedded reports
+        // compare the values themselves.
+        let settings = format!("settings {:?}", ctx.options().settings);
+        ctx.warn(&first.span, settings);
     }
     for (file, import) in imports.edges() {
         if import.path.starts_with(&prefix) && files.get(file.id).is_some() {
@@ -14873,6 +14882,20 @@ fn main() -> ExitCode {
         thin_check.contains("rule registered from the cargo environment ran"),
         "the host is probed with the environment it runs in: {thin_check}"
     );
+    for setting in [
+        "Integer(3)",
+        "Float(0.5)",
+        "Boolean(true)",
+        "year: 2026, month: 3, day: 1",
+        "offset: Some(Z)",
+        "Integer(1)",
+        "String(\\\"value\\\")",
+    ] {
+        assert!(
+            thin_check.contains(setting),
+            "the rule reads its `{setting}` setting in a thin host: {thin_check}"
+        );
+    }
     assert!(
         thin_check.contains("local/thin-panics") && thin_check.contains("rule panicked"),
         "a rule that panics in a thin host is reported as an internal error: {thin_check}"
@@ -15016,8 +15039,8 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         "the rule added after the first check runs: {after_edit}"
     );
 
-    // Without a cargo config the probe is cached, and a rule a pack registers
-    // from its environment still follows that environment run to run.
+    // Without a cargo config, a rule a pack registers from its environment
+    // still follows that environment run to run.
     std::fs::remove_file(thin_dir.path().join(".cargo/config.toml")).unwrap();
     let registered = |with_variable: bool| {
         let mut command = polint_cmd();

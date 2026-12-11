@@ -1,7 +1,7 @@
 //! Engine-side driver for thin-SDK rule hosts (`polint` built without the
 //! `engine` feature).
 //!
-//! Probes a compiled rule host binary once (cached by binary identity), runs
+//! Asks a compiled rule host binary for its rules on every run, runs
 //! analysis inside the prebuilt `polint` engine, writes a selective `PLB1`
 //! snapshot containing only the fact families requested by enabled rules, and
 //! executes the rule host binary while servicing policy/data-flow RPC queries
