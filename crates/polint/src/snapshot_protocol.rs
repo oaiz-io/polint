@@ -57,6 +57,64 @@ pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 1;
 /// run it.
 pub(crate) const ENGINE_INFO_SUBCOMMAND: &str = "__polint-engine-info";
 pub(crate) const ENGINE_INFO_MAGIC: &str = "polint-engine-info-v1";
+/// Hidden host subcommand that prints the host's environment, so the engine can
+/// start the host with the environment `cargo run` gives it.
+pub(crate) const HOST_ENV_SUBCOMMAND: &str = "__polint-host-env";
+
+/// The environment as `KEY=VALUE` entries, each ended by a NUL byte: platform
+/// bytes on Unix, text elsewhere.
+#[cfg_attr(feature = "engine", allow(dead_code))]
+pub(crate) fn encode_host_environment(
+    environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in environment {
+        out.extend_from_slice(&os_bytes(&key));
+        out.push(b'=');
+        out.extend_from_slice(&os_bytes(&value));
+        out.push(0);
+    }
+    out
+}
+
+/// Reads [`encode_host_environment`]'s output; `None` when it is malformed. A
+/// key may start with `=` (Windows keeps per-drive directories that way), so
+/// the separator is the first `=` after the key's first byte.
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+pub(crate) fn decode_host_environment(
+    bytes: &[u8],
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let at = 1 + entry.get(1..)?.iter().position(|byte| *byte == b'=')?;
+            Some((os_string(&entry[..at])?, os_string(&entry[at + 1..])?))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn os_string(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(std::ffi::OsStr::from_bytes(bytes).to_os_string())
+}
+
+#[cfg(not(unix))]
+fn os_string(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    String::from_utf8(bytes.to_vec()).ok().map(Into::into)
+}
 
 /// What an engine binary reports about the snapshot protocol it speaks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2032,5 +2090,24 @@ mod snapshot_decode_tests {
         let mut layout = valid_layout();
         layout.sections[1].1 = vec![0xff; 3];
         assert!(decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| {}).is_err());
+    }
+}
+
+#[cfg(test)]
+mod host_environment_tests {
+    use super::{decode_host_environment, encode_host_environment};
+    use std::ffi::OsString;
+
+    #[test]
+    fn the_host_environment_round_trips_including_windows_drive_keys() {
+        let environment = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("EMPTY"), OsString::new()),
+            (OsString::from("=C:"), OsString::from("C:\\repo")),
+            (OsString::from("WITH_EQUALS"), OsString::from("a=b=c")),
+        ];
+        let bytes = encode_host_environment(environment.clone().into_iter());
+        assert_eq!(decode_host_environment(&bytes), Some(environment));
+        assert_eq!(decode_host_environment(b"NO_SEPARATOR\0"), None);
     }
 }

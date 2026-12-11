@@ -1504,7 +1504,8 @@ fn env_path(variable: &str) -> Option<PathBuf> {
 /// A file that is not there redirects nothing — nor does a location where cargo
 /// could not keep one, such as a `.cargo` that is a file rather than a directory.
 /// Whether a cargo config or variable that applies to this build sets the
-/// runtime environment (`[env]`) or a runner (`target.<..>.runner`).
+/// runtime environment (`[env]`) or a runner (`target.<..>.runner`), or
+/// includes another config that may.
 ///
 /// Only `cargo run` applies those to the process it starts, so a host such a
 /// config shapes is started through cargo rather than executed directly. A
@@ -1531,7 +1532,9 @@ fn cargo_config_sets_runtime(path: &Path) -> bool {
     let Ok(config) = toml::from_str::<toml::Value>(&text) else {
         return true;
     };
+    // An included file may set either; its content is not followed here.
     config.get("env").is_some()
+        || config.get("include").is_some()
         || config
             .get("target")
             .and_then(toml::Value::as_table)
@@ -2561,6 +2564,25 @@ mod tests {
             deep_fp, deep_with_config,
             "an existing ancestor .cargo/config.toml must still change the fingerprint"
         );
+    }
+
+    /// Configs that only `cargo run` applies to the process it starts: an
+    /// `[env]` table, a runner, an include that may hold either, and a file
+    /// whose content cannot be read.
+    #[test]
+    fn configs_that_shape_the_host_process_are_recognised() {
+        let temp = temp_dir("runtime-config");
+        let config = temp.path().join("config.toml");
+        let shapes = |text: &str| {
+            write(&config, text);
+            cargo_config_sets_runtime(&config)
+        };
+        assert!(shapes("[env]\nKEY = \"value\"\n"));
+        assert!(shapes("include = [\"env.toml\"]\n"));
+        assert!(shapes("[target.'cfg(unix)']\nrunner = \"wrapper\"\n"));
+        assert!(shapes("not toml ["));
+        assert!(!shapes("[build]\njobs = 2\n"));
+        assert!(!cargo_config_sets_runtime(&temp.path().join("absent.toml")));
     }
 
     #[test]

@@ -14622,6 +14622,27 @@ polint = {{ path = "{polint_path}"{features_clause} }}
             &dir.path().join(".cargo/config.toml"),
             "[env]\nPOLINT_TEST_CARGO_ENV = \"from-cargo-config\"\n",
         );
+        // A runner that closes every descriptor it did not open before it
+        // starts the host, as wrapper scripts commonly do.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runner = dir.path().join("close-fds-runner");
+            write_file(
+                &runner,
+                "#!/bin/sh\nfor fd in 3 4 5 6 7 8 9; do eval \"exec $fd>&-\"; done\nexec \"$@\"\n",
+            );
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let config = dir.path().join(".cargo/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            write_file(
+                &config,
+                &format!(
+                    "{text}\n[target.'cfg(unix)']\nrunner = \"{}\"\n",
+                    runner.display()
+                ),
+            );
+        }
         // Linux file systems store names as bytes; macOS and Windows reject a
         // name that is not valid Unicode.
         #[cfg(target_os = "linux")]
@@ -14699,8 +14720,24 @@ fn thin_import_and_guard(
     Ok(())
 }
 
+#[polint::rule(
+    id = "local/thin-registered-from-cargo-env",
+    description = "Registered only when the cargo [env] table reaches the host",
+    severity = "warn"
+)]
+fn thin_registered_from_cargo_env(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    if let Some((_, first)) = imports.edges().next() {
+        ctx.warn(&first.span, "rule registered from the cargo environment ran");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    polint::runner::run_cli(vec![thin_import_and_guard()])
+    let mut rules = vec![thin_import_and_guard()];
+    if std::env::var_os("POLINT_TEST_CARGO_ENV").is_some() {
+        rules.push(thin_registered_from_cargo_env());
+    }
+    polint::runner::run_cli(rules)
 }
 "#,
         );
@@ -14738,6 +14775,10 @@ fn main() -> ExitCode {
     let (embedded_check, embedded_inspect, _embedded_dir, _embedded_target) =
         run_pack("", "embedded");
 
+    assert!(
+        thin_check.contains("rule registered from the cargo environment ran"),
+        "the host is probed with the environment it runs in: {thin_check}"
+    );
     for problem in [
         "the cargo [env] table did not reach the rule host",
         "a process inheriting standard input failed",
@@ -14812,8 +14853,8 @@ fn main() -> ExitCode {
     let main_rs = thin_dir.path().join(".polint/rules/src/main.rs");
     let source = std::fs::read_to_string(&main_rs).unwrap();
     let source = source.replace(
-        "polint::runner::run_cli(vec![thin_import_and_guard()])",
-        "polint::runner::run_cli(vec![thin_import_and_guard(), thin_added_after_first_check()])",
+        "let mut rules = vec![thin_import_and_guard()];",
+        "let mut rules = vec![thin_import_and_guard(), thin_added_after_first_check()];",
     ) + r#"
 #[polint::rule(
     id = "local/thin-added-after-first-check",

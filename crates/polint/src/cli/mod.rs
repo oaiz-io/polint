@@ -4566,10 +4566,17 @@ fn execute_compiled_rule_host(
     host_args: &[OsString],
     through_cargo: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
-    let probed = match thin_host::probe_thin_sdk_host(root, binary, cache_layout) {
-        Ok(probed) => probed,
-        Err(error) => return Some(Err(error)),
+    // A host that cannot report cargo's environment (an older SDK) runs through
+    // `cargo run`, as the caller's fallback does.
+    let cargo_env = match through_cargo {
+        true => Some(cargo_run_environment(root, manifest, cache_layout)?),
+        false => None,
     };
+    let probed =
+        match thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env.as_deref()) {
+            Ok(probed) => probed,
+            Err(error) => return Some(Err(error)),
+        };
     if let Some(host_info) = probed {
         return Some(thin_host::run_thin_sdk_rule_host(
             root,
@@ -4581,7 +4588,7 @@ fn execute_compiled_rule_host(
             apply_ignore_comments,
             kind,
             changed_files,
-            through_cargo,
+            cargo_env.as_deref(),
         ));
     }
     // An embedded host runs through `cargo run` instead, as the caller's
@@ -4590,6 +4597,34 @@ fn execute_compiled_rule_host(
         return None;
     }
     run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
+}
+
+/// The environment `cargo run` gives the rule host, as the host reports it.
+///
+/// Only cargo applies a config's `[env]` table (and the configs it includes),
+/// so polint asks cargo to start the host once to print its environment, then
+/// starts the host itself with that environment. The engine's snapshot and
+/// reply pipe then reach the host directly, whatever a cargo runner does with
+/// descriptors it did not open. `None` when the host cannot report it.
+fn cargo_run_environment(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<Vec<(OsString, OsString)>> {
+    let mut command = ProcessCommand::new(local_rule_host_cargo());
+    command.current_dir(root).args(["run", "--quiet"]);
+    apply_local_rule_host_profile(&mut command, root, manifest);
+    command
+        .args(["--manifest-path", manifest_path_argument(manifest).ok()?])
+        .args(["--", crate::snapshot_protocol::HOST_ENV_SUBCOMMAND])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    apply_local_rule_host_env(&mut command, cache_layout);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    crate::snapshot_protocol::decode_host_environment(&output.stdout)
 }
 
 /// The cargo binary polint builds repo-local Rust with.
@@ -5032,7 +5067,19 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
     let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
 
     if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(host_info) = thin_host::probe_thin_sdk_host(root, &binary, &cache_layout)?
+        && let Some(host_info) = thin_host::probe_thin_sdk_host(
+            root,
+            &binary,
+            &cache_layout,
+            manifest
+                .parent()
+                .is_some_and(|rule_package_dir| {
+                    rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+                })
+                .then(|| cargo_run_environment(root, manifest, &cache_layout))
+                .flatten()
+                .as_deref(),
+        )?
     {
         return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
     }

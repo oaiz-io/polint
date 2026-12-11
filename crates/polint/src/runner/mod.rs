@@ -46,6 +46,7 @@ struct Cli {
 #[derive(Debug)]
 enum Command {
     HostInfo,
+    HostEnv,
     /// The snapshot path and the engine reply pipe the host inherited.
     RunSnapshot(PathBuf, Option<i64>),
     Check(CheckArgs),
@@ -207,6 +208,7 @@ fn parse_cli(raw_args: impl IntoIterator<Item = OsString>) -> Result<Cli> {
 
     let command = match subcommand {
         "__polint-host-info" => Command::HostInfo,
+        crate::snapshot_protocol::HOST_ENV_SUBCOMMAND => Command::HostEnv,
         "__polint-run-snapshot" => {
             let Some(path) = args.get(index) else {
                 bail!("missing snapshot path for `__polint-run-snapshot`");
@@ -496,6 +498,13 @@ fn run(rules: Vec<Rule>) -> Result<u8> {
     match cli.command {
         Command::Help(text) => {
             print!("{text}");
+            Ok(0)
+        }
+        Command::HostEnv => {
+            use std::io::Write as _;
+            std::io::stdout().write_all(&crate::snapshot_protocol::encode_host_environment(
+                std::env::vars_os(),
+            ))?;
             Ok(0)
         }
         Command::HostInfo => {

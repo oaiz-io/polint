@@ -8,6 +8,7 @@
 //! in-process.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 #[cfg(target_os = "linux")]
@@ -58,17 +59,22 @@ pub(super) fn probe_thin_sdk_host(
     root: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
+    cargo_env: Option<&[(OsString, OsString)]>,
 ) -> Result<Option<HostInfo>> {
-    let identity = binary_identity(binary);
+    // A host given cargo's environment may register rules by it; it is probed
+    // with that environment, and not cached by binary identity alone.
+    let identity = cargo_env
+        .is_none()
+        .then(|| binary_identity(binary))
+        .flatten();
     if let Some((ref canonical, len, mtime_nanos)) = identity
         && let Some(cached) = read_cached_probe(cache_layout, canonical, len, mtime_nanos)
     {
         return Ok(cached.filter(|info| info.mode == HostExecutionMode::ThinSdk));
     }
 
-    let mut command = ProcessCommand::new(binary);
+    let mut command = host_command(root, binary, cargo_env);
     command
-        .current_dir(root)
         .arg("__polint-host-info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -208,7 +214,7 @@ pub(super) fn run_thin_sdk_rule_host(
     apply_ignore_comments: bool,
     kind: &str,
     changed_files: Option<&Path>,
-    through_cargo: bool,
+    cargo_env: Option<&[(OsString, OsString)]>,
 ) -> Result<(Vec<Diagnostic>, RunSummary)> {
     crate::golden_cost::run_with_optional_cost(|| {
         run_thin_sdk_rule_host_inner(
@@ -221,7 +227,7 @@ pub(super) fn run_thin_sdk_rule_host(
             apply_ignore_comments,
             kind,
             changed_files,
-            through_cargo,
+            cargo_env,
         )
     })
 }
@@ -237,7 +243,7 @@ fn run_thin_sdk_rule_host_inner(
     apply_ignore_comments: bool,
     kind: &str,
     changed_files: Option<&Path>,
-    through_cargo: bool,
+    cargo_env: Option<&[(OsString, OsString)]>,
 ) -> Result<(Vec<Diagnostic>, RunSummary)> {
     let loaded = crate::runner::load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
@@ -331,7 +337,7 @@ fn run_thin_sdk_rule_host_inner(
         cache_layout,
         snapshot_file.path(),
         &output.db,
-        through_cargo,
+        cargo_env,
     )?;
     let child_ms = child_t0.elapsed().as_millis();
     drop(snapshot_file);
@@ -381,30 +387,17 @@ fn execute_snapshot_child(
     cache_layout: &CacheLayout,
     snapshot_path: &Path,
     db: &AnalysisDb,
-    through_cargo: bool,
+    cargo_env: Option<&[(OsString, OsString)]>,
 ) -> Result<crate::snapshot_protocol::RuleRunWireResponse> {
     // Replies travel on a pipe of their own, so the host's standard input stays
     // empty for its rules and the processes they start, as an embedded host's is.
     let (reply_reader, reply_writer) =
         std::io::pipe().context("failed to create the thin-SDK reply pipe")?;
-    let reply_handle = inheritable_reply_handle(&reply_reader)?;
-    let mut command = if through_cargo {
-        let mut command = ProcessCommand::new(super::local_rule_host_cargo());
-        command.current_dir(root).args(["run", "--quiet"]);
-        super::apply_local_rule_host_profile(&mut command, root, manifest);
-        command
-            .args(["--manifest-path", super::manifest_path_argument(manifest)?])
-            .arg("--");
-        command
-    } else {
-        let mut command = ProcessCommand::new(binary);
-        command.current_dir(root);
-        command
-    };
+    let mut command = host_command(root, binary, cargo_env);
     command
         .arg("__polint-run-snapshot")
         .arg(snapshot_path)
-        .arg(reply_handle.to_string())
+        .arg(inheritable_reply_handle(&reply_reader)?.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -507,6 +500,23 @@ fn execute_snapshot_child(
             manifest.display()
         )
     })
+}
+
+/// The command that starts the host binary, with the environment `cargo run`
+/// would give it when a cargo config shapes that environment.
+fn host_command(
+    root: &Path,
+    binary: &Path,
+    cargo_env: Option<&[(OsString, OsString)]>,
+) -> ProcessCommand {
+    let mut command = ProcessCommand::new(binary);
+    command.current_dir(root);
+    if let Some(environment) = cargo_env {
+        command
+            .env_clear()
+            .envs(environment.iter().map(|(key, value)| (key, value)));
+    }
+    command
 }
 
 /// The reply pipe's read end made inheritable by the host, as the number the
