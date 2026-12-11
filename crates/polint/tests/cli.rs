@@ -14976,5 +14976,56 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
             stderr.contains("cannot run it"),
             "an engine without thin-SDK support is refused, got: {stderr}"
         );
+
+        // An engine of another snapshot protocol is refused by name.
+        let other_engine = thin_dir.path().join("other-protocol-polint");
+        std::fs::write(
+            &other_engine,
+            "#!/bin/sh\nif [ \"$1\" = \"__polint-engine-info\" ]; then\n  echo '{\"magic\":\"polint-engine-info-v1\",\"protocol_version\":999,\"version\":\"9.9.9\"}'\n  exit 0\nfi\necho '{\"diagnostics\":[]}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&other_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = direct(&other_engine).failure();
+        let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains("(polint 9.9.9, protocol 999)"),
+            "an engine of another protocol is refused naming it, got: {stderr}"
+        );
     }
+
+    // A host started by an engine it delegated to never delegates again.
+    let recursed = assert_cmd::Command::new(&host)
+        .current_dir(thin_dir.path())
+        .env("POLINT_DELEGATED_FROM_HOST", "1")
+        .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+        .args(["check", "--format", "json"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&recursed.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("must be executed via `polint check`"),
+        "a delegated host does not delegate again, got: {stderr}"
+    );
+
+    // An engine that starts a thin host as an embedded one (with its private
+    // `--kind` argument) gets a clear error rather than a delegation it rejects.
+    let as_embedded = assert_cmd::Command::new(&host)
+        .current_dir(thin_dir.path())
+        .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
+        .args([
+            "check",
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+            "--kind",
+            "check",
+        ])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&as_embedded.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("as an embedded one"),
+        "a thin host started as an embedded one says so, got: {stderr}"
+    );
 }

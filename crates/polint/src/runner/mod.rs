@@ -354,6 +354,7 @@ fn parse_check_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Comm
 
 fn parse_inspect_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Command> {
     let mut index = 0;
+    let mut subcommand = false;
     while index < args.len() {
         let Some(token) = args[index].to_str() else {
             break;
@@ -367,9 +368,13 @@ fn parse_inspect_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Co
         }
         if token == "rule" {
             index += 1;
+            subcommand = true;
             break;
         }
         bail!("unrecognized `inspect` subcommand `{token}`");
+    }
+    if !subcommand {
+        bail!("missing `inspect` subcommand (`rule`)");
     }
 
     let mut out = InspectRuleArgs {
@@ -430,6 +435,8 @@ fn take_flag_value(
         && !token.starts_with("--")
     {
         *index += 1;
+        // `-j4` and `-j=4` both name 4.
+        let rest = rest.strip_prefix('=').unwrap_or(rest);
         return Ok(Some(rest.to_string()));
     }
     Ok(None)
@@ -637,13 +644,25 @@ fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
     if std::env::var_os("POLINT_DELEGATED_FROM_HOST").is_some() {
         bail!("thin-SDK rule host must be executed via `polint check`");
     }
+    let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // `--kind` is passed only by the engine. An engine that starts this host as
+    // an embedded one (through `cargo run`, after the binary could not be
+    // started directly) cannot run it; delegating back would only recurse.
+    if forward_args.iter().any(|arg| arg == "--kind") {
+        bail!(
+            "polint started this thin-SDK rule host as an embedded one, which it cannot run: \
+             the built rule host could not be started directly (for example, it needs a \
+             cargo runner or a dynamic loader path that only `cargo run` provides). Build the \
+             rule pack so its binary runs on its own, or depend on `polint` with a language \
+             feature to embed the engine"
+        );
+    }
     let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("polint"));
     ensure_engine_runs_this_sdk(&polint_bin)?;
     let self_exe =
         std::env::current_exe().context("failed to resolve thin-SDK rule host executable path")?;
-    let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let status = std::process::Command::new(&polint_bin)
         .args(&forward_args)
         .env("POLINT_DELEGATED_FROM_HOST", "1")
@@ -1146,4 +1165,139 @@ fn exit_code_for(diagnostics: &[crate::diagnostics::Diagnostic], fail_on: FailOn
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod parse_cli_tests {
+    use super::{Cli, Command, parse_cli};
+    use std::ffi::OsString;
+
+    fn parse(args: &[&str]) -> anyhow::Result<Cli> {
+        parse_cli(
+            std::iter::once("polint-local-rules")
+                .chain(args.iter().copied())
+                .map(OsString::from),
+        )
+    }
+
+    fn check(args: &[&str]) -> String {
+        let cli = parse(args).unwrap_or_else(|error| panic!("{args:?}: {error:#}"));
+        match cli.command {
+            Command::Check(check) => format!("jobs={:?} {check:?}", cli.jobs),
+            other => panic!("{args:?} parsed as {other:?}"),
+        }
+    }
+
+    fn error(args: &[&str]) -> String {
+        match parse(args) {
+            Ok(cli) => panic!("{args:?} should be refused, parsed as {:?}", cli.command),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn values_parse_the_same_separated_and_joined() {
+        for (separated, joined) in [
+            (
+                &["check", "--format", "json"][..],
+                &["check", "--format=json"][..],
+            ),
+            (
+                &["check", "--fail-on", "warn"],
+                &["check", "--fail-on=warn"],
+            ),
+            (&["check", "--profile", "ci"], &["check", "--profile=ci"]),
+            (&["check", "--color", "never"], &["check", "--color=never"]),
+            (
+                &["check", "--only-rule", "local/*"],
+                &["check", "--only-rule=local/*"],
+            ),
+            (
+                &["check", "--max-diagnostics", "3"],
+                &["check", "--max-diagnostics=3"],
+            ),
+            (&["check", "--jobs", "4"], &["check", "--jobs=4"]),
+            (&["check", "-j", "4"], &["check", "-j4"]),
+            (&["check", "-j", "4"], &["check", "-j=4"]),
+            (&["-j", "4", "check"], &["--jobs=4", "check"]),
+        ] {
+            assert_eq!(
+                check(separated),
+                check(joined),
+                "{separated:?} vs {joined:?}"
+            );
+        }
+        assert!(check(&["check", "-j4"]).starts_with("jobs=Some(\"4\")"));
+        assert!(check(&["check", "--format=json"]).contains("format: Json"));
+    }
+
+    #[test]
+    fn paths_follow_options_and_a_double_dash() {
+        let parsed = check(&["check", "--no-cache", "src", "--", "--not-a-flag"]);
+        assert!(parsed.contains("no_cache: true"), "{parsed}");
+        assert!(
+            parsed.contains(r#"paths: ["src", "--not-a-flag"]"#),
+            "{parsed}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_kept() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(b"bad\xffname".to_vec());
+        let cli = parse_cli(
+            ["polint-local-rules", "check"]
+                .into_iter()
+                .map(OsString::from)
+                .chain([path.clone()]),
+        )
+        .expect("parse");
+        let Command::Check(check) = cli.command else {
+            panic!("not a check");
+        };
+        assert_eq!(check.paths, vec![std::path::PathBuf::from(path)]);
+    }
+
+    #[test]
+    fn help_is_answered_at_every_level() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["check", "--help"],
+            &["check", "-h"],
+            &["inspect", "-h"],
+            &["inspect", "rule", "--help"],
+        ] {
+            let cli = parse(args).expect("help parses");
+            assert!(matches!(cli.command, Command::Help(_)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn inspect_needs_its_rule_subcommand() {
+        let cli = parse(&["inspect", "rule", "--format=json", "--rule", "local/*"])
+            .expect("inspect rule parses");
+        let Command::InspectRule(inspect) = cli.command else {
+            panic!("not inspect rule");
+        };
+        assert!(format!("{inspect:?}").contains("format: Json"));
+        assert_eq!(inspect.rule.as_deref(), Some("local/*"));
+        assert!(error(&["inspect"]).contains("missing `inspect` subcommand"));
+        assert!(error(&["inspect", "rules"]).contains("unrecognized `inspect` subcommand"));
+    }
+
+    #[test]
+    fn mistakes_are_refused_by_name() {
+        assert!(error(&[]).contains("missing subcommand"));
+        assert!(error(&["lint"]).contains("unrecognized subcommand `lint`"));
+        assert!(error(&["--verbose", "check"]).contains("unexpected argument `--verbose`"));
+        assert!(error(&["check", "--verbose"]).contains("unexpected argument `--verbose`"));
+        assert!(error(&["check", "--format"]).contains("missing value for `--format`"));
+        assert!(error(&["check", "-j"]).contains("missing value for `-j`"));
+        assert!(error(&["check", "--format=xml"]).contains("invalid `--format` value `xml`"));
+        assert!(error(&["check", "--fail-on", "info"]).contains("invalid `--fail-on`"));
+        assert!(error(&["check", "--max-diagnostics=many"]).contains("--max-diagnostics"));
+        assert!(error(&["inspect", "rule", "--rule"]).contains("missing value for `--rule`"));
+    }
 }
