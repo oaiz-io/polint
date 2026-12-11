@@ -3078,9 +3078,9 @@ mod tests {
     #[cfg(feature = "lang-typescript")]
     #[test]
     fn cfg_relations_are_derived_only_for_plans_that_read_them() {
-        // Reachability, dominance and control dependence rows are read by the
-        // control-flow queries and the data-flow evidence, never by call
-        // resolution: a calls plan lowers the CFG but derives none of them.
+        // The CFG and its reachability, dominance and control dependence rows
+        // are read by the control-flow queries and the data-flow evidence, never
+        // by call resolution: a TypeScript calls plan lowers no CFG at all.
         let temp = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             temp.path().join("app.ts"),
@@ -3120,6 +3120,81 @@ mod tests {
         assert!(!control_flow.db.cfg_functions().is_empty());
         assert!(!control_flow.db.cfg_reachability().is_empty());
         assert!(!control_flow.db.cfg_postdominators().is_empty());
+    }
+
+    /// Skipping CFG lowering for a plan that reads no control or data flow
+    /// changes no call fact: sites, targets and refined edges, with their tier
+    /// and status, equal those of a plan that lowers the CFG.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_calls_plan_without_cfg_lowering_resolves_calls_as_a_control_flow_plan_does() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("lib.ts"),
+            "export function helper(x: string) { return x; }\nexport class Box { open(v: string) { return helper(v); } }\n",
+        )
+        .expect("write lib.ts");
+        std::fs::write(
+            temp.path().join("app.ts"),
+            "import { helper, Box } from './lib';\nexport function run(input: string) {\n  const fnRef = helper;\n  const box = new Box();\n  if (input) { return fnRef(input); }\n  try { box.open(input); } finally { helper('done'); }\n  return [input].map(helper);\n}\n",
+        )
+        .expect("write app.ts");
+        let loaded = load_config(temp.path()).expect("default config loads");
+        let cache = Cache::new("", false);
+        let run = |capabilities: &[&str]| {
+            let plan = AnalysisPlan::from_capability_names_for_test(capabilities);
+            AnalysisKernel::run(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            })
+            .expect("kernel should run")
+        };
+        let call_facts = |output: &KernelOutput| {
+            let key = |id| output.db.resolve_stable_key(id).to_string();
+            let mut rows = Vec::new();
+            for site in output.db.call_sites() {
+                rows.push(format!(
+                    "site {} {:?} {:?}",
+                    key(site.stable_key),
+                    site.callee,
+                    site.status
+                ));
+            }
+            for target in output.db.call_targets() {
+                rows.push(format!(
+                    "target {} {:?} {:?} {:?}",
+                    key(target.stable_key),
+                    target.target_function,
+                    target.synthetic_target,
+                    target.algorithm
+                ));
+            }
+            for edge in output.db.refined_call_edges() {
+                rows.push(format!(
+                    "edge {} {:?} {:?} {:?}",
+                    key(edge.stable_key),
+                    edge.tier,
+                    edge.status,
+                    edge.target_function
+                ));
+            }
+            rows
+        };
+
+        let calls_only = run(&["call_graph"]);
+        let with_control_flow = run(&["call_graph", "control_flow"]);
+        assert!(
+            calls_only.db.cfg_functions().is_empty(),
+            "no CFG was lowered"
+        );
+        assert!(!with_control_flow.db.cfg_functions().is_empty());
+        let facts = call_facts(&calls_only);
+        assert!(facts.iter().any(|row| row.starts_with("edge ")));
+        assert_eq!(facts, call_facts(&with_control_flow));
     }
 
     #[cfg(feature = "lang-typescript")]
@@ -4567,6 +4642,83 @@ function setup() {
             "an edit computes again"
         );
         assert!(!edited.db.mir_bodies().is_empty());
+    }
+
+    /// A rule check's fast path stores call facts without their output digests.
+    /// An eager run over the same cache (as `polint facts` makes) never restores
+    /// that entry: it computes, and reports the digests an uncached eager run
+    /// reports. A second fast-path run still restores the fast path's entry.
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn an_eager_go_calls_run_never_restores_the_fast_paths_call_cache_entry() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        std::fs::write(
+            repo.join("go.mod"),
+            "module example.com/fastcache\n\ngo 1.22\n",
+        )
+        .expect("write go.mod");
+        std::fs::write(
+            repo.join("main.go"),
+            "package main\n\ntype speaker interface{ speak() string }\n\ntype dog struct{}\n\nfunc (dog) speak() string { return \"woof\" }\n\nfunc helper(value int) int { return value + 1 }\n\nfunc main() {\n\tvar s speaker = dog{}\n\t_ = s.speak()\n\tf := helper\n\t_ = f(helper(1))\n}\n",
+        )
+        .expect("write Go source");
+        let loaded = load_config(&repo).expect("default config loads");
+        let cached = Cache::new(temp.path().join("cache"), true);
+        let plan = AnalysisPlan::from_capability_names_for_test(&["calls"]);
+        let input = |cache| KernelInput {
+            loaded: &loaded,
+            cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &plan,
+            parallel: false,
+        };
+        let fast = || {
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(input(&cached))
+                .expect("fast-path run")
+        };
+
+        let first_fast = fast();
+        if !crate::go::semantic::process::typed_frontend_loaded_for_tests(&first_fast.db) {
+            eprintln!("skipping: the typed Go frontend loaded no package here");
+            return;
+        }
+        for provider in call_cache::CACHED_PROVIDERS {
+            assert_eq!(
+                provider_output(&first_fast, provider).cache_stats.hits,
+                0,
+                "{provider} computes on the first fast-path run"
+            );
+        }
+
+        let eager_over_fast_cache = AnalysisKernel::run(input(&cached)).expect("eager cached run");
+        // Digests name the cache a run used, so the comparison is an eager run
+        // over a cache the fast path never wrote.
+        let fresh = Cache::new(temp.path().join("fresh-cache"), true);
+        let eager_fresh = AnalysisKernel::run(input(&fresh)).expect("eager fresh run");
+        for provider in call_cache::CACHED_PROVIDERS {
+            let row = provider_output(&eager_over_fast_cache, provider);
+            assert_eq!(
+                row.cache_stats.hits, 0,
+                "{provider}: an eager run does not restore the fast path's entry"
+            );
+            assert_eq!(
+                row.output_digest,
+                provider_output(&eager_fresh, provider).output_digest,
+                "{provider}: an eager run over the fast path's cache reports real digests"
+            );
+        }
+
+        let second_fast = fast();
+        for provider in call_cache::CACHED_PROVIDERS {
+            assert_eq!(
+                provider_output(&second_fast, provider).cache_stats.hits,
+                1,
+                "{provider}: the fast path restores its own entry"
+            );
+        }
     }
 
     /// A data-flow run over unchanged Go sources restores the call facts too,

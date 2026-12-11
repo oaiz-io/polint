@@ -20,6 +20,10 @@ use tree_sitter::{Node, Parser};
 
 use crate::go::local_db::LocalFactDb;
 
+/// Names the layout of this cache's entries. They are stored in the positional
+/// binary format, which carries no field names: any change to the cached
+/// Go fact types (a field added, removed or reordered) changes this name,
+/// or an old entry decodes into the wrong fields.
 const GO_CACHE_SCHEMA: &str = "go-facts-v3";
 const GO_PROVIDER_ID: &str = "polint.go.syntax";
 const GO_SYNTAX_LAYER_SCHEMA: &str = "go-syntax-layer-v2";

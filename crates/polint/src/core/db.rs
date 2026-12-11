@@ -4586,8 +4586,6 @@ impl AnalysisDb {
         }
     }
 
-    /// Facts whose metadata is deferred and not yet recorded: the restored
-    /// syntax facts and the metric facts replaced after them.
     /// Enables the deep rule-check fast path: deep in-memory derived providers
     /// skip per-fact `FactMeta` hashing and full-table `output_digest`
     /// computation when neither validation, the semantic store, nor local
@@ -4605,6 +4603,8 @@ impl AnalysisDb {
         self.defer_syntax_metadata
     }
 
+    /// Facts whose metadata is deferred and not yet recorded: the restored
+    /// syntax facts and the metric facts replaced after them.
     pub(crate) fn deferred_syntax_metadata_len(&self) -> usize {
         let metrics = if self.deferred_metric_metadata {
             self.file_metrics().len()
