@@ -549,12 +549,15 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
+    let own_jobs = own_jobs_spec()?;
     let rpc = Arc::new(SnapshotRpcClient::new(reply)?);
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read snapshot {}", path.display()))?;
     release_inherited_snapshot_descriptor(path);
     let (header, data) = decode_snapshot_bytes(&bytes, |header| {
-        crate::jobs::install(snapshot_jobs_spec(header.jobs_threads));
+        crate::jobs::install(
+            own_jobs.unwrap_or(crate::jobs::JobsSpec::Count(header.jobs_threads.max(1))),
+        );
     })
     .with_context(|| format!("failed to decode snapshot {}", path.display()))?;
     // Release the raw snapshot buffer before running rules so peak RSS stays
@@ -609,17 +612,15 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
     Ok(0)
 }
 
-/// The worker count a thin host runs its rules with: `POLINT_JOBS` from its
-/// own environment, as an embedded host reads it, so a value a cargo `[env]`
-/// table forces applies to both; the engine's count when that is unset or
-/// unreadable.
+/// The worker count a thin host's own environment asks for, read as an
+/// embedded host reads `POLINT_JOBS`, so a value a cargo `[env]` table forces
+/// applies to both and an invalid one fails both; `None` when it is unset, and
+/// the host uses the engine's count.
 #[cfg(not(feature = "engine"))]
-fn snapshot_jobs_spec(engine_jobs: usize) -> crate::jobs::JobsSpec {
+fn own_jobs_spec() -> Result<Option<crate::jobs::JobsSpec>> {
     match std::env::var_os(crate::jobs::JOBS_ENV) {
-        Some(_) => {
-            crate::jobs::spec_from_env().unwrap_or(crate::jobs::JobsSpec::Count(engine_jobs.max(1)))
-        }
-        None => crate::jobs::JobsSpec::Count(engine_jobs.max(1)),
+        Some(_) => crate::jobs::spec_from_env().map(Some),
+        None => Ok(None),
     }
 }
 
@@ -656,7 +657,10 @@ fn run_check_command(args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
 fn run_check_command(_args: &CheckArgs, _rules: &[Rule]) -> Result<u8> {
     // `--kind` is passed only by the engine. An engine that starts this host as
     // an embedded one cannot run it; delegating back would only recurse.
-    if std::env::args_os().any(|arg| arg == "--kind") {
+    if std::env::args_os()
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--kind")
+    {
         bail!(
             "polint started this thin-SDK rule host as an embedded one, which it cannot run. \
              Either the installed polint predates thin-SDK rule hosts (install polint {sdk}), \
@@ -679,7 +683,7 @@ fn delegate_to_engine(command: &str) -> Result<u8> {
         bail!("thin-SDK rule host must be executed via `polint {command}`");
     }
     let forward_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let polint_bin = std::env::var_os("POLINT_ENGINE_BIN")
+    let polint_bin = std::env::var_os(crate::snapshot_protocol::ENGINE_BIN_ENV)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("polint"));
     ensure_engine_runs_this_sdk(&polint_bin)?;
