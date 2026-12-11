@@ -33,6 +33,13 @@ features of two dependencies that only the engine needs: `toml` parsing
 that uses either adds it to its own manifest, for example
 `toml = { version = "1", features = ["parse"] }`, and Cargo enables it for
 `polint` too. Structured evidence is written in schema key order in both modes.
+A rule pack that depends on `polint` with `default-features = false` and no
+language or `engine` feature builds the thin SDK, as `features = ["sdk"]` does.
+
+When a cargo config gives the rule host an `[env]` table (directly, through an
+`include`, or with a runner configured), `polint check` asks `cargo run` for the
+environment it would give the host and starts the host with that environment;
+the runner itself is not used to start it.
 
 If `polint check` fails while compiling `.polint/rules` with an MSRV error, align
 `rust-toolchain.toml` (or your CI image) with that MSRV, or pin the compiler for

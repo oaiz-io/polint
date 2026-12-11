@@ -172,6 +172,13 @@ impl Parse for RuleFnArg {
             let ident = input.parse::<Ident>()?;
             let tokens = quote! { #ident };
             (None, Some(ident), tokens)
+        } else if input.peek(Token![ref]) && input.peek2(Ident) && input.peek3(Token![:]) {
+            // `ref name` binds the view by reference, as a plain identifier
+            // pattern may.
+            let by_ref = input.parse::<Token![ref]>()?;
+            let ident = input.parse::<Ident>()?;
+            let tokens = quote! { #by_ref #ident };
+            (None, Some(ident), tokens)
         } else if input.peek(Token![mut]) && input.peek2(Ident) && input.peek3(Token![:]) {
             let mutability = input.parse::<Token![mut]>()?;
             let ident = input.parse::<Ident>()?;
@@ -757,6 +764,19 @@ mod tests {
                 .to_string()
                 .contains("kind must be `check` or `review`")
         );
+    }
+
+    /// Identifier patterns a rule may bind a fact view with, as before the
+    /// signature parser became hand-written.
+    #[test]
+    fn fact_view_parameters_accept_plain_and_ref_bindings() {
+        for source in ["files: SourceFiles<'_>", "ref files: SourceFiles<'_>"] {
+            let arg = syn::parse_str::<RuleFnArg>(source).expect("parse parameter");
+            let view = parse_view_param(&arg).expect("fact-view parameter");
+            assert_eq!(view.ident, "files", "{source}");
+        }
+        let arg = syn::parse_str::<RuleFnArg>("mut files: SourceFiles<'_>").expect("parse");
+        assert!(parse_view_param(&arg).is_err(), "`mut` stays rejected");
     }
 
     #[test]

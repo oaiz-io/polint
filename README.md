@@ -57,7 +57,11 @@ cargo install polint --no-default-features --features lang-typescript
 
 If a repository contains a language whose feature is disabled, polint reports a
 `polint/capability` diagnostic instead of running rules against placeholder
-facts. See [docs/CONSUMER-SETUP.md](docs/CONSUMER-SETUP.md) for the full matrix.
+facts. The `polint` CLI needs the `engine` feature, which each language feature
+enables; a CLI without either language is
+`cargo install polint --no-default-features --features engine`, because
+`--no-default-features` alone selects the rule-authoring SDK without the engine.
+See [docs/CONSUMER-SETUP.md](docs/CONSUMER-SETUP.md) for the full matrix.
 
 ## Quick start
 
