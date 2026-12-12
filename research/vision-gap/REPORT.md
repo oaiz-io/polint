@@ -1,41 +1,115 @@
 # polint 0.6.0 against the full vision, and the milestones to get there
 
 Date: 2026-12-12. Engine: polint 0.6.0 (`e04d0673`, `origin/main`).
-Host: `hermes-ax102`, 32 CPUs, shared, load 8 to 46 during the runs. `perf` is blocked, so cost is CPU seconds and peak RSS from `/usr/bin/time`.
+Host: `hermes-ax102`, 32 CPUs, shared. Load ranged from 8 to 282 during the runs. `perf` is blocked, so cost is given as CPU seconds and peak RSS from `/usr/bin/time`.
 
-This is a research report. It changes no engine code. One throwaway engine build was made outside the repository to test one cause (section 2.3); it is not in this branch.
+This is a research report. It changes no engine code. One throwaway engine build was made outside the repository to test one Go cause (appendix A). It is not in this branch.
+
+**Revision 2 (same day), on the owner's direction: TypeScript first.** The code polint must analyse is TypeScript/JavaScript:
+
+- the apps that customers build and run on OAIZ: React front ends and Node/Bun back ends on the OAIZ app SDK, which OAIZ scans and maintains;
+- OAIZ's own TS code.
+
+This revision measures that code, re-ranks the gaps and rewrites the milestones TS-first. Go is one milestone, at the end. The Go measurements of revision 1 stay, as background, in appendix A.
 
 ## TL;DR
 
-1. **The deep engine does not reach the first real user.** OAIZ runs 35 rules. None asks for a semantic view. They read raw source: 49 `SourceFiles` parameters, 58 regexes, and a 1,745-line hand-written Go scanner that re-derives functions, structs, routes, calls and imports. The route rule says of itself "it is not a call graph and it does not follow indirection through interfaces".
-2. **On OAIZ's own Go toolchain the deep Go views fail today.** With Go 1.27, polint 0.6.0 reports 5,265 `GoPackagesLoadFailed` diagnostics and blocks every rule that asks for `CallGraph`, `Routes` or Go `DataFlow`. Cause: the Go sidecar pins `golang.org/x/tools v0.49.0`, which cannot read Go 1.27 export data (version 5).
-3. **With a newer `x/tools` the views work on OAIZ, but they are expensive.** A throwaway build with `x/tools v0.53.0` loads OAIZ's backend: 30,163 functions, 515 routes (gin 442, Watermill 51, net/http 22), 489 of 515 handlers resolved, 201,051 call edges. The cost is 48.8 s cold, 21 to 30 s warm, and 4.9 GB peak. OAIZ's syntax-only check takes about 5 s warm and 0.87 GB. The first run after the change timed out at the 120 s default.
-4. **Go is near certified L4. TS/JS is not.** Go: summary-based taint with access paths and repository models; the taint corpus scores precision 94.6% and recall 100% (53 cases); L4 probes pass 10/10 and 20/20 twins. TS/JS: `DataFlow::flows` does not answer TS/JS. The L4 TS probes pass 5/10, and 4 of 20 must-not-report twins report.
-5. **The JS/TS call graph improved a lot since 0.5.9, with 0 wrong exact targets.** Tune set, no types: exact recall 63.9% (+16.4), exact + conservative recall 92.1% (+17.2). Held-out: exact 42.3% (+10.0), exact + conservative 92.4% (+4.4). Conservative precision went down on the tune set (60.6%, −7.4), mostly on zod. 8 edges are lost on express.
-6. **Three finished-looking layers are reachable only by tests:** the SQLite semantic store, package-graph export and stitch, and the correction layer. That breaks the owner's "No Side Engines" rule (an engine gain is done when a rule can use it). There is no `polint graph` command.
-7. **Recommended first milestone: "Deep Go views on OAIZ".** One PR makes the Go semantic frontend load modules built by current Go, makes a deep Go check on a 9,000-file repository fit normal check time, and ships three generic route, client and layering policies on typed views. Measure: packages loaded, deep-check cost on OAIZ, and agreement of ported rules with OAIZ's regex rules.
+1. **Corpus.** Three real customer apps found on this machine (Vite + React + react-router + react-query, two on `@oaiz/sdk`), the OAIZ app starter that new customer apps are built from, and the OAIZ web app (3,627 files). The JS bench supplies the accuracy numbers. The repository is public, so the customer apps are named A, B and C here, and only counts are given.
+2. **TS data flow gives a false "clean" answer.**
+   - On every app, `DataFlow::flows` answers "0 flows, complete, no unknowns", but polint has no TS flow program at all (`flow_queries.rs:24` answers Go only). At the same time, `RuleCtx::completeness()` says the `dataflow` capability is `Degraded` or `BudgetExceeded`.
+   - The TS L4 probes pass 5/10, and 4 of 20 must-not-report cases report.
+   - On the web app, a rule that requests `DataFlow` did not finish in 31 minutes (13.3 GB).
+3. **Calls into packages are not in the call graph.** On all five apps, 0 call edges end at a package export.
+   - The apps are checked in without `node_modules`. Calls to `@oaiz/sdk` (`client.from` at 41 sites, `client.auth.*` at 14, `client.rpc` at 7), to React hooks, to react-query, to the router and to `fetch` produce no edge.
+   - From 11% to 56% of an app's edges end at an unresolved symbol (56% on the web app).
+   - A rule about how an app uses the SDK cannot be written on `CallGraph` today.
+4. **The call graph on app code is mostly name-based, and its accuracy on app code is unmeasured.**
+   - Only 7% to 58% of call sites have an exact edge.
+   - On the web app, 72% of edges are resolved from names (`SetupAware/Syntactic`).
+   - MIR lowering reports everyday syntax as unsupported: `for-of`, `switch`, `try`, optional chaining, spread, `break`/`continue`, `do while`, class expressions, dynamic `import()`, JSX callback scheduling.
+   - The bench, which is library code: held-out exact recall 42.3% (+10.0 against v0.5.9), tune exact + conservative precision 60.6% (−7.4), 0 wrong exact targets, 8 express edges lost.
+5. **Warm runs give no reuse on a large TS app.** Web app, call graph only: cold 260 s, warm 269 s, edit 240 s, 9.6 GB. The small customer apps are cheap: 1.1 to 2.6 s and under 0.35 GB.
+6. **Types add almost nothing today, and new apps cannot get them.**
+   - The app starter and customer app C use TypeScript 7. The sidecar refuses TypeScript 7 because it has no stable programmatic API before 7.1.
+   - On the TypeScript 5 apps, types add 1 edge and cost 2.6 to 3.1 times the CPU of a cold run.
+   - On the bench, types add +0.3 points of recall.
+7. **What OAIZ needs to store per app is reachable only by tests.** The package-graph export, the stitch and the correction layer are test-only, and so is the SQLite store. That breaks "No Side Engines".
+8. **Recommended first milestone: M1 "App call graph you can trust", one PR.**
+   - Calls into packages become named edges, through SDK, React, router, react-query and `fetch` models stored as data.
+   - The MIR lowering gaps that app code hits are closed.
+   - TS data flow says "not answered" instead of "clean".
+   - The JS bench gets an app lane: app tests run under the call recorder.
 
 ## 1. Method and data
 
 | What | How | Data file |
 |---|---|---|
-| JS/TS call graph | `bench.py compare --base v0.5.9 --runs 1` with `POLINT_TS_TYPESCRIPT` (TypeScript 5.9.3), 15 packages, no-types and typed plans | [`data/js-bench-vs-0.5.9/compare.md`](data/js-bench-vs-0.5.9/compare.md), `compare.json` |
-| Capability probes, taint corpus | `cargo test -p polint --lib -- capability_probe_certification_rollup taint_corpus_meets_its_precision_and_recall_gate` with `GOTOOLCHAIN=go1.25.5` | [`data/probes-and-taint-corpus.log`](data/probes-and-taint-corpus.log) |
-| What OAIZ's rules use | parse of `.polint/rules/src/*.rs` at OAIZ `f5a0fec5cd` | [`data/oaiz-rule-census.json`](data/oaiz-rule-census.json) |
-| Deep Go views on OAIZ | a probe rule (`Functions` + `CallGraph` + `Routes`, one info diagnostic with counts) on an unmodified `git archive` of OAIZ, scope `core/**/*.go`, `POLINT_JOBS=4` | [`data/oaiz-deep-go-views.json`](data/oaiz-deep-go-views.json), [`data/probe-pack/`](data/probe-pack/) |
-| Thin-SDK rule-host build | `cargo build --release -j 4` of the probe pack into an empty target dir | same JSON |
-| Code state | reading the code at `e04d0673`; paths below | – |
+| TS apps | `polint check` with a census rule (`Functions` + `CallGraph` + `DataFlow`, one info diagnostic with counts). The web app was also run with a call-graph-only rule. Runs: cold, warm, one-file edit; no types and with TypeScript 5.9.3. `POLINT_JOBS=4`. | [`data/ts-apps.json`](data/ts-apps.json), [`data/ts-probe/`](data/ts-probe/) |
+| JS/TS call graph | `bench.py compare --base v0.5.9 --runs 1` with TypeScript 5.9.3, 15 packages, no-types and typed plans | [`data/js-bench-vs-0.5.9/compare.md`](data/js-bench-vs-0.5.9/compare.md) |
+| Probes and taint corpus | `cargo test -p polint --lib -- capability_probe_certification_rollup taint_corpus_meets_its_precision_and_recall_gate` | [`data/probes-and-taint-corpus.log`](data/probes-and-taint-corpus.log) |
+| OAIZ Go (background) | appendix A | [`data/oaiz-deep-go-views.json`](data/oaiz-deep-go-views.json), [`data/oaiz-rule-census.json`](data/oaiz-rule-census.json), [`data/probe-pack/`](data/probe-pack/) |
+| Code state | reading the code at `e04d0673` | – |
 
-Limits of the method:
+The TS corpus:
 
-- One run per measurement on a loaded, shared host. Wall time moves with load. Use CPU seconds and peak RSS to compare.
-- The bench's ± column is against **v0.5.9**, not against the merge-base. This branch has no code change, so the merge-base is the same engine and every ± would be 0. v0.5.9 is the engine that the last package-graph research (`ITERATION-2-RESEARCH.md`) measured.
-- The bench cost table covers only zod and async; that is what the default compare measures.
-- OAIZ is a private repository. This report gives counts and rule file names, no OAIZ code.
+| App | What it is | TS/JS files in scope | TypeScript |
+|---|---|---|---|
+| App starter | OAIZ's template for customer apps (Vite, React, `@oaiz/sdk`, the app kit) | 67 | 7 |
+| Customer app A | Vite, React, react-router, react-query, `@oaiz/sdk` | 110 | 5.9 |
+| Customer app B | Vite, React, react-router, react-query | 55 | 5.9 |
+| Customer app C | Vite, React, react-query, `@oaiz/sdk` | 207 | 7 |
+| OAIZ web app | `apps/web-app` at OAIZ `f5a0fec5cd` | 3,627 | catalog |
 
-## 2. Measured state of polint 0.6.0
+Decisions and limits of the method:
 
-### 2.1 JS/TS call graph (standard table, ± against v0.5.9)
+- **No customer app here has a Node or Bun back end.** Their only server files are test fixtures. So the server and route side of the brief is not measured. The OAIZ "Customer Apps Security" work (an app standard and stored facts per app) is not on this machine. This report uses only the brief's description of it.
+- **None of the checkouts has `node_modules`.** This is how the apps are stored, and it is the input OAIZ scans.
+- **Nothing measures whether the app edges are right.** There is no recorded oracle for app code. Counts of edges and tiers show coverage and claimed precision, not accuracy.
+- **Each measurement is one run on a loaded host.** Wall time moves with load; compare CPU seconds and RSS.
+- **The bench ± column is against v0.5.9, not the merge-base.** The merge-base is this branch's engine, so every ± would be 0.
+
+## 2. Measured state for TypeScript
+
+### 2.1 TS apps
+
+No types. One cold run each. For the web app, the numbers come from the call-graph-only rule.
+
+| Measure | Starter | App A | App B | App C | Web app |
+|---|---|---|---|---|---|
+| Functions | 517 | 939 | 591 | 1,658 | 58,186 |
+| Calls inside functions (`Functions::calls`) | 707 | 1,431 | 1,110 | 2,571 | 132,086 |
+| Call sites with at least one edge | 464 | 1,005 | 1,020 | 1,948 | 118,847 |
+| Call sites with an exact edge | 49 | 366 | 640 | 515 | 25,843 |
+| Exact sites per call (approximate) | 7% | 26% | 58% | 20% | 20% |
+| Edges | 465 | 1,090 | 1,020 | 2,034 | 120,760 |
+| Edges resolved from names (`*/Syntactic`) | 82% | 41% | 20% | 63% | 72% |
+| Edges to an unresolved symbol | 33% | 17% | 11% | 30% | 56% |
+| Edges to a package export (`External`) | 0 | 0 | 0 | 0 | 0 |
+| `DataFlow::flows` answer | 0 flows, complete, no unknowns | same | same | same | did not finish |
+| `dataflow` completeness from `RuleCtx` | Degraded | BudgetExceeded | BudgetExceeded | BudgetExceeded | – |
+| Cold wall / CPU s | 13.7 / 39.0 (includes rule-host build) | 1.7 / 2.3 | 2.0 / 2.4 | 2.6 / 3.5 | 260 / 227 |
+| Warm wall / CPU s | 0.6 / 0.7 | 1.1 / 1.3 | 1.2 / 1.3 | 1.8 / 2.1 | 269 / 220 |
+| One-file edit wall / CPU s | 0.7 / 0.8 | 1.2 / 1.4 | 1.2 / 1.3 | 2.0 / 2.4 | 240 / 220 |
+| Peak RSS | 0.14 GB warm | 0.25 GB | 0.19 GB | 0.34 GB | 9.6 GB |
+
+"Exact sites per call" divides sites with an exact edge by calls inside functions. Calls at module top level are not in the denominator, so this is a rough ratio, not a recall.
+
+Notes:
+
+- **Web app with a `DataFlow` parameter:** killed after 31 minutes wall and 18.4 CPU minutes, at 13.3 GB. The engine had finished its analysis, and the rule host was waiting on the data-flow queries. That cause is read from the process state, not proven.
+- **Why the customer apps report `BudgetExceeded`:** the control-flow dominance ceiling (250,000 pairs) is reached on apps of 55 to 207 files. That marks `call_graph` and `dataflow` as `BudgetExceeded`, even though the call graph does not read the full dominance relation. This should be checked; it may be a false alarm.
+- **Degradation reasons on the starter and the web app:** `module_graph: not_found` (imports that do not resolve without `node_modules`); `refined_calls`: dynamic property, missing import resolution, escaped object, inward parameter or `this`, `call/apply/bind`, dynamic import; and the MIR constructs listed in the TL;DR.
+- **How the apps call the SDK** (starter and apps A to C together): `client.from(` 41 sites, `client.auth.getUser/signIn/signOut/getSession(` 14, `client.rpc(` 7, `client.events.publish(` 2. `fetch(` appears in 9 app files and in 81 web-app files.
+- **Imports by package** (customer apps): `react` (163), `react-router-dom` (48), `@tanstack/react-query` (27), `@oaiz/sdk` (13), `lucide-react`, Radix UI. The `@/…` path alias is the most common import of all.
+
+With TypeScript 5.9.3 (apps A and B only; the others need TypeScript 7):
+
+| App | Change in edges | Cold wall / CPU s | Warm wall / CPU s |
+|---|---|---|---|
+| A | +1 `Conservative/TypeHierarchy`, −1 `Heuristic/Syntactic` | 14.4 / 7.1 (no types: 1.7 / 2.3) | 4.3 / 2.5 |
+| B | none | 7.1 / 6.4 (no types: 2.0 / 2.4) | 2.5 / 2.3 |
+
+### 2.2 JS/TS call graph on the bench (standard table, ± against v0.5.9)
 
 Pooled rows. The per-package rows are in [`compare.md`](data/js-bench-vs-0.5.9/compare.md).
 
@@ -47,233 +121,237 @@ Pooled rows. The per-package rows are in [`compare.md`](data/js-bench-vs-0.5.9/c
 | held-out | no types | exact | 42.3% | +10.0 | 100.0% | +0.0 | 59.4% | +10.7 |
 | held-out | no types | exact + conservative | 92.4% | +4.4 | 92.0% | **−0.9** | 92.2% | +1.8 |
 | held-out | no types | all | 92.4% | +1.1 | 92.0% | +0.1 | 92.2% | +0.6 |
-| tune | with types | exact | 63.9% | +16.4 | 100.0% | +0.0 | 78.0% | +13.6 |
 | tune | with types | exact + conservative | 92.4% | +15.7 | 60.6% | **−7.9** | 73.2% | +0.8 |
 | held-out | with types | exact + conservative | 92.5% | +3.6 | 91.9% | **−0.9** | 92.2% | +1.4 |
 
 Other results of the same run:
 
-| Measure | v0.5.9 → 0.6.0 |
-|---|---|
-| Wrong exact targets | 0 → 0 |
-| Edges lost | 8, all on express, no types and typed: `this.get('view')`, `'view engine'`, `'views'`, `'env'` → `lib/application.js:472`, "left all". Not explained by this report. |
-| Heuristic edges, no types | tune 49,644 → 7,531; held-out 334 → 4 |
-| zod CPU, no types / typed | 11.41 → 3.94 s / 30.74 → 11.14 s |
-| async CPU, no types / typed | 6.36 → 0.84 s / 20.68 → 2.91 s |
+- **Wrong exact targets:** 0 (v0.5.9: 0).
+- **Edges lost:** 8, all on express, in both plans: `this.get('view')`, `'view engine'`, `'views'`, `'env'` → `lib/application.js:472`. Not explained here.
+- **Heuristic edges (no types):** tune 49,644 → 7,531; held-out 334 → 4.
+- **CPU, no types:** zod 11.41 → 3.94 s; async 6.36 → 0.84 s.
 
-Reading (interpretation):
+Reading:
 
-- The tune-set loss in exact + conservative precision is mostly zod (43.0%, −42.4). `ITERATION-2-RESEARCH.md` explains it: the old walker was turned off, so 426 zod edges moved from the heuristic tier into the conservative tier, and three zod sites hold 127 of its 132 unobserved targets. The "all" tier on zod moved only −0.4.
-- Types add little now: +0.3 points of exact + conservative recall on the tune set. The typed plan costs about 3 times the CPU of the untyped plan on zod.
-- The held-out exact recall (42.3%) is still 21.6 points below tune (63.9%). Iteration 2 showed that this comes from the construct mix (`this`, parameters, other locals), not from overfitting.
+- The tune precision loss is zod (43.0%, −42.4). Turning off the old walker moved 426 zod edges from the heuristic tier into the conservative tier, and three zod sites hold 127 of its 132 unobserved targets (`ITERATION-2-RESEARCH.md`).
+- The bench is 15 npm libraries. None is a React app, so it says nothing about JSX, hooks or app-kit code.
 
-### 2.2 Probes and taint corpus
+### 2.3 TS data flow: probes
 
-| Suite | Go | TypeScript |
+| Suite | TypeScript | Go (for comparison) |
 |---|---|---|
-| L1 probes (positives, twins) | 4/4, 4/4 | 4/4, 4/4 |
-| L2 probes | 5/5, 5/5 | 5/5, 5/5 |
-| L3 probes | 6/6, 7/7 | 6/6, 7/7 |
-| L4 probes (seed set) | 10/10, 20/20 | **5/10, 16/20** |
-| Taint corpus | 53 cases: tp 53, fp 3, fn 0; precision 94.6%, recall 100% | no corpus |
+| L1 / L2 / L3 probes (positives, twins) | 4/4, 4/4 · 5/5, 5/5 · 6/6, 7/7 | same |
+| L4 probes (seed set) | **5/10, 16/20** | 10/10, 20/20 |
+| Taint corpus | **none** | 53 cases, precision 94.6%, recall 100% |
 
-The TS L4 failures: five positives not reported (helper taint `flow-01` to `flow-04`, refined-must `refined-10`), and four twins reported that must not be (unrealizable paths `flow-05` and `refined-09`, dynamically unreachable `reach-06` and `reach-08`).
+TS L4 failures:
 
-Caveat: the taint corpus is small and was written beside the solver. It is a regression net, not an independent accuracy claim.
+- 5 positives not reported: helper taint `flow-01` to `flow-04`, and `refined-10`.
+- 4 twins reported that must not be: unrealizable paths `flow-05` and `refined-09`, and dynamically unreachable `reach-06` and `reach-08`.
 
-### 2.3 Deep Go views on OAIZ
+TS data flow today goes through `FlowQuery` / `forbidden`, a bounded value-flow search (default depth 8, `sdk/policy.rs:588`). The summary solver with access paths and models (`analysis_neutral/taint/`) is language-neutral. Only Go lowers into it today (`go/flow.rs`).
 
-| Run | Wall s | CPU s | Peak RSS | Result |
-|---|---|---|---|---|
-| 0.6.0 as released, host Go 1.27.4 | 19.7 | 35.2 | 3.3 GB | Go semantic failed: 5,265 `GoPackagesLoadFailed` ("export data version 5 is greater than maximum supported version 4"); rule `capability_blocked` |
-| Throwaway build, `x/tools v0.53.0`, default 120 s timeout, first run | 145.5 | 660.2 | 3.7 GB | `GoSubprocessTimeout` at 120 s. Likely the first build of the sidecar and of Go's build cache for the new `x/tools` (not verified) |
-| Same build, timeout 30 min, empty polint cache | 48.8 | 145.0 | 4.9 GB | Analysed |
-| Same, warm (3 runs) | 20.6 / 21.6 / 29.7 | 27.7 / 28.6 / 36.3 | 4.87 GB | Analysed, same answer |
-| Same, one Go file edited (2 runs) | 30.2 / 49.3 | 39.7 / 46.7 | 4.9 to 5.0 GB | Analysed, same answer |
-| Reference: OAIZ's own 35 syntax rules, 0.6.0, whole repo, warm (from #171) | 4.80 | 12.41 | 0.87 GB | – |
-
-What the views return on OAIZ's backend (scope `core/**/*.go`, 4,116 files):
-
-| Fact | Count |
-|---|---|
-| Functions | 30,163 |
-| Routes | 515: HTTP 464, messages 51; gin 442, Watermill 51, net/http 22 |
-| Routes with complete path / complete middleware | 511 / 512 |
-| Handlers resolved to a function | 489 of 515 |
-| Routes with a middleware whose name contains `Auth` | 38 |
-| `Routes::complete()` | true |
-| Call edges | 201,051: `Exact/Static` 146,546; `SetupAware/VTA` 33,901; `Conservative/ClassHierarchy` 16,603; `Conservative/TypeHierarchy` 989; `Heuristic` 12 |
-| Edges to a function in the scan / to an external symbol | 103,332 / 94,719 |
-| `call_graph` completeness | `Degraded` (dynamic property, framework dispatch, missing semantic reference, unsupported syntax, defer, go, panic, recover, reflect, select) |
-
-Nothing here measures whether those routes and edges are right. No Go real-repository oracle exists in the repository; the Go x/tools oracle is partial (strategy 01, §5.3). Mark accuracy on OAIZ as **unmeasured**.
-
-### 2.4 Rule-host build
-
-The thin SDK (#171) makes a rule pack build without the engine. The probe pack builds from an empty target dir in **10.2 s wall, 29.6 CPU-s, 0.59 GB peak**. For scale: perf-6 measured 216 s and 3.6 GB for OAIZ's full pack on 0.5.10. That is a different pack (OAIZ also builds `regex` and `oxc_*` directly), so the two numbers are not a like-for-like ratio.
-
-### 2.5 What OAIZ's rules use
-
-| Measure | Value |
-|---|---|
-| polint pin in OAIZ's rule pack | `0.5.0` (current release 0.6.0) |
-| Rules / rule files / lines | 35 / 37 / 11,786 |
-| Largest files | `go_source.rs` 1,745 (a hand-written Go scanner), `endpoint_authority.rs` 1,206, `integration_tenant_isolation_tests.rs` 1,194, `integration_module_layers.rs` 754, `clickhouse_query_ownership.rs` 735 |
-| View parameters | `SourceFiles` 49, `Imports` 7, `ChangedFiles` 6, `ChangedFileRef` 5, `GoTests` 3, `StringLiterals`, `FileMetrics`, `FunctionMetrics`, `ComplexityMetrics` 1 each |
-| Parameters of a semantic view (`Symbols`, `References`, `ResolvedImports`, `Calls`, `CallGraph`, `ControlFlow`, `DataFlow`, `Routes`, `GoTypes`, …) | **0** |
-| `Regex::new` calls | 58 |
-
-`go_source.rs` re-derives what polint already has as views: `parse_functions` (`Functions`), `discover_routes` (`Routes`), `call_expressions` (`Calls`, `CallGraph`), `go_import_paths` and `import_specs` (`Imports`, `ResolvedImports`), `domain_interface_implementers` (`GoTypes`). Sections 2.3 and 2.5 together give the likely reason: when the views would have helped, they did not load on OAIZ's toolchain, and they cost several times a syntax check.
-
-## 3. Re-score: levels L2 to L6
+## 3. Re-score: levels L2 to L6, TypeScript first
 
 "Measured" means a number from this report or a named committed report. "Unmeasured" means the code exists and nothing measures it.
 
-| Level | Go | TS/JS | Status |
+| Level | TS/JS | Go (background) |
+|---|---|---|
+| L2 names and types | Oxc symbols and references, resolved imports and module graph; TypeScript checker sidecar for TS 4 to 6. **Certified by probes (5/5).** On apps without `node_modules`, package imports do not resolve (`module_graph: not_found`). TypeScript 7 gets no types. | Certified by probes. Fails on Go 1.27 modules (appendix A). |
+| L3 one function | MIR, CFG, dominance, six local domains, predicates bound. **Certified by probes (6/6, 7/7)**, but on app code MIR reports `for-of`, `switch`, `try`, optional chaining, spread, `break`/`continue`, `do while`, class expressions and JSX callback scheduling as unsupported. | Certified by probes. |
+| L4 across functions | Call graph with exact and conservative tiers. **Measured on the bench (section 2.2); unmeasured on app code.** Data flow: a bounded search only; `DataFlow::flows` answers nothing and says it is complete. **Partial: probes 5/10, 16/20; no corpus.** | Near-certified: summary taint, probes 10/10, corpus 94.6% / 100%. |
+| L5 heap and selective sensitivity | Field-sensitive Andersen; closure-factory copies (#171, async precision +6.6); package graphs with stitch, **test-only**. No L5 probes. | VTA, access paths. |
+| L6 feasibility | Absent. | Absent. |
+
+## 4. Re-score: axes A to G, for TypeScript
+
+The grades use the 0 to 3 scale of `research/strategy/01-capability-ladder.md` §3.
+
+| Axis | 2026-09 | 0.6.0, TS | Evidence |
 |---|---|---|---|
-| L2 names and types | Symbols, references, resolved imports, module graph, `GoTypes`, `GoTypeDecls` from the `go/packages` sidecar (`crates/polint/src/sdk/go_types.rs`, `sdk/facts.rs`) | Oxc symbols and references, resolved imports, module graph; TypeScript checker sidecar for call types (`crates/polint/src/ts/types/`) | **Certified by probes** (5/5 each). Fails on Go 1.27 modules today (section 2.3). |
-| L3 one function's flow | MIR with terminators, CFG, dominance, six local domains; branch predicates bound (`go/mir/lower.rs:465`, `ts/mir/lower.rs:533`) | same | **Certified by probes** (6/6, 7/7 each). |
-| L4 across functions | Taint solver with summaries per (body, entry fact), reused across callers, k-limited access paths, models as data, step budgets and a deadline reported as unknowns (`analysis_neutral/taint/mod.rs`, `taint/solver.rs`); typed call graph with static, VTA, CHA and type-hierarchy edges; `Routes` for gin, chi, net/http, Watermill and repo models | Call graph with exact and conservative tiers from points-to (`ts/points_to.rs`), types as a filter; data flow only through `FlowQuery` / `forbidden`, a bounded value-flow search (default depth 8, `sdk/policy.rs:588`); `DataFlow::flows` answers Go only (`flow_queries.rs:24`) | **Go: near certified** (probes 10/10, 20/20; taint corpus P 94.6%, R 100%), real-repo accuracy unmeasured. **TS/JS: partial** (probes 5/10, 16/20; no taint corpus). Call graph measured (section 2.1). |
-| L5 heap and selective sensitivity | VTA for function values and interfaces; field and access-path taint | Field-sensitive Andersen; closure-factory copies as selective context sensitivity (#171); per-package graphs with stitch (`ts/points_to/package_graph/stitch.rs:148`) | **Partial.** Closure copies measured inside #171 (async precision +6.6). Stitch measured only in iteration 1 (stitch cost 7 to 10% of whole analysis) and only reachable from tests. No L5 probes exist. |
-| L6 feasibility | Predicates bound, nothing reads them for feasibility | same | **Absent.** |
+| A. Honesty | 2 | **2** | Every edge has a tier, and `RuleCtx::completeness()` gives reasons. But TS `DataFlow::flows` claims "complete" with no TS program, and a CFG dominance ceiling marks `call_graph` `BudgetExceeded` on every customer app. (Go would grade 3.) |
+| B. Scale | 1 | **1** | Call graph on a 3,627-file app: 260 s, 9.6 GB. Data flow on the same app did not finish in 31 minutes. Small apps take 1 to 3 s. |
+| C. Latency | 1 | **1** | Web app warm 269 s = cold. Small apps are 1 to 2 s warm because they are small. The SQLite store is test-only. |
+| D. Framework models | 1 | **1** | Built-in platform model (`crates/polint/models/platform/javascript.toml`) and hard-coded recognizers (express, fastify, next, nest and others). No models for React, react-router, react-query, `@oaiz/sdk` or `fetch`. Repo adaptation models load from `.polint/models` but are not documented for users. (Go: 2.) |
+| E. Evidence | 2 | **1 to 2** | `evidence_v1` paths on `forbidden` results; edge tier and algorithm. With no TS flows, there is little to show. |
+| F. Authoring | 3 | **3** | Typed rules, a thin SDK (a pack builds in 10.2 s), `new-rule` templates for TS data-flow policies. The views do not yet answer the questions those templates ask on apps. |
+| G. Measurement | 1 | **2** | Bench with tiers, held-out set and outside tools; probes. Missing: an app lane, a TS taint corpus, a measured models delta. |
 
-## 4. Re-score: axes A to G
-
-Grades use the 0 to 3 scale of `research/strategy/01-capability-ladder.md` §3.
-
-| Axis | 2026-09 (v0.3.3) | 0.6.0 | Evidence |
-|---|---|---|---|
-| A. Honesty | 2 | **3** | `RuleCtx::completeness()` (`core/rule.rs:252`, #112) returns per-capability `Complete` / `Degraded` with reasons, seen on OAIZ (section 2.3); every call edge has precision and algorithm; `FlowAnswer::is_complete` and unknowns. Gap: a Go load failure becomes 5,265 diagnostics instead of one named cause. |
-| B. Scale | 1 | **1 to 2** | excalidraw full pipeline 5.5 GB / 235 s (#110, not re-measured). OAIZ deep Go: 48.8 s cold, 4.9 GB (section 2.3). Budgets and deadlines are reported, not silent. Not measured: grafana; a runtime memory ceiling. |
-| C. Latency | 1 | **1** | Whole-layer binary cache (#171). A deep warm run on OAIZ is 21 to 30 s, an edit 30 to 49 s: not proportional to the change. SQLite store is test-only (`analysis_kernel/store/mod.rs:7-10`). No summary frontier. |
-| D. Framework models | 1 | **2 for Go, 1 for TS/JS** | Go: documented repo models `.polint/models/*.toml` with `[[go_route]]` and `[[go_flow_source|sink|sanitizer|opaque|propagator]]`, validated, in the digests (`go/route_models.rs`, `go/flow_models.rs`, `docs/facts/routes.md`, `docs/facts/data-flow.md`). TS/JS: the platform model is built in; repo adaptation models load from `.polint/models` (`analysis/semantic_graph/provider.rs:29`) but are not documented as a user surface. No measured default-versus-extended delta. |
-| E. Evidence | 2 | **2** | `evidence_v1` on flows with located steps (`sdk/dataflow.rs:380`); edges carry tier and algorithm. No slices for agents (`analysis_neutral/slicing` has no SDK view). |
-| F. Authoring | 3 | **3** | Typed rules, capabilities from parameters, `polint new-rule`, `test`, `facts`, `inspect`, `explain`, `unknowns`; thin SDK builds a pack in 10.2 s. But the first user writes regex rules (section 2.5), so the authoring path does not yet lead agents to the deep views. |
-| G. Measurement | 1 | **2** | JS bench with tiers, held-out set and outside tools; capability probes L1 to L4; Go taint corpus; manual `eval-gate` and `bench-run` workflows; `make js-bench-compare` standard table. Missing: TS taint corpus, any real-repo Go accuracy, competitor runs on taint, mutation suite. |
-
-One-line placement: **polint 0.6.0 is certified L3 for both languages, near-certified L4 for Go, partial L4 for TS/JS with a strong call graph, partial L5, no L6.** The axes are strong on honesty and authoring and weak on latency. The main defect is reach: the first user cannot load the deep Go views, and its rules do not use them.
+**Placement for TS/JS:** certified L3; L4 for the call graph on libraries but unmeasured on apps; L4 data flow missing; partial L5 in tests only; no L6. Today the engine answers "who calls this function in my app" with name-based edges. It does not answer "where does this SDK call or user value go".
 
 ## 5. Old plan items: status
 
-Status words: **done** (in code and reachable by users), **partly**, **test-only** (in code, reachable only by tests or the bench), **open**, **obsolete** (replaced by a later decision; the replacement is named).
+Status words:
+
+- **done**: in code and reachable by users;
+- **partly**;
+- **test-only**: in code, reachable only by tests or the bench;
+- **open**;
+- **obsolete**: replaced by a later decision; the replacement is named.
+
+M-numbers refer to section 7.
 
 | Item | Source | Status | Evidence or replacement |
 |---|---|---|---|
-| PR 1–4, 6–11, 17: kernel, provenance, eval harness, snapshots and keys, manifests and `polint test`, semantic index, module topology, MIR, CFG, direct calls, type/value/alias substrate | `research/ROADMAP.md` 22-PR list | done | Phases 20 to 36; the unchecked boxes are stale |
-| PR 5 SQLite store | 22-PR list | test-only | `analysis_kernel/store/mod.rs:7-10`: "Production never enables the store". Persistence ships as the binary layer cache (#171) |
+| PR 1–4, 6–11, 17: kernel, provenance, eval harness, snapshots and keys, manifests and `polint test`, semantic index, module topology, MIR, CFG, direct calls, type/value/alias substrate | `research/ROADMAP.md` 22-PR list | done | Phases 20 to 36. The unchecked boxes are stale. |
+| PR 5 SQLite store | 22-PR list | test-only | `analysis_kernel/store/mod.rs:7-10`. Persistence ships as the binary layer cache (#171). Reaches users in M5. |
 | PR 12 abstract domains | 22-PR list | partly | Six local domains; no interprocedural lifting |
-| PR 13 summaries | 22-PR list | partly | Go taint summaries with access paths; TS/JS summaries are whole-parameter |
-| PR 14 demand queries, SCC cache | 22-PR list | partly | `analysis_neutral/demand` exists; no persisted summaries |
-| PR 15 extension sink | 22-PR list | partly | Host side only; no author surface or CLI |
-| PR 16 entrypoints | 22-PR list | done for Go, partly for TS/JS | `Routes` (Go) with repo models; TS recognizers hard-coded |
-| PR 18 refined call providers | 22-PR list | obsolete | Replaced by one `CallGraph` view with tiers (#156, #167) |
-| PR 19 data flow | 22-PR list | done for Go, partly for TS/JS | `DataFlow::flows` Go only |
-| PR 20 slicing and evidence | 22-PR list | evidence done; slicing test-only | No slice view |
-| PR 21 benchmark adapters, gates | 22-PR list | done, gates obsolete | Owner rule 2026-12-03: no gates, no fixed targets; `make js-bench-compare` reports |
-| PR 22 public SDK views | 22-PR list | done, open for `Effects` | `CallGraph`, `Routes`, `DataFlow::flows`, `GoTypes`; no `Effects` |
-| Stage 0: on-demand oracle gate | strategy 03 | done | #109 `eval-gate.yml` |
-| Stage 0: probe suite v1 | strategy 03 | done | #111; section 2.2 |
-| Stage 0: taint corpus v0 | strategy 03 | partly | 53 Go cases; no TS; SecBench.js not scored |
-| Stage 0: scale root cause | strategy 03 | done for excalidraw; open for OAIZ deep | #110, #124; section 2.3 |
-| Stage 0: completeness accessor; bind predicates | strategy 03 | done | #112 |
-| Stage 0: Phase 65 close | strategy 03 | obsolete | Store disabled in production; see Phase 65 below |
-| Stage 1: TS type sidecar | strategy 03 | done, small effect | #121; +0.3 points recall now (section 2.1) |
-| Stage 1: IFDS tabulation | strategy 03 | done for Go, open for TS/JS | `taint/solver.rs` summaries per (body, entry fact) |
-| Stage 1: access-path summaries | strategy 03 | done for Go, open for TS/JS | `taint/mod.rs` "k-limited access paths" |
-| Stage 1: models as data v1 | strategy 03 | done for Go, open for TS/JS | section 4, axis D |
-| Stage 1: Phase 66 ingest | strategy 03 | obsolete | See Phase 66 |
-| Stage 1: taint corpus v1 (150–200 cases) | strategy 03 | partly | 53 cases, Go only |
-| Stage 2: summary manifests, invalidation frontier, warm review | strategy 03 | open | Milestone M4 |
-| Stage 2: dependency package summaries | strategy 03 | test-only | Package-graph export and stitch are not called outside tests; `node_modules` is excluded in the default config (`config/mod.rs:294`, `:333`) |
-| Stage 2: internal query engine | strategy 03 | obsolete | "No Side Engines": queries are methods on SDK views (`CallGraph::callers`, `paths`, `reachable`) |
-| Stage 2: runtime envelope | strategy 03 | partly | Go 120 s subprocess timeout, flow deadline 120 s, budgets reported; no memory ceiling |
-| Stage 3: parallel SCC closure, solver | strategy 03 | partly | Dense Tarjan, rayon chunks (#171) |
-| Stage 3: grafana inside an envelope | strategy 03 | open, unmeasured | – |
-| Stage 3: `polint graph` CLI | strategy 03 | open | No `graph` command (`cli/mod.rs:176`) |
+| PR 13 summaries | 22-PR list | partly | Go: taint summaries with access paths. TS/JS: whole-parameter summaries (M2). |
+| PR 14 demand queries, SCC cache | 22-PR list | partly | `analysis_neutral/demand`; no persisted summaries (M5) |
+| PR 15 extension sink | 22-PR list | partly | Host side only (M3) |
+| PR 16 entrypoints | 22-PR list | partly for TS/JS, done for Go | TS recognizers are hard-coded; no React or SDK models (M1, M3) |
+| PR 18 refined call providers | 22-PR list | obsolete | One `CallGraph` view with tiers (#156, #167) |
+| PR 19 data flow | 22-PR list | partly for TS/JS, done for Go | `DataFlow::flows` is Go only (M2) |
+| PR 20 slicing and evidence | 22-PR list | evidence done; slicing test-only | – |
+| PR 21 benchmark adapters, gates | 22-PR list | done; gates obsolete | Owner rule 2026-12-03: no gates, no fixed targets |
+| PR 22 public SDK views | 22-PR list | done; `Effects` open | – |
+| Stage 0: oracle gate, probe suite, completeness accessor, bound predicates | strategy 03 | done | #109, #111, #112 |
+| Stage 0: taint corpus v0 | strategy 03 | partly | 53 Go cases; no TS (M2) |
+| Stage 0: scale root cause | strategy 03 | done for excalidraw; open for TS apps | 9.6 GB web app (M5) |
+| Stage 0: Phase 65 close | strategy 03 | obsolete | Store disabled in production |
+| Stage 1: TS type sidecar | strategy 03 | done, small effect, no TS 7 | #121; +0.3 points on the bench, +1 edge on apps (M7) |
+| Stage 1: IFDS tabulation; access-path summaries | strategy 03 | done for Go; open for TS/JS | M2 |
+| Stage 1: models as data v1 | strategy 03 | done for Go; open for TS/JS | M1 built-in, M3 user surface |
+| Stage 1: Phase 66 ingest | strategy 03 | obsolete | The stored unit is the package graph |
+| Stage 1: taint corpus v1 | strategy 03 | partly | Go only (M2) |
+| Stage 2: summary manifests, frontier, warm review | strategy 03 | open | M5 |
+| Stage 2: dependency package summaries | strategy 03 | test-only | Export and stitch have no non-test caller (`ts/points_to/package_graph/stitch.rs:148`) (M4) |
+| Stage 2: internal query engine | strategy 03 | obsolete | "No Side Engines": queries are view methods |
+| Stage 2: runtime envelope | strategy 03 | partly | Budgets and deadlines reported; no memory ceiling; TS data flow on the web app runs unbounded in practice (M2) |
+| Stage 3: parallel SCC closure and solver | strategy 03 | partly | #171 |
+| Stage 3: `polint graph` CLI | strategy 03 | open | M6 |
 | Stage 3: thin-SDK rule host | strategy 03 | done | #171; 10.2 s pack build |
-| Stage 3: lexical search | strategy 03 | obsolete | Designated cut; no user asked for it |
-| Stage 4: selective object sensitivity | strategy 03 | partly | Closure-factory copies (#171) |
-| Stage 4: VTA-grade Go narrowing | strategy 03 | done, unmeasured on real repos | 33,901 VTA edges on OAIZ |
-| Stage 4: IDE lifting; typestate; `Effects` view; agent-authored models and extension CLI | strategy 03 | open | – |
-| Stage 5: feasibility; under-approximate review; differential publication; mutation suite; cross-language boundary | strategy 03 | open | – |
-| Phase 65 generation manifest | `.planning` v2.0 | obsolete | Landed (#94), then disabled in production; the stored unit is now the package graph and the layer cache |
-| Phase 66 fact and graph ingest | `.planning` v2.0 | obsolete | Same reason |
-| Phase 67 summary persistence, frontier, warm review | `.planning` v2.0 | open | Milestone M4 |
-| Phase 68 internal query engine | `.planning` v2.0 | obsolete | "No Side Engines"; view methods |
-| Phase 69 public `polint graph` CLI | `.planning` v2.0 | open | Milestone M5 |
-| Phase 70 lexical search | `.planning` v2.0 | obsolete | Cut |
-| Phase 71 recovery, pruning, scale gates | `.planning` v2.0 | partly | Layer-cache orphan GC (#171); the rest moves to M4 |
-| Phases 72–77 measurement, read all code, call rule and budgets, lower value flow, scale and tiers, types in the solver | `.planning` v2.1 | done | #156, #160, #167; summaries record acceptance gaps; section 2.1 |
-| Phase 78 package graph v0 and stitch | `.planning` v2.1 | test-only | `ts/points_to/package_graph/stitch.rs:148`; callers are tests |
-| Phase 79 correction layer | `.planning` v2.1 | test-only | `analysis_neutral/package_graph/corrections.rs`; callers are tests |
+| Stage 3: grafana envelope; lexical search | strategy 03 | open; obsolete | – |
+| Stage 4: selective object sensitivity | strategy 03 | partly | Closure-factory copies (#171) (M7) |
+| Stage 4: VTA-grade Go narrowing | strategy 03 | done, unmeasured | Appendix A |
+| Stage 4: IDE lifting, typestate, `Effects`, agent-authored models and extension CLI | strategy 03 | open | M3, M7 |
+| Stage 5: feasibility, review mode, differential publication, mutation suite, cross-language boundary | strategy 03 | open | M7 |
+| Phases 65, 66, 68, 70 | `.planning` v2.0 | obsolete | Store off in production; "No Side Engines"; cut |
+| Phase 67 summary persistence, frontier, warm review | `.planning` v2.0 | open | M5 |
+| Phase 69 public `polint graph` | `.planning` v2.0 | open | M6 |
+| Phase 71 recovery, pruning, scale gates | `.planning` v2.0 | partly | Layer-cache orphan GC (#171); the rest is in M5 |
+| Phases 72–77 package-graph iteration 1 and types in the solver | `.planning` v2.1 | done | #156, #160, #167 |
+| Phase 78 package graph v0 and stitch | `.planning` v2.1 | test-only | M4 |
+| Phase 79 correction layer | `.planning` v2.1 | test-only | M4, M5 |
 
-## 6. The largest gaps, ranked by value to users
+## 6. The largest gaps, ranked by value to agents writing rules for TS apps
 
-Users here are agents writing repo-local rules, and OAIZ as the first real user.
-
-| Rank | Gap | Why it ranks here |
-|---|---|---|
-| 1 | **Deep Go views do not load on current Go** (`x/tools v0.49.0`, section 2.3) | Every OAIZ rule that would use `Routes`, `CallGraph` or Go `DataFlow` is blocked. The failure shows as 5,265 diagnostics, not one cause. Cheap to fix, and it unblocks everything else for Go users. |
-| 2 | **Deep checks are slow and heavy on a real repo** (48.8 s cold, 21–30 s warm, 4.9 GB, against ~5 s and 0.87 GB for syntax rules) | An agent or CI pays this on every check once one rule asks for a deep view. A 120 s default timeout fails the first run. |
-| 3 | **The authoring path does not lead to the views** (0 of 35 OAIZ rules; a 1,745-line Go scanner; OAIZ pins 0.5.0) | The product thesis is typed views instead of prompt rules and regex. Regex rules miss interfaces and indirection, which OAIZ's own route rule states. |
-| 4 | **TS/JS data flow is not on the summary solver** (L4 TS probes 5/10, 4 false twins; no TS taint corpus) | OAIZ has 11,223 TS files (perf-6 A). TS security and data policies get a bounded search that misses helpers and reports unrealizable paths. |
-| 5 | **Dependencies are not in user runs** (package graphs test-only; `node_modules` excluded) | Calls into libraries stay open or external; 94,719 of OAIZ's backend edges end at an external symbol. The package-graph work does not yet reach a rule. |
-| 6 | **No warm reuse of deep work** (store test-only; edit run 30–49 s) | Needed before deep rules can run in an agent's edit loop. |
-| 7 | **No graph queries for agents** (no `polint graph`) | Agents writing rules must guess what the facts contain; `polint facts sample` shows rows, not callers or paths. |
-| 8 | **TS/JS framework models are not a user surface** | The extension thesis for the larger language at OAIZ. |
-| 9 | **L5/L6 precision** (tune conservative precision 60.6%: zod 43%, async 80.6%, underscore 50.1%; no feasibility) | Matters for exact-tier rules and false positives, but after reach and data flow. |
-| 10 | **No independent accuracy claim** (no real-repo Go oracle, no TS taint corpus, no competitor taint runs) | Needed to trust and publish; each milestone above must add its own measurement first. |
+| Rank | Gap | Measured | Why it ranks here |
+|---|---|---|---|
+| 1 | **Calls into packages are invisible** | 0 package-export edges on five apps; 11–56% of edges end at an unresolved symbol; SDK, React, react-query, router and `fetch` calls have no edge | An app policy is almost always about the SDK, the network or the framework: "read data only through `useRows`", "no `fetch` to other hosts", "sign-in before `client.from`". None of these can be written on `CallGraph` today. |
+| 2 | **TS data flow is missing and claims to be complete** | `flows`: 0 flows, complete; L4 TS probes 5/10, 16/20; web app did not finish in 31 min | Security work on customer apps needs source-to-sink questions. A false "clean" is the worst answer an engine can give, by the repository's own rule. |
+| 3 | **App code is resolved by name, through lowering gaps, and nothing measures it** | Exact sites per call 7–58%; 72% name-based edges on the web app; 10 everyday constructs unsupported in MIR; no app lane | Rules choose a tier. If app code rarely gets exact edges, exact-tier rules miss, and nobody can see how much. |
+| 4 | **No framework or SDK models for TS, and no user surface for them** | No React, router, react-query, `@oaiz/sdk` or `fetch` models; repo models undocumented | The SDK is OAIZ's own. A model of it serves every customer app, and agents need to add models for each app's wrappers. |
+| 5 | **Dependencies and stored per-app facts are test-only** | Export, stitch and correction layer reachable from tests only; apps have no `node_modules` | OAIZ wants stored polint facts per app. A package graph per dependency version also turns "unresolved symbol" into real edges. |
+| 6 | **No warm reuse on a large TS app** | Web app warm 269 s = cold; edit 240 s; 9.6 GB | Blocks deep rules on OAIZ's own front end in CI and the edit loop. Small customer apps are not affected. |
+| 7 | **No graph queries for agents** | No `polint graph` | An agent cannot ask "what calls `client.rpc`" before it writes a rule. |
+| 8 | **Types: no TS 7, little gain on TS 5 without `node_modules`** | +1 edge on apps, +0.3 points on the bench, 2.6–3.1 times cold CPU; starter on TS 7 | Types become worth more after M4, when `.d.ts` files come from stitched package graphs. |
+| 9 | **Precision (L5, L6)** | Tune conservative precision 60.6% (zod 43%, underscore 50.1%); 8 lost express edges | Matters after reach and data flow. |
+| 10 | **Go deep views** | Appendix A | OAIZ's backend rules need them, but the owner's priority is TS. |
 
 ## 7. Milestones for the Linear project "polint: full vision"
 
-In dependency order. No issues, no dates, no targets. The rule for every milestone: maximise the measurement, with no regression in precision, recall or speed on the existing suites (JS bench per package and tier, probes, taint corpus, OAIZ check cost), and 0 wrong exact targets.
+In dependency order. M1 to M7 are TypeScript milestones; M8 is Go. No issues, no dates, no targets. The rule for every milestone: maximise its measurement, with no regression in precision, recall or speed on the existing suites (JS bench per package and tier, held-out set, probes, taint corpora, app cost) and 0 wrong exact targets.
+
+No Go item is a hard prerequisite for a TS goal. The summary taint solver is language-neutral (`analysis_neutral/taint/`); TS needs its own lowering into it, not anything from the Go frontend.
 
 | # | Name | Goal (what a user can do after it) | Measurement | Depends on | Main risk |
 |---|---|---|---|---|---|
-| M1 | **Deep Go views on OAIZ** | Write route, client, layering and data-flow rules for a 9,000-file Go repo on current Go with `Routes`, `CallGraph`, `GoTypes` and `DataFlow`, in normal check time. | Go packages loaded / failed on OAIZ; deep check cold, warm, edit wall, CPU, RSS on OAIZ `core`; ported-rule agreement with OAIZ's regex rules (same / new / lost, each new or lost case judged); rule lines and regex count after the port | none | Whole-program load of ~5,000 packages stays heavy; real-repo accuracy has no oracle |
-| M2 | **TS/JS data flow on the summary solver** | Ask `DataFlow::flows` about TS/JS: a request value through helpers to a sink, with paths, unknowns and repo models. | L4 TS probes (5/10, 16/20 today); a new TS taint corpus with a held-out half, P and R; JS bench unchanged; CPU on bench packages | M1 (shared solver changes measured on Go first) | JS dynamic code makes summaries imprecise; unrealizable-path reports |
-| M3 | **Dependencies analysed once, stitched in every run** | Rules see edges and flows through `node_modules` and Go module dependencies, and each dependency version is analysed once per machine. | Edges ending at an external symbol on OAIZ and the bench trees; bench recall on whole trees; composition test (stitched = whole); cold and warm cost; stored size per MB of source (3.4 MB/MB in iteration 1) | M2 (package graphs must carry flow summaries) | Stored size; identity stability across versions |
-| M4 | **Warm deep runs proportional to the change** | Keep deep rules on in the edit loop and CI: an edit recomputes the changed packages and the summaries that depend on them. | OAIZ deep warm and one-file-edit wall, CPU, RSS (21–30 s and 30–49 s today); recompute-set size; cold and warm output byte-identical | M1, M3 | Stale reuse gives wrong results; invalidation inputs missed |
-| M5 | **Agents query the graph** | Ask `polint graph callers/callees/paths/routes/flows` from the shell, with the same answers the SDK views give, before writing a rule; generated skill text steers to typed views. | Answer parity with the views (tests); warm latency on OAIZ; agent trials: port a regex rule to views, count passes and iterations | M4 (latency) | A public CLI contract that must stay supportable |
-| M6 | **Selective precision (L5, L6)** | Write exact-tier rules on callback-heavy JS and guard rules proven on every path, with fewer false positives. | Conservative precision per bench package (zod 43%, async 80.6%, underscore 50.1% today); L5 and L6 probes (new); taint-corpus twins; cost | M2, M4 | Cost growth; lost recall |
-| M7 | **Published accuracy** | Hand a skeptic reproducible numbers against Jelly, CodeQL and Semgrep on public corpora, and a mutation suite. | Differential tables with adjudicated disagreements; mutation catch rate; all lanes reproducible from a clone | M2, M6 | Licences of competitor tools; adjudication effort |
+| M1 | **App call graph you can trust** | Write a rule about what an app's code calls, including `@oaiz/sdk`, React hooks and JSX handlers, react-query, the router and `fetch`, on an app checked in without `node_modules`, and read a tier on every edge. A TS data-flow question says it was not answered instead of "clean". | New app lane in the JS bench: app tests under the call recorder, recall and precision per tier. Per app: call sites with an edge, sites with an exact edge, edges to unresolved symbols, edges to named package exports. Bench per package and tier; app cost. | none | The recorder sees less of browser apps (vitest + jsdom); a lane of few apps invites tuning, so keep a held-out half |
+| M2 | **TS/JS data flow on the summary solver** | Ask `DataFlow::flows` about an app: user input to `client.rpc`/`client.from` filters, to `dangerouslySetInnerHTML`, to a `fetch` URL; secrets into the client bundle. Get paths and unknowns, on a 3,600-file app, in check time. | L4 TS probes (5/10, 16/20 today); a new app-shaped TS taint corpus with a held-out half, P and R; data-flow time and RSS on the web app (did not finish in 31 min); bench unchanged | M1 (edges and models into the SDK) | JS dynamic code makes summaries imprecise; unrealizable paths |
+| M3 | **App models as data** | An app team or an agent describes the app's SDK wrappers, routes (react-router, Node/Bun servers), sources, sinks and sanitizers in `.polint/models/*.toml` for TS, validated, and sees what the model added. | Default-versus-extended delta on the held-out app lane and taint corpus; routes found per app; model validation diagnostics | M1, M2 | Agent-written models overfit; the held-out split must stay untouched |
+| M4 | **Dependencies analysed once, and stored app facts** | Each npm package version, `@oaiz/sdk` first, is analysed once into a package graph with flow summaries, stored, and stitched into an app's run. OAIZ can store an app's graph and facts, with recorded corrections beside them. | Edges to unresolved symbols per app; whole-tree recall; composition test (stitched = whole); stitch cost; stored size per MB (3.4 MB/MB in iteration 1); stale-correction count | M2 (graphs carry flow summaries), M3 (models ship with graphs) | Size; stable identity across versions; apps arrive without `node_modules`, so the stored graphs must come from outside the run |
+| M5 | **Warm runs proportional to the change on a large TS app** | Keep deep rules on for OAIZ's web app in CI and in the edit loop: an edit recomputes the changed package and what depends on its summaries. | Web-app warm and one-file-edit wall, CPU and RSS (269 s, 240 s, 9.6 GB today); recompute-set size; cold and warm output byte-identical | M4 (the package graph is the stored unit) | Stale reuse gives wrong results |
+| M6 | **Agents query the app graph** | Ask `polint graph callers/callees/paths/flows` from the shell, with the same answers as the SDK views, before writing a rule. The generated skill text leads to typed views. | Answer parity with the views; warm latency on the web app; agent trials (port a regex rule to views, count iterations) | M5 | A public CLI contract that must stay supportable |
+| M7 | **TS precision: current types and selective sensitivity** | Exact-tier rules on callback-heavy code, with types from TypeScript 7 (once it has an API) and from stitched `.d.ts`, object sensitivity where fan-in is high, and path feasibility for guards. Publish the numbers against Jelly, CodeQL and Semgrep on public apps. | Conservative precision per bench package (zod 43%, underscore 50.1%) and on the app lane; typed-plan delta; L5/L6 probes (new); differential tables | M2, M4 | TypeScript 7 API timing (unverified); cost |
+| M8 | **Go: current toolchains and deep Go views** | Write OAIZ backend rules on `Routes`, `CallGraph` and Go `DataFlow` on Go 1.27, in normal check time. | Go packages loaded on OAIZ (0 of ~5,265 today); deep Go cost on OAIZ (48.8 s cold, 21–30 s warm, 4.9 GB with the fix); ported-rule agreement with OAIZ's regex rules | none (independent; the `x/tools` fix can ship any time) | Whole-program Go load cost |
 
 ## 8. Recommended first milestone: M1 as one PR
 
-Why M1 first: it is the only gap that blocks the first user completely, its first cause is small and known, and every later milestone needs a real repository where deep rules run.
+**Why M1 first.** Every TS goal after it needs edges into the SDK and the framework, and needs an honest answer where there are none. Today all five apps get 0 package edges and a false "clean" from data flow. M1 also adds the app lane, which every later milestone uses to show it did not regress app code.
 
 **Scope of the PR** (one PR, not stacked):
 
-1. **Load current Go.** Move both Go sidecars (`crates/polint/src/go-sidecar/polint-go-frontend`, `polint-go-symbols`) to an `x/tools` that reads the host toolchain's export data. The throwaway test used `v0.53.0`; that version raises the sidecar `go` line to 1.26, so the supported-Go statement and CI's Go version must move with it. When the toolchain is newer than the sidecar can read, emit one `polint/capability` diagnostic that names the cause, not one per package.
-2. **Fit the first run and the warm run.** The first run after the change hit the 120 s default (`go/process_runner.rs:11`). Measure where the 48.8 s cold and 21 to 30 s warm go on OAIZ (sidecar load, MIR, call graph, routes, rule host), and cut the largest stages. Candidates from the code: reuse the cached sidecar output on warm runs that change no Go file; load only the packages under the rules' file scope plus their dependencies; avoid building MIR and CFG for Go when only `Routes` and `CallGraph` are requested. Each cut is kept only if byte-identical output holds.
-3. **Ship the views agents need, shown by examples.** Three generic example packs with temp-repo tests (public SDK only, `polint check --format json` assertions): every HTTP route has an auth middleware (`Routes`); no outbound HTTP client except through a named constructor (`CallGraph` externals); no import across declared layers (`ResolvedImports`). Add any view method the ports find missing, as additions only. Update the generated skill text so an agent reaches for these views before `SourceFiles` and regex.
-4. **Measure on OAIZ outside the repository.** Port OAIZ's route-authority, outbound-client and layering rules to the views in a scratch copy, and report agreement with the regex rules in the PR description. No OAIZ code enters polint.
+1. **Honest TS data flow.** When TS/JS files are in scope and there is no TS flow program, `DataFlow::flows` returns the existing `FlowUnknown::NoProgram`, and `FlowAnswer::is_complete()` is false. Check whether a control-flow dominance ceiling should mark `call_graph` and `dataflow` `BudgetExceeded`, and fix the label if the call graph does not depend on it. Additions only; no SDK item changes shape.
+2. **Calls into packages are named edges.** A call whose callee is an import from a bare specifier (`@oaiz/sdk`, `react`, `@tanstack/react-query`, `react-router-dom`) gets `CallGraphCallee::External("<package>#<export>")`, even with no `node_modules`. Its tier says it is resolved from the import. Built-in package models, as data beside `crates/polint/models/platform/javascript.toml`, add:
+   - `@oaiz/sdk`: `createClient` returns a client; `client.from/rpc/auth.*/events.publish` are named edges;
+   - React: callbacks passed to `useEffect`, `useCallback`, `useMemo` and JSX event props are called;
+   - react-query: `queryFn` and `mutationFn` are called;
+   - the router: `element` and `loader` are reached;
+   - `fetch` as a platform function.
+3. **Close the lowering gaps that app code hits:** `for-of`, `switch`, `try`, optional chaining, spread, `break`/`continue`, `do while`, class expressions, dynamic `import()`, JSX callback scheduling. Each gets construct cases in the bench (`tests/js-analysis-bench/constructs/`).
+4. **App lane in the JS bench.**
+   - Committed part: 3 to 5 public Vite + React + TS apps, pinned, with calls recorded from their own tests by the existing recorder. Split into tune and held-out.
+   - Private part: the same command, run on local app checkouts (the starter, customer apps, the web app). It prints pooled numbers only and commits nothing, because the polint repository is public.
+5. **Explain or fix the 8 lost express edges.**
+6. **One temp-repo test per new model,** shaped like an outside user (public SDK imports, `polint check --format json`). Docs: `docs/facts/call-graph.md` lists the new external edges and models and their limits.
 
-**The measurement it moves:** Go packages loaded on OAIZ (0 of ~5,265 today); deep-check cold, warm and edit cost on OAIZ `core`; ported-rule agreement and rule size.
+**The measurement it moves:**
 
-**What it must not regress:** capability probes (all pass today, TS L4 seed as is); taint corpus (P 94.6%, R 100%); the JS bench per package and tier (not touched by Go changes, but run it); OAIZ's syntax-only check cost (about 4.8 s warm, 0.87 GB); thin-SDK pack build time (10.2 s); 0 wrong exact targets.
+- app-lane recall and precision per tier (new);
+- per app: package-export edges (0 today), edges to unresolved symbols (11–56%), sites with an exact edge (7–58% of calls);
+- `flows` honesty on TS (a false "complete" today).
+
+**What it must not regress:**
+
+- the JS bench, per package and tier, tune and held-out (Recall, Precision, F1);
+- 0 wrong exact targets;
+- probes (TS L4 seed as it is, or better);
+- the Go taint corpus;
+- bench CPU;
+- app cold and warm cost (1.1 to 2.6 s on customer apps; 260 s on the web app);
+- thin-SDK pack build time (10.2 s).
 
 ## 9. Decisions made in this report
 
 The task said not to ask questions. These are the choices made, and why.
 
-1. **± against v0.5.9, not the merge-base.** The merge-base equals this branch's engine, so every ± would be 0.
-2. **One run per bench and OAIZ measurement.** Enough to rank gaps; the milestone PRs will use interleaved repeats.
-3. **A throwaway engine build to test the `x/tools` cause.** Built from `git archive` in `/tmp`, not committed. Without it, the report could only say "fails", not "fails because, and then costs this".
-4. **OAIZ copy from `git archive`, deep scope `core/**/*.go`.** OAIZ's own `.polint.toml` was replaced in the copy by a one-rule probe; OAIZ itself was not touched.
-5. **Grades on the 0–3 axis scale of strategy 01**, so they compare with the 2026-09 scores.
-6. **"Done" means reachable by a rule or the CLI.** Code reachable only from tests is "test-only", following "No Side Engines".
-7. **Gap ranking by user reach first, then depth.** A blocked view ranks above a less precise one.
-8. **M1 is Go first, although OAIZ has more TS files.** The Go deep stack is the more complete one and fails for a small reason; TS needs the solver work of M2.
-9. **Typed plan numbers are given but not used to rank.** Types add +0.3 points now; their value returns in M2 and M6.
+1. **Corpus: three customer apps, the starter and the web app.** They are the real TS code that OAIZ runs and scans. `sdks/oaiz/ts` was left out because it is mostly generated client code. No app with a Node or Bun back end was found.
+2. **Customer apps are anonymised.** The polint repository is public.
+3. **No `node_modules`.** The apps are stored and scanned without them. M4 handles dependencies.
+4. **The web app was run with a call-graph-only rule as well,** after the data-flow rule did not finish. This separates call-graph cost from data-flow cost.
+5. **The ± column is against v0.5.9,** because the merge-base is this engine.
+6. **"Done" means reachable by a rule or the CLI.** Code reachable only from tests is "test-only" ("No Side Engines").
+7. **Calls into packages rank above data flow.** Data flow on apps needs the SDK and framework edges first, and app policies are mostly about those calls.
+8. **Types rank low for now.** They add +1 edge on apps and +0.3 points on the bench. Their value returns with stitched `.d.ts` (M4) and TypeScript 7 (M7).
+9. **Go is one milestone, at the end.** No TS goal depends on it. The `x/tools` fix is small and can ship whenever someone chooses.
 
 ## 10. What was not checked
 
-- Whether the 515 routes and 201,051 edges on OAIZ are correct. No oracle.
-- Why the 8 express edges were lost between v0.5.9 and 0.6.0.
-- The cause of the 120 s timeout on the first run with the new `x/tools` (probably Go build-cache warm-up).
-- Whether `x/tools v0.53.0` is the right pin, and its effect on Go 1.25 hosts and on CI.
-- grafana, hugo and excalidraw at 0.6.0 (not re-run).
-- OAIZ's TS side with deep views.
-- `make bench-run`, `make eval-gate` (Jelly, x/tools oracles): not run.
-- The full test suite.
+- Whether the app edges are correct. There is no oracle for app code; M1 adds one.
+- Node and Bun back ends of customer apps: none found locally.
+- The "Customer Apps Security" plan and the app standard: not on this machine.
+- Why the web-app data-flow rule did not finish. The cause, waiting on data-flow queries, is inferred from process state.
+- Why the 8 express edges were lost.
+- Whether `@oaiz/sdk` is published on the public npm registry. Not verified; the npm cache was not readable.
+- TypeScript 7 programmatic API timing.
+- `make bench-run`, `make eval-gate`, and the full test suite.
+
+## Appendix A. Go, measured in revision 1 (background)
+
+**OAIZ's rules.** OAIZ runs 35 rules (pinned to polint 0.5.0) and none asks for a semantic view.
+
+- They take 49 `SourceFiles` parameters and use 58 regexes.
+- A 1,745-line hand-written Go scanner re-derives functions, structs, routes, calls and imports.
+- Data: [`data/oaiz-rule-census.json`](data/oaiz-rule-census.json).
+
+**Deep Go views on OAIZ's backend** (`core/**/*.go`, 4,116 files, Go 1.27.4). Data: [`data/oaiz-deep-go-views.json`](data/oaiz-deep-go-views.json).
+
+| Run | Wall s | CPU s | Peak RSS | Result |
+|---|---|---|---|---|
+| 0.6.0 as released | 19.7 | 35.2 | 3.3 GB | 5,265 `GoPackagesLoadFailed`: the sidecar pins `golang.org/x/tools v0.49.0`, which cannot read Go 1.27 export data (version 5) |
+| Throwaway build, `x/tools v0.53.0`, first run | 145.5 | 660.2 | 3.7 GB | Timed out at the 120 s default (`go/process_runner.rs:11`) |
+| Same, timeout raised, empty cache | 48.8 | 145.0 | 4.9 GB | 30,163 functions; 515 routes (gin 442, Watermill 51, net/http 22); 489/515 handlers resolved; 201,051 edges (`Exact/Static` 146,546, VTA 33,901, CHA 16,603) |
+| Same, warm / one-file edit | 20.6–29.7 / 30.2–49.3 | 27.7–36.3 / 39.7–46.7 | 4.9 GB | Same answer |
+
+`x/tools v0.53.0` needs Go 1.26 or later, so the supported-Go statement and CI's Go version must change with it.
+
+**Go accuracy suites:**
+
+- L4 Go probes: 10/10 positives, 20/20 twins.
+- Go taint corpus: 53 cases, precision 94.6%, recall 100%.
+- These suites were written beside the solver, so they serve as regression nets.
+
+Go real-repository accuracy is unmeasured.
+
+**Thin-SDK rule-host build.** A rule pack builds in 10.2 s wall, 29.6 CPU-s and 0.59 GB, from an empty target dir. For comparison, perf-6 measured 216 s for OAIZ's full pack on 0.5.10; that is a different pack.
