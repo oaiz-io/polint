@@ -1,0 +1,10 @@
+[package]
+name = "vision-gap-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = { path = "/home/dev/.t3-stage/worktrees/polint/research-vision-gap-7da8f77d33aed92d/crates/polint", default-features = false, features = ["sdk"] }
+
+[workspace]
