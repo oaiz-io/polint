@@ -323,9 +323,14 @@ spread can register any possible first argument, including a later argument
 when the spread is empty. A call such as `reverse()`, `splice()` or `fill()`
 can change the target of an indexed read through an alias. Writing to
 `length` can also let a later `push()` replace a known slot. The graph keeps
-these reads open even when the new position is unknown. A custom iterator
-can yield values outside the known elements. An object spread copies each
-known field source once per snapshot.
+these reads open even when the new position is unknown. Recognized array
+mutators forwarded through `call`, `apply` or `bind` can also invalidate an
+indexed target. The analysis may miss the replacement value. A custom
+iterator can yield values outside the known elements, including during
+destructuring. A literal property name in `Reflect.set` supplies a possible
+write. An object spread copies each known field source once per snapshot,
+including preceding writes through local binding aliases. Writes through
+arbitrary function calls or nested aliases can still be missed.
 
 Arguments that no named parameter takes are kept in an array: a rest
 parameter (`function (...args)`), `arguments`, and the arguments a spread

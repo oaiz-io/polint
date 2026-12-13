@@ -90,6 +90,7 @@ pub(crate) fn lower_ts_program_value_flows(
         field_sources: BTreeMap::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
+        array_mutators: BTreeSet::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
         wrappers: BTreeMap::new(),
@@ -213,6 +214,7 @@ struct Lowerer<'s> {
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
+    array_mutators: BTreeSet<FlowVar>,
     classes: Vec<ClassFrame>,
     frames: Vec<Frame>,
     /// What the file's `with` statements and direct `eval` calls reach.
@@ -1508,8 +1510,23 @@ impl Lowerer<'_> {
     fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar) {
         // Shrinking an array lets a later push replace a known slot.
         // An ordinary append alone leaves existing positions intact.
-        if &*field == "exact:length" {
+        if matches!(&*field, "exact:length" | SYMBOL_KEY) {
             self.rewrite_array_slots(base, self.known_fields(base));
+        }
+        // A spread inspects the binding's sources, not just the binding
+        // that received the assignment. Index the write at shared sources
+        // without emitting duplicate stores into the solver.
+        if self.copy_sources.contains_key(&base) && field.starts_with("exact:") {
+            for source in self.sources(base) {
+                if source != base && matches!(source, FlowVar::Local(_) | FlowVar::Temp(_)) {
+                    self.field_sources
+                        .entry(source)
+                        .or_default()
+                        .entry(field.clone())
+                        .or_default()
+                        .push(value);
+                }
+            }
         }
         self.store(base, field, value);
     }
@@ -1864,7 +1881,14 @@ impl Lowerer<'_> {
     fn member_read(&mut self, object: &Expression<'_>, key: MemberKey<'_, '_>) -> FlowVar {
         let base = self.member_base(object);
         match self.member_field(key) {
-            Some(field) => self.load(base, field),
+            Some(field) => {
+                let mutator = platform::is_array_mutator(&field);
+                let value = self.load(base, field);
+                if mutator {
+                    self.array_mutators.insert(value);
+                }
+                value
+            }
             None => {
                 self.sink(base);
                 FlowVar::Open

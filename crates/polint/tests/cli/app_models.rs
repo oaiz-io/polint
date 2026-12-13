@@ -1424,3 +1424,143 @@ export function bypass(x) { switch (x) { case 1: default: save(); break; case lo
         ]
     );
 }
+
+#[test]
+fn bound_guards_check_writes_in_switch_and_deferred_jsx_order() {
+    let calls = check_rule(
+        r#"function op(x) {}
+function guard(x) {}
+export function changed(c,x,y) { switch (c) { default: x=y; op(x); break; case guard(x): break; } }
+export function unchanged(c,x) { switch (c) { default: op(x); break; case guard(x): break; } }
+export function key(x,y) { guard(x); return <div key={op(x)} p={x=y}/>; }
+export function stable(x,y) { guard(x); return <div key={op(x)} p={y=x}/>; }
+export function plain(x,y) { guard(x); x=y; op(x); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check identity", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    query.argument_binding = Some(ArgumentBinding::new(0,0));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Unknown",
+            "04 Covered",
+            "05 Unknown",
+            "06 Covered",
+            "07 Violation"
+        ]
+    );
+}
+
+#[test]
+fn a_custom_iterator_cannot_establish_a_destructured_guard() {
+    let outcomes = guard_results(
+        r#"import { save } from "pkg";
+function localGuard() {} function noop() {}
+export function App() {
+    const a = [localGuard]; const alias = a; alias[Symbol.iterator] = function*() { yield noop; };
+    const [f] = a; f(); save(); return <div/>;
+}
+export function Stable() { const b = [localGuard]; const [f] = b; f(); save(); return <div/>; }
+"#,
+    );
+    assert_eq!(outcomes, ["05 Unknown", "07 Covered"]);
+}
+
+#[test]
+fn custom_iterators_and_indirect_mutations_cannot_fix_the_original_target() {
+    let calls = edges(
+        r#"function first() {}
+function second() {}
+export function App() {
+    return <button onClick={() => {
+        const a = [first]; const alias = a;
+        alias[Symbol.iterator] = function* () { yield second; };
+        const [f] = a; f();
+        const b = [first]; b.fill.call(b, second); b[0]();
+        const c = [first]; const fill = c.fill.bind(c); fill(second); c[0]();
+        const d = [first]; d.fill.apply(d, [second]); d[0]();
+        const o = {f:first}; Reflect.set(o, "f", second); o.f();
+    }}/>;
+}"#,
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("first Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "second Conservative PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn spread_models_keep_fields_written_through_binding_aliases() {
+    let calls = edges(
+        r#"import {useQuery} from "@tanstack/react-query";
+import {createBrowserRouter} from "react-router-dom";
+function initial() {}
+function click() {}
+function query() {}
+function route() {}
+export function App() {
+    const props = {onClick: initial}; const alias = props; alias.onClick = click;
+    const options = {}; const q = options; q.queryFn = query;
+    const paths = {}; const p = paths; p.loader = route;
+    useQuery({...options}); createBrowserRouter([{...paths}]);
+    return <button {...props}/>;
+}"#,
+        &[],
+    );
+    for name in ["initial", "click", "query", "route"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative Model")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn member_arguments_are_scheduled_only_when_passed_to_a_hook() {
+    let source = r#"import {useEffect} from "react";
+function op() {}
+export function App() {
+    const obj = {f:op};
+    useEffect(obj.f, []);
+    useEffect(obj["f"], []);
+    obj.f();
+}"#;
+    let calls = edges(source, &[]);
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("op ")).count(),
+        3,
+        "{calls:?}"
+    );
+    let outcomes = check_rule(
+        source,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check member calls", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(outcomes, ["05 Unknown", "06 Unknown", "07 Violation"]);
+}

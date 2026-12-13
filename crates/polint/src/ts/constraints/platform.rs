@@ -86,6 +86,7 @@ pub(crate) enum Operation {
     Reduce,
     Assign,
     DefineProperty,
+    SetProperty,
     DefineProperties,
     Create,
     EventRegister,

@@ -193,6 +193,11 @@ operation = "assign"
 returns = ["$param0"]
 
 [[methods]]
+names = ["global:Reflect.set"]
+operation = "set_property"
+returns = ["$prim"]
+
+[[methods]]
 names = ["global:Object.defineProperty", "global:Reflect.defineProperty"]
 operation = "define_property"
 returns = ["$param0"]

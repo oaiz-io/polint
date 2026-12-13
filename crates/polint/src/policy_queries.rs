@@ -968,16 +968,15 @@ fn reassignment_between(
     ) else {
         return Reassignment::Unreadable;
     };
-    if end <= start {
-        return Reassignment::None;
-    }
-
     let roots = [guard_argument, event_argument]
         .into_iter()
         .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
         .collect::<Vec<_>>();
     let mut answer = Reassignment::None;
-    for operation in &operations[start + 1..end] {
+    for (position, operation) in operations.iter().enumerate() {
+        if position == start || position == end {
+            continue;
+        }
         let Some((written, value)) = assigned_place_and_value(operation) else {
             continue;
         };
@@ -986,6 +985,27 @@ fn reassignment_between(
         };
         if !roots.contains(&written.root) {
             continue;
+        }
+        // A switch test or deferred JSX key can put a write between
+        // these calls even when the MIR list puts it outside the pair.
+        // The union of transform orders can show a possible write, but
+        // cannot prove that every order consumes the replacement.
+        if position < start || position > end {
+            let (Some(from), Some(to), Some(&block)) = (
+                candidate.block,
+                event.block,
+                index.blocks.get(&(operation.body, operation.id)),
+            ) else {
+                return Reassignment::Unknown;
+            };
+            if (block == from && position < start)
+                || (block == to && position > end)
+                || matches!(index.reaches(from, block), BlockReach::DoesNotReach)
+                || matches!(index.reaches(block, to), BlockReach::DoesNotReach)
+            {
+                continue;
+            }
+            return Reassignment::Unknown;
         }
         answer = match value {
             Some(MirValue::Place(source)) => match place_by_id(db, *source) {

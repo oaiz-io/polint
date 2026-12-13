@@ -906,7 +906,11 @@ impl<'a> ObjectModelExtractor<'a> {
 
     fn parent_callsite_key(&self, node_id: NodeId) -> Option<String> {
         match self.nodes.parent_kind(node_id) {
-            AstKind::CallExpression(call) => self.callsite_key_for_span(call.span),
+            AstKind::CallExpression(call)
+                if call.callee.span() == self.nodes.kind(node_id).span() =>
+            {
+                self.callsite_key_for_span(call.span)
+            }
             _ => None,
         }
     }

@@ -15,6 +15,22 @@ pub(super) struct BoundValue {
 /// no string key names it.
 const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 
+pub(super) fn is_array_mutator(field: &str) -> bool {
+    static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    FIELDS
+        .get_or_init(|| {
+            embedded()
+                .into_iter()
+                .flat_map(|platform| &platform.methods)
+                .filter(|method| matches!(method.operation, Some(Operation::ArrayMutation)))
+                .flat_map(|method| &method.names)
+                .filter_map(|name| name.strip_prefix("member:"))
+                .map(|name| format!("exact:{name}"))
+                .collect()
+        })
+        .contains(field)
+}
+
 impl Lowerer<'_> {
     fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
         match expression.get_inner_expression() {
@@ -349,6 +365,7 @@ impl Lowerer<'_> {
                         vec![self.load(arg(1), "$elements".into())]
                     });
                 }
+                self.forward_array_mutation(receiver, arg(0));
                 let returned = self.model_invoke(site, model, receiver, arg(0), values, spread);
                 self.copy(result, returned);
             }
@@ -369,6 +386,20 @@ impl Lowerer<'_> {
             Some(Operation::Assign) => {
                 for source in arguments.iter().skip(1) {
                     self.copy_fields(arg(0), *source);
+                }
+            }
+            Some(Operation::SetProperty) => {
+                let target = arguments.get(3).copied().unwrap_or(arg(0));
+                if let Some(property) = property {
+                    let field = if property == SYMBOL_PROPERTY {
+                        SYMBOL_KEY.into()
+                    } else {
+                        format!("exact:{property}").into()
+                    };
+                    self.write_field(target, field, arg(2));
+                } else {
+                    self.rewrite(target);
+                    self.sink(arg(2));
                 }
             }
             Some(Operation::DefineProperty) => {
@@ -556,7 +587,7 @@ impl Lowerer<'_> {
 
     /// Follows only binding copies, not properties or calls, to inspect a
     /// syntactically available shape. Unknown shapes keep their escape guard.
-    fn sources(&self, value: FlowVar) -> BTreeSet<FlowVar> {
+    pub(super) fn sources(&self, value: FlowVar) -> BTreeSet<FlowVar> {
         let mut seen = BTreeSet::from([value]);
         let mut queue = vec![value];
         while let Some(value) = queue.pop() {
@@ -721,6 +752,17 @@ impl Lowerer<'_> {
         }
     }
 
+    fn forward_array_mutation(&mut self, callee: FlowVar, receiver: FlowVar) {
+        if !self.array_mutators.is_empty()
+            && self
+                .sources(callee)
+                .iter()
+                .any(|v| self.array_mutators.contains(v))
+        {
+            self.rewrite_array_slots(receiver, self.known_fields(receiver));
+        }
+    }
+
     pub(super) fn forward_bound_calls(
         &mut self,
         callee: FlowVar,
@@ -734,6 +776,7 @@ impl Lowerer<'_> {
             .filter_map(|var| self.bound_values.get(var).cloned())
             .collect::<Vec<_>>();
         for binding in bound {
+            self.forward_array_mutation(binding.target, binding.receiver);
             let count = binding.prefix.len();
             let mut args = binding.prefix;
             args.extend_from_slice(arguments);
