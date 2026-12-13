@@ -684,8 +684,8 @@ impl TsMirLowering {
                 .build(parsed.program())
                 .semantic
         });
-        let access_may_throw = |id: &IdentifierReference<'_>, access| {
-            !parsed.fully_parsed || identifier_may_throw(&semantic, id, access)
+        let access_may_throw = |access: BindingAccess<'_, '_>| {
+            !parsed.fully_parsed || binding_may_throw(&semantic, access)
         };
         if let Some(module_function) = matching_module_function(index, file.id, file.language) {
             let span = file.span_from_byte_range(0, file.source.len());
@@ -1795,27 +1795,73 @@ fn binding_identifier_name(pattern: &BindingPattern<'_>) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindingAccess {
-    Read,
-    Write,
+enum BindingAccess<'r, 'ast> {
+    Read(&'r IdentifierReference<'ast>),
+    Write(&'r IdentifierReference<'ast>),
+    Receiver(&'r std::cell::Cell<oxc_semantic::NodeId>),
+}
+
+/// A derived constructor has no receiver until super() returns. Arrows
+/// inherit that receiver. Only rely on a preceding standalone super()
+/// on the path into this expression, never one in a sibling branch.
+fn receiver_may_throw(semantic: &oxc_semantic::Semantic<'_>, node: oxc_semantic::NodeId) -> bool {
+    use oxc_ast::AstKind;
+    let nodes = semantic.nodes();
+    if matches!(nodes.kind(node), AstKind::Super(_))
+        && matches!(nodes.parent_kind(node), AstKind::CallExpression(_))
+    {
+        // Calling super initializes the receiver. Reading super.x needs it.
+        return false;
+    }
+    let mut ancestors = nodes.ancestor_kinds(node);
+    if !matches!(
+        ancestors.find(|kind| matches!(kind, AstKind::Function(_) | AstKind::StaticBlock(_))),
+        Some(AstKind::Function(_))
+    ) || !matches!(ancestors.next(), Some(AstKind::MethodDefinition(method))
+        if method.kind == MethodDefinitionKind::Constructor)
+        || !matches!(ancestors.find(|kind| matches!(kind, AstKind::Class(_))),
+            Some(AstKind::Class(class)) if class.super_class.is_some())
+    {
+        return false;
+    }
+    let position = nodes.kind(node).span().start;
+    for parent in nodes.ancestor_kinds(node) {
+        let statements = match parent {
+            AstKind::BlockStatement(block) => &block.body,
+            AstKind::FunctionBody(body) => &body.statements,
+            AstKind::Function(_) => break,
+            _ => continue,
+        };
+        if statements
+            .iter()
+            .take_while(|stmt| stmt.span().end <= position)
+            .any(|stmt| {
+                matches!(stmt, Statement::ExpressionStatement(expr)
+                if expr.expression.get_inner_expression().is_super_call_expression())
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// A binding access can fail before the call that consumes its value. Use
 /// the resolved declaration so shadowing, hoisted functions and `var`
 /// bindings do not depend on textual name matching.
-fn identifier_may_throw(
-    semantic: &oxc_semantic::Semantic<'_>,
-    id: &IdentifierReference<'_>,
-    access: BindingAccess,
-) -> bool {
+fn binding_may_throw(semantic: &oxc_semantic::Semantic<'_>, access: BindingAccess<'_, '_>) -> bool {
     use oxc_ast::AstKind;
+    let (id, write) = match access {
+        BindingAccess::Read(id) => (id, false),
+        BindingAccess::Write(id) => (id, true),
+        BindingAccess::Receiver(node) => return receiver_may_throw(semantic, node.get()),
+    };
     let Some(reference) = id.reference_id.get() else {
         return true;
     };
     let reference = semantic.scoping().get_reference(reference);
     let Some(symbol) = reference.symbol_id() else {
-        if access == BindingAccess::Write {
+        if write {
             return true;
         }
         // `typeof missing` is safe, but `typeof laterLet` still throws.
@@ -1831,13 +1877,13 @@ fn identifier_may_throw(
     let declaration = semantic.symbol_declaration(symbol);
     let span = match declaration.kind() {
         AstKind::VariableDeclarator(decl) if decl.kind.is_lexical() => {
-            if access == BindingAccess::Write && (decl.kind.is_const() || decl.kind.is_using()) {
+            if write && (decl.kind.is_const() || decl.kind.is_using()) {
                 return true;
             }
             decl.span
         }
         AstKind::Class(class) => class.span,
-        _ => return access == BindingAccess::Write && scoping.symbol_flags(symbol).is_import(),
+        _ => return write && scoping.symbol_flags(symbol).is_import(),
     };
     if id.span.start < span.end {
         return true;
@@ -1881,7 +1927,7 @@ struct FunctionLowering<'source> {
     file: FileId,
     source_file: &'source SourceFile,
     source: &'source str,
-    access_may_throw: &'source dyn Fn(&IdentifierReference<'_>, BindingAccess) -> bool,
+    access_may_throw: &'source dyn Fn(BindingAccess<'_, '_>) -> bool,
     function: FunctionId,
     body: MirBodyId,
     stable_context: PlaceStableContext,
@@ -1897,7 +1943,7 @@ impl<'source> FunctionLowering<'source> {
     fn new(
         interner: &crate::internal_core::StableKeyInterner,
         file: &'source SourceFile,
-        access_may_throw: &'source dyn Fn(&IdentifierReference<'_>, BindingAccess) -> bool,
+        access_may_throw: &'source dyn Fn(BindingAccess<'_, '_>) -> bool,
         function: FunctionId,
         body: &MirBody,
         closure_bodies: Rc<BTreeMap<(u32, u32), MirBodyId>>,
@@ -2654,7 +2700,7 @@ impl<'source> FunctionLowering<'source> {
             Expression::Identifier(identifier) => {
                 if !assignment_destination
                     && self.control.handler.is_some()
-                    && (self.access_may_throw)(identifier, BindingAccess::Read)
+                    && (self.access_may_throw)(BindingAccess::Read(identifier))
                 {
                     self.implicit_throw(interner, operations, identifier.span);
                 }
@@ -3083,18 +3129,22 @@ impl<'source> FunctionLowering<'source> {
             Expression::ClassExpression(class) => {
                 self.lower_class_expression(interner, class, places, operations, unsupported)
             }
-            Expression::ThisExpression(this_expression) => Some(self.keyword_shape(
-                places,
-                "this",
-                this_expression.span,
-                assignment_destination,
-            )),
-            Expression::Super(super_expression) => Some(self.keyword_shape(
-                places,
-                "super",
-                super_expression.span,
-                assignment_destination,
-            )),
+            Expression::ThisExpression(this) => {
+                if self.control.handler.is_some()
+                    && (self.access_may_throw)(BindingAccess::Receiver(&this.node_id))
+                {
+                    self.implicit_throw(interner, operations, this.span);
+                }
+                Some(self.keyword_shape(places, "this", this.span, assignment_destination))
+            }
+            Expression::Super(parent) => {
+                if self.control.handler.is_some()
+                    && (self.access_may_throw)(BindingAccess::Receiver(&parent.node_id))
+                {
+                    self.implicit_throw(interner, operations, parent.span);
+                }
+                Some(self.keyword_shape(places, "super", parent.span, assignment_destination))
+            }
             Expression::MetaProperty(meta) => Some(self.keyword_shape(
                 places,
                 &format!("{}.{}", meta.meta.name, meta.property.name),
@@ -3403,10 +3453,12 @@ impl<'source> FunctionLowering<'source> {
             .handler
             .and_then(|_| assignment_identifier(&assignment.left));
         if !assignment.operator.is_assign()
-            && let Some(id) = binding
-            && (self.access_may_throw)(id, BindingAccess::Read)
+            && (target
+                .as_ref()
+                .is_some_and(|place| !place.projections.is_empty())
+                || binding.is_some_and(|id| (self.access_may_throw)(BindingAccess::Read(id))))
         {
-            self.implicit_throw(interner, operations, id.span);
+            self.implicit_throw(interner, operations, assignment.left.span());
         }
         // Logical assignment always evaluates the reference, but skips
         // both the right operand and the write on the short-circuit path.
@@ -3428,7 +3480,7 @@ impl<'source> FunctionLowering<'source> {
                 });
             if !target.projections.is_empty()
                 || !assignment.operator.is_assign()
-                || binding.is_some_and(|id| (self.access_may_throw)(id, BindingAccess::Write))
+                || binding.is_some_and(|id| (self.access_may_throw)(BindingAccess::Write(id)))
             {
                 self.implicit_throw(interner, operations, assignment.span);
             }
@@ -3556,7 +3608,7 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-        _assignment_destination: bool,
+        assignment_destination: bool,
     ) -> Option<PlaceShape> {
         self.push_unsupported(
             interner,
@@ -3581,7 +3633,9 @@ impl<'source> FunctionLowering<'source> {
             evidence: format!("#{}", private.field.name),
         });
         shape.key = self.insert_shape(places, &shape);
-        self.implicit_throw(interner, operations, private.span);
+        if !assignment_destination {
+            self.implicit_throw(interner, operations, private.span);
+        }
         self.insert_temporary(places, private.span, PlaceStatus::Partial);
         Some(shape)
     }
@@ -3614,6 +3668,24 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
+        // The JSX runtime evaluates the component before its props.
+        if self.control.handler.is_some() {
+            use oxc_ast::ast::JSXElementName;
+            let name = &element.opening_element.name;
+            let may_throw = match name {
+                JSXElementName::IdentifierReference(id) => {
+                    (self.access_may_throw)(BindingAccess::Read(id))
+                }
+                JSXElementName::ThisExpression(this) => {
+                    (self.access_may_throw)(BindingAccess::Receiver(&this.node_id))
+                }
+                JSXElementName::MemberExpression(_) => true,
+                _ => false,
+            };
+            if may_throw {
+                self.implicit_throw(interner, operations, name.span());
+            }
+        }
         for attribute in &element.opening_element.attributes {
             match attribute {
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
@@ -3636,6 +3708,8 @@ impl<'source> FunctionLowering<'source> {
                         unsupported,
                         false,
                     );
+                    // Copying props can invoke a getter before later attributes.
+                    self.implicit_throw(interner, operations, spread.span);
                 }
             }
         }
@@ -3762,7 +3836,7 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-        _assignment_destination: bool,
+        assignment_destination: bool,
     ) -> Option<PlaceShape> {
         let mut shape = self.lower_expression(
             interner,
@@ -3779,7 +3853,9 @@ impl<'source> FunctionLowering<'source> {
             .projections
             .push(PlaceProjection::Property(member.property.name.to_string()));
         shape.key = self.insert_shape(places, &shape);
-        self.implicit_throw(interner, operations, member.span);
+        if !assignment_destination {
+            self.implicit_throw(interner, operations, member.span);
+        }
         self.insert_temporary(places, member.span, PlaceStatus::Partial);
         Some(shape)
     }
@@ -3791,7 +3867,7 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-        _assignment_destination: bool,
+        assignment_destination: bool,
     ) -> Option<PlaceShape> {
         let mut shape = self.lower_expression(
             interner,
@@ -3830,7 +3906,9 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
-        self.implicit_throw(interner, operations, member.span);
+        if !assignment_destination {
+            self.implicit_throw(interner, operations, member.span);
+        }
         self.insert_temporary(places, member.span, PlaceStatus::Partial);
         Some(shape)
     }

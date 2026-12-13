@@ -48,6 +48,16 @@ during argument evaluation. A plain assignment evaluates the right side
 before writing. A compound assignment first reads the old value. Writes to
 a `const` or import can throw even after initialization.
 
+For `obj[key] = guard()`, evaluating `obj` or `key` can fail before the call.
+The property write itself can fail only after the call returns. In JSX,
+evaluating the component or copying a spread prop can throw before a later
+attribute runs.
+
+In a derived constructor, reading `this` or accessing a member of `super`
+can throw before `super()` returns. This includes reads inside arrows.
+The analysis recognizes a preceding standalone `super()` on the enclosing
+path. It can report extra failures when several branches initialize `this`.
+
 For `let`, `const` and class bindings, the analysis allows failure before
 the declaration finishes, across switch arms that can skip initialization,
 and while evaluating a loop's iterable before the first binding. A closure

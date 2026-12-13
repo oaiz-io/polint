@@ -270,6 +270,11 @@ unary and binary expressions (`!function () { ... }()`). A call through a
 comma sequence, `(0, m.f)(x)` as compilers emit for imports, is a call of its
 last operand, `m.f`, run with `this` undefined.
 
+A class decorator can replace the constructor. A call such as `new Alias()`
+can therefore list the original decorated class as a conservative candidate
+even when it is the only known target. The site stays open through aliases
+and imports. The graph does not infer which constructor a decorator returns.
+
 A class or constructor function that code outside the analysed files can
 reach (an export, or a value passed to code the analysis does not see) is
 also constructed there. `PointsTo` reads such an instance where the outside

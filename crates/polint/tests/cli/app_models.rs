@@ -456,8 +456,113 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 }
 
 #[test]
+fn decorated_constructors_are_open_through_aliases_and_imports() {
+    let calls = edges(
+        r#"import { Imported } from "./dep";
+function replace() { return class Replacement {} }
+@replace
+class Original { constructor() {} }
+class Plain { constructor() {} }
+const alias = Original;
+const importedAlias = Imported;
+export function run() {
+    const markup = <div />;
+    new Original();
+    new alias();
+    new Imported();
+    new importedAlias();
+    new Plain();
+}
+"#,
+        &[(
+            "dep.ts",
+            r#"function replace() { return class Replacement {} }
+@replace
+export class Imported { constructor() {} }"#,
+        )],
+    );
+    let constructors: Vec<_> = calls
+        .iter()
+        .filter(|edge| !edge.starts_with("symbol "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        constructors,
+        [
+            "Imported Conservative PointsTo",
+            "Imported Conservative PointsTo",
+            "Original Conservative PointsTo",
+            "Original Conservative PointsTo",
+            "Plain Exact PointsTo",
+        ]
+    );
+}
+
+fn guard_results(source: &str) -> Vec<String> {
+    check_rule(
+        source,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check guard arguments", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let query = GuardQuery::new(EventPattern::call("pkg#save"), GuardPattern::call_any(["localGuard"]));
+    for result in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+            format!("{:02} {:?}", result.range().start_line, result.outcome())));
+    }
+    Ok(())
+}
+"#,
+    )
+}
+
+#[test]
+fn receiver_and_property_access_fail_at_their_evaluation_points() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+function localGuard(x: unknown): any { return x; }
+class Base {}
+class Heritage extends Base { constructor() { try { class D extends localGuard(this) {} } catch {} save(); super(); } }
+class Key extends Base { constructor() { try { class D { [localGuard(this)]() {} } } catch {} save(); super(); } }
+class After extends Base { constructor() { super(); try { localGuard(this); } catch {} save(); } }
+class Plain { constructor() { try { localGuard(this); } catch {} save(); } }
+class Arrow extends Base { constructor() { (() => { try { localGuard(this); } catch {} save(); })(); super(); } }
+class Conditional extends Base { constructor(skip) { if (!skip) super(); try { localGuard(this); } catch {} save(); } }
+export function assign(o) { try { o.p = localGuard(1); } catch {} save(); }
+export function literal(o) { try { o["p"] = localGuard(1); } catch {} save(); }
+export function compound(o) { try { o.p += localGuard(1); } catch {} save(); }
+export function nested(o) { try { o.p.x = localGuard(1); } catch {} save(); }
+export function write(o) { try { o.p = 1; localGuard(1); } catch {} save(); }
+export function key(o) { try { o[x] = localGuard(1); let x; } catch {} save(); }
+export function jsx() { try { const el = <Later x={localGuard(1)} />; } catch {} save(); const Later = () => null; }
+export function spread(props) { try { const el = <div {...props} x={localGuard(1)} />; } catch {} save(); }
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "04 Violation",
+            "05 Violation",
+            "06 Covered",
+            "07 Covered",
+            "08 Violation",
+            "09 Violation",
+            "10 Covered",
+            "11 Covered",
+            "12 Violation",
+            "13 Violation",
+            "14 Violation",
+            "15 Violation",
+            "16 Violation",
+            "17 Violation",
+        ]
+    );
+}
+
+#[test]
 fn argument_evaluation_can_throw_before_a_guard_starts() {
-    let calls = check_rule(
+    let calls = guard_results(
         r#"import { save } from "pkg";
 function localGuard(x: unknown) {}
 export function baseArg() { try { class C extends localGuard(x) {} } catch {} save(); const x = 1; }
@@ -480,19 +585,6 @@ export function early() { run(); const x = 1; function run() { try { localGuard(
 function deco() { throw new Error(); }
 export function group() { try { class C { @deco m(@localGuard(1) x: string) {} } } catch {} save(); }
 export function forOf() { try { for (let x of localGuard(x)) {} } catch {} save(); }
-"#,
-        &[],
-        r#"use polint::sdk::prelude::*;
-
-#[polint::rule(id = "local/boundary", description = "Check guard arguments", severity = "info")]
-pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
-    let query = GuardQuery::new(EventPattern::call("pkg#save"), GuardPattern::call_any(["localGuard"]));
-    for result in control.guard_outcomes(query) {
-        ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
-            format!("{:02} {:?}", result.range().start_line, result.outcome())));
-    }
-    Ok(())
-}
 "#,
     );
     assert_eq!(

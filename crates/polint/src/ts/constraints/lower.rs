@@ -714,9 +714,17 @@ impl Lowerer<'_> {
         }
         let span = flow_span(class.span);
         let value = FlowVar::Function(span);
+        // Decorators receive the original constructor but can return a
+        // different one. Keep the class body on its own function while
+        // making both the binding and the expression result open.
+        let result = if class.decorators.is_empty() {
+            value
+        } else {
+            self.join(value, FlowVar::Open)
+        };
         if let Some(local) = self.binding_local(class.id.as_ref().and_then(|id| id.symbol_id.get()))
         {
-            self.copy(local, value);
+            self.copy(local, result);
         }
         let prototype = self.load(value, "exact:prototype".into());
         let parent = class
@@ -883,7 +891,7 @@ impl Lowerer<'_> {
             }
         }
         self.classes.pop();
-        value
+        result
     }
 
     // Statements.

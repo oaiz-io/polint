@@ -267,10 +267,12 @@ impl FunctionLowering<'_> {
                         unsupported,
                     ) {
                         if self.control.handler.is_some()
-                            && let Some(id) = assignment_identifier(left.to_assignment_target())
-                            && (self.access_may_throw)(id, BindingAccess::Write)
+                            && (!target.projections.is_empty()
+                                || assignment_identifier(left.to_assignment_target()).is_some_and(
+                                    |id| (self.access_may_throw)(BindingAccess::Write(id)),
+                                ))
                         {
-                            self.implicit_throw(interner, operations, id.span);
+                            self.implicit_throw(interner, operations, left.span());
                         }
                         let mode = if target.projections.is_empty() {
                             AssignMode::Overwrite

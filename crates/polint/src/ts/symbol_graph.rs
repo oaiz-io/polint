@@ -614,7 +614,8 @@ fn derive_ts_semantic_index(
 /// which is the function a `new` of it runs, provided its symbol is never
 /// written and every declaration is the class, an interface or a namespace;
 /// an ambient (`declare`) class gets a signature row. A variable initialized
-/// with a class expression gets a literal row as for a function.
+/// with a class expression gets a literal row as for a function. Class
+/// decorators can replace the constructor, so those bindings stay open.
 ///
 /// A `let`, `var` or function binding that a block-level function declaration
 /// overwrites gets no row: see [`bindings_written_by_block_functions`].
@@ -649,7 +650,9 @@ fn add_ts_value_function_rows(
                 let function_span = match &declarator.init {
                     Some(Expression::ArrowFunctionExpression(function)) => function.span,
                     Some(Expression::FunctionExpression(function)) => function.span,
-                    Some(Expression::ClassExpression(class)) => class.span,
+                    Some(Expression::ClassExpression(class)) if class.decorators.is_empty() => {
+                        class.span
+                    }
                     _ => continue,
                 };
                 let single_value = match declarator.kind {
@@ -685,7 +688,7 @@ fn add_ts_value_function_rows(
                 };
                 (symbol, function.span, kind)
             }
-            AstKind::Class(class) => {
+            AstKind::Class(class) if class.decorators.is_empty() => {
                 let Some(symbol) = class.id.as_ref().and_then(|id| id.symbol_id.get()) else {
                     continue;
                 };
