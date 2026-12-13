@@ -82,9 +82,10 @@ A `CallGraphEdge` is one resolved candidate callee of one call site:
 - `file` and `span`: the call expression;
 - `precision` and `algorithm`: how certain the edge is and how it was resolved.
 
-A dynamic call with several candidates contributes one edge per candidate.
-When two stages answer the same call site with the same callee, the view keeps
-one edge, at the stronger of their claims.
+For each site and candidate, the view keeps the strongest claim for direct
+invocation and the strongest claim for scheduled work separately. For
+example, `useCallback(useCallback, [])` has two edges to the same label,
+one for the import (`Syntactic`) and one for the callback (`Model`).
 
 Unresolved call sites are not edges, and neither is an answer that names a
 candidate without claiming it (rejected, unreachable, or missing setup). Open
@@ -227,10 +228,11 @@ They identify a binding at the package boundary. The package can be absent,
 its exports can vary by version or runtime, and an unresolved bare path
 alias may look like a package. A call can remain open and have other targets.
 The graph does not traverse dependencies or verify their implementations.
-With call facts available, policies can match a direct import by its local
-binding (`start`) or its external label (`@scope/pkg/tools#run`). A rule
-requesting only `Events` sees syntax names. Request `CallGraph` as well
-to use package labels.
+When the enabled rules request call facts, policies can match a direct
+import by its local binding (`start`) or its external label
+(`@scope/pkg/tools#run`). An `Events` rule can see package labels if another
+enabled rule requests `CallGraph`. Request both views to ensure that the
+labels are available when the rule runs alone.
 
 Built-in models add `Conservative` edges with the `Model` algorithm.
 A single site can have both the import edge and edges to scheduled functions.

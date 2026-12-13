@@ -282,6 +282,29 @@ export function App() {
 }
 
 #[test]
+fn direct_and_scheduled_calls_keep_both_roles_for_the_same_import() {
+    let calls = edges(
+        r#"import { useCallback } from "react";
+export function App() {
+    const alias = useCallback;
+    useCallback(alias, []);
+    useCallback(useCallback, []);
+}
+"#,
+        &[],
+    );
+    assert_eq!(
+        calls,
+        [
+            "react#useCallback Conservative Model",
+            "react#useCallback Conservative Model",
+            "react#useCallback Conservative Syntactic",
+            "react#useCallback Conservative Syntactic",
+        ]
+    );
+}
+
+#[test]
 fn scheduled_callbacks_do_not_prove_guards_or_cleanup_and_aliases_remain_matchable() {
     let calls = check_rule(
         r#"import { save as write } from "pkg";

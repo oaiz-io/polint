@@ -11,11 +11,11 @@ use crate::core::{AnalysisDb, FileId, FunctionId, Span, SymbolId};
 /// Call-graph fact view. Requesting this view maps to the `call_graph`
 /// capability.
 ///
-/// Every edge is one callee one call site may reach, with the strongest claim
-/// the engine makes for it: the direct calls the language frontends resolve,
-/// and the edges the refinement stages add on top (value-flow analysis of the
-/// function values that reach a call, function summaries, the declared types of
-/// receivers and package models). For Go, the typed frontend resolves static
+/// Each edge names a callee a site may reach. Direct calls and scheduled
+/// callbacks keep separate edges even if they name the same callee. Each
+/// keeps the strongest claim from the language frontend, value-flow analysis,
+/// function summaries, receiver types and package models.
+/// For Go, the typed frontend resolves static
 /// calls exactly and narrows dynamic calls (interface methods, function values)
 /// by variable-type analysis, falling back to the class hierarchy; a call whose
 /// candidates the hierarchy cannot list names its abstract callee instead.
