@@ -243,7 +243,9 @@ bound place's root there answers `identity_reassigned`: a violation when the
 write's source is a place with a provably different root, unknown otherwise.
 Switch tests and JSX keys can run in a different order from their source
 positions. If a write outside the source interval can occur between the calls
-on a control-flow path, the identity check returns `Unknown`.
+on a control-flow path, the identity check returns `Unknown`. The same
+applies when a TypeScript or JavaScript operation such as destructuring
+can overwrite bindings and the affected places are unknown.
 
 Positions index a call's source-order arguments and never its receiver. Variadic
 packing is not modelled, so a position past a variadic callee's fixed parameters

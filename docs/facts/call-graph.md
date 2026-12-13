@@ -262,7 +262,10 @@ own edge to the original target. No execution order, render,
 event delivery or route match is guaranteed. JSX event props use the
 `on` plus uppercase-letter convention, including on custom components.
 Computed keys, opaque spreads, wrapper functions and callbacks whose values
-are unavailable can leave targets unknown. The models add call edges only.
+are unavailable can leave targets unknown. A hook or SDK factory forwarded
+through `call` or `apply` can lose its model. A platform callback such as
+`items.map(importedFn)` may lack the imported function's package label.
+The models add call edges only.
 See [Data flow](data-flow.md) for what a flow query can answer.
 
 ## TypeScript and JavaScript call sites
@@ -324,11 +327,12 @@ when the spread is empty. A call such as `reverse()`, `splice()` or `fill()`
 can change the target of an indexed read through an alias. Writing to
 `length` can also let a later `push()` replace a known slot. The graph keeps
 these reads open even when the new position is unknown. Recognized array
-mutators forwarded through `call`, `apply` or `bind` can also invalidate an
-indexed target. The analysis may miss the replacement value. A custom
+mutators can also invalidate an indexed target when destructured, bound
+or invoked with an explicit receiver, including via `Reflect.apply`.
+Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
-destructuring. A literal property name in `Reflect.set` supplies a possible
-write. An object spread copies each known field source once per snapshot,
+destructuring. A literal string or integer key in `Reflect.set` supplies a
+possible write. An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. Writes through
 arbitrary function calls or nested aliases can still be missed.
 

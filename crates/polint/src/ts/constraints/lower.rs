@@ -90,7 +90,8 @@ pub(crate) fn lower_ts_program_value_flows(
         field_sources: BTreeMap::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
-        array_mutators: BTreeSet::new(),
+        intrinsics: BTreeMap::new(),
+        array_unions: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
         wrappers: BTreeMap::new(),
@@ -214,7 +215,8 @@ struct Lowerer<'s> {
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
-    array_mutators: BTreeSet<FlowVar>,
+    intrinsics: BTreeMap<FlowVar, platform::Intrinsic>,
+    array_unions: BTreeMap<FlowVar, FlowVar>,
     classes: Vec<ClassFrame>,
     frames: Vec<Frame>,
     /// What the file's `with` statements and direct `eval` calls reach.
@@ -417,6 +419,7 @@ impl Lowerer<'_> {
 
     fn load(&mut self, base: FlowVar, field: Box<str>) -> FlowVar {
         let dst = self.temp();
+        self.track_intrinsic_read(dst, base, &field);
         self.flows.rows.push(FlowRow::Load { dst, base, field });
         dst
     }
@@ -427,6 +430,9 @@ impl Lowerer<'_> {
             // `for…of`) and calls them with values of its own. A replacement
             // iterator can yield values unrelated to the numeric slots.
             self.store(base, "$elements".into(), FlowVar::Open);
+            // Also open the array marker in the heap. This must not
+            // classify a non-array with a symbol property as a literal.
+            self.emit_store(base, "$array".into(), FlowVar::Open, false);
             self.sink(src);
         }
         self.emit_store(base, field, src, true);
@@ -1334,7 +1340,11 @@ impl Lowerer<'_> {
             && !fields.contains_key("$spread")
             && !fields.contains_key(SYMBOL_KEY)
         {
-            return indexed;
+            // The marker is primitive on an ordinary array. Loading it
+            // here also sees iterator replacements made through a helper
+            // or after lowering a closure that captures the array.
+            let marker = self.load(value, "$array".into());
+            return self.join(indexed, marker);
         }
         let elements = self.load(value, "$elements".into());
         let joined = self.join(indexed, elements);
@@ -1681,6 +1691,10 @@ impl Lowerer<'_> {
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
+                    "Reflect" => self.intrinsic_value(platform::Intrinsic::Reflect),
+                    "globalThis" | "window" | "self" => {
+                        self.intrinsic_value(platform::Intrinsic::Global)
+                    }
                     "arguments" => self.arguments(Some(flow_span(reference.span))),
                     "module" => FlowVar::Module,
                     "exports" => FlowVar::Exports,
@@ -1888,14 +1902,7 @@ impl Lowerer<'_> {
     fn member_read(&mut self, object: &Expression<'_>, key: MemberKey<'_, '_>) -> FlowVar {
         let base = self.member_base(object);
         match self.member_field(key) {
-            Some(field) => {
-                let mutator = platform::is_array_mutator(&field);
-                let value = self.load(base, field);
-                if mutator {
-                    self.array_mutators.insert(value);
-                }
-                value
-            }
+            Some(field) => self.load(base, field),
             None => {
                 self.sink(base);
                 FlowVar::Open
@@ -2393,6 +2400,27 @@ mod tests {
             .map(|call| call.site)
             .find(|site| site.0 == start)
             .expect("a call at the needle")
+    }
+
+    #[test]
+    fn repeated_mutations_share_the_array_element_union() {
+        let source = format!(
+            "function f() {{}} const a = [{}]; {} a[0]();",
+            "f,".repeat(128),
+            "a.reverse();".repeat(128)
+        );
+        let flows = lower(&source);
+        assert!(flows.lowered);
+        let loads = flows
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row,
+            FlowRow::Load { field, .. } if field.as_ref() == "$elements")
+            })
+            .count();
+        assert_eq!(loads, 1);
+        assert!(flows.rows.len() < 2048, "{} rows", flows.rows.len());
     }
 
     #[test]

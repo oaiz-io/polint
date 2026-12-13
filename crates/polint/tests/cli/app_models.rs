@@ -1435,6 +1435,9 @@ export function unchanged(c,x) { switch (c) { default: op(x); break; case guard(
 export function key(x,y) { guard(x); return <div key={op(x)} p={x=y}/>; }
 export function stable(x,y) { guard(x); return <div key={op(x)} p={y=x}/>; }
 export function plain(x,y) { guard(x); x=y; op(x); }
+export function pattern(c,x,y) { switch(c){default:[x]=[y];op(x);break; case guard(x):break;} }
+export function caught(x,y) { guard(x); try {throw {x:y}} catch({x}){op(x)} }
+export function deferred(x,y) { guard(x); return <div key={op(x)} p={([x]=[y])}/>; }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -1457,7 +1460,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "04 Covered",
             "05 Unknown",
             "06 Covered",
-            "07 Violation"
+            "07 Violation",
+            "08 Unknown",
+            "09 Unknown",
+            "10 Unknown"
         ]
     );
 }
@@ -1472,9 +1478,20 @@ export function App() {
     const [f] = a; f(); save(); return <div/>;
 }
 export function Stable() { const b = [localGuard]; const [f] = b; f(); save(); return <div/>; }
+export function Later() { return <button onClick={() => {
+    const a = [localGuard]; const invoke = () => { const [f] = a; f(); save(); };
+    a[Symbol.iterator] = function* () { yield noop }; invoke();
+}}/>; }
+function replace(a) { a[Symbol.iterator] = function* () { yield noop }; }
+export function Helper() { return <button onClick={() => {
+    const a = [localGuard]; replace(a); const [f] = a; f(); save();
+}}/>; }
 "#,
     );
-    assert_eq!(outcomes, ["05 Unknown", "07 Covered"]);
+    assert_eq!(
+        outcomes,
+        ["05 Unknown", "07 Covered", "09 Unknown", "14 Unknown"]
+    );
 }
 
 #[test]
@@ -1563,4 +1580,42 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 "#,
     );
     assert_eq!(outcomes, ["05 Unknown", "06 Unknown", "07 Violation"]);
+}
+
+#[test]
+fn explicit_receivers_and_destructured_mutators_open_jsx_callback_targets() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+function stable() {}
+export function App() {
+    return <button onClick={() => {
+        const a = [old]; Reflect.apply(a.unshift, a, [fresh]); a[0]();
+        const b = [old]; Reflect.apply(Array.prototype.fill, b, [fresh]); b[0]();
+        const c = [old]; const {fill} = c; fill.call(c, fresh); c[0]();
+        const d = [old]; Function.prototype.call.call(d.fill, d, fresh); d[0]();
+        const e = {f:old}; const R = Reflect; R.set(e, "f", fresh); e.f();
+        const f = {f:old}; const {set} = Reflect; set(f, "f", fresh); f.f();
+        const g = {f:old}; Reflect.set.call(null, g, "f", fresh); g.f();
+        const h = {f:old}; globalThis.Reflect.set(h, "f", fresh); h.f();
+        const i = [old]; i.fill.bind(i).call(null, fresh); i[0]();
+        const j = [old]; Reflect.apply(j.fill.bind(j), null, [fresh]); j[0]();
+        const k = [old]; Reflect.set(k, 0, fresh); k[0]();
+        const keep = [stable]; const {reverse} = keep; keep[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("old Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "stable Exact PointsTo"),
+        "{calls:?}"
+    );
 }

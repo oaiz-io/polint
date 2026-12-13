@@ -14,7 +14,7 @@ use crate::analysis::ifds::{
     DataFlowPath, DataFlowPathStatus, DataFlowSearchBudget, find_taint_paths,
 };
 use crate::analysis::mir::op::{
-    AssignMode, BranchNilTest, MirOperation, MirOperationKind, MirValue,
+    AssignMode, BranchNilTest, ConservativeAction, MirOperation, MirOperationKind, MirValue,
 };
 use crate::analysis::places::{PlaceFact, PlaceProjection, PlaceRoot};
 use crate::analysis::reachability::facts::{ReachabilityRootFact, RootKind};
@@ -977,13 +977,14 @@ fn reassignment_between(
         if position == start || position == end {
             continue;
         }
-        let Some((written, value)) = assigned_place_and_value(operation) else {
-            continue;
-        };
-        let Some(written) = place_by_id(db, written) else {
-            continue;
-        };
-        if !roots.contains(&written.root) {
+        let assignment = assigned_place_and_value(operation)
+            .and_then(|(id, value)| Some((place_by_id(db, id)?, value)))
+            .filter(|(written, _)| roots.contains(&written.root));
+        if assignment.is_none()
+            && !index
+                .unknown_writes
+                .contains(&(operation.body, operation.id))
+        {
             continue;
         }
         // A switch test or deferred JSX key can put a write between
@@ -1007,6 +1008,9 @@ fn reassignment_between(
             }
             return Reassignment::Unknown;
         }
+        let Some((written, value)) = assignment else {
+            return Reassignment::Unknown;
+        };
         answer = match value {
             Some(MirValue::Place(source)) => match place_by_id(db, *source) {
                 Some(source) if source.root != written.root => Reassignment::FromDistinctRoot,
@@ -1225,6 +1229,8 @@ struct GuardOutcomeIndex<'a> {
     /// MIR operations per body, in evaluation order.
     operations: BTreeMap<MirBodyId, Vec<&'a MirOperation>>,
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
+    /// Unsupported writes such as destructuring with no known set of roots.
+    unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
     /// Normal-control successors, used for the error-path search.
     successors: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
     /// Normal-control condition edges, used to name the error edge.
@@ -1265,6 +1271,16 @@ impl<'a> GuardOutcomeIndex<'a> {
         Self {
             operations,
             blocks: cfg_blocks_by_operation(db),
+            unknown_writes: db
+                .unsupported_semantics()
+                .iter()
+                .filter(|row| {
+                    row.language.is_ts_family()
+                        && row.affected_places.is_empty()
+                        && row.conservative_action == ConservativeAction::HavocAffectedPlaces
+                })
+                .filter_map(|row| Some((row.body?, row.operation?)))
+                .collect(),
             successors,
             condition_edges,
         }

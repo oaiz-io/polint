@@ -15,7 +15,20 @@ pub(super) struct BoundValue {
 /// no string key names it.
 const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 
-pub(super) fn is_array_mutator(field: &str) -> bool {
+/// Possible built-in effects survive binding copies and destructuring.
+/// These labels only invalidate targets. They cannot establish a callee.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Intrinsic {
+    Global,
+    Reflect,
+    Set,
+    ReflectApply,
+    Call,
+    Apply,
+    ArrayMutation,
+}
+
+fn is_array_mutator(field: &str) -> bool {
     static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
     FIELDS
         .get_or_init(|| {
@@ -32,6 +45,36 @@ pub(super) fn is_array_mutator(field: &str) -> bool {
 }
 
 impl Lowerer<'_> {
+    pub(super) fn intrinsic_value(&mut self, kind: Intrinsic) -> FlowVar {
+        let value = self.temp();
+        self.copy(value, FlowVar::Open);
+        self.intrinsics.insert(value, kind);
+        value
+    }
+
+    fn has_intrinsic(&self, value: FlowVar, kind: Intrinsic) -> bool {
+        !self.intrinsics.is_empty()
+            && self
+                .sources(value)
+                .iter()
+                .any(|v| self.intrinsics.get(v) == Some(&kind))
+    }
+
+    pub(super) fn track_intrinsic_read(&mut self, dst: FlowVar, base: FlowVar, field: &str) {
+        let kind = match field {
+            "exact:Reflect" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Reflect,
+            "exact:set" if self.has_intrinsic(base, Intrinsic::Reflect) => Intrinsic::Set,
+            "exact:apply" if self.has_intrinsic(base, Intrinsic::Reflect) => {
+                Intrinsic::ReflectApply
+            }
+            "exact:apply" => Intrinsic::Apply,
+            "exact:call" => Intrinsic::Call,
+            _ if is_array_mutator(field) => Intrinsic::ArrayMutation,
+            _ => return,
+        };
+        self.intrinsics.insert(dst, kind);
+    }
+
     fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
         match expression.get_inner_expression() {
             Expression::Identifier(reference) if self.reference_local(reference).is_none() => {
@@ -91,6 +134,19 @@ impl Lowerer<'_> {
             (FlowVar::Prim, None)
         };
         let (arguments, spread) = self.arguments_of(&call.arguments);
+        // A Reflect alias can match the collection or function method
+        // selector. Retain the possible write to the explicit target.
+        if matches!(member_name.as_deref(), Some("set" | "apply"))
+            && self.has_intrinsic(receiver, Intrinsic::Reflect)
+        {
+            match member_name.as_deref() {
+                Some("set") if !matches!(selector.operation, Some(Operation::SetProperty)) => {
+                    self.reflect_write(&arguments);
+                }
+                Some("apply") => self.reflect_apply(&arguments),
+                _ => {}
+            }
+        }
         if let Some(first) = selector.elements_from {
             // A spread may contain both fixed parameters and inserted values.
             let start = spread.map_or(first, |index| first.min(index));
@@ -107,7 +163,10 @@ impl Lowerer<'_> {
             .arguments
             .get(1)
             .and_then(Argument::as_expression)
-            .and_then(|expression| self.constant_string(expression, 0));
+            .and_then(|expression| match expression.get_inner_expression() {
+                Expression::NumericLiteral(literal) => integral_key(literal.value),
+                _ => self.constant_string(expression, 0),
+            });
         // A symbol key is a property of its own, never one a string names.
         let property = property.or_else(|| {
             call.arguments
@@ -365,7 +424,7 @@ impl Lowerer<'_> {
                         vec![self.load(arg(1), "$elements".into())]
                     });
                 }
-                self.forward_array_mutation(receiver, arg(0));
+                self.indirect_write(receiver, arg(0), &values);
                 let returned = self.model_invoke(site, model, receiver, arg(0), values, spread);
                 self.copy(result, returned);
             }
@@ -636,11 +695,20 @@ impl Lowerer<'_> {
         // even when we cannot see the array literal here.
         self.rewrite(receiver);
         if fields.contains_key("$array") {
-            let elements = self.load(receiver, "$elements".into());
-            for key in fields.into_keys() {
-                if key
-                    .strip_prefix("exact:")
-                    .is_some_and(|k| k.parse::<usize>().is_ok())
+            // The solver propagates future inserts through the same load.
+            // Link each newly discovered slot once, even across many writes.
+            let elements = if let Some(&elements) = self.array_unions.get(&receiver) {
+                elements
+            } else {
+                let elements = self.load(receiver, "$elements".into());
+                self.array_unions.insert(receiver, elements);
+                elements
+            };
+            for (key, values) in fields {
+                if !values.contains(&elements)
+                    && key
+                        .strip_prefix("exact:")
+                        .is_some_and(|k| k.parse::<usize>().is_ok())
                 {
                     self.store(receiver, key, elements);
                 }
@@ -752,14 +820,62 @@ impl Lowerer<'_> {
         }
     }
 
-    fn forward_array_mutation(&mut self, callee: FlowVar, receiver: FlowVar) {
-        if !self.array_mutators.is_empty()
-            && self
-                .sources(callee)
-                .iter()
-                .any(|v| self.array_mutators.contains(v))
-        {
+    fn reflect_write(&mut self, arguments: &[FlowVar]) {
+        // An indirect call has lost its literal property name.
+        if let Some(&target) = arguments.get(3).or_else(|| arguments.first()) {
+            self.rewrite(target);
+        }
+        if let Some(&value) = arguments.get(2) {
+            self.sink(value);
+        }
+    }
+
+    fn reflect_apply(&mut self, arguments: &[FlowVar]) {
+        if let [callee, receiver, args, ..] = arguments {
+            let values = self.applied_arguments(*args);
+            self.invalidate_receiver(*callee, *receiver, &values);
+        }
+    }
+
+    fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {
+        self.array_arguments(array)
+            .unwrap_or_else(|| vec![self.load(array, "$elements".into())])
+    }
+
+    fn invalidate_receiver(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
+        if self.has_intrinsic(callee, Intrinsic::ArrayMutation) {
             self.rewrite_array_slots(receiver, self.known_fields(receiver));
+            // An outer call/apply cannot replace the receiver of a
+            // bound method. The copy relation includes nested binds.
+            for source in self.sources(callee) {
+                if let Some(binding) = self.bound_values.get(&source) {
+                    let bound = binding.receiver;
+                    self.rewrite_array_slots(bound, self.known_fields(bound));
+                }
+            }
+        }
+        if self.has_intrinsic(callee, Intrinsic::Set) {
+            self.reflect_write(arguments);
+        }
+    }
+
+    fn indirect_write(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
+        self.invalidate_receiver(callee, receiver, arguments);
+        if self.has_intrinsic(callee, Intrinsic::ReflectApply) {
+            self.reflect_apply(arguments);
+        }
+        // A forwarded call or apply passes the actual method as its
+        // receiver and the object to mutate as the first argument.
+        if let Some((&target, rest)) = arguments.split_first() {
+            if self.has_intrinsic(callee, Intrinsic::Call) {
+                self.invalidate_receiver(receiver, target, rest);
+            }
+            if self.has_intrinsic(callee, Intrinsic::Apply)
+                && let Some(&args) = rest.first()
+            {
+                let values = self.applied_arguments(args);
+                self.invalidate_receiver(receiver, target, &values);
+            }
         }
     }
 
@@ -770,16 +886,23 @@ impl Lowerer<'_> {
         arguments: &[FlowVar],
         spread: Option<usize>,
     ) {
-        let bound = self
-            .sources(callee)
+        let sources = self.sources(callee);
+        for source in &sources {
+            match self.intrinsics.get(source) {
+                Some(Intrinsic::Set) => self.reflect_write(arguments),
+                Some(Intrinsic::ReflectApply) => self.reflect_apply(arguments),
+                _ => {}
+            }
+        }
+        let bound = sources
             .iter()
             .filter_map(|var| self.bound_values.get(var).cloned())
             .collect::<Vec<_>>();
         for binding in bound {
-            self.forward_array_mutation(binding.target, binding.receiver);
             let count = binding.prefix.len();
             let mut args = binding.prefix;
             args.extend_from_slice(arguments);
+            self.indirect_write(binding.target, binding.receiver, &args);
             self.model_invoke(
                 site,
                 "member:bind",
