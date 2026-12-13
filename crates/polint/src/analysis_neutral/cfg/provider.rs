@@ -175,7 +175,7 @@ fn dominance_budget_diagnostic(trip: DominanceBudgetTrip) -> Diagnostic {
     )
     .with_evidence(
         crate::diagnostics::BUDGET_EVIDENCE_LABEL,
-        "cfg_dominance_pairs",
+        super::budget::DOMINANCE_PAIRS_BUDGET,
     )
     .with_evidence(crate::diagnostics::BUDGET_STATUS_EVIDENCE_LABEL, "exceeded")
     .with_evidence("estimated_pairs", trip.estimated_pairs.to_string())

@@ -210,11 +210,10 @@ SARIF output renders as a code flow.
 `FlowAnswer::unknowns` and `Flow::unknowns` name what limited the search: a
 package's step budget (`UnitBudget`), the question's deadline (`Deadline`),
 calls nested too deep or a recursive cycle that did not settle (`CallDepth`),
-dynamic calls with no known callee (`UnresolvedCall`), and a typed Go frontend
-that loaded no package for the scan's Go files (`NoProgram`). A flow a budget
-cut off is missing from the answer; `is_complete()` is false whenever a budget,
-the deadline or the depth limit cut anything, or no program was loaded, so an
-empty answer is then "not proved", not "no flow".
+dynamic calls with no known callee (`UnresolvedCall`), and a missing flow
+program for a scanned language (`NoProgram`). If a budget, deadline or depth
+limit cuts the search short, or a program is missing, `is_complete()` is
+false. An empty answer then leaves the question open.
 
 ### How Go is analysed
 
@@ -246,7 +245,13 @@ variables; one passed to a library function is assumed called by it
 program of hundreds of packages; each package has a step budget of two million
 facts per question and each question a two-minute deadline.
 
-TypeScript programs get no flows from `flows` yet.
+### TypeScript and JavaScript
+
+The solver has no TypeScript or JavaScript flow program yet. If the scan
+includes these files, `flows` adds `FlowUnknown::NoProgram` once to the
+answer and `is_complete()` returns false. Mixed scans still return any Go
+flows found. The separate `forbidden` query can still search the bounded
+value-flow graph.
 
 ### Setup
 

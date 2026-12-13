@@ -41,8 +41,18 @@ pub(crate) const PUBLIC_UNKNOWN_CAPABILITIES: &[&str] = &[
     "dataflow",
 ];
 
-pub(crate) fn public_capability_unknowns(db: &AnalysisDb, capability: &str) -> Vec<UnknownRow> {
-    public_capability_unknowns_with_sites(db, capability, &OnceCell::new())
+pub(crate) fn public_capability_unknowns(
+    db: &AnalysisDb,
+    capability: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<UnknownRow> {
+    let mut rows = public_capability_unknowns_with_sites(db, capability, &OnceCell::new());
+    rows.extend(
+        resource_budget_unknowns(diagnostics)
+            .into_iter()
+            .filter(|row| !scoped_to_another_capability(row, capability)),
+    );
+    normalize_rows(rows)
 }
 
 type CallSiteIndex<'db> = OnceCell<HashMap<CallSiteId, &'db CallSiteFact>>;
@@ -52,7 +62,7 @@ fn public_capability_unknowns_with_sites<'db>(
     capability: &str,
     sites: &CallSiteIndex<'db>,
 ) -> Vec<UnknownRow> {
-    let rows = match capability {
+    match capability {
         "resolved_imports" => resolved_import_unknowns(db),
         "symbols" => symbol_unknowns(db),
         "references" => reference_unknowns(db),
@@ -63,8 +73,7 @@ fn public_capability_unknowns_with_sites<'db>(
             rows
         }
         _ => Vec::new(),
-    };
-    normalize_rows(rows)
+    }
 }
 
 #[cfg(test)]
@@ -285,22 +294,41 @@ pub(crate) fn go_semantic_diagnostic_unknowns(diagnostics: &[Diagnostic]) -> Vec
         .collect()
 }
 
-/// Run-level rows for a resource-budget stop.
+/// A provider can produce several independent answers. A route budget does
+/// not limit Go type facts, and only control-flow queries read dominance.
+pub(crate) fn scoped_to_another_capability(row: &UnknownRow, capability: &str) -> bool {
+    row.capability.as_deref().is_some_and(|scoped| {
+        scoped != capability
+            && (scoped == "routes"
+                || (row.family.as_deref() == Some("ResourceBudget") && scoped != "resource"))
+    })
+}
+
+/// Resource-budget rows for the affected capabilities.
 ///
 /// The kernel emits exactly one `polint/resource-budget` diagnostic when live
 /// RSS crosses the run's memory ceiling and the providers scheduled after that
-/// point are skipped. Surfacing it here is what makes the degradation visible
-/// to `polint unknowns` rather than silently missing facts.
-pub(crate) fn resource_budget_unknowns(diagnostics: &[Diagnostic]) -> Vec<UnknownRow> {
+/// point are skipped. The CFG uses the same diagnostic id when it emits
+/// only the immediate dominance relations, without stopping any provider.
+fn resource_budget_unknowns(diagnostics: &[Diagnostic]) -> Vec<UnknownRow> {
     diagnostics
         .iter()
         .filter(|diagnostic| {
             diagnostic.rule_id == crate::analysis_kernel::resource::RESOURCE_BUDGET_RULE_ID
         })
         .map(|diagnostic| {
+            let capability = if diagnostic.evidence.iter().any(|evidence| {
+                evidence.label == crate::diagnostics::BUDGET_EVIDENCE_LABEL
+                    && evidence.value
+                        == crate::analysis_neutral::cfg::budget::DOMINANCE_PAIRS_BUDGET
+            }) {
+                "control_flow"
+            } else {
+                "resource"
+            };
             UnknownRow::new(UnknownRowInput {
                 category: UnknownCategory::BudgetExceeded,
-                capability: Some("resource".to_string()),
+                capability: Some(capability.to_string()),
                 family: Some("ResourceBudget".to_string()),
                 provider: "polint.kernel".to_string(),
                 file: diagnostic.file.clone(),
@@ -936,7 +964,7 @@ mod tests {
             Vec::<ModuleEdge>::new(),
         );
 
-        let rows = public_capability_unknowns(&db, "resolved_imports");
+        let rows = public_capability_unknowns(&db, "resolved_imports", &[]);
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].category, UnknownCategory::SetupMissing);
@@ -986,7 +1014,7 @@ mod tests {
         })
         .expect("refined calls");
 
-        let rows = public_capability_unknowns(&db, "control_flow");
+        let rows = public_capability_unknowns(&db, "control_flow", &[]);
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].capability.as_deref(), Some("control_flow"));
@@ -1107,7 +1135,7 @@ mod tests {
         })
         .expect("evidence facts");
 
-        let rows = public_capability_unknowns(&db, "dataflow");
+        let rows = public_capability_unknowns(&db, "dataflow", &[]);
         let families = rows
             .iter()
             .filter_map(|row| row.family.as_deref())
@@ -1164,7 +1192,7 @@ mod tests {
         })
         .expect("refined calls");
 
-        let rows = public_capability_unknowns(&db, "dataflow");
+        let rows = public_capability_unknowns(&db, "dataflow", &[]);
 
         assert!(rows.iter().any(|row| {
             row.capability.as_deref() == Some("dataflow")
@@ -1510,6 +1538,29 @@ mod resource_budget_tests {
         assert!(reason.contains("polint.cfg"), "{reason}");
         assert!(reason.contains("7168 MiB"), "{reason}");
         assert!(reason.contains("6144 MiB"), "{reason}");
+    }
+
+    #[test]
+    fn dominance_budget_is_visible_to_control_flow_and_the_all_capabilities_report() {
+        let db = AnalysisDb::new();
+        let diagnostics = [Diagnostic::warning(
+            RESOURCE_BUDGET_RULE_ID,
+            "<workspace>",
+            crate::internal_core::DiagnosticRange::point(1, 1),
+            "bounded dominance",
+        )
+        .with_evidence(
+            crate::diagnostics::BUDGET_EVIDENCE_LABEL,
+            "cfg_dominance_pairs",
+        )];
+        let all = all_unknowns_with_diagnostics(&db, &diagnostics);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].capability.as_deref(), Some("control_flow"));
+        assert_eq!(
+            public_capability_unknowns(&db, "control_flow", &diagnostics),
+            all
+        );
+        assert!(public_capability_unknowns(&db, "dataflow", &diagnostics).is_empty());
     }
 
     #[test]

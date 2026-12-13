@@ -19,6 +19,9 @@
 
 use super::store::CfgOutput;
 
+/// Machine-readable identifier shared by the diagnostic and its consumers.
+pub(crate) const DOMINANCE_PAIRS_BUDGET: &str = "cfg_dominance_pairs";
+
 /// Pairs a run may materialise across both dominance relations.
 ///
 /// The estimate below is a worst case — a straight-line function of `b` blocks

@@ -1024,7 +1024,9 @@ impl<'a> DataFlow<'a> {
     /// struct field or element that once held a tracked value keeps it. Each
     /// package has a step budget and each question a deadline; what they cut
     /// is in [`FlowAnswer::unknowns`] and on the flows they affect.
-    /// TypeScript programs get no flows yet. See `docs/facts/data-flow.md`.
+    /// Scanning TypeScript or JavaScript adds [`FlowUnknown::NoProgram`] and
+    /// makes [`FlowAnswer::is_complete`] false. A mixed scan still returns
+    /// the Go flows it found. See `docs/facts/data-flow.md`.
     pub fn flows(self, spec: &FlowSpec) -> FlowAnswer {
         #[cfg(feature = "engine")]
         {
