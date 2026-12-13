@@ -1328,7 +1328,12 @@ impl Lowerer<'_> {
     fn array_element(&mut self, value: FlowVar, index: usize) -> FlowVar {
         let indexed = self.load(value, format!("exact:{index}").into());
         let fields = self.known_fields(value);
-        if fields.contains_key("$array") && !fields.contains_key("$spread") {
+        // Destructuring uses iteration, unlike a direct numeric read.
+        // A symbol write can replace the iterator without touching a slot.
+        if fields.contains_key("$array")
+            && !fields.contains_key("$spread")
+            && !fields.contains_key(SYMBOL_KEY)
+        {
             return indexed;
         }
         let elements = self.load(value, "$elements".into());
@@ -1510,13 +1515,15 @@ impl Lowerer<'_> {
     fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar) {
         // Shrinking an array lets a later push replace a known slot.
         // An ordinary append alone leaves existing positions intact.
-        if matches!(&*field, "exact:length" | SYMBOL_KEY) {
+        if &*field == "exact:length" {
             self.rewrite_array_slots(base, self.known_fields(base));
         }
         // A spread inspects the binding's sources, not just the binding
         // that received the assignment. Index the write at shared sources
         // without emitting duplicate stores into the solver.
-        if self.copy_sources.contains_key(&base) && field.starts_with("exact:") {
+        if self.copy_sources.contains_key(&base)
+            && (field.starts_with("exact:") || &*field == SYMBOL_KEY)
+        {
             for source in self.sources(base) {
                 if source != base && matches!(source, FlowVar::Local(_) | FlowVar::Temp(_)) {
                     self.field_sources
