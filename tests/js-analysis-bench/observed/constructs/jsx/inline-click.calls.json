@@ -1,0 +1,47 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.tsx"
+  ],
+  "instrumented_functions": 3,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.tsx@149..161",
+      "name": ""
+    },
+    {
+      "function": "main.tsx@36..85",
+      "name": "save"
+    },
+    {
+      "function": "main.tsx@87..209",
+      "name": "toolbar"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.tsx@155..161",
+      "syntax": "identifier",
+      "callee": "main.tsx@36..85",
+      "callee_name": "save"
+    },
+    {
+      "kind": "call",
+      "site": "main.tsx@211..220",
+      "syntax": "identifier",
+      "callee": "main.tsx@87..209",
+      "callee_name": "toolbar"
+    },
+    {
+      "kind": "callback",
+      "site": "main.tsx@132..165",
+      "syntax": "jsx",
+      "callee": "main.tsx@149..161",
+      "callee_name": ""
+    }
+  ]
+}
