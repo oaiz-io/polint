@@ -372,6 +372,11 @@ export function method() { try { class C { m(@fail() x: string) {} } localGuard(
 export function rest() { try { class C { m(@fail() ...xs: string[]) {} } localGuard(); } catch {} save(); }
 export function defaults() { try { class C { m(x = fail()) {} } localGuard(); } catch {} save(); }
 export function order() { try { class C { constructor(@localGuard() x: string) {} m(@fail() y: string) {} } } catch {} save(); }
+export function legacyFirst() { try { @localGuard() class C { @fail() m() {} } } catch {} save(); }
+export function standardFirst() { try { @fail() class C { @localGuard() m() {} } } catch {} save(); }
+export function staticFirst() { try { @localGuard() class C { static x = fail(); } } catch {} save(); }
+export function onlyFactory() { try { @localGuard() class C {} } catch {} save(); }
+export function noCatch() { @localGuard() class C { @save() m() {} } }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -416,6 +421,11 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "pkg#save 30 Violation",
             "pkg#save 31 Covered",
             "pkg#save 32 Violation",
+            "pkg#save 33 Violation",
+            "pkg#save 34 Violation",
+            "pkg#save 35 Violation",
+            "pkg#save 36 Covered",
+            "pkg#save 37 Violation",
             "pkg#write 05 Violation",
             "pkg#write 12 Unknown",
         ]
@@ -468,8 +478,9 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 #[test]
 fn parameter_decorator_factories_are_calls_in_the_defining_scope() {
     let calls = edges(
-        r#"import { inject, validate } from "decorators";
+        r#"import { inject, validate, controller, route } from "decorators";
 export function define() {
+    @controller() class Router { @route() get() {} }
     class Service {
         constructor(@inject() client: unknown) {}
         run(@validate() ...args: string[]) {}
@@ -480,7 +491,9 @@ export function define() {
     assert_eq!(
         calls,
         [
+            "decorators#controller Conservative Syntactic",
             "decorators#inject Conservative Syntactic",
+            "decorators#route Conservative Syntactic",
             "decorators#validate Conservative Syntactic",
         ]
     );

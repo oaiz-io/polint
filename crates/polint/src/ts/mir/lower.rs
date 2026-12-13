@@ -3101,108 +3101,121 @@ impl<'source> FunctionLowering<'source> {
         if class.declare {
             return;
         }
-        // A parameter decorator identifies TypeScript's legacy emit. It
-        // evaluates decorators after static initialization, on the prototype
-        // first, then static members, then the class and its constructor.
-        let legacy = class.body.body.iter().any(|member| {
-            matches!(member, ClassElement::MethodDefinition(m)
-                if crate::ts::parameter_decorators(&m.value.params).next().is_some())
-        });
-        let mut instance_decorators = Vec::new();
-        let mut static_decorators = Vec::new();
-        let mut class_decorators = Vec::new();
-        let mut may_throw_on_initialization = false;
-        if legacy {
-            class_decorators.extend(&class.decorators);
-        } else {
-            may_throw_on_initialization = !class.decorators.is_empty();
-            for decorator in &class.decorators {
-                self.lower_expression(
-                    interner,
-                    &decorator.expression,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-            }
+
+        // Collect expressions in standard order. A stable sort by phase
+        // gives legacy TypeScript order, including constructor parameters
+        // after the class decorator expressions.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Phase {
+            Definition,
+            InstanceDecorator,
+            StaticDecorator,
+            ClassDecorator,
+        }
+        let mut steps = Vec::new();
+        for d in &class.decorators {
+            steps.push((Phase::ClassDecorator, Some(&d.expression)));
         }
         if let Some(parent) = &class.super_class {
-            self.lower_expression(interner, parent, places, operations, unsupported, false);
-            self.implicit_throw(interner, operations, parent.span());
+            steps.push((Phase::Definition, Some(parent)));
         }
+        let mut legacy = false;
+        let mut static_work = false;
         for member in &class.body.body {
             let (key, computed, decorators) = match member {
                 ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
                 ClassElement::PropertyDefinition(p) => {
-                    may_throw_on_initialization |= p.r#static && p.value.is_some();
+                    static_work |= p.r#static && p.value.is_some();
                     (&p.key, p.computed, &p.decorators)
                 }
                 ClassElement::AccessorProperty(p) => {
-                    may_throw_on_initialization |= p.r#static && p.value.is_some();
+                    static_work |= p.r#static && p.value.is_some();
                     (&p.key, p.computed, &p.decorators)
                 }
                 ClassElement::StaticBlock(block) => {
-                    may_throw_on_initialization |= !block.body.is_empty();
+                    static_work |= !block.body.is_empty();
                     continue;
                 }
                 _ => continue,
             };
-            if legacy {
-                let pending = if matches!(member, ClassElement::MethodDefinition(m)
-                    if m.kind == MethodDefinitionKind::Constructor)
-                {
-                    &mut class_decorators
-                } else if member.r#static() {
-                    &mut static_decorators
-                } else {
-                    &mut instance_decorators
-                };
-                pending.extend(decorators);
-                if let ClassElement::MethodDefinition(method) = member {
-                    pending.extend(crate::ts::parameter_decorators(&method.value.params));
-                }
+            let phase = if matches!(member, ClassElement::MethodDefinition(m)
+                if m.kind == MethodDefinitionKind::Constructor)
+            {
+                Phase::ClassDecorator
+            } else if member.r#static() {
+                Phase::StaticDecorator
             } else {
-                may_throw_on_initialization |= !decorators.is_empty();
-                for decorator in decorators {
-                    self.lower_expression(
-                        interner,
-                        &decorator.expression,
-                        places,
-                        operations,
-                        unsupported,
-                        false,
-                    );
+                Phase::InstanceDecorator
+            };
+            for d in decorators {
+                steps.push((phase, Some(&d.expression)));
+            }
+            if let ClassElement::MethodDefinition(m) = member {
+                for d in crate::ts::parameter_decorators(&m.value.params) {
+                    legacy = true;
+                    steps.push((phase, Some(&d.expression)));
                 }
             }
             if computed && let Some(expr) = key.as_expression() {
-                self.lower_expression(interner, expr, places, operations, unsupported, false);
-                self.implicit_throw(interner, operations, expr.span());
+                steps.push((Phase::Definition, Some(expr)));
             }
         }
-        // Static blocks and field initializers have their own call-site
-        // owners. After all computed keys, their failures and decorator
-        // application can still unwind the defining scope. Instance fields
-        // run only at construction.
-        if may_throw_on_initialization {
-            self.implicit_throw(interner, operations, class.span);
+        // Static initializers have their own call-site owners. Their
+        // failures can unwind this scope after all computed keys.
+        if static_work && self.control.handler.is_some() {
+            steps.push((Phase::Definition, None));
         }
-        // Applying a decorator can throw even if its expression is just
-        // an identifier. Keep that possible exit in the defining scope.
-        for decorator in instance_decorators
-            .into_iter()
-            .chain(static_decorators)
-            .chain(class_decorators)
-        {
-            self.lower_expression(
-                interner,
-                &decorator.expression,
-                places,
-                operations,
-                unsupported,
-                false,
-            );
-            self.implicit_throw(interner, operations, decorator.span);
+
+        // Parameter decorators require legacy emit. Otherwise the compiler
+        // mode is unknown. Share the call sites and add the other successor
+        // wherever the two orders disagree. Joining the paths can admit
+        // extra walks, but neither order alone can prove dominance.
+        #[derive(Clone, Copy, Default)]
+        struct Boundary {
+            branch: Option<Label>,
+            entry: Option<Label>,
+        }
+        let mut boundaries = Vec::new();
+        if legacy {
+            steps.sort_by_key(|&(phase, _)| phase);
+        } else if !steps.is_sorted_by_key(|&(phase, _)| phase) {
+            let mut order = (0..steps.len()).collect::<Vec<_>>();
+            order.sort_by_key(|&index| steps[index].0);
+            // Boundary i is just before step i. The last one is the exit.
+            boundaries.resize(steps.len() + 1, Boundary::default());
+            let mut from = 0;
+            for to in order.into_iter().chain([steps.len()]) {
+                if from != to {
+                    let target = self.control.label();
+                    boundaries[from].branch = Some(target);
+                    boundaries[to].entry = Some(target);
+                }
+                from = to + 1;
+            }
+        }
+
+        for index in 0..=steps.len() {
+            let step = steps.get(index);
+            let span = match step {
+                Some((_, Some(expr))) => expr.span(),
+                Some((_, None)) => class.span,
+                None => oxc_span::Span::empty(class.span.end),
+            };
+            if let Some(boundary) = boundaries.get(index) {
+                if let Some(target) = boundary.branch {
+                    self.push_branch(interner, operations, span, ControlShape::Guard(target));
+                }
+                if let Some(label) = boundary.entry {
+                    self.step(interner, operations, span, Step::Label(label));
+                }
+            }
+            let Some((_, expression)) = step else { break };
+            if let Some(expr) = expression {
+                self.lower_expression(interner, expr, places, operations, unsupported, false);
+            }
+            // Heritage validation, property key coercion and decorator
+            // application can fail even after the expression succeeds.
+            self.implicit_throw(interner, operations, span);
         }
     }
 

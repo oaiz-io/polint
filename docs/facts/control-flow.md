@@ -35,8 +35,11 @@ non-callable. A single known callable target then cannot prove coverage.
 Class declarations and expressions evaluate their base and computed names
 in the surrounding scope. Static field initializers, static blocks and
 decorator application can also transfer control to a handler. This includes
-legacy TypeScript decorators on constructor and method parameters. The analysis
-allows this exceptional path even when a particular initializer is harmless.
+legacy TypeScript decorators on constructor and method parameters. Parameter
+decorators identify legacy emit. Otherwise the graph includes both standard
+and legacy evaluation orders when they differ. For example, a member
+decorator can throw before a class decorator factory runs under legacy emit.
+Shared paths can overstate failures, as can a harmless initializer.
 Instance initializers run during construction.
 
 A protected read can throw before a call starts, including when evaluating
@@ -44,7 +47,9 @@ an argument. The analysis uses lexical scope and source order to recognize
 reads before a `let`, `const` or class declaration finishes. It also allows
 unbound names to throw, except for `typeof` checks and the standard values
 `undefined`, `NaN` and `Infinity`. Source order can overstate failures
-for closures invoked after initialization.
+for closures invoked after initialization. It can also miss a failure when
+a hoisted function reads a binding before initialization but its body
+appears after the declaration in the source.
 
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
