@@ -56,6 +56,7 @@ pub(crate) struct Method {
     pub(crate) stores: Vec<Store>,
     pub(crate) allocate: Option<String>,
     pub(crate) operation: Option<Operation>,
+    pub(crate) elements_from: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +92,7 @@ pub(crate) enum Operation {
     EventEmit,
     Executor,
     ArrayFrom,
+    ArrayMutation,
     Concat,
     Values,
     Entries,

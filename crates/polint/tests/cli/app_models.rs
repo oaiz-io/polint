@@ -1156,3 +1156,162 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         ]
     );
 }
+
+#[test]
+fn parameter_decorators_use_the_receiver_and_bindings_of_the_enclosing_scope() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+function localGuard(x: unknown): any { return x; }
+class Base {}
+class Before extends Base { constructor() { try { class C { m(@localGuard(this) x: string) {} } } catch {} save(); super(); } }
+class Ctor extends Base { constructor() { try { class C { constructor(@localGuard(this) x: string) {} } } catch {} save(); super(); } }
+class After extends Base { constructor() { super(); try { class C { m(@localGuard(this) ...xs: string[]) {} } } catch {} save(); } }
+export function missing() { try { class C { m(@localGuard(x) x: string) {} } } catch {} save(); }
+export function late() { try { class C { m(@localGuard(x) x: string) {} } } catch {} save(); const x = "late"; }
+export function ok(x) { try { class C { m(@localGuard(x) x: string) {} } } catch {} save(); }
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "04 Violation",
+            "05 Violation",
+            "06 Covered",
+            "07 Violation",
+            "08 Violation",
+            "09 Covered"
+        ]
+    );
+
+    let calls = edges(
+        r#"function factory() { return () => {}; }
+function other() {}
+export function main() {
+    class C { constructor(@factory() factory) {} }
+    new C(other);
+}"#,
+        &[],
+    );
+    assert!(
+        calls.iter().any(|c| c == "factory Exact PointsTo"),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.starts_with("other ")), "{calls:?}");
+}
+
+#[test]
+fn erased_class_keys_and_throwing_jsx_factories_cannot_prove_guard_coverage() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+function localGuard(): "key" { return "key"; }
+export function ambient() { class C { declare [localGuard()]: string } save(); }
+export function method() { abstract class C { abstract [localGuard()](): string } save(); }
+export function field() { abstract class C { abstract [localGuard()]: string } save(); }
+export function overload() { class C { [localGuard()](): void; key() {} } save(); }
+export function concrete() { class C { [localGuard()]() {} } save(); }
+export function App(key) { return <button onClick={() => { try { const el = <div key={key} />; localGuard(); } catch {} save(); }} />; }
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Violation",
+            "04 Violation",
+            "05 Violation",
+            "06 Violation",
+            "07 Covered",
+            "08 Violation"
+        ]
+    );
+}
+
+#[test]
+fn hook_spreads_keep_possible_callbacks_at_registration_and_invocation() {
+    let calls = edges(
+        r#"import { useCallback, useEffect } from "react";
+import { load, refresh } from "pkg";
+function save() {}
+function changed() {}
+export function App(empty) {
+    const args = [save, []] as const;
+    const alias = args;
+    alias[0] = changed;
+    const cb = useCallback(...args);
+    cb();
+    const imp = [load, []] as const;
+    const named = useCallback(...imp);
+    named();
+    useEffect(...empty, refresh, []);
+    return <button onClick={cb}/>;
+}"#,
+        &[],
+    );
+    for name in ["save", "changed"] {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == format!("{name} Conservative Model"))
+                .count(),
+            2,
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+    }
+    for edge in [
+        "pkg#load Conservative Model",
+        "pkg#load Conservative Syntactic",
+        "pkg#refresh Conservative Model",
+    ] {
+        assert!(calls.iter().any(|c| c == edge), "{calls:?}");
+    }
+    assert!(!calls.iter().any(|c| c.contains(" Exact ")), "{calls:?}");
+}
+
+#[test]
+fn array_mutations_in_jsx_handlers_open_indexed_and_iterated_targets() {
+    let calls = edges(
+        r#"function old() {}
+function inserted() {}
+function moved() {}
+function custom() {}
+function stable() {}
+export function App() {
+    return <button onClick={() => {
+        const a = [old]; const alias = a; alias.splice(0, 1, inserted);
+        for (const f of a) f();
+        const b = [old]; b.fill(inserted);
+        for (const f of b) f();
+        const c = [old, moved]; c.reverse(); c[0]();
+        const d = [old, moved]; d.shift(); const [first] = d; first();
+        const e = [old]; e.unshift(inserted); e[0]();
+        const g = [old]; g[Symbol.iterator] = function*() { yield custom; };
+        for (const f of g) f();
+        const unchanged = [stable]; unchanged[0]();
+    }} />;
+}"#,
+        &[],
+    );
+    for (name, count) in [("old", 6), ("inserted", 3), ("moved", 2)] {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == format!("{name} Conservative PointsTo"))
+                .count(),
+            count,
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().any(|c| c == "stable Exact PointsTo"),
+        "{calls:?}"
+    );
+}

@@ -31,7 +31,13 @@ calls = [{ param = 0, args = ["$param1", "$this.$elements", "$prim", "$this"] }]
 returns = ["$call0"]
 
 [[methods]]
-names = ["member:sort", "member:toSorted"]
+names = ["member:sort"]
+operation = "array_mutation"
+calls = [{ param = 0, args = ["$this.$elements", "$this.$elements"] }]
+returns = ["$this"]
+
+[[methods]]
+names = ["member:toSorted"]
 calls = [{ param = 0, args = ["$this.$elements", "$this.$elements"] }]
 returns = ["$this"]
 
@@ -132,7 +138,26 @@ calls = [{ param = 0, args = [] }]
 returns = ["$this"]
 
 [[methods]]
-names = ["member:slice", "member:reverse", "member:toReversed", "member:values"]
+names = ["member:reverse", "member:copyWithin"]
+operation = "array_mutation"
+returns = ["$this"]
+
+[[methods]]
+names = ["member:fill"]
+operation = "array_mutation"
+stores = [{ base = "$this", field = "$elements", value = "$param0" }]
+returns = ["$this"]
+
+[[methods]]
+names = ["member:splice"]
+operation = "array_mutation"
+elements_from = 2
+allocate = "array"
+stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+returns = ["$result"]
+
+[[methods]]
+names = ["member:slice", "member:toReversed", "member:values"]
 allocate = "array"
 stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
 returns = ["$result"]
@@ -223,12 +248,28 @@ stores = [{ base = "$this", field = "$keys", value = "$param0" }, { base = "$thi
 returns = ["$this"]
 
 [[methods]]
-names = ["member:add", "member:push", "member:unshift"]
+names = ["member:push"]
+elements_from = 0
+returns = ["$prim"]
+
+[[methods]]
+names = ["member:unshift"]
+operation = "array_mutation"
+elements_from = 0
+returns = ["$prim"]
+
+[[methods]]
+names = ["member:add"]
 stores = [{ base = "$this", field = "$elements", value = "$param0" }]
 returns = ["$this"]
 
 [[methods]]
-names = ["member:get", "member:pop", "member:shift", "member:at"]
+names = ["member:pop", "member:shift"]
+operation = "array_mutation"
+returns = ["$this.$elements"]
+
+[[methods]]
+names = ["member:get", "member:at"]
 returns = ["$this.$elements"]
 
 [[methods]]

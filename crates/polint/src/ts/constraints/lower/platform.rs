@@ -63,17 +63,39 @@ impl Lowerer<'_> {
         let (receiver, length) = if let Some((object, name)) = member {
             let receiver = self.expression(object);
             // A known own implementation takes precedence over a platform method.
-            if self
-                .known_fields(receiver)
-                .contains_key(&format!("exact:{name}").into_boxed_str())
-            {
+            let fields = self.known_fields(receiver);
+            if fields.contains_key(format!("exact:{name}").as_str()) {
                 return Some(self.ordinary_member_call(call, receiver, &name));
+            }
+            if matches!(selector.operation, Some(Operation::ArrayMutation)) {
+                // A stored alias can change any numeric slot. Feed the
+                // element union into known positions and leave reads open
+                // even when we cannot see the array literal here.
+                self.rewrite(receiver);
+                if fields.contains_key("$array") {
+                    let elements = self.load(receiver, "$elements".into());
+                    for key in fields.into_keys() {
+                        if key
+                            .strip_prefix("exact:")
+                            .is_some_and(|k| k.parse::<usize>().is_ok())
+                        {
+                            self.store(receiver, key, elements);
+                        }
+                    }
+                }
             }
             (receiver, static_length(object))
         } else {
             (FlowVar::Prim, None)
         };
         let (arguments, spread) = self.arguments_of(&call.arguments);
+        if let Some(first) = selector.elements_from {
+            // A spread may contain both fixed parameters and inserted values.
+            let start = spread.map_or(first, |index| first.min(index));
+            for &value in arguments.iter().skip(start) {
+                self.store(receiver, "$elements".into(), value);
+            }
+        }
         let key = call
             .arguments
             .first()
@@ -510,7 +532,7 @@ impl Lowerer<'_> {
             Some(Operation::Executor) => {
                 self.executor_values(result, arg(0));
             }
-            None => {}
+            Some(Operation::ArrayMutation) | None => {}
         }
         for store in &method.stores {
             let base = self.model_value(&store.base, receiver, arguments, result, &called);

@@ -314,7 +314,12 @@ instances the analysed code creates, as before.
 A spread or `.apply` can pass the elements of a fresh array literal by
 position. For a stored array, an alias can change its slots before the
 call. The solver follows possible element values through the heap, so
-multiple candidates may reach a parameter. An object spread copies each
+multiple candidates may reach a parameter. A hook called with a leading
+spread can register any possible first argument, including a later argument
+when the spread is empty. A call such as `reverse()`, `splice()` or `fill()`
+can change the target of an indexed read through an alias. The graph keeps
+those reads open even when the new position is unknown. A custom iterator
+can yield values outside the known elements. An object spread copies each
 known field source once per snapshot.
 
 Arguments that no named parameter takes are kept in an array: a rest

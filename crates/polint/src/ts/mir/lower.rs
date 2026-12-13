@@ -1813,9 +1813,18 @@ fn receiver_may_throw(semantic: &oxc_semantic::Semantic<'_>, node: oxc_semantic:
         // Calling super initializes the receiver. Reading super.x needs it.
         return false;
     }
+    // A parameter decorator belongs syntactically to a method but runs
+    // while defining its class. Its receiver comes from the outer scope.
+    let span = nodes.kind(node).span();
+    let receiver_scope =
+        |function: &oxc_ast::ast::Function<'_>| !crate::ts::in_parameter_decorator(function, span);
     let mut ancestors = nodes.ancestor_kinds(node);
     if !matches!(
-        ancestors.find(|kind| matches!(kind, AstKind::Function(_) | AstKind::StaticBlock(_))),
+        ancestors.find(|kind| match kind {
+            AstKind::Function(f) => receiver_scope(f),
+            AstKind::StaticBlock(_) => true,
+            _ => false,
+        }),
         Some(AstKind::Function(_))
     ) || !matches!(ancestors.next(), Some(AstKind::MethodDefinition(method))
         if method.kind == MethodDefinitionKind::Constructor)
@@ -1824,12 +1833,12 @@ fn receiver_may_throw(semantic: &oxc_semantic::Semantic<'_>, node: oxc_semantic:
     {
         return false;
     }
-    let position = nodes.kind(node).span().start;
+    let position = span.start;
     for parent in nodes.ancestor_kinds(node) {
         let statements = match parent {
             AstKind::BlockStatement(block) => &block.body,
             AstKind::FunctionBody(body) => &body.statements,
-            AstKind::Function(_) => break,
+            AstKind::Function(f) if receiver_scope(f) => break,
             _ => continue,
         };
         if statements
@@ -1860,7 +1869,7 @@ fn binding_may_throw(semantic: &oxc_semantic::Semantic<'_>, access: BindingAcces
         return true;
     };
     let reference = semantic.scoping().get_reference(reference);
-    let Some(symbol) = reference.symbol_id() else {
+    let Some(symbol) = crate::ts::reference_symbol(semantic.scoping(), semantic.nodes(), id) else {
         if write {
             return true;
         }
@@ -3225,6 +3234,12 @@ impl<'source> FunctionLowering<'source> {
         let mut legacy = false;
         let mut static_work = false;
         for member in &class.body.body {
+            if crate::ts::erased_class_member(member) {
+                // Some legacy emit modes retain decorators on ambient
+                // fields. Their effects can throw but cannot prove a call.
+                static_work |= member.has_decorator();
+                continue;
+            }
             let (key, computed, decorators) = match member {
                 ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
                 ClassElement::PropertyDefinition(p) => {
@@ -3750,6 +3765,10 @@ impl<'source> FunctionLowering<'source> {
                 "<jsx>",
                 Vec::new(),
             );
+        } else {
+            // Even intrinsic tags invoke a factory. Coercing a key, for
+            // example, can throw before the following statement runs.
+            self.implicit_throw(interner, operations, element.span);
         }
     }
 

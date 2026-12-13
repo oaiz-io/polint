@@ -36,7 +36,9 @@ expression cannot prove that a later prop or child was guarded. Both
 orders still evaluate an unconditional key before the next statement
 on normal completion. Guard and cleanup checks keep each order consistent
 across the element, including nested tags. A key after a spread uses
-source order because TypeScript falls back to `createElement`.
+source order because TypeScript falls back to `createElement`. Even an
+intrinsic tag can throw in the JSX factory, for example when it coerces
+a key. A handler can then bypass calls following the element.
 
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.
@@ -52,7 +54,10 @@ non-callable. A single known callable target then cannot prove coverage.
 Class declarations and expressions evaluate their base and computed names
 in the surrounding scope. Static field initializers, static blocks and
 decorator application can also transfer control to a handler. This includes
-legacy TypeScript decorators on constructor and method parameters. Parameter
+legacy TypeScript decorators on constructor and method parameters. Their
+expressions read bindings and `this` in the enclosing scope. Computed keys
+on abstract or declared members and overload signatures cannot prove that
+a guard ran. Legacy decorators on erased members can still throw. Parameter
 decorators identify legacy emit. Otherwise the graph includes both standard
 and legacy evaluation orders when they differ. For example, a member
 decorator can throw before a class decorator factory runs under legacy emit.

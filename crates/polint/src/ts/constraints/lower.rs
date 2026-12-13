@@ -78,6 +78,7 @@ pub(crate) fn lower_ts_program_value_flows(
     let mut lowerer = Lowerer {
         source,
         scoping,
+        nodes,
         flows: TsValueFlows::default(),
         next_temp: 0,
         frames: Vec::new(),
@@ -198,6 +199,7 @@ struct ClassFrame {
 struct Lowerer<'s> {
     source: &'s str,
     scoping: &'s Scoping,
+    nodes: &'s AstNodes<'s>,
     flows: TsValueFlows,
     next_temp: u32,
     constants: BTreeMap<u32, String>,
@@ -413,7 +415,9 @@ impl Lowerer<'_> {
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
         if &*field == SYMBOL_KEY {
             // The runtime reads symbol-keyed members itself (`instanceof`,
-            // `for…of`) and calls them with values of its own.
+            // `for…of`) and calls them with values of its own. A replacement
+            // iterator can yield values unrelated to the numeric slots.
+            self.store(base, "$elements".into(), FlowVar::Open);
             self.sink(src);
         }
         self.field_sources
@@ -448,7 +452,7 @@ impl Lowerer<'_> {
     /// A global a non-strict eval may declare a `var` over is open.
     fn reference_local(&mut self, reference: &IdentifierReference<'_>) -> Option<FlowVar> {
         let id = reference.reference_id.get()?;
-        let symbol = self.scoping.get_reference(id).symbol_id();
+        let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, reference);
         if symbol.is_none() && self.dynamic.shadows(id) {
             return Some(FlowVar::Open);
         }
@@ -748,6 +752,9 @@ impl Lowerer<'_> {
         });
         let mut explicit = false;
         for element in &class.body.body {
+            if crate::ts::erased_class_member(element) {
+                continue;
+            }
             match element {
                 ClassElement::MethodDefinition(method) => {
                     if let Some(frame) = self.classes.last_mut() {
@@ -1594,10 +1601,7 @@ impl Lowerer<'_> {
                 literal.single_quasi().map(|quasi| quasi.to_string())
             }
             Expression::Identifier(reference) => {
-                let symbol = reference
-                    .reference_id
-                    .get()
-                    .and_then(|id| self.scoping.get_reference(id).symbol_id())?;
+                let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, reference)?;
                 self.constants.get(&(symbol.index() as u32)).cloned()
             }
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {

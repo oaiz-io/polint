@@ -171,34 +171,29 @@ impl Solve<'_> {
                         ));
                     }
                 }
-                let Some(&arg) = call
-                    .arguments
-                    .first()
-                    .filter(|_| call.spread_from != Some(0))
-                else {
-                    continue;
-                };
+                let candidates = &call.arguments[..flow.first_argument_candidates().len()];
                 for callback in &app.callbacks {
                     if !callback.names.iter().any(|n| n == label) {
                         continue;
                     }
-                    for slot in self.callback_slots(arg, callback) {
-                        scheduled.entry(slot).or_default().push(call.origin);
-                        for token in self.sets[slot].iter() {
-                            if let function @ Token::Function(..) = self.tokens[token as usize] {
-                                self.descriptions[file]
-                                    .callbacks
-                                    .entry(index)
-                                    .or_default()
-                                    .insert((label.to_owned(), function));
+                    for &arg in candidates {
+                        for slot in self.callback_slots(arg, callback) {
+                            scheduled.entry(slot).or_default().push(call.origin);
+                            for token in self.sets[slot].iter() {
+                                if let function @ Token::Function(..) = self.tokens[token as usize]
+                                {
+                                    self.descriptions[file]
+                                        .callbacks
+                                        .entry(index)
+                                        .or_default()
+                                        .insert((label.to_owned(), function));
+                                }
                             }
                         }
                     }
-                    if callback.identity {
-                        // Retain the open return as well as the supplied function.
-                        if self.descriptions[file].identities.insert(index) {
-                            identities.push((arg, call.result));
-                        }
+                    if callback.identity && self.descriptions[file].identities.insert(index) {
+                        // Retain the open return as well as possible callbacks.
+                        identities.extend(candidates.iter().map(|&arg| (arg, call.result)));
                     }
                 }
             }

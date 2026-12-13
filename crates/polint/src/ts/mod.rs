@@ -142,5 +142,38 @@ fn parameter_decorators<'a, 'ast>(
         .chain(params.rest.iter().flat_map(|rest| &rest.decorators))
 }
 
+#[cfg(feature = "lang-typescript")]
+fn erased_class_member(member: &oxc_ast::ast::ClassElement<'_>) -> bool {
+    member.is_abstract()
+        || member.is_ts_empty_body_function()
+        || matches!(member, oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.declare)
+}
+
+#[cfg(feature = "lang-typescript")]
+fn in_parameter_decorator(function: &oxc_ast::ast::Function<'_>, span: oxc_span::Span) -> bool {
+    function.params.span.contains_inclusive(span)
+        && parameter_decorators(&function.params).any(|d| d.span.contains_inclusive(span))
+}
+
+/// Parameter decorators run outside the decorated method. Skip its bindings
+/// when the syntax scope resolves a decorator reference to a method local.
+#[cfg(feature = "lang-typescript")]
+fn reference_symbol(
+    scoping: &oxc_semantic::Scoping,
+    nodes: &oxc_semantic::AstNodes<'_>,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+) -> Option<oxc_semantic::SymbolId> {
+    let mut symbol = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+    loop {
+        let scope = scoping.symbol_scope_id(symbol);
+        if !matches!(nodes.kind(scoping.get_node_id(scope)), oxc_ast::AstKind::Function(f)
+            if in_parameter_decorator(f, id.span))
+        {
+            return Some(symbol);
+        }
+        symbol = scoping.find_binding(scoping.scope_parent_id(scope)?, id.name)?;
+    }
+}
+
 pub use frontend::{FAMILY_TYPESCRIPT_JAVASCRIPT, TS_FRONTEND_PROFILE, TsJsFrontend};
 pub use syntax_store::{TS_SYNTAX_STORE_FAMILY, TsSyntaxStore};

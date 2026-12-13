@@ -129,6 +129,18 @@ pub(crate) struct FlowCall {
     pub(crate) model: Option<Box<str>>,
 }
 
+impl FlowCall {
+    /// A leading spread can be empty, so any later argument may occupy
+    /// the first position in the flow-insensitive argument representation.
+    pub(in crate::ts) fn first_argument_candidates(&self) -> &[FlowVar] {
+        if self.spread_from == Some(0) {
+            &self.arguments
+        } else {
+            &self.arguments[..self.arguments.len().min(1)]
+        }
+    }
+}
+
 /// A function whose body was lowered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LoweredFunction {

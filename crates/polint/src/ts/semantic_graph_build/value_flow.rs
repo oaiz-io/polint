@@ -805,12 +805,12 @@ impl FileProjection<'_, '_> {
                 }
             }
         }
-        if described.identities.contains(&index)
-            && let Some(&argument) = call.arguments.first()
-        {
+        if described.identities.contains(&index) {
             let dst = self.var(call.result, true);
-            let src = self.var(argument, false);
-            self.push(ConstraintKind::CopyEdge { dst, src });
+            for &argument in call.first_argument_candidates() {
+                let src = self.var(argument, false);
+                self.push(ConstraintKind::CopyEdge { dst, src });
+            }
         }
         if let Some(model) = &call.model {
             let jsx = crate::ts::constraints::platform::embedded()
