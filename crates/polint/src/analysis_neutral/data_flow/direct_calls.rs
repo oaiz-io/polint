@@ -98,6 +98,9 @@ pub fn derive_direct_call_edges(db: &impl AnalysisHost, output: &mut DataFlowOut
     let inputs = CallInputs::new(db);
     let mut output = CallProjection::new(output);
     for edge in db.refined_call_edges() {
+        if edge.is_scheduled_callback() {
+            continue;
+        }
         if edge.status == CallTargetStatus::Resolved {
             derive_resolved_call_edge(interner, &inputs, &mut output, edge);
         } else {
@@ -796,6 +799,25 @@ mod tests {
             node_key(&interner, &mut output, DataFlowNodeId(50)),
             interner.resolve(first_key).as_ref()
         );
+    }
+
+    #[test]
+    fn scheduled_callbacks_do_not_bind_registration_arguments_or_results() {
+        let mut db = test_db();
+        db.replace_call_facts(CallOutput {
+            sites: vec![call_site(None)],
+            targets: Vec::new(),
+            unresolved: Vec::new(),
+        })
+        .expect("valid calls");
+        let mut edge = refined_edge(CallTargetStatus::Resolved);
+        edge.evidence
+            .push("platform:callback:react#useEffect".into());
+        db.replace_refined_call_facts(RefinedCallOutput { edges: vec![edge] })
+            .expect("valid refined calls");
+        let mut output = DataFlowOutput::default();
+        derive_direct_call_edges(&db, &mut output);
+        assert!(output.edges.is_empty() && output.nodes.is_empty());
     }
 
     #[test]

@@ -36,6 +36,11 @@ pub(crate) fn no_secret_logs(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 }
 ```
 
+A TS/JS callback registration does not bind the callback's parameters or
+return value to the registering call. In call-based barrier checks, a
+sanitizer must match every resolved direct TS/JS target at a site before
+it can suppress flow through the whole site.
+
 ## Query Shape
 
 - `FlowQuery::new(source, sink)` requires one `SourcePattern` and one

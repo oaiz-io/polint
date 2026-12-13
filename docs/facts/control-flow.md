@@ -17,7 +17,14 @@ In TypeScript and JavaScript a framework can schedule a function to run
 later. The call graph includes the possible callback. Its registration
 cannot establish that a guard ran before an operation or that cleanup ran
 after it. For example, `useEffect(authorize, [])` does not cover a `write()`
-on the next line.
+on the next line. When the scheduled callback itself is the protected
+operation, `guard_outcomes` reports `Unknown`. Set `report_unknown_coverage`
+for the same evidence in `missing_guard` or `missing_cleanup`.
+
+Alternative targets of one call have no order relative to each other.
+For example, `(flag ? authorize : write)()` cannot guard its own write.
+When a separate TS/JS call might invoke a guard or a different target,
+dominance of that call alone cannot establish coverage.
 
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
@@ -248,6 +255,8 @@ Emitted results always carry `dominance_evidence`:
 | `no_guard_candidate` | No matching guard call was ordered before the event. |
 | `no_cleanup_candidate` | No matching cleanup call was ordered after the start. |
 | `missing_block_ids` | A call had no CFG node (unknown result only). |
+| `scheduled_callback` | The runtime controls when the protected operation runs. |
+| `alternative_call_target` | A possible target of the guard or cleanup call does not match the policy. |
 | `empty_relation` | The relation had no rows (unknown result only). |
 
 Returned diagnostics include the common policy evidence header documented in

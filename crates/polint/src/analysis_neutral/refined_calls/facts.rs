@@ -75,6 +75,16 @@ impl RefinedCallConfidence {
 }
 
 impl RefinedCallEdgeFact {
+    /// A registration can reach a callback, but does not invoke it with
+    /// the registration's arguments, return value or control order.
+    pub(crate) fn is_scheduled_callback(&self) -> bool {
+        self.language.is_ts_family()
+            && self
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("platform:callback:"))
+    }
+
     pub fn normalized(mut self) -> Self {
         self.evidence.sort();
         self.evidence.dedup();

@@ -64,12 +64,12 @@ fn main() -> std::process::ExitCode { polint::runner::run_cli(vec![rule::boundar
 #[test]
 fn package_edges_use_the_export_name_and_respect_lexical_shadowing() {
     let calls = edges(
-        r#"import foo from "a";
+        r#"import foo, { "default.run" as quoted } from "a";
 import { run as start } from "@scope/pkg/tools";
 import * as other from "b";
 import { bad } from "@/local";
 import type { Foo } from "types";
-export function go() { foo(); foo.run(); start?.(); other.run(); bad(); require("c")(); require("c").run(); }
+export function go() { foo(); foo.run(); quoted(); start?.(); other.run(); bad(); require("c")(); require("c").run(); }
 export function shadow(start: () => void) { start(); }
 "#,
         &[],
@@ -84,6 +84,7 @@ export function shadow(start: () => void) { start(); }
         [
             "@scope/pkg/tools#run Conservative Syntactic",
             "a#default Conservative Syntactic",
+            "a#default%2Erun Conservative Syntactic",
             "a#default.run Conservative Syntactic",
             "b#run Conservative Syntactic",
             "c#default Conservative Syntactic",
@@ -304,6 +305,60 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, events: Events<'_>, control: Contr
             "scheduled",
             "unprotected",
             "write"
+        ]
+    );
+}
+
+#[test]
+fn control_proofs_distinguish_alternatives_and_scheduled_operations_from_ordered_calls() {
+    let calls = check_rule(
+        r#"import { authorize, write, begin, release, save, ignore } from "pkg";
+import { useEffect } from "react";
+export function one(flag: boolean) {
+    const action = flag ? authorize : write;
+    action();
+    const resource = flag ? begin : release;
+    resource();
+}
+export function uncertain(flag: boolean) {
+    const check = flag ? authorize : ignore;
+    check();
+    write();
+}
+export function later() { useEffect(save, []); useEffect(begin, []); }
+function localGuard() {}
+export function first() { try { localGuard(); } catch {} save(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check alternatives", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for (op, guard) in [("pkg#write", "pkg#authorize"), ("pkg#save", "localGuard")] {
+        let query = GuardQuery::new(EventPattern::call(op), GuardPattern::call_any([guard]));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+                format!("{op} {:?}", result.outcome())));
+        }
+    }
+    let mut cleanup = LifecycleQuery::new(EventPattern::call("pkg#begin"), EventPattern::call("pkg#release"));
+    cleanup.report_unknown_coverage = true;
+    for result in control.missing_cleanup(cleanup) {
+        ctx.report(result.diagnostic(ctx.rule_id(), format!("cleanup {:?}", result.status())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "cleanup Heuristic",
+            "cleanup Unknown",
+            "pkg#save Covered",
+            "pkg#save Unknown",
+            "pkg#write Unknown",
+            "pkg#write Violation",
         ]
     );
 }

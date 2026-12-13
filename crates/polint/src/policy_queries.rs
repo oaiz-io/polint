@@ -473,7 +473,7 @@ fn missing_guard_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(db, query.minimum_precision, query.guard.values());
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let mut results = Vec::new();
@@ -486,9 +486,11 @@ fn missing_guard_calls(
             }
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[..index]
-                    .iter()
-                    .filter(|candidate| guard_matches_event(candidate, &query.guard)),
+                function_events[..index].iter().filter(|candidate| {
+                    !candidate.scheduled
+                        && candidate.site != event.site
+                        && guard_matches_event(candidate, &query.guard)
+                }),
                 event,
                 &dominators,
             );
@@ -597,7 +599,7 @@ fn guard_outcome_results(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(db, query.minimum_precision, query.guard.values());
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let index = GuardOutcomeIndex::new(db);
@@ -720,11 +722,15 @@ fn guard_verdict(
     dominators: &BlockRelation,
     index: &GuardOutcomeIndex<'_>,
 ) -> GuardVerdict {
+    if event.scheduled {
+        return GuardVerdict::unknown(SCHEDULED_CALLBACK, SCHEDULED_CALLBACK);
+    }
     let mut best: Option<GuardVerdict> = None;
-    for candidate in function_events[..position]
-        .iter()
-        .filter(|candidate| guard_matches_event(candidate, &query.guard))
-    {
+    for candidate in function_events[..position].iter().filter(|candidate| {
+        !candidate.scheduled
+            && candidate.site != event.site
+            && guard_matches_event(candidate, &query.guard)
+    }) {
         let verdict = guard_candidate_verdict(db, candidate, event, query, dominators, index);
         if best.is_none_or(|current| verdict.rank() < current.rank()) {
             best = Some(verdict);
@@ -735,9 +741,11 @@ fn guard_verdict(
     }
 
     best.unwrap_or_else(|| {
-        let guard_exists_later = function_events[position..]
-            .iter()
-            .any(|candidate| guard_matches_event(candidate, &query.guard));
+        let guard_exists_later = function_events[position..].iter().any(|candidate| {
+            !candidate.scheduled
+                && candidate.site != event.site
+                && guard_matches_event(candidate, &query.guard)
+        });
         if guard_exists_later {
             GuardVerdict::violation(REASON_GUARD_NOT_ORDERED_BEFORE, DOMINANCE_NO_CANDIDATE)
         } else {
@@ -1308,7 +1316,7 @@ fn missing_cleanup_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(db, query.minimum_precision, query.cleanup.values());
     let by_function = control_events_by_function(&events);
     let postdominators = BlockRelation::postdominators(db);
     let mut results = Vec::new();
@@ -1321,9 +1329,11 @@ fn missing_cleanup_calls(
             }
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[index + 1..]
-                    .iter()
-                    .filter(|candidate| event_matches_pattern(candidate, &query.cleanup)),
+                function_events[index + 1..].iter().filter(|candidate| {
+                    !candidate.scheduled
+                        && candidate.site != event.site
+                        && event_matches_pattern(candidate, &query.cleanup)
+                }),
                 event,
                 &postdominators,
             );
@@ -1425,6 +1435,9 @@ fn relation_coverage<'a>(
     event: &ControlCallEvent,
     relation: &BlockRelation,
 ) -> RelationCoverage {
+    if event.scheduled {
+        return RelationCoverage::NotEstablished(SCHEDULED_CALLBACK);
+    }
     let mut unknown_reason = None;
     let mut saw_candidate = false;
     for candidate in candidates {
@@ -1501,6 +1514,9 @@ impl BlockRelation {
     }
 
     fn answer(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> DominanceAnswer {
+        if candidate.alternative {
+            return DominanceAnswer::Unknown(ALTERNATIVE_TARGET);
+        }
         match (candidate.block, event.block) {
             (Some(candidate), Some(event)) => self.answer_for_blocks(candidate, event),
             _ => DominanceAnswer::Unknown(DOMINANCE_MISSING_BLOCK_IDS),
@@ -1641,7 +1657,7 @@ fn matching_flow_sinks(
     let mut sinks = BTreeMap::<(CallSiteId, DataFlowNodeId), FlowSink>::new();
 
     for edge in db.refined_call_edges() {
-        if scheduled_callback(edge) {
+        if edge.is_scheduled_callback() {
             continue;
         }
         let Some(site) = site_by_id.get(&edge.site).copied() else {
@@ -1794,9 +1810,21 @@ fn barrier_matches_call_site(
     for edge in db
         .refined_call_edges()
         .iter()
-        .filter(|edge| edge.site == site && !scheduled_callback(edge))
+        .filter(|edge| edge.site == site && !edge.is_scheduled_callback())
     {
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
+        // The barrier kills every transfer for the site, so matching just
+        // one branch of a JavaScript function value is insufficient.
+        if edge.language.is_ts_family()
+            && edge.status == CallTargetStatus::Resolved
+            && !explicit_values_match_preferred(
+                barrier.values(),
+                &candidates.semantic,
+                &candidates.syntax,
+            )
+        {
+            return false;
+        }
         semantic.extend(candidates.semantic);
         syntax.extend(candidates.syntax);
     }
@@ -2223,6 +2251,8 @@ struct ControlCallEvent {
     range: crate::diagnostics::TextRange,
     target_label: String,
     candidates: Vec<String>,
+    scheduled: bool,
+    alternative: bool,
     order: ControlOrder,
     order_source: &'static str,
     status: CallTargetStatus,
@@ -2253,34 +2283,43 @@ fn call_sites_by_id(db: &AnalysisDb) -> BTreeMap<CallSiteId, &CallSiteFact> {
     db.call_sites().iter().map(|site| (site.id, site)).collect()
 }
 
-/// Registration is a call site for reachability, but the callback need
-/// not run there. Its parameters, result and order belong to a later call.
-fn scheduled_callback(edge: &RefinedCallEdgeFact) -> bool {
-    edge.language.is_ts_family()
-        && edge
-            .evidence
-            .iter()
-            .any(|e| e.starts_with("platform:callback:"))
-}
+const SCHEDULED_CALLBACK: &str = "scheduled_callback";
+const ALTERNATIVE_TARGET: &str = "alternative_call_target";
 
 fn ordered_control_call_events(
     db: &AnalysisDb,
     minimum_precision: PolicyPrecision,
+    proof_names: &[String],
 ) -> Vec<ControlCallEvent> {
     let site_by_id = call_sites_by_id(db);
     let operation_orders = control_orders_by_operation(db);
     let blocks = cfg_blocks_by_operation(db);
     let mut events = Vec::new();
+    let mut alternatives = BTreeSet::new();
 
     for edge in db.refined_call_edges() {
-        if scheduled_callback(edge) || !precision_meets(edge.precision, minimum_precision) {
+        let accepted = precision_meets(edge.precision, minimum_precision);
+        let direct = edge.language.is_ts_family()
+            && !edge.is_scheduled_callback()
+            && edge.status == CallTargetStatus::Resolved;
+        if !accepted && !direct {
             continue;
         }
         if let Some(event) =
             control_event_for_edge(db, edge, &site_by_id, &operation_orders, &blocks)
         {
-            events.push(event);
+            // A whole-site proof must hold for every direct alternative,
+            // including targets below the query's display threshold.
+            if direct && !explicit_values_match_preferred(proof_names, &event.candidates, &[]) {
+                alternatives.insert(edge.site);
+            }
+            if accepted {
+                events.push(event);
+            }
         }
+    }
+    for event in &mut events {
+        event.alternative = alternatives.contains(&event.site);
     }
 
     events.sort_by(|left, right| {
@@ -2374,6 +2413,8 @@ fn control_event_for_edge(
         range: site.span.diagnostic_range(),
         target_label,
         candidates,
+        scheduled: edge.is_scheduled_callback(),
+        alternative: false,
         order: control_order(db, site, operation_orders),
         order_source: control_order_source(site, operation_orders),
         status: edge.status,
@@ -2665,7 +2706,7 @@ fn call_edge_match_candidates(
         semantic.push(synthetic_target.clone());
         if edge.language.is_ts_family()
             && edge.algorithm == CallAlgorithm::ImportBinding
-            && !scheduled_callback(edge)
+            && !edge.is_scheduled_callback()
         {
             // The package edge supersedes the graph's import placeholder.
             // Keep the names that policies could match on the binding.
@@ -4093,6 +4134,33 @@ mod tests {
         let violations = forbidden_flows(&db, query);
 
         assert_eq!(violations.len(), 1);
+    }
+
+    #[test]
+    fn ts_barrier_requires_every_alternative_target_to_match() {
+        let mut db = data_flow_policy_db_with_barrier();
+        let mut edges = db.refined_call_edges().to_vec();
+        let mut other = edges
+            .iter()
+            .find(|e| e.site == CallSiteId(2))
+            .unwrap()
+            .clone();
+        other.language = Language::TypeScript;
+        other.base_target = None;
+        other.target_function = None;
+        other.synthetic_target = Some("pkg#identity".into());
+        other.id = RefinedCallEdgeId(3);
+        other.stable_key = crate::core::stable_key_for_test("identity");
+        edges.push(other);
+        db.replace_refined_call_facts(RefinedCallOutput { edges })
+            .expect("valid alternatives");
+        let sites = call_sites_by_id(&db);
+        let matches = |barrier| barrier_matches_call_site(&db, &sites, CallSiteId(2), &barrier);
+        assert!(!matches(BarrierPattern::call_any(["validate"])));
+        assert!(matches(BarrierPattern::call_any([
+            "validate",
+            "pkg#identity"
+        ])));
     }
 
     #[test]
