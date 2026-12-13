@@ -309,6 +309,40 @@ export function App() {
 }
 
 #[test]
+fn an_open_package_binding_is_neither_a_guard_proof_nor_an_exact_hit() {
+    let report = check_report(
+        r#"import { guard } from "auth-pkg";
+import { dangerous } from "some-pkg";
+export function root() { guard(); dangerous(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check open package calls", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, control: ControlFlow<'_>) -> RuleResult {
+    let mut reach = ReachQuery::new(EventPattern::call("dangerous"));
+    reach.roots = vec![EventPattern::call("root")];
+    reach.minimum_precision = PolicyPrecision::Exact;
+    for hit in calls.forbidden_reachable(reach) {
+        ctx.report(hit.diagnostic(ctx.rule_id(), "reach"));
+    }
+    let guard = GuardQuery::new(EventPattern::call("dangerous"), GuardPattern::call_any(["guard"]));
+    for hit in control.guard_outcomes(guard) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(), format!("{:?}", hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().any(|d| d["message"] == "Unknown"));
+    let reach = hits.iter().find(|d| d["message"] == "reach").unwrap();
+    assert!(diagnostic_has_evidence(reach, "policy_status", "unknown"));
+    assert!(diagnostic_has_evidence(reach, "call_status", "unresolved"));
+}
+
+#[test]
 fn reachability_keeps_the_weakest_precision_and_each_call_hop() {
     let report = check_report(
         r#"import { useCallback } from "react";
@@ -777,6 +811,147 @@ export function forOf() { try { for (let x of localGuard(x)) {} } catch {} save(
             "19 Violation",
             "21 Covered",
             "22 Violation",
+        ]
+    );
+}
+
+#[test]
+fn parameter_decorator_callbacks_own_their_calls() {
+    let calls = check_rule(
+        r#"function dangerous() { return "danger"; }
+function inject(_factory: () => string) { return () => {}; }
+export class C {
+  constructor(@inject(() => dangerous()) x: string) {}
+  method(@inject(() => dangerous()) x: string) {}
+}
+export function main() { new C("ok").method("ok"); }
+export function direct() { dangerous(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Trace decorator closures", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, graph: CallGraph<'_>, functions: Functions<'_>) -> RuleResult {
+    for root in ["main", "direct"] {
+        let mut query = ReachQuery::new(EventPattern::call("dangerous"));
+        query.roots = vec![EventPattern::call(root)];
+        query.minimum_precision = PolicyPrecision::Exact;
+        for hit in calls.forbidden_reachable(query) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), root));
+        }
+    }
+    for edge in graph.edges() {
+        if let CallGraphCallee::Function(id) = edge.callee
+            && functions.iter().any(|f| f.id == id && f.name == "dangerous")
+        {
+            let caller = functions.iter().find(|f| f.id == edge.caller).unwrap();
+            let range = edge.span.diagnostic_range();
+            let line = range.start_line;
+            ctx.report(Diagnostic::info(ctx.rule_id(), ctx.file_path(edge.file), range,
+                format!("{line} {}", caller.name)));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls.iter().any(|c| c == "direct"));
+    assert!(calls.iter().any(|c| c == "8 direct"));
+    for line in ["4 ", "5 "] {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with(line) && c.contains("<polint:anonymous:")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn jsx_callback_spread_reads_mutated_array_slots() {
+    let calls = edges(
+        r#"function good() { return 1; }
+function bad() { return 2; }
+function invoke(f) { return f(); }
+export function App() {
+    const args = [good];
+    const alias = args;
+    alias[0] = bad;
+    return <button onClick={() => invoke(...args)} />;
+}
+"#,
+        &[],
+    );
+    for target in ["good", "bad"] {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &format!("{target} Heuristic PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{target} Exact")))
+        );
+    }
+}
+
+#[test]
+fn jsx_keys_can_run_after_other_props_and_children() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+function localGuard() { return "key"; }
+export function App() { return <button onClick={() => <div key={localGuard()} title={save()} />} />; }
+export function Child() { return <div key={localGuard()}>{save()}</div>; }
+export function Other() { return <div title={localGuard()} key={save()} />; }
+export function Plain() { return <div title={localGuard()}>{save()}</div>; }
+"#,
+    );
+    assert_eq!(
+        calls,
+        ["03 Violation", "04 Violation", "05 Covered", "06 Covered"]
+    );
+}
+
+#[test]
+fn jsx_schedules_modeled_components_as_well_as_package_imports() {
+    let calls = check_rule(
+        r#"import { Button } from "components";
+import { createClient } from "@oaiz/sdk";
+function guard() {}
+export function App() {
+    const Fetch = fetch;
+    const client = createClient({});
+    guard();
+    return <><Fetch/><Button/><client.auth.getUser/></>;
+}
+export function Direct() { guard(); fetch("/"); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check component scheduling", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for target in ["components#Button", "platform#fetch", "@oaiz/sdk#client.auth.getUser"] {
+        let query = GuardQuery::new(EventPattern::call(target), GuardPattern::call_any(["guard"]));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+                format!("{target} {:?}", result.outcome())));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "@oaiz/sdk#client.auth.getUser Unknown",
+            "components#Button Unknown",
+            "platform#fetch Covered",
+            "platform#fetch Unknown",
         ]
     );
 }

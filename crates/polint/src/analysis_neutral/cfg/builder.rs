@@ -363,10 +363,11 @@ impl CfgBuilder {
         to: BasicBlockId,
         kind: CfgEdgeKind,
     ) {
-        self.add_edge(interner, from, to, kind);
-        if let Some(edge) = self.output.edges.last_mut() {
-            edge.precision = CfgPrecision::Conservative;
-        }
+        let id = self.add_edge(interner, from, to, kind);
+        // Builder-owned edge ids start at one and follow insertion order.
+        let edge = &mut self.output.edges[(id.0 - 1) as usize];
+        debug_assert_eq!(edge.id, id);
+        edge.precision = CfgPrecision::Conservative;
     }
 
     pub fn mark_unreachable(&mut self, block: BasicBlockId) {

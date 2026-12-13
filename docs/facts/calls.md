@@ -43,7 +43,11 @@ pub(crate) fn no_dangerous_reachable(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) ->
   yield identical policy evidence, they use one slot. A matching call at
   a different site uses another.
 - `query.minimum_precision` and `query.minimum_confidence` filter the private
-  refined-call edges used for traversal.
+  refined-call edges used for traversal. An unresolved terminal call can
+  still yield an `unknown` result even at `Exact` precision. For example,
+  matching a package import by its local name can find the open site
+  after the precision filter excludes the conservative package edge.
+  Check `policy_status` before treating a result as proof of reachability.
 
 Returned diagnostics include the common policy evidence header documented in
 [evidence.md](evidence.md), plus target, root, path, depth, call status, call

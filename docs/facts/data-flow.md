@@ -255,8 +255,9 @@ facts per question and each question a two-minute deadline.
 
 The solver has no TypeScript or JavaScript flow program yet. If the scan
 includes these files, `flows` adds `FlowUnknown::NoProgram` once to the
-answer and `is_complete()` returns false. Mixed scans still return any Go
-flows found. The separate `forbidden` query can still search the bounded
+answer and `is_complete()` returns false. Completeness applies to the whole
+scan, even for a query that matches only Go code. Mixed scans still return
+any Go flows found. The separate `forbidden` query can still search the bounded
 value-flow graph.
 
 ### Setup

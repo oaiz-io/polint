@@ -33,9 +33,9 @@ use crate::ts::parse::{parse_ts_source, source_type};
 /// binary format, which carries no field names: any change to the cached
 /// TypeScript fact types (a field added, removed or reordered) changes this name,
 /// or an old entry decodes into the wrong fields.
-const TS_CACHE_SCHEMA: &str = "ts-facts-v17";
+const TS_CACHE_SCHEMA: &str = "ts-facts-v18";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
-const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v13";
+const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v14";
 
 // Relationship resolution converts this non-string import expression sentinel to Dynamic.
 pub const DYNAMIC_IMPORT_SPECIFIER: &str = "<dynamic>";
@@ -1945,6 +1945,16 @@ fn extract_anonymous_callables_from_class(
                 }
             }
             ClassElement::MethodDefinition(method) => {
+                // A closure in a parameter decorator owns its body, even
+                // though its span lies inside the method declaration.
+                for decorator in crate::ts::parameter_decorators(&method.value.params) {
+                    extract_anonymous_callables_from_expression(
+                        db,
+                        ctx,
+                        &decorator.expression,
+                        true,
+                    );
+                }
                 extract_anonymous_callables_from_function(db, ctx, &method.value);
             }
             ClassElement::PropertyDefinition(property) => {

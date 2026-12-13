@@ -792,6 +792,7 @@ impl FileProjection<'_, '_> {
                     ExternalOrigin::Import if call.model.is_some() => "callback:import",
                     ExternalOrigin::Import => "import",
                     ExternalOrigin::Callback => "callback:external",
+                    ExternalOrigin::Model if call.model.is_some() => "callback:external",
                     ExternalOrigin::Model => "external",
                 };
                 self.push_model_edge(source, target, &format!("{kind}:{label}"));

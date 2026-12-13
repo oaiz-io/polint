@@ -2193,7 +2193,11 @@ impl Lowerer<'_> {
         let mut spread = false;
         for (index, element) in array.elements.iter().enumerate() {
             match element {
-                ArrayExpressionElement::Elision(_) => {}
+                // A hole contributes an argument even at the end. Avoid
+                // positional expansion from the shorter list of stores.
+                ArrayExpressionElement::Elision(_) => {
+                    self.store(instance, "$spread".into(), FlowVar::Prim)
+                }
                 ArrayExpressionElement::SpreadElement(element) => {
                     let value = self.expression(&element.argument);
                     let elements = self.load(value, "$elements".into());
@@ -2325,6 +2329,27 @@ mod tests {
             .map(|call| call.site)
             .find(|site| site.0 == start)
             .expect("a call at the needle")
+    }
+
+    #[test]
+    fn repeated_spreads_snapshot_each_distinct_field_source_once() {
+        let mut source = String::from("function save() {} let a = {onClick: save};");
+        for i in 0..16 {
+            source.push_str(&format!("a = {{...a, n: {i}}};"));
+        }
+        let flows = lower(&source);
+        assert!(flows.lowered);
+        let handlers = flows
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row,
+                    FlowRow::Store { field, .. } if field.as_ref() == "exact:onClick"
+                )
+            })
+            .count();
+        assert_eq!(handlers, 17);
+        assert!(flows.rows.len() < 200, "{} rows", flows.rows.len());
     }
 
     #[test]

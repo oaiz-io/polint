@@ -27,6 +27,13 @@ on the direct call still yields `Violation`. A guard covering the direct
 call alone yields `Unknown` with reason `scheduled_callback`. A callback
 that does not match the protected target has no effect on that proof.
 
+JSX components are scheduled even when a model supplies the component
+target, for example `const Fetch = fetch` used in `<Fetch/>`. A direct
+`fetch(url)` still runs at the call site. JSX evaluation allows both
+classic and automatic output. In `<div key={guard()} title={save()}/>`,
+the automatic runtime can evaluate `save()` before `guard()`. A key
+expression cannot prove that a later prop or child was guarded.
+
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.
 When a separate TS/JS call might invoke a guard or a different target,

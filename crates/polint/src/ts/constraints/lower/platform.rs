@@ -575,7 +575,10 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn array_arguments(&self, value: FlowVar) -> Option<Vec<FlowVar>> {
-        let fields = self.known_fields(value);
+        // Only a fresh literal has a positional snapshot. A binding can
+        // point at an array whose slots another alias has since mutated.
+        // Leave those arguments to the heap's $elements relation.
+        let fields = self.field_sources.get(&value)?;
         if !fields.contains_key("$array") || fields.contains_key("$spread") {
             return None;
         }
@@ -617,8 +620,14 @@ impl Lowerer<'_> {
         }
         for (field, values) in fields {
             if field.starts_with("exact:") {
+                // Each spread can feed its own source binding through an
+                // assignment. Copy each distinct source once per field so
+                // later snapshots do not double the previous stores.
+                let mut seen = BTreeSet::new();
                 for value in values {
-                    self.store(target, field.clone(), value);
+                    if seen.insert(value) {
+                        self.store(target, field.clone(), value);
+                    }
                 }
             }
         }

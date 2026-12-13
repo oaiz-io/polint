@@ -68,7 +68,47 @@ impl Control {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct OrderBoundary {
+    branch: Option<Label>,
+    entry: Option<Label>,
+}
+
 impl FunctionLowering<'_> {
+    /// Share each expression's call sites between two evaluation orders.
+    /// The ordinary order falls through. At each boundary add an alternative
+    /// successor only if the other order visits a different expression next.
+    pub(super) fn alternate_order(&mut self, order: Vec<usize>) -> Vec<OrderBoundary> {
+        let end = order.len();
+        let mut boundaries = vec![OrderBoundary::default(); end + 1];
+        let mut from = 0;
+        for to in order.into_iter().chain([end]) {
+            if from != to {
+                let target = self.control.label();
+                boundaries[from].branch = Some(target);
+                boundaries[to].entry = Some(target);
+            }
+            from = to + 1;
+        }
+        boundaries
+    }
+
+    pub(super) fn order_boundary(
+        &self,
+        interner: &StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: OxcSpan,
+        boundary: &OrderBoundary,
+    ) {
+        // An incoming jump must land after the outgoing branch.
+        if let Some(target) = boundary.branch {
+            self.push_branch(interner, operations, span, ControlShape::Guard(target));
+        }
+        if let Some(label) = boundary.entry {
+            self.step(interner, operations, span, Step::Label(label));
+        }
+    }
+
     pub(super) fn step(
         &self,
         interner: &StableKeyInterner,

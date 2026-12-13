@@ -3273,28 +3273,13 @@ impl<'source> FunctionLowering<'source> {
         // mode is unknown. Share the call sites and add the other successor
         // wherever the two orders disagree. Joining the paths can admit
         // extra walks, but neither order alone can prove dominance.
-        #[derive(Clone, Copy, Default)]
-        struct Boundary {
-            branch: Option<Label>,
-            entry: Option<Label>,
-        }
         let mut boundaries = Vec::new();
         if legacy {
             steps.sort_by_key(|&(phase, _)| phase);
         } else if !steps.is_sorted_by_key(|&(phase, _)| phase) {
             let mut order = (0..steps.len()).collect::<Vec<_>>();
             order.sort_by_key(|&index| steps[index].0);
-            // Boundary i is just before step i. The last one is the exit.
-            boundaries.resize(steps.len() + 1, Boundary::default());
-            let mut from = 0;
-            for to in order.into_iter().chain([steps.len()]) {
-                if from != to {
-                    let target = self.control.label();
-                    boundaries[from].branch = Some(target);
-                    boundaries[to].entry = Some(target);
-                }
-                from = to + 1;
-            }
+            boundaries = self.alternate_order(order);
         }
 
         for index in 0..=steps.len() {
@@ -3305,12 +3290,7 @@ impl<'source> FunctionLowering<'source> {
                 None => oxc_span::Span::empty(class.span.end),
             };
             if let Some(boundary) = boundaries.get(index) {
-                if let Some(target) = boundary.branch {
-                    self.push_branch(interner, operations, span, ControlShape::Guard(target));
-                }
-                if let Some(label) = boundary.entry {
-                    self.step(interner, operations, span, Step::Label(label));
-                }
+                self.order_boundary(interner, operations, span, boundary);
             }
             let Some((phase, expression)) = step else {
                 break;
@@ -3686,7 +3666,27 @@ impl<'source> FunctionLowering<'source> {
                 self.implicit_throw(interner, operations, name.span());
             }
         }
-        for attribute in &element.opening_element.attributes {
+        // Classic JSX evaluates key in source order. The automatic runtime
+        // can pass it after the props object, including its children.
+        use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName};
+        let attributes = &element.opening_element.attributes;
+        let is_key = |attr: &JSXAttributeItem<'_>| {
+            matches!(attr,
+                JSXAttributeItem::Attribute(a) if matches!(&a.name, JSXAttributeName::Identifier(id) if id.name == "key")
+            )
+        };
+        let boundaries = if attributes.iter().any(is_key) {
+            let mut order: Vec<_> = (0..=attributes.len()).collect();
+            // The final step evaluates all children.
+            order.sort_by_key(|&i| attributes.get(i).is_some_and(is_key));
+            self.alternate_order(order)
+        } else {
+            Vec::new()
+        };
+        for (index, attribute) in attributes.iter().enumerate() {
+            if let Some(boundary) = boundaries.get(index) {
+                self.order_boundary(interner, operations, attribute.span(), boundary);
+            }
             match attribute {
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
                     if let Some(value) = &attribute.value {
@@ -3713,7 +3713,23 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
         }
+        if let Some(boundary) = boundaries.get(attributes.len()) {
+            self.order_boundary(
+                interner,
+                operations,
+                oxc_span::Span::empty(element.opening_element.span.end),
+                boundary,
+            );
+        }
         self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
+        if let Some(boundary) = boundaries.get(attributes.len() + 1) {
+            self.order_boundary(
+                interner,
+                operations,
+                oxc_span::Span::empty(element.span.end),
+                boundary,
+            );
+        }
         if crate::ts::jsx::is_callsite(&element.opening_element) {
             self.emit_call(
                 interner,

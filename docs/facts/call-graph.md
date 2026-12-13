@@ -224,7 +224,11 @@ named properties through the value flows it can see. Relative files resolved wit
 analysis retain their local targets.
 
 These edges have `Conservative` precision and the `Syntactic` algorithm.
-They identify a binding at the package boundary. The package can be absent,
+The named external edge replaces the local import symbol at that site.
+Walks that require `SetupAware` or higher skip it. URL schemes such as
+`node:fs` fall outside bare package matching.
+
+The labels identify a binding at the package boundary. The package can be absent,
 its exports can vary by version or runtime, and an unresolved bare path
 alias may look like a package. A call can remain open and have other targets.
 The graph does not traverse dependencies or verify their implementations.
@@ -306,6 +310,12 @@ are answers at the call site only: a method read from such an instance and
 passed on as a value is not followed further, and a call through `super` is
 not answered this way. A class nothing outside reaches is answered from the
 instances the analysed code creates, as before.
+
+A spread or `.apply` can pass the elements of a fresh array literal by
+position. For a stored array, an alias can change its slots before the
+call. The solver follows possible element values through the heap, so
+multiple candidates may reach a parameter. An object spread copies each
+known field source once per snapshot.
 
 Arguments that no named parameter takes are kept in an array: a rest
 parameter (`function (...args)`), `arguments`, and the arguments a spread
