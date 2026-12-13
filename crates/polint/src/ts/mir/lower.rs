@@ -3675,9 +3675,11 @@ impl<'source> FunctionLowering<'source> {
                 JSXAttributeItem::Attribute(a) if matches!(&a.name, JSXAttributeName::Identifier(id) if id.name == "key")
             )
         };
+        // A self-closing tag ends at the end of its opening element.
+        // Only give children a separate step when there are any to visit.
+        let steps = attributes.len() + usize::from(!element.children.is_empty());
         let boundaries = if attributes.iter().any(is_key) {
-            let mut order: Vec<_> = (0..=attributes.len()).collect();
-            // The final step evaluates all children.
+            let mut order: Vec<_> = (0..steps).collect();
             order.sort_by_key(|&i| attributes.get(i).is_some_and(is_key));
             self.alternate_order(order)
         } else {
@@ -3713,7 +3715,9 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
         }
-        if let Some(boundary) = boundaries.get(attributes.len()) {
+        if !element.children.is_empty()
+            && let Some(boundary) = boundaries.get(attributes.len())
+        {
             self.order_boundary(
                 interner,
                 operations,
@@ -3722,7 +3726,7 @@ impl<'source> FunctionLowering<'source> {
             );
         }
         self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
-        if let Some(boundary) = boundaries.get(attributes.len() + 1) {
+        if let Some(boundary) = boundaries.get(steps) {
             self.order_boundary(
                 interner,
                 operations,
