@@ -2430,6 +2430,7 @@ impl<'source> FunctionLowering<'source> {
                                     unsupported,
                                     false,
                                 );
+                                self.implicit_throw(interner, operations, property.key.span());
                             }
                             (
                                 constant_property_key(&property.key),
@@ -3043,6 +3044,7 @@ impl<'source> FunctionLowering<'source> {
         // separate owners. Heritage and computed names run here.
         if let Some(parent) = &class.super_class {
             self.lower_expression(interner, parent, places, operations, unsupported, false);
+            self.implicit_throw(interner, operations, parent.span());
         }
         for decorator in &class.decorators {
             self.lower_expression(
@@ -3063,6 +3065,7 @@ impl<'source> FunctionLowering<'source> {
             };
             if computed && let Some(expr) = key.as_expression() {
                 self.lower_expression(interner, expr, places, operations, unsupported, false);
+                self.implicit_throw(interner, operations, expr.span());
             }
             for decorator in decorators {
                 self.lower_expression(
@@ -3177,13 +3180,26 @@ impl<'source> FunctionLowering<'source> {
             );
             return source;
         }
-        if let Some(target) = self.assignment_target_shape(
+        let target = self.assignment_target_shape(
             interner,
             &assignment.left,
             places,
             operations,
             unsupported,
-        ) {
+        );
+        // Logical assignment always evaluates the reference, but skips
+        // both the right operand and the write on the short-circuit path.
+        let skip = assignment.operator.is_logical().then(|| {
+            let done = self.control.label();
+            self.push_branch(
+                interner,
+                operations,
+                assignment.span,
+                ControlShape::Guard(done),
+            );
+            done
+        });
+        let result = if let Some(target) = target {
             let value = self
                 .lower_value(interner, &assignment.right, places, operations, unsupported)
                 .unwrap_or_else(|| ValueDraft::Unknown {
@@ -3214,7 +3230,11 @@ impl<'source> FunctionLowering<'source> {
                 unsupported,
                 false,
             )
+        };
+        if let Some(done) = skip {
+            self.step(interner, operations, assignment.span, Step::Label(done));
         }
+        result
     }
 
     fn lower_dynamic_import(
@@ -5473,6 +5493,9 @@ export function flow(user, index, enabled) {
             "`${p}`",
             "[...p]",
             "({...p})",
+            "const T = class extends p {}",
+            "const T = class { [key]() {} }",
+            "const o = { [key]: p }",
             "const {a} = p",
             "let [x] = p",
             "[key] = p",

@@ -69,7 +69,7 @@ import { run as start } from "@scope/pkg/tools";
 import * as other from "b";
 import { bad } from "@/local";
 import type { Foo } from "types";
-export function go() { foo(); foo.run(); quoted(); start?.(); other.run(); bad(); require("c")(); require("c").run(); }
+export function go() { foo(); foo.run(); quoted(); start?.(); other.run(); bad(); require("c")(); require("c").default(); require("c").run(); }
 export function shadow(start: () => void) { start(); }
 "#,
         &[],
@@ -88,6 +88,7 @@ export function shadow(start: () => void) { start(); }
             "a#default.run Conservative Syntactic",
             "b#run Conservative Syntactic",
             "c#default Conservative Syntactic",
+            "c#default.default Conservative Syntactic",
             "c#run Conservative Syntactic"
         ]
     );
@@ -423,6 +424,21 @@ export function or(flag: boolean) { flag || localGuard(); write(); }
 export function fallback(value?: string) { value ?? localGuard(); write(); }
 export function ternary(flag: boolean) { flag ? localGuard() : undefined; write(); }
 export function test() { localGuard() && true; write(); }
+export function andAssign(x: boolean) { x &&= localGuard(); write(); }
+export function orAssign(x: boolean) { x ||= localGuard(); write(); }
+export function coalesceAssign(x?: boolean) { x ??= localGuard(); write(); }
+export function nullable(flag: boolean) {
+    const maybeGuard = flag ? localGuard : null;
+    try { maybeGuard(); } catch {}
+    write();
+}
+function localBegin() {}
+function localRelease() {}
+export function nullableCleanup(flag: boolean) {
+    const close = flag ? localRelease : null;
+    localBegin();
+    try { close(); } catch {}
+}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -437,6 +453,11 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
     lifecycle.report_unknown_coverage = true;
     for item in control.missing_cleanup(lifecycle) {
         ctx.report(item.diagnostic(ctx.rule_id(), format!("cleanup {:?}", item.status())));
+    }
+    let mut local = LifecycleQuery::new(EventPattern::call("localBegin"), EventPattern::call("localRelease"));
+    local.report_unknown_coverage = true;
+    for item in control.missing_cleanup(local) {
+        ctx.report(item.diagnostic(ctx.rule_id(), format!("local cleanup {:?}", item.status())));
     }
     let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
     flow.minimum_precision = PolicyPrecision::Heuristic;
@@ -454,10 +475,15 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "cleanup Unknown",
             "guard Covered",
             "guard Unknown",
+            "guard Unknown",
             "guard Violation",
             "guard Violation",
             "guard Violation",
             "guard Violation",
+            "guard Violation",
+            "guard Violation",
+            "guard Violation",
+            "local cleanup Unknown",
             "unsanitized",
         ]
     );

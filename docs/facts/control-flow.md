@@ -28,7 +28,9 @@ dominance of that call alone cannot establish coverage. This includes open
 sites with only one known target, such as a package edge whose other
 possible targets are unknown. A guard query without `require_checked_error`
 checks invocation only. A call to a known local guard can count even if it
-throws and a catch block swallows the exception.
+throws and a catch block swallows the exception. An indirect call inside a
+protected region can instead throw *before* invocation if its value is
+non-callable. A single known callable target then cannot prove coverage.
 
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
@@ -260,7 +262,7 @@ Emitted results always carry `dominance_evidence`:
 | `no_cleanup_candidate` | No matching cleanup call was ordered after the start. |
 | `missing_block_ids` | A call had no CFG node (unknown result only). |
 | `scheduled_callback` | The runtime controls when the protected operation runs. |
-| `alternative_call_target` | The guard or cleanup site is open or has a target outside the policy. |
+| `alternative_call_target` | The guard or cleanup site is open, has a target outside the policy, or could throw before invocation. |
 | `empty_relation` | The relation had no rows (unknown result only). |
 
 Returned diagnostics include the common policy evidence header documented in

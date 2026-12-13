@@ -2300,6 +2300,12 @@ fn ordered_control_call_events(
     let blocks = cfg_blocks_by_operation(db);
     let mut events = Vec::new();
     let mut alternatives = BTreeSet::new();
+    let unwinding = db
+        .cfg_edges()
+        .iter()
+        .filter(|edge| edge.kind == CfgEdgeKind::ImplicitThrow)
+        .map(|edge| edge.from_block)
+        .collect::<BTreeSet<_>>();
 
     for edge in db.refined_call_edges() {
         let accepted = precision_meets(edge.precision, minimum_precision);
@@ -2317,8 +2323,22 @@ fn ordered_control_call_events(
         {
             // A whole-site proof must hold for every direct alternative,
             // including targets below the query's display threshold.
-            if direct && !explicit_values_match_preferred(proof_names, &event.candidates, &[]) {
-                alternatives.insert(edge.site);
+            if direct {
+                // Even a single exact callable target does not exclude null
+                // or another non-callable value. An unwind can then reach a
+                // handler before invocation. A fixed function binding does
+                // not need this additional callability assumption.
+                let can_fail_before_call = event.block.is_some_and(|b| unwinding.contains(&b))
+                    && !db.call_targets_by_site(edge.site).iter().any(|target| {
+                        target.algorithm == CallAlgorithm::DirectReference
+                            && target.status == CallTargetStatus::Resolved
+                            && target.target_function.is_some()
+                    });
+                if can_fail_before_call
+                    || !explicit_values_match_preferred(proof_names, &event.candidates, &[])
+                {
+                    alternatives.insert(edge.site);
+                }
             }
             if accepted {
                 events.push(event);
