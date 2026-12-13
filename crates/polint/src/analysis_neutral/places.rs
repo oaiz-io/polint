@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::analysis_api::FactFamily;
+use crate::analysis_api::write_stable_key_text;
 use crate::analysis_neutral::ids::PlaceId;
-use crate::analysis_neutral::stable_key::semantic_stable_key;
 use crate::analysis_neutral::types::facts::TypeShape;
 use crate::internal_core::{FileId, FunctionId, Language, StableKeyInterner};
 
@@ -138,60 +138,56 @@ fn stable_key_for(
     root: &PlaceRoot,
     projections: &[PlaceProjection],
 ) -> String {
-    let mut parts = vec![
-        ("language".to_string(), format!("{language:?}")),
-        ("file".to_string(), context.file_key.clone()),
-        ("function".to_string(), context.function_key.clone()),
-        (
-            "projection_count".to_string(),
-            projections.len().to_string(),
-        ),
-    ];
-    add_root_parts(&mut parts, context, root);
-    for (index, projection) in projections.iter().enumerate() {
-        parts.push((projection_label(index), projection_part(projection)));
-    }
-    let borrowed_parts = parts
-        .iter()
-        .map(|(label, value)| (label.as_str(), value.clone()))
-        .collect::<Vec<_>>();
-    let stable_key = semantic_stable_key(FactFamily::Place, &borrowed_parts);
-    stable_key.into_string()
-}
-
-fn add_root_parts(
-    parts: &mut Vec<(String, String)>,
-    context: &PlaceStableContext,
-    root: &PlaceRoot,
-) {
+    let language = format!("{language:?}");
+    let count = projections.len().to_string();
+    let mut parts = Vec::with_capacity(7 + projections.len());
+    parts.extend([
+        ("language", language.as_str()),
+        ("file", context.file_key.as_str()),
+        ("function", context.function_key.as_str()),
+        ("projection_count", count.as_str()),
+    ]);
+    let number;
     match root {
         PlaceRoot::Local { name, .. } => {
-            parts.push(("root_kind".to_string(), "local".to_string()));
-            parts.push(("root_name".to_string(), name.clone()));
+            parts.extend([("root_kind", "local"), ("root_name", name.as_str())])
         }
         PlaceRoot::Parameter { index, name, .. } => {
-            parts.push(("root_kind".to_string(), "parameter".to_string()));
-            parts.push(("parameter_index".to_string(), index.to_string()));
-            parts.push(("root_name".to_string(), name.clone().unwrap_or_default()));
+            number = index.to_string();
+            parts.extend([
+                ("root_kind", "parameter"),
+                ("parameter_index", &number),
+                ("root_name", name.as_deref().unwrap_or_default()),
+            ]);
         }
         PlaceRoot::Global { name, .. } => {
-            parts.push(("root_kind".to_string(), "global".to_string()));
-            parts.push(("root_name".to_string(), name.clone()));
+            parts.extend([("root_kind", "global"), ("root_name", name.as_str())])
         }
         PlaceRoot::Temporary { ordinal, .. } => {
-            parts.push(("root_kind".to_string(), "temporary".to_string()));
-            parts.push(("root_body".to_string(), context.body_key.clone()));
-            parts.push(("temporary_ordinal".to_string(), ordinal.to_string()));
+            number = ordinal.to_string();
+            parts.extend([
+                ("root_kind", "temporary"),
+                ("root_body", context.body_key.as_str()),
+                ("temporary_ordinal", &number),
+            ]);
         }
         PlaceRoot::CallReturn { call } => {
-            parts.push(("root_kind".to_string(), "call_return".to_string()));
-            parts.push(("call_start_byte".to_string(), call.0.to_string()));
+            number = call.0.to_string();
+            parts.extend([("root_kind", "call_return"), ("call_start_byte", &number)]);
         }
         PlaceRoot::Unknown { evidence } => {
-            parts.push(("root_kind".to_string(), "unknown".to_string()));
-            parts.push(("evidence".to_string(), evidence.clone()));
+            parts.extend([("root_kind", "unknown"), ("evidence", evidence.as_str())])
         }
     }
+    let projected = projections
+        .iter()
+        .enumerate()
+        .map(|(index, part)| (projection_label(index), projection_part(part)))
+        .collect::<Vec<_>>();
+    parts.extend(projected.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut key = String::new();
+    write_stable_key_text(&mut key, FactFamily::Place, &mut parts);
+    key
 }
 
 fn projection_label(index: usize) -> String {

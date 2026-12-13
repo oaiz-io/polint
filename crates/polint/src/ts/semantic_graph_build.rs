@@ -43,7 +43,7 @@ use crate::analysis_neutral::semantic_graph::store::SemanticGraphOutput;
 use crate::analysis_neutral::stable_key::semantic_stable_key;
 use crate::internal_core::{FileId, ResolvedImportId, StableKeyInterner};
 use crate::ts::binding::direct::{
-    TsDirectBindingModuleFile, TsDirectBindingModuleInput, resolve_direct_bindings_with_modules,
+    ModuleBindingIndex, TsDirectBindingModuleFile, TsDirectBindingModuleInput,
 };
 use crate::ts::binding::facts::{TsDirectBindingFact, TsDirectBindingKind, TsDirectBindingStatus};
 use crate::ts::binding::store::TsDirectBindingOutput;
@@ -457,13 +457,9 @@ fn collect_ts_direct_bindings_from_analyses<A: TsDirectBindingAnalysis>(
 
     let mut bindings = Vec::new();
     let interner = db.stable_key_interner();
+    let modules = ModuleBindingIndex::new(&module_input);
     for analysis in analyses {
-        let output = resolve_direct_bindings_with_modules(
-            &interner,
-            analysis.inventory(),
-            analysis.scope(),
-            &module_input,
-        );
+        let output = modules.resolve(&interner, analysis.inventory(), analysis.scope());
         bindings.extend(output.bindings);
     }
 

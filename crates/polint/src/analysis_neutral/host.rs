@@ -757,41 +757,46 @@ fn summary_domain_family(domain: SummaryDomainKind) -> FactFamily {
     }
 }
 
-fn populate_call_owner_symbols(db: &(impl AnalysisHost + ?Sized), output: &mut CallOutput) {
+pub(crate) fn populate_call_owner_symbols(
+    db: &(impl AnalysisHost + ?Sized),
+    output: &mut CallOutput,
+) {
     if output.sites.iter().all(|site| site.owner_symbol.is_some()) {
         return;
     }
 
+    // Preserve first-match order within a file and name, including the
+    // priority of symbols over definitions. Looking through both tables for
+    // every anonymous function is quadratic on applications.
+    let mut candidates = foldhash::HashMap::default();
+    for (file, name, span, symbol) in db
+        .symbols()
+        .iter()
+        .map(|s| (s.file, s.name.as_str(), s.primary_span.as_ref(), s.id))
+        .chain(
+            db.definitions()
+                .iter()
+                .map(|d| (d.file, d.name.as_str(), d.primary_span.as_ref(), d.symbol)),
+        )
+    {
+        if let (Some(file), Some(span)) = (file, span) {
+            candidates
+                .entry((file, name))
+                .or_insert_with(Vec::new)
+                .push((span, symbol));
+        }
+    }
     let function_symbols = db
         .functions()
         .iter()
         .filter_map(|function| {
-            let symbol = db
-                .symbols()
+            let bucket = candidates.get(&(function.file, function.name.as_str()))?;
+            let (_, symbol) = bucket
                 .iter()
-                .find(|symbol| {
-                    symbol.file == Some(function.file)
-                        && symbol.name == function.name
-                        && symbol.primary_span.as_ref().is_some_and(|span| {
-                            span == &function.span || span_is_within(span, &function.span)
-                        })
-                })
-                .map(|symbol| symbol.id)
-                .or_else(|| {
-                    db.definitions()
-                        .iter()
-                        .find(|definition| {
-                            definition.file == Some(function.file)
-                                && definition.name == function.name
-                                && definition.primary_span.as_ref().is_some_and(|span| {
-                                    span == &function.span || span_is_within(span, &function.span)
-                                })
-                        })
-                        .map(|definition| definition.symbol)
-                });
-            symbol.map(|symbol| (function.id, symbol))
+                .find(|(span, _)| span_is_within(span, &function.span))?;
+            Some((function.id, *symbol))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect::<foldhash::HashMap<_, _>>();
 
     for site in &mut output.sites {
         if site.owner_symbol.is_none() {

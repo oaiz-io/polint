@@ -85,24 +85,19 @@ pub fn extract_call_sites(db: &impl AnalysisHost) -> Vec<CallSiteFact> {
         .filter_map(|operation| bodies.get(&operation.body).map(|body| (*body, operation)))
         .filter(|(_, operation)| matches!(operation.kind, MirOperationKind::Call { .. }))
         .collect::<Vec<_>>();
-    call_operations.sort_by(
-        |(left_body, left_operation), (right_body, right_operation)| {
+    let interner = db.stable_key_interner();
+    {
+        let keys = interner.read_view();
+        call_operations.sort_by_key(|(body, operation)| {
             (
-                db.resolve_stable_key(left_body.stable_key),
-                span_key(&left_operation.span),
-                left_operation.ordinal,
-                db.resolve_stable_key(left_operation.stable_key),
-                left_operation.id,
+                keys.text(body.stable_key),
+                span_key(&operation.span),
+                operation.ordinal,
+                keys.text(operation.stable_key),
+                operation.id,
             )
-                .cmp(&(
-                    db.resolve_stable_key(right_body.stable_key),
-                    span_key(&right_operation.span),
-                    right_operation.ordinal,
-                    db.resolve_stable_key(right_operation.stable_key),
-                    right_operation.id,
-                ))
-        },
-    );
+        });
+    }
 
     // Spans of `throw` statements, per file — a call site whose span is contained
     // in one is lexically inside a `throw` argument (error path). The TS/JS MIR
@@ -173,10 +168,7 @@ pub fn extract_call_sites(db: &impl AnalysisHost) -> Vec<CallSiteFact> {
         });
     }
 
-    sites.sort_by(|left, right| {
-        (db.resolve_stable_key(left.stable_key), left.id)
-            .cmp(&(db.resolve_stable_key(right.stable_key), right.id))
-    });
+    interner.sort_by_key_text(&mut sites, |site| site.stable_key, |site| site.id);
     sites
 }
 
