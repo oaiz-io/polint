@@ -2195,8 +2195,10 @@ impl<'a> Solve<'a> {
 
     fn finish(mut self) -> Vec<Described> {
         loop {
-            self.package_calls();
-            if self.queue.is_empty() {
+            // Imported names share an unknown token. A new identity link can
+            // propagate a name even if it did not enqueue an ordinary token.
+            let new_identity = self.package_calls();
+            if self.queue.is_empty() && !new_identity {
                 break;
             }
             self.run();

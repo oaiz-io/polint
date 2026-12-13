@@ -101,13 +101,14 @@ impl Boundary {
 impl Solve<'_> {
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
-    pub(super) fn package_calls(&mut self) {
+    /// Returns whether a new identity link can carry names on another pass.
+    pub(super) fn package_calls(&mut self) -> bool {
         let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
-            return;
+            return false;
         };
         let mut pending = self.boundary.clone();
         if pending.is_empty() {
-            return;
+            return false;
         }
         let mut seen = HashSet::new();
         let mut identities = Vec::new();
@@ -210,9 +211,11 @@ impl Solve<'_> {
                 }
             }
         }
+        let changed = !identities.is_empty();
         for (src, dst) in identities {
             self.edge(src, dst);
         }
+        changed
     }
 
     fn callback_slots(
