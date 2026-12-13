@@ -151,6 +151,7 @@ pub(crate) struct TsValueFlows {
     /// False when the file was not lowered; it then has no rows.
     pub(crate) lowered: bool,
     pub(crate) requests: Vec<FlowRequest>,
+    pub(crate) globals: Vec<(FlowVar, Box<str>)>,
     pub(crate) esm: bool,
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,

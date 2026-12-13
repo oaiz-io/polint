@@ -777,15 +777,51 @@ impl FileProjection<'_, '_> {
         described: &Described,
         results_by_callsite: &BTreeMap<SemanticNodeId, Vec<SemanticNodeId>>,
     ) {
+        if let Some(source) = self.nodes.callsite(call.site) {
+            for (label, imported) in described.external.get(&index).into_iter().flatten() {
+                let target = self.place(format!("external#{label}"));
+                let kind = if *imported { "import" } else { "external" };
+                self.push_model_edge(source, target, &format!("{kind}:{label}"));
+            }
+            for (label, token) in described.callbacks.get(&index).into_iter().flatten() {
+                if let Token::Function(file, span) = token
+                    && let Some(target) = self.function_target(*file, *span)
+                {
+                    self.push_model_edge(source, target, &format!("callback:{label}"));
+                }
+            }
+        }
+        if described.identities.contains(&index)
+            && let Some(&argument) = call.arguments.first()
+        {
+            let dst = self.var(call.result, true);
+            let src = self.var(argument, false);
+            self.push(ConstraintKind::CopyEdge { dst, src });
+        }
         if let Some(model) = &call.model {
             if let Some(source) = self.nodes.callsite(call.site) {
                 for token in described.model_targets.get(&index).into_iter().flatten() {
                     if let Token::Function(file, span) = token
                         && let Some(target) = self.function_target(*file, *span)
                     {
-                        self.push_model_edge(source, target, model);
+                        if crate::ts::constraints::platform::embedded()
+                            .and_then(|p| p.app.as_ref())
+                            .is_some_and(|app| &*app.jsx_component == model.as_ref())
+                        {
+                            self.push_model_edge(source, target, &format!("callback:{model}"));
+                        } else {
+                            self.push_model_edge(source, target, model);
+                        }
                     }
                 }
+            }
+            if crate::ts::constraints::platform::embedded()
+                .and_then(|p| p.app.as_ref())
+                .is_some_and(|app| &*app.jsx_component == model.as_ref())
+            {
+                // JSX passes the component and props to the runtime. Neither
+                // the callback's arguments nor its return are visible here.
+                return;
             }
             // Argument and return flow uses an internal call site. Only the
             // validated model edge reaches the source call site's targets.
@@ -1034,6 +1070,17 @@ impl FileProjection<'_, '_> {
     /// The node of a variable. A variable of a function the graph has no node
     /// for is open where it is read, and escapes where it is written.
     fn var(&mut self, var: FlowVar, written: bool) -> SemanticNodeId {
+        // Only a missing function or signature distinguishes a read (open)
+        // from a write (sink). Intern locals and temporaries once for both.
+        let written = written
+            && matches!(
+                var,
+                FlowVar::Function(_)
+                    | FlowVar::Param(..)
+                    | FlowVar::This(_)
+                    | FlowVar::Return(_)
+                    | FlowVar::Rest(_)
+            );
         if let Some(node) = self.places.get(&(var, written)) {
             return *node;
         }

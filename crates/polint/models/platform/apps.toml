@@ -1,0 +1,44 @@
+# Public declarations used for the built-in JS application models.
+[app]
+# TypeScript 5.9.3 lib.dom.d.ts
+globals = ["fetch"]
+# @types/react 19.3.3, DOMAttributes and JSX.ElementType
+jsx_event_prefix = "on"
+jsx_component = "react#JSX"
+
+# @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
+[[app.factories]]
+name = "@oaiz/sdk#createClient"
+result = "@oaiz/sdk#client"
+methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut", "events.publish"]
+
+# @types/react 19.3.3. useCallback preserves identity. Its callback may
+# run later through a consumer, never as part of memoizing the function.
+[[app.callbacks]]
+names = ["react#useEffect", "react#useMemo"]
+paths = [""]
+
+[[app.callbacks]]
+names = ["react#useCallback"]
+paths = [""]
+identity = true
+
+# @tanstack/react-query and @tanstack/query-core 5.108.7
+[[app.callbacks]]
+names = ["@tanstack/react-query#useQuery", "@tanstack/react-query#useSuspenseQuery", "@tanstack/react-query#useInfiniteQuery", "@tanstack/react-query#useSuspenseInfiniteQuery"]
+paths = ["queryFn"]
+
+[[app.callbacks]]
+names = ["@tanstack/react-query#useMutation"]
+paths = ["mutationFn"]
+
+# react-router and react-router-dom 6.30.6. A JSX element schedules
+# its component at the opening tag. Route objects also accept Component.
+[[app.callbacks]]
+names = ["react-router-dom#createBrowserRouter", "react-router-dom#createHashRouter", "react-router-dom#createMemoryRouter", "react-router#createMemoryRouter", "react-router-dom#useRoutes", "react-router#useRoutes"]
+paths = ["$elements.loader", "$elements.Component"]
+descend = "$elements.children"
+
+[[app.callbacks]]
+names = ["react-router-dom#Route", "react-router#Route"]
+paths = ["loader", "Component"]

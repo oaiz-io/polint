@@ -180,6 +180,23 @@ pub fn derive_refined_calls_with_cache_stats(
         derive_solver_refinements_with_inputs(db, go_semantic_functions, go_semantic_callsites)
             .edges,
     );
+    // A named boundary replaces a symbol placeholder at the same site.
+    // Keep local function candidates and open rows for mixed bindings.
+    let named = output
+        .edges
+        .iter()
+        .filter(|e| {
+            e.language.is_ts_family()
+                && e.synthetic_target
+                    .as_deref()
+                    .is_some_and(|s| s.contains('#'))
+                && e.status == CallTargetStatus::Resolved
+        })
+        .map(|e| e.site)
+        .collect::<std::collections::HashSet<_>>();
+    output.edges.retain(|e| {
+        e.target_symbol.is_none() || e.target_function.is_some() || !named.contains(&e.site)
+    });
     checkpoint("solver");
     tier_edges("solver", &output.edges);
     let unclaimed = unclaimed_site_edges(db, interner, &output.edges, &call_sites);
@@ -514,7 +531,20 @@ fn refined_edge_from_solver_edge<'a>(
     } else {
         index.function_by_node.get(&edge.source).copied()?
     };
-    let target_function = index.function_by_node.get(&edge.target).copied()?;
+    let model = modeled
+        .then(|| {
+            edge.provenance
+                .contributing_facts
+                .iter()
+                .find_map(|fact| index.platform.get(&fact.stable_key).copied())
+        })
+        .flatten();
+    let import = model.and_then(|m| m.strip_prefix("import:"));
+    let external = import.or_else(|| model.and_then(|m| m.strip_prefix("external:")));
+    let target_function = index.function_by_node.get(&edge.target).copied();
+    if target_function.is_none() && external.is_none() {
+        return None;
+    }
     let site = if modeled {
         model_site?
     } else {
@@ -534,21 +564,37 @@ fn refined_edge_from_solver_edge<'a>(
         site: site.id,
         base_target: None,
         caller,
-        target_function: Some(target_function),
+        target_function,
         target_symbol: None,
-        synthetic_target: None,
+        synthetic_target: external.map(str::to_owned),
         language: site.language,
         edge_kind: solver_edge_kind_for_site(site),
-        algorithm: solver_algorithm_for_site(site),
+        algorithm: if import.is_some() {
+            CallAlgorithm::ImportBinding
+        } else if external.is_some() || model.is_some_and(|m| m.starts_with("callback:")) {
+            CallAlgorithm::FrameworkModel
+        } else {
+            solver_algorithm_for_site(site)
+        },
         tier: RefinedCallTier::PointsToAssisted,
         status: call_status_for_solver_edge(edge.status),
         reason: unresolved_reason_for_solver_edge(edge.status),
-        provenance: CallProvenance::Model,
+        provenance: if import.is_some() {
+            CallProvenance::ImportBinding
+        } else {
+            CallProvenance::Model
+        },
         precision,
         assumptions,
         validation: RefinedCallValidation::ReferentiallyValidated,
         confidence: confidence_for_solver_edge(edge.status),
-        evidence: solver_evidence(edge),
+        evidence: {
+            let mut evidence = solver_evidence(edge);
+            if let Some(model) = model {
+                evidence.push(format!("platform:{model}"));
+            }
+            evidence
+        },
         input_stable_keys: solver_input_stable_keys(interner, edge),
         stable_key: stable_refined_call_key_from_solver_edge(interner, site, edge),
     };
@@ -556,6 +602,7 @@ fn refined_edge_from_solver_edge<'a>(
 }
 
 struct SolverProjectionIndex<'a> {
+    platform: HashMap<StableKeyId, &'a str>,
     callsite_by_node: BTreeMap<crate::analysis_neutral::ids::SemanticNodeId, &'a CallSiteFact>,
     function_by_node: BTreeMap<crate::analysis_neutral::ids::SemanticNodeId, FunctionId>,
     callsite_by_stable_key: BTreeMap<String, &'a CallSiteFact>,
@@ -613,7 +660,18 @@ impl<'a> SolverProjectionIndex<'a> {
             .iter()
             .map(|site| (db.resolve_stable_key(site.stable_key).to_string(), site))
             .collect::<BTreeMap<_, _>>();
+        let mut platform = HashMap::new();
         for constraint in db.semantic_constraints() {
+            if let ConstraintKind::ModelEdge { evidence, .. } = &constraint.kind
+                && crate::analysis_neutral::adaptation::platform::is_platform_model_edge(evidence)
+                && let Some(name) = evidence[0]
+                    .strip_prefix(crate::analysis_neutral::adaptation::platform::EVIDENCE_PREFIX)
+                && (name.starts_with("import:")
+                    || name.starts_with("external:")
+                    || name.starts_with("callback:"))
+            {
+                platform.insert(constraint.stable_key, name);
+            }
             let ConstraintKind::CallConstraint { callsite, .. } = &constraint.kind else {
                 continue;
             };
@@ -642,6 +700,7 @@ impl<'a> SolverProjectionIndex<'a> {
             .filter_map(|(node, id)| Some((*node, *callsite_by_id.get(id)?)))
             .collect();
         Self {
+            platform,
             callsite_by_node,
             function_by_node,
             callsite_by_stable_key,

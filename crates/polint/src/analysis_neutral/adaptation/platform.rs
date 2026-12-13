@@ -6,7 +6,11 @@
 
 use crate::analysis_api::{Digest, DigestKind};
 
-pub(crate) const SOURCE: &str = include_str!("../../../models/platform/javascript.toml");
+pub(crate) const SOURCE: &str = concat!(
+    include_str!("../../../models/platform/javascript.toml"),
+    "\n",
+    include_str!("../../../models/platform/apps.toml")
+);
 
 pub(crate) fn digest(source: &str) -> Digest {
     Digest::from_parts(
@@ -22,7 +26,9 @@ pub(crate) const EVIDENCE_PREFIX: &str = "platform:";
 
 /// Evidence entry naming the embedded platform model's digest.
 pub(crate) fn digest_evidence() -> String {
-    format!("platform_digest:{}", digest(SOURCE).value)
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| format!("platform_digest:{}", digest(SOURCE).value))
+        .clone()
 }
 
 /// Whether a model edge was derived from the embedded platform model rather

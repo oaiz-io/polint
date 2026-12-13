@@ -12,6 +12,9 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod packages;
+use packages::Boundary;
+
 use super::copies::{Reaching, Substitutions};
 use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
 
@@ -73,6 +76,9 @@ pub(crate) struct Described {
     /// `o` may be that the package alone holds and writes by name: the load
     /// reads its elements.
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
+    pub(crate) external: BTreeMap<usize, BTreeSet<(String, bool)>>,
+    pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
+    pub(crate) identities: BTreeSet<usize>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -537,6 +543,7 @@ struct Found {
 
 #[derive(Clone)]
 struct Call {
+    origin: (usize, usize),
     result: usize,
     receiver: Option<usize>,
     arguments: Vec<usize>,
@@ -563,6 +570,7 @@ struct Solve<'a> {
     loads_by_base: Vec<Vec<Load>>,
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
+    boundary: Vec<(usize, Boundary)>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     /// By field: whether a function has it without storing it: a member of
@@ -665,6 +673,7 @@ impl<'a> Solve<'a> {
             loads_by_base: Vec::new(),
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
+            boundary: Vec::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
             function_builtin: Vec::new(),
@@ -1157,7 +1166,12 @@ impl<'a> Solve<'a> {
                     field: self.rewritten,
                 });
             }
-            for call in &flows.calls {
+            for (var, name) in &flows.globals {
+                let node = self.var(file, *var);
+                self.boundary
+                    .push((node, Boundary::Global(format!("platform#{name}").into())));
+            }
+            for (index, call) in flows.calls.iter().enumerate() {
                 written.insert(call.result);
                 read.insert(call.callee);
                 read.extend(call.receiver);
@@ -1191,6 +1205,7 @@ impl<'a> Solve<'a> {
                         .collect()
                 };
                 let call = Call {
+                    origin: (file, index),
                     copies,
                     result: self.var(file, call.result),
                     receiver: call.receiver.map(|var| self.var(file, var)),
@@ -1226,6 +1241,14 @@ impl<'a> Solve<'a> {
                             let src = self.var(target, target_var);
                             self.edge(src, node);
                         } else {
+                            if let Some(request) = flows.requests.get(request as usize)
+                                && let Some(boundary) = Boundary::request(
+                                    &request.specifier,
+                                    matches!(var, FlowVar::RequestModule(_)),
+                                )
+                            {
+                                self.boundary.push((node, boundary));
+                            }
                             self.add_unknown(node);
                         }
                     }
@@ -2164,6 +2187,13 @@ impl<'a> Solve<'a> {
     }
 
     fn finish(mut self) -> Vec<Described> {
+        loop {
+            self.package_calls();
+            if self.queue.is_empty() {
+                break;
+            }
+            self.run();
+        }
         let plain = self.plain_unknown_nodes();
         // The elements are candidates of the callee when the package put
         // only values the rows know into the array, by name. An array that

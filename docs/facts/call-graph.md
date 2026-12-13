@@ -164,7 +164,7 @@ the conservative tier; a walk with no minimum also follows heuristic edges.
 | `VariableTypeAnalysis` | Go interface-method and function-value calls, to every concrete type or function literal that flows to the call. `SetupAware`. |
 | `ClassHierarchy` | Go dynamic calls variable-type analysis gives no callee for (typically an interface parameter of a function nothing in the program calls): every implementation in the program. `Conservative`. |
 | `TypeHierarchy` | Go dynamic calls whose class-hierarchy answer lists more than 16 candidates, or that neither analysis resolves: one edge to the abstract callee. `Conservative`. |
-| `Syntactic` | Calls resolved from names, imports and declarations: TypeScript and JavaScript calls, and Go calls in files the typed frontend did not load. `SetupAware` when a resolved symbol backs the callee, `Heuristic` when only the name does. A call through an import that loads a package outside the analysed files is `SetupAware` to the import binding; one through an import that is not followed to a declaration in the analysed files (it did not resolve, or it names a different file for each way of loading it) is `Conservative` with the reason `MissingImportResolution`, and its possible targets come from `PointsTo`. |
+| `Syntactic` | Calls resolved from names, imports and declarations: TypeScript and JavaScript calls, and Go calls in files the typed frontend did not load. `SetupAware` when a resolved symbol backs the callee, `Heuristic` when only the name does. A named package boundary is `Conservative`. Imports followed to declarations in the analysed files can also have `PointsTo` targets. |
 | `PointsTo` | TypeScript and JavaScript calls of a function value: a callback, a parameter, a variable, a returned function, an object property or an imported binding. `Exact` when one function reaches the call, `Conservative` when several do. |
 | `Summary` | Calls whose callee a function summary confirms. The edge claims no more than the summary or the call's own answer. TypeScript and JavaScript calls have no such edge: their targets come from the other algorithms, and are the same whichever other views a rule asks for. |
 | `Model` | Calls a framework model or a repository model declares, for behaviour the code alone does not show (a framework invoking a handler). A model answer the engine cannot narrow is `Conservative`. |
@@ -200,6 +200,42 @@ limits:
 
 `ctx.completeness().status_for("call_graph")` reports whether the run
 finished, hit a budget, or left unknown call sites.
+
+## Package calls in TypeScript and JavaScript
+
+A rule can match `CallGraphCallee::External("react#useEffect")` even in a
+checkout without `node_modules`. A bare module specifier and the exported
+name form the label. For example, `import { run as start } from "@scope/pkg/tools"`
+followed by `start()` gives `@scope/pkg/tools#run`. A default import or a
+direct call of a CommonJS export uses `#default`. A namespace member uses
+its exported name. The engine follows aliases and statically named properties
+through the value flows it can see. Relative files resolved within the
+analysis retain their local targets.
+
+These edges have `Conservative` precision and the `Syntactic` algorithm.
+They identify a binding at the package boundary. The package can be absent,
+its exports can vary by version or runtime, and an unresolved bare path
+alias may look like a package. A call can remain open and have other targets.
+The graph does not traverse dependencies or verify their implementations.
+
+Built-in models add `Conservative` edges with the `Model` algorithm.
+A single site can have both the import edge and edges to scheduled functions.
+
+| Model | What a rule can see |
+|---|---|
+| `@oaiz/sdk` | `createClient` results carry a client identity. Calls to `from`, `rpc`, `auth.signIn`, `auth.signOut`, `auth.getUser`, `auth.getSession`, `auth.onSignOut` and `events.publish` use labels such as `@oaiz/sdk#client.auth.getUser`. Availability depends on the client overload. |
+| React | `useEffect`, `useMemo` and `useCallback` can reach their first argument. `useCallback` also passes the function through to consumers. JSX opening tags can reach components and event props such as `onClick`. |
+| `@tanstack/react-query` | Query hooks, including suspense and infinite variants, can reach `queryFn` on the options object. `useMutation` can reach `mutationFn`. |
+| React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
+| Web platform | An unshadowed global `fetch` gives `External("platform#fetch")`. A parameter called `fetch` or an arbitrary object's `fetch` method does not select this model. |
+
+Scheduling means the function may run later. For example, React returns a
+memoized callback and a consumer may invoke it. No execution order, render,
+event delivery or route match is guaranteed. JSX event props use the
+`on` plus uppercase-letter convention, including on custom components.
+Computed keys, opaque spreads, wrapper functions and callbacks whose values
+are unavailable can leave targets unknown. The models add call edges only.
+See [Data flow](data-flow.md) for what a flow query can answer.
 
 ## TypeScript and JavaScript call sites
 

@@ -12,6 +12,35 @@ pub(crate) use crate::analysis_neutral::adaptation::platform::{SOURCE, digest};
 pub(crate) struct Platform {
     schema_version: u32,
     pub(crate) methods: Vec<Method>,
+    pub(crate) app: Option<App>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct App {
+    pub(crate) globals: Vec<String>,
+    pub(crate) jsx_event_prefix: String,
+    pub(crate) jsx_component: String,
+    pub(crate) factories: Vec<Factory>,
+    pub(crate) callbacks: Vec<Callback>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Factory {
+    pub(crate) name: String,
+    pub(crate) result: String,
+    pub(crate) methods: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Callback {
+    pub(crate) names: Vec<String>,
+    pub(crate) paths: Vec<String>,
+    pub(crate) descend: Option<String>,
+    #[serde(default)]
+    pub(crate) identity: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +137,26 @@ fn parse(source: &str) -> Result<Platform, String> {
     let model: Platform = toml::from_str(source).map_err(|e| e.to_string())?;
     if model.schema_version != 1 || model.methods.is_empty() || model.methods.len() > 256 {
         return Err("unsupported platform schema or method count".into());
+    }
+    if let Some(app) = &model.app {
+        let mut selectors = BTreeSet::new();
+        if app.jsx_event_prefix.is_empty()
+            || app.globals.iter().any(String::is_empty)
+            || app.factories.iter().any(|f| {
+                !f.name.contains('#')
+                    || !f.result.contains('#')
+                    || f.methods.iter().any(String::is_empty)
+            })
+            || app.callbacks.iter().any(|c| {
+                c.names.is_empty()
+                    || c.paths.is_empty()
+                    || c.names
+                        .iter()
+                        .any(|n| !n.contains('#') || !selectors.insert(n))
+            })
+        {
+            return Err("invalid app model".into());
+        }
     }
     let mut names = BTreeSet::new();
     for method in &model.methods {

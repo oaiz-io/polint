@@ -4,10 +4,11 @@
 //! any other operation gives an open value and passes its operands to the
 //! sink. The rows are flow-insensitive, so a binding holds every value any
 //! assignment gives it. Constructs whose bindings the scopes cannot resolve
-//! (`with`, a direct `eval`) and syntax the walker does not know (JSX, V8
+//! (`with`, a direct `eval`) and syntax the walker does not know (V8
 //! intrinsics, auto-accessors) stop the walk, and the file is not lowered.
 
 mod factories;
+mod jsx;
 mod platform;
 mod required;
 mod wrappers;
@@ -1144,6 +1145,9 @@ impl Lowerer<'_> {
     fn module_declaration(&mut self, declaration: &ModuleDeclaration<'_>) {
         match declaration {
             ModuleDeclaration::ImportDeclaration(declaration) => {
+                if declaration.import_kind.is_type() {
+                    return;
+                }
                 let request = self.request(
                     declaration.source.value.as_str(),
                     ImportSyntax::Import,
@@ -1151,6 +1155,11 @@ impl Lowerer<'_> {
                 );
                 for specifier in declaration.specifiers.iter().flatten() {
                     let (id, value) = match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                            if specifier.import_kind.is_type() =>
+                        {
+                            continue;
+                        }
                         ImportDeclarationSpecifier::ImportSpecifier(specifier) => (
                             &specifier.local,
                             self.load(
@@ -1615,6 +1624,15 @@ impl Lowerer<'_> {
                     "arguments" => self.arguments(Some(flow_span(reference.span))),
                     "module" => FlowVar::Module,
                     "exports" => FlowVar::Exports,
+                    name if super::platform::embedded()
+                        .and_then(|p| p.app.as_ref())
+                        .is_some_and(|app| app.globals.iter().any(|g| g == name)) =>
+                    {
+                        let value = self.temp();
+                        self.copy(value, FlowVar::Open);
+                        self.flows.globals.push((value, name.into()));
+                        value
+                    }
                     _ => FlowVar::Open,
                 },
             },
@@ -1763,9 +1781,9 @@ impl Lowerer<'_> {
                 self.expression(&expression.right);
                 FlowVar::Prim
             }
-            Expression::JSXElement(_)
-            | Expression::JSXFragment(_)
-            | Expression::V8IntrinsicExpression(_) => self.abort(),
+            Expression::JSXElement(element) => self.jsx_element(element),
+            Expression::JSXFragment(fragment) => self.jsx_children(&fragment.children),
+            Expression::V8IntrinsicExpression(_) => self.abort(),
             Expression::TSAsExpression(expression) => self.expression(&expression.expression),
             Expression::TSSatisfiesExpression(expression) => {
                 self.expression(&expression.expression)
