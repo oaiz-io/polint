@@ -1,0 +1,153 @@
+{
+  "source_sha256": "ccfe56d2eb363347d79a2c0db1649268c06f93430e20e217a7b4f92d6f81e8f5",
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "passed_tests": 5,
+  "instrumented_files": [
+    "src/App.tsx",
+    "src/data.ts"
+  ],
+  "instrumented_functions": 13,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "src/App.tsx@10847..10983",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@11601..11785",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@11934..12192",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@12348..12523",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@2901..3133",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@497..12561",
+      "name": "App"
+    },
+    {
+      "function": "src/App.tsx@5508..5692",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@6146..6511",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@9239..9427",
+      "name": ""
+    },
+    {
+      "function": "src/data.ts@736..769",
+      "name": ""
+    },
+    {
+      "function": "src/data.ts@827..861",
+      "name": ""
+    },
+    {
+      "function": "src/data.ts@908..951",
+      "name": ""
+    },
+    {
+      "function": "src/data.ts@996..1032",
+      "name": ""
+    }
+  ],
+  "edges": [
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@10828..10984",
+      "syntax": "member",
+      "callee": "src/App.tsx@10847..10983",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@11582..11786",
+      "syntax": "member",
+      "callee": "src/App.tsx@11601..11785",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@11915..12193",
+      "syntax": "member",
+      "callee": "src/App.tsx@11934..12192",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@12332..12524",
+      "syntax": "member",
+      "callee": "src/App.tsx@12348..12523",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@2880..3134",
+      "syntax": "member",
+      "callee": "src/App.tsx@2901..3133",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@5484..5693",
+      "syntax": "member",
+      "callee": "src/App.tsx@5508..5692",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@6127..6512",
+      "syntax": "member",
+      "callee": "src/App.tsx@6146..6511",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@9221..9428",
+      "syntax": "member",
+      "callee": "src/App.tsx@9239..9427",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/data.ts@709..773",
+      "syntax": "member",
+      "callee": "src/data.ts@736..769",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/data.ts@800..865",
+      "syntax": "member",
+      "callee": "src/data.ts@827..861",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/data.ts@883..952",
+      "syntax": "member",
+      "callee": "src/data.ts@908..951",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/data.ts@971..1033",
+      "syntax": "member",
+      "callee": "src/data.ts@996..1032",
+      "callee_name": ""
+    }
+  ]
+}

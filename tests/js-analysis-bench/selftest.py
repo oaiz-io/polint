@@ -37,11 +37,17 @@ The cases are the ones the tier rules exist for:
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import copy
+import io
+import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import apps
 import compare
 import held_out_guard
 import report
@@ -284,6 +290,7 @@ def check_guard(failures: list[str]) -> None:
         ([analysis, "tests/js-analysis-bench/observed/drivers/heldout/co.mjs"], True),
         (["crates/polint/src/ts/mir.rs", "tests/js-analysis-bench/observed/packages/node-forge.calls.json"], True),
         (["crates/polint/src/graph.rs", "tests/js-analysis-bench/observed/packages/acorn.exports.json"], True),
+        ([analysis, "tests/js-analysis-bench/observed/apps/esp-partition-toolbox.calls.json"], True),
         ([analysis], False),
         (["tests/js-analysis-bench/observed/packages/pako.calls.json"], False),
         ([analysis, "tests/js-analysis-bench/observed/recorder.mjs"], False),
@@ -479,6 +486,47 @@ def check_compare(sources, failures: list[str]) -> None:
     check("lower bound" in text, "the table does not say precision is a lower bound", failures)
 
 
+def check_app_workers(root: Path, failures: list[str]) -> None:
+    """Two Vitest suites can run the same call. Losing a worker must fail the recording."""
+    suites = ["a.test.tsx", "b.test.ts"]
+    summary = {"success": True, "numPassedTests": 2, "testResults": [{"name": s} for s in suites]}
+    (root / "tests.json").write_text(json.dumps(summary))
+    run = {**observed(), "schema": "polint-js-bench-observed-calls-2", "node": "v24",
+           "entered_functions": [], "functions": ["main"], "failures": [], "transformed_not_instrumented": []}
+    for i, suite in enumerate(suites):
+        (root / f"{i}.json").write_text(json.dumps({**run, "suite": suite}))
+    merged = apps.combine(root, "v24")
+    check(merged["instrumented_functions"] == 1 and len(merged["edges"]) == len(run["edges"]),
+          "app worker counted functions or edges twice", failures)
+    (root / "1.json").unlink()
+    try:
+        apps.combine(root, "v24")
+    except SystemExit as exc:
+        check("Missing Vitest worker" in str(exc), f"unexpected worker error: {exc}", failures)
+    else:
+        failures.append("accepted an incomplete Vitest recording")
+
+
+def check_private_apps(failures: list[str]) -> None:
+    args = SimpleNamespace(private=[Path("private-a"), Path("private-b")], polint=Path("polint"), graph_only=False)
+    output = io.StringIO()
+    with (
+        patch.object(apps, "fetch", side_effect=AssertionError("private census must stay offline")),
+        patch.object(apps.app_census, "census", return_value={"calls": 7}) as census,
+        redirect_stdout(output),
+    ):
+        apps.run(args)
+        census.assert_called_once_with(args.polint, args.private, graph_only=False)
+        check(output.getvalue() == '{"calls": 7}\n', "private output must contain only pooled counts", failures)
+        census.side_effect = OSError("private-a")
+        try:
+            apps.run(args)
+        except SystemExit as exc:
+            check("private-a" not in str(exc), "private census error leaked a path", failures)
+        else:
+            failures.append("accepted a failed private census")
+
+
 def check(condition: bool, message: str, failures: list[str]) -> None:
     if not condition:
         failures.append(message)
@@ -504,6 +552,8 @@ def main() -> int:
                 entry[plan]["refined_edge_census"] = report.refined_edge_census(dump)
                 entry[plan]["sites_gained"] = report.sites_gained(plans["base"], facts, executed[plan])
         check_compare(sources, failures)
+        check_app_workers(Path(root), failures)
+        check_private_apps(failures)
 
     base, refined = entry["base"]["tiers"], entry["refined"]["tiers"]
     check(base["found"] == {"exact_complete": 2, "exact": 2, "exact_conservative": 2, "apart_only": 1},

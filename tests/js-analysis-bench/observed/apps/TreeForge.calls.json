@@ -1,0 +1,4227 @@
+{
+  "source_sha256": "dd94c8255c3a9ec0286bd94d500a66a39df31ee17cb8db3a37975d97e11c6298",
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "passed_tests": 237,
+  "instrumented_files": [
+    "src/app/RepositoryLink.tsx",
+    "src/app/SeoHead.tsx",
+    "src/app/router.tsx",
+    "src/features/graphs/lessons/GraphLessonPage.tsx",
+    "src/features/graphs/lessons/graphLessons.ts",
+    "src/features/graphs/playback/PlaybackControls.tsx",
+    "src/features/graphs/playback/usePlayback.ts",
+    "src/features/graphs/workspace/GameTreeCanvas.tsx",
+    "src/features/graphs/workspace/GraphCanvas.tsx",
+    "src/features/graphs/workspace/GraphWorkspacePage.tsx",
+    "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx",
+    "src/features/graphs/workspace/statusStyles.ts",
+    "src/features/landing/pages/LandingPage.tsx",
+    "src/features/learning/pages/LearningHub.tsx",
+    "src/features/learning/pages/TreeLessonPage.tsx",
+    "src/features/workspace/pages/WorkspacePage.tsx",
+    "src/features/workspace/workspaceStorage.ts",
+    "src/graphs/algorithms/alpha-beta.ts",
+    "src/graphs/algorithms/astar.ts",
+    "src/graphs/algorithms/bfs.ts",
+    "src/graphs/algorithms/dfs.ts",
+    "src/graphs/algorithms/dijkstra.ts",
+    "src/graphs/algorithms/game-shared.ts",
+    "src/graphs/algorithms/minimax.ts",
+    "src/graphs/algorithms/shared.ts",
+    "src/graphs/algorithms/ucs.ts",
+    "src/graphs/core/game-tree.ts",
+    "src/graphs/core/model.ts",
+    "src/graphs/core/types.ts",
+    "src/graphs/examples/game-examples.ts",
+    "src/graphs/examples/search-examples.ts",
+    "src/graphs/playback/playback.ts",
+    "src/graphs/search-tree.ts",
+    "src/graphs/trace/events.ts",
+    "src/graphs/validation.ts",
+    "src/trees/avl/engine.ts",
+    "src/trees/bst/engine.ts",
+    "src/trees/trace/events.ts",
+    "src/visualization/TreeCanvas.tsx",
+    "src/visualization/layout/general-tree-layout.ts",
+    "src/visualization/layout/tree-layout.ts"
+  ],
+  "instrumented_functions": 357,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "src/app/RepositoryLink.tsx@50..688",
+      "name": "RepositoryLink"
+    },
+    {
+      "function": "src/app/SeoHead.tsx@253..622",
+      "name": "setMeta"
+    },
+    {
+      "function": "src/app/SeoHead.tsx@631..1771",
+      "name": "SeoHead"
+    },
+    {
+      "function": "src/app/SeoHead.tsx@725..1712",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@12026..21101",
+      "name": "GraphLessonPage"
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@1289..1314",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@1359..1386",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@1433..1471",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@1559..1575",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@1609..1625",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@16511..17107",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@18722..19288",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@2675..4819",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@4855..7145",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@7572..12017",
+      "name": "GameTreeDiagram"
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@7675..7708",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@8184..8915",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@8235..8914",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@844..7570",
+      "name": "GraphDiagram"
+    },
+    {
+      "function": "src/features/graphs/lessons/GraphLessonPage.tsx@8968..11675",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/lessons/graphLessons.ts@24500..24736",
+      "name": "getGraphLesson"
+    },
+    {
+      "function": "src/features/graphs/playback/PlaybackControls.tsx@3226..3853",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/PlaybackControls.tsx@3395..3420",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/PlaybackControls.tsx@595..4090",
+      "name": "PlaybackControls"
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@1962..4478",
+      "name": "usePlayback"
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@2162..2196",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@2702..2792",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@2897..2974",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@2922..2966",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3023..3094",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3048..3086",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3137..3431",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3498..3545",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3583..3647",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3742..4079",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3931..3991",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@3946..3990",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@4040..4072",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/playback/usePlayback.ts@4148..4172",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@1107..7663",
+      "name": "GameTreeCanvas"
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@1236..1324",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@1390..1455",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@1419..1453",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@1514..1790",
+      "name": "isUnderPrunedSubtree"
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@2124..2927",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@2171..2926",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GameTreeCanvas.tsx@2972..7637",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@1099..1126",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@1227..1252",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@1288..1304",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@1338..1354",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@2669..5049",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@5081..8470",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphCanvas.tsx@967..8496",
+      "name": "GraphCanvas"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@10177..10202",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@10986..11690",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@11305..11335",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@12726..12883",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@13336..13602",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@13863..14020",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@15933..16465",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@21839..23298",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@23922..26595",
+      "name": "SearchResultSummary"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@2462..2565",
+      "name": "isGameRun"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26597..28155",
+      "name": "GameResultSummary"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26752..26827",
+      "name": "label"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26789..26813",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26917..26956",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@2792..23920",
+      "name": "GraphWorkspacePage"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3396..3433",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3571..3634",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3706..3769",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3831..4048",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4433..4453",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4663..4963",
+      "name": "applyExample"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4994..5597",
+      "name": "switchAlgorithm"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5425..5463",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5622..7183",
+      "name": "handleRun"
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@6448..6472",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/GraphWorkspacePage.tsx@9879..10548",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@1045..1294",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@1342..1580",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@2802..3535",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@3572..5763",
+      "name": ""
+    },
+    {
+      "function": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@928..5789",
+      "name": "OccurrenceTreeCanvas"
+    },
+    {
+      "function": "src/features/graphs/workspace/statusStyles.ts@2205..2337",
+      "name": "formatMetric"
+    },
+    {
+      "function": "src/features/graphs/workspace/statusStyles.ts@2424..2627",
+      "name": "formatBound"
+    },
+    {
+      "function": "src/features/learning/pages/LearningHub.tsx@1083..8924",
+      "name": "LearningHub"
+    },
+    {
+      "function": "src/features/learning/pages/LearningHub.tsx@3093..4465",
+      "name": ""
+    },
+    {
+      "function": "src/features/learning/pages/LearningHub.tsx@5595..7135",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/alpha-beta.ts@1065..6085",
+      "name": "runAlphaBeta"
+    },
+    {
+      "function": "src/graphs/algorithms/alpha-beta.ts@1582..5334",
+      "name": "evaluate"
+    },
+    {
+      "function": "src/graphs/algorithms/alpha-beta.ts@4826..4853",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/alpha-beta.ts@6087..6278",
+      "name": "formatBound"
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@1167..5076",
+      "name": "runAstar"
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@1710..1797",
+      "name": "hOf"
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@4052..4079",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@4809..4836",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@5317..7323",
+      "name": "collectHeuristicWarnings"
+    },
+    {
+      "function": "src/graphs/algorithms/astar.ts@6247..6702",
+      "name": "check"
+    },
+    {
+      "function": "src/graphs/algorithms/bfs.ts@1170..2204",
+      "name": "runBfs"
+    },
+    {
+      "function": "src/graphs/algorithms/bfs.ts@2206..5588",
+      "name": "explore"
+    },
+    {
+      "function": "src/graphs/algorithms/bfs.ts@3370..3397",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/bfs.ts@5590..6079",
+      "name": "buildResult"
+    },
+    {
+      "function": "src/graphs/algorithms/dfs.ts@1011..2210",
+      "name": "runDfs"
+    },
+    {
+      "function": "src/graphs/algorithms/dfs.ts@2443..6395",
+      "name": "explore"
+    },
+    {
+      "function": "src/graphs/algorithms/dfs.ts@3575..3602",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/dfs.ts@6318..6345",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@1001..4979",
+      "name": "runDijkstra"
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@2331..2341",
+      "name": "hOf"
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@3452..3479",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@3735..3798",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@3903..3981",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/dijkstra.ts@4051..4102",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@1159..1291",
+      "name": "initialBound"
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@1672..2319",
+      "name": "reconstructBestPath"
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@2091..2139",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@2560..3085",
+      "name": "collectLevelWarnings"
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@589..901",
+      "name": "createGameContext"
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@696..721",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@842..891",
+      "name": "labelOf"
+    },
+    {
+      "function": "src/graphs/algorithms/game-shared.ts@970..1150",
+      "name": "combineForPlayer"
+    },
+    {
+      "function": "src/graphs/algorithms/minimax.ts@1057..3658",
+      "name": "runMinimax"
+    },
+    {
+      "function": "src/graphs/algorithms/minimax.ts@1517..2969",
+      "name": "evaluate"
+    },
+    {
+      "function": "src/graphs/algorithms/minimax.ts@3667..3978",
+      "name": "emitMoveSelected"
+    },
+    {
+      "function": "src/graphs/algorithms/minimax.ts@3902..3929",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@11073..12755",
+      "name": "expandNeighbors"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@1260..1557",
+      "name": "createRunContext"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@1364..1389",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@1498..1547",
+      "name": "labelOf"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@1701..2146",
+      "name": "reconstructPath"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@2489..2652",
+      "name": "entryBefore"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@2654..2782",
+      "name": "swap"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@2891..2953",
+      "name": "size"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@2959..3027",
+      "name": "isEmpty"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@3033..3219",
+      "name": "push"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@3225..3594",
+      "name": "pop"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@3600..3908",
+      "name": "siftUp"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@3914..4511",
+      "name": "siftDown"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@5126..6281",
+      "name": "popFrontier"
+    },
+    {
+      "function": "src/graphs/algorithms/shared.ts@7664..10176",
+      "name": "relax"
+    },
+    {
+      "function": "src/graphs/algorithms/ucs.ts@1077..4389",
+      "name": "runUcs"
+    },
+    {
+      "function": "src/graphs/algorithms/ucs.ts@2376..2386",
+      "name": "hOf"
+    },
+    {
+      "function": "src/graphs/algorithms/ucs.ts@3546..3573",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/algorithms/ucs.ts@4210..4237",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/game-tree.ts@1401..3054",
+      "name": "buildGameTree"
+    },
+    {
+      "function": "src/graphs/core/game-tree.ts@2043..2276",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/game-tree.ts@2314..2339",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@1003..1123",
+      "name": "createGraph"
+    },
+    {
+      "function": "src/graphs/core/model.ts@1132..1274",
+      "name": "getNode"
+    },
+    {
+      "function": "src/graphs/core/model.ts@1242..1270",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@1283..1425",
+      "name": "getEdge"
+    },
+    {
+      "function": "src/graphs/core/model.ts@1393..1421",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@1506..1801",
+      "name": "generateLabel"
+    },
+    {
+      "function": "src/graphs/core/model.ts@1810..2716",
+      "name": "addNode"
+    },
+    {
+      "function": "src/graphs/core/model.ts@2156..2186",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@2725..3045",
+      "name": "removeNode"
+    },
+    {
+      "function": "src/graphs/core/model.ts@2911..2939",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@2976..3034",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@3054..3218",
+      "name": "moveNode"
+    },
+    {
+      "function": "src/graphs/core/model.ts@3185..3214",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@3227..3785",
+      "name": "setNodeLabel"
+    },
+    {
+      "function": "src/graphs/core/model.ts@3533..3588",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@3743..3779",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@3794..4418",
+      "name": "setNodeHeuristic"
+    },
+    {
+      "function": "src/graphs/core/model.ts@4245..4407",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@4420..4755",
+      "name": "updateNode"
+    },
+    {
+      "function": "src/graphs/core/model.ts@4680..4744",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@4764..5971",
+      "name": "addEdge"
+    },
+    {
+      "function": "src/graphs/core/model.ts@5408..5492",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@5980..6184",
+      "name": "removeEdge"
+    },
+    {
+      "function": "src/graphs/core/model.ts@6150..6178",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@6193..6660",
+      "name": "setEdgeWeight"
+    },
+    {
+      "function": "src/graphs/core/model.ts@6579..6638",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@6824..6996",
+      "name": "setDirection"
+    },
+    {
+      "function": "src/graphs/core/model.ts@7005..7095",
+      "name": "importGraph"
+    },
+    {
+      "function": "src/graphs/core/model.ts@7104..7320",
+      "name": "graphStats"
+    },
+    {
+      "function": "src/graphs/core/model.ts@7322..7687",
+      "name": "areSameEdge"
+    },
+    {
+      "function": "src/graphs/core/model.ts@7876..8724",
+      "name": "buildAdjacency"
+    },
+    {
+      "function": "src/graphs/core/model.ts@7981..8012",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@8076..8099",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/model.ts@8488..8691",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/core/types.ts@3411..3636",
+      "name": "isSearchAlgorithm"
+    },
+    {
+      "function": "src/graphs/examples/game-examples.ts@1704..2032",
+      "name": "buildGameExample"
+    },
+    {
+      "function": "src/graphs/examples/search-examples.ts@10345..10477",
+      "name": "getSearchExample"
+    },
+    {
+      "function": "src/graphs/examples/search-examples.ts@10443..10473",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/examples/search-examples.ts@1792..2759",
+      "name": "buildExampleGraph"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@11518..11598",
+      "name": "constructor"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@11604..11667",
+      "name": "length"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@11762..12206",
+      "name": "at"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@12363..12768",
+      "name": "treeAt"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@3139..3727",
+      "name": "createInitialPlaybackState"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@3729..3884",
+      "name": "withEntry"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@3958..4185",
+      "name": "withoutFirstOccurrence"
+    },
+    {
+      "function": "src/graphs/playback/playback.ts@4342..11001",
+      "name": "applyPlaybackEvent"
+    },
+    {
+      "function": "src/graphs/search-tree.ts@1768..3758",
+      "name": "deriveSearchTree"
+    },
+    {
+      "function": "src/graphs/search-tree.ts@3760..4041",
+      "name": "findLatestOccurrence"
+    },
+    {
+      "function": "src/graphs/search-tree.ts@4289..5922",
+      "name": "toLayoutTree"
+    },
+    {
+      "function": "src/graphs/search-tree.ts@6010..6190",
+      "name": "graphNodeIdForOccurrence"
+    },
+    {
+      "function": "src/graphs/trace/events.ts@594..669",
+      "name": "push"
+    },
+    {
+      "function": "src/graphs/trace/events.ts@675..740",
+      "name": "all"
+    },
+    {
+      "function": "src/graphs/validation.ts@10413..10444",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@10701..10820",
+      "name": "formatIssues"
+    },
+    {
+      "function": "src/graphs/validation.ts@10782..10806",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@2065..2243",
+      "name": "toIssues"
+    },
+    {
+      "function": "src/graphs/validation.ts@2151..2239",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@2426..4422",
+      "name": "validateGraphModel"
+    },
+    {
+      "function": "src/graphs/validation.ts@2871..3387",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@3458..4149",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@3507..3659",
+      "name": "endpointIssue"
+    },
+    {
+      "function": "src/graphs/validation.ts@4770..7354",
+      "name": "validateRunConfig"
+    },
+    {
+      "function": "src/graphs/validation.ts@5507..5543",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@5883..5918",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@6094..6129",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@6421..6454",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@6527..6560",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@7535..10692",
+      "name": "validateGameTree"
+    },
+    {
+      "function": "src/graphs/validation.ts@7892..7917",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@8027..9552",
+      "name": ""
+    },
+    {
+      "function": "src/graphs/validation.ts@9058..9544",
+      "name": ""
+    },
+    {
+      "function": "src/trees/avl/engine.ts@1104..1807",
+      "name": "rightRotate"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@1813..2514",
+      "name": "leftRotate"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@2520..3545",
+      "name": "rebalance"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@266..283",
+      "name": "constructor"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@3551..3848",
+      "name": "insert"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@3854..4615",
+      "name": "remove"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@4621..7023",
+      "name": "_deleteNode"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@569..702",
+      "name": "getHeight"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@7029..9693",
+      "name": "_insertNode"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@708..915",
+      "name": "getBalanceFactor"
+    },
+    {
+      "function": "src/trees/avl/engine.ts@921..1098",
+      "name": "updateHeight"
+    },
+    {
+      "function": "src/trees/bst/engine.ts@266..283",
+      "name": "constructor"
+    },
+    {
+      "function": "src/trees/bst/engine.ts@4175..6687",
+      "name": "remove"
+    },
+    {
+      "function": "src/trees/bst/engine.ts@526..597",
+      "name": "clear"
+    },
+    {
+      "function": "src/trees/bst/engine.ts@603..2848",
+      "name": "insert"
+    },
+    {
+      "function": "src/trees/trace/events.ts@469..537",
+      "name": "addEvent"
+    },
+    {
+      "function": "src/visualization/layout/general-tree-layout.ts@1269..2558",
+      "name": "calculateGeneralTreeLayout"
+    },
+    {
+      "function": "src/visualization/layout/general-tree-layout.ts@1639..2331",
+      "name": "place"
+    },
+    {
+      "function": "src/visualization/layout/general-tree-layout.ts@2714..3042",
+      "name": "calculateGameTreeLayout"
+    },
+    {
+      "function": "src/visualization/layout/general-tree-layout.ts@2910..2956",
+      "name": ""
+    },
+    {
+      "function": "src/visualization/layout/tree-layout.ts@1267..1744",
+      "name": "traverse"
+    },
+    {
+      "function": "src/visualization/layout/tree-layout.ts@167..1938",
+      "name": "calculateBinaryTreeLayout"
+    },
+    {
+      "function": "src/visualization/layout/tree-layout.ts@490..837",
+      "name": "findMaxDepth"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1021..1069",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1079..1117",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1127..1177",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1187..1230",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1240..1282",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1292..1331",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@1341..1392",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@837..880",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@890..960",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/app/SeoHead.tsx@970..1011",
+      "syntax": "identifier",
+      "callee": "src/app/SeoHead.tsx@253..622",
+      "callee_name": "setMeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1020..1046",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@1792..2759",
+      "callee_name": "buildExampleGraph"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@12130..12152",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/lessons/graphLessons.ts@24500..24736",
+      "callee_name": "getGraphLesson"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@7764..7789",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/game-examples.ts@1704..2032",
+      "callee_name": "buildGameExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@7832..7861",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@2714..3042",
+      "callee_name": "calculateGameTreeLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@926..953",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@10345..10477",
+      "callee_name": "getSearchExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/playback/usePlayback.ts@2168..2196",
+      "syntax": "new",
+      "callee": "src/graphs/playback/playback.ts@11518..11598",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/playback/usePlayback.ts@4154..4172",
+      "syntax": "member",
+      "callee": "src/graphs/playback/playback.ts@11762..12206",
+      "callee_name": "at"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@1242..1324",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@2714..3042",
+      "callee_name": "calculateGameTreeLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@3190..3219",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GameTreeCanvas.tsx@1514..1790",
+      "callee_name": "isUnderPrunedSubtree"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@4156..4174",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2424..2627",
+      "callee_name": "formatBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@4245..4262",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2424..2627",
+      "callee_name": "formatBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@6949..6968",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2205..2337",
+      "callee_name": "formatMetric"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@5543..5566",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2205..2337",
+      "callee_name": "formatMetric"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@10183..10202",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4994..5597",
+      "callee_name": "switchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@11311..11335",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4663..4963",
+      "callee_name": "applyExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@19233..19273",
+      "syntax": "member",
+      "callee": "src/graphs/playback/playback.ts@12363..12768",
+      "callee_name": "treeAt"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3230..3258",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/types.ts@3411..3636",
+      "callee_name": "isSearchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3299..3326",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@10345..10477",
+      "callee_name": "getSearchExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3594..3626",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@1792..2759",
+      "callee_name": "buildExampleGraph"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3727..3756",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/game-examples.ts@1704..2032",
+      "callee_name": "buildGameExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4135..4174",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/playback/usePlayback.ts@1962..4478",
+      "callee_name": "usePlayback"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4298..4312",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@2462..2565",
+      "callee_name": "isGameRun"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4354..4368",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@2462..2565",
+      "callee_name": "isGameRun"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4731..4751",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@10345..10477",
+      "callee_name": "getSearchExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5049..5072",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/types.ts@3411..3636",
+      "callee_name": "isSearchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5158..5249",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4663..4963",
+      "callee_name": "applyExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5171..5194",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/types.ts@3411..3636",
+      "callee_name": "isSearchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5385..5412",
+      "syntax": "identifier",
+      "callee": "src/graphs/examples/search-examples.ts@10345..10477",
+      "callee_name": "getSearchExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5480..5514",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4663..4963",
+      "callee_name": "applyExample"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5668..5696",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/types.ts@3411..3636",
+      "callee_name": "isSearchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5900..5922",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@1065..6085",
+      "callee_name": "runAlphaBeta"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@6276..6355",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@4770..7354",
+      "callee_name": "validateRunConfig"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@6735..6771",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/bfs.ts@1170..2204",
+      "callee_name": "runBfs"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@1385..1560",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@1269..2558",
+      "callee_name": "calculateGeneralTreeLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@3919..3945",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2205..2337",
+      "callee_name": "formatMetric"
+    },
+    {
+      "kind": "call",
+      "site": "src/features/graphs/workspace/statusStyles.ts@2605..2624",
+      "syntax": "identifier",
+      "callee": "src/features/graphs/workspace/statusStyles.ts@2205..2337",
+      "callee_name": "formatMetric"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@1139..1162",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@589..901",
+      "callee_name": "createGameContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@1308..1558",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@1889..2092",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2183..2540",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2460..2478",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@6087..6278",
+      "callee_name": "formatBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2488..2505",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@6087..6278",
+      "callee_name": "formatBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2563..2588",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@1159..1291",
+      "callee_name": "initialBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2816..2871",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@1582..5334",
+      "callee_name": "evaluate"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@2893..2941",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@970..1150",
+      "callee_name": "combineForPlayer"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@3291..3584",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@3798..4081",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@4396..4931",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@4834..4853",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/game-shared.ts@842..891",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5025..5305",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5359..5439",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@1582..5334",
+      "callee_name": "evaluate"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5462..5498",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@1672..2319",
+      "callee_name": "reconstructBestPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5504..5555",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/minimax.ts@3667..3978",
+      "callee_name": "emitMoveSelected"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5562..5793",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@5817..5846",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@2560..3085",
+      "callee_name": "collectLevelWarnings"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/alpha-beta.ts@6017..6026",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@1296..1319",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1260..1557",
+      "callee_name": "createRunContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@1821..1869",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/astar.ts@5317..7323",
+      "callee_name": "collectHeuristicWarnings"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@1891..1903",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/astar.ts@1710..1797",
+      "callee_name": "hOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@1909..2179",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2019..2043",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2101..2124",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2185..2407",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2305..2329",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2413..2484",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3033..3219",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2490..2792",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2630..2654",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2707..2731",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2910..2956",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@2994..3345",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3209..3237",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3425..3653",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3577..3605",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3719..3761",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3775..3949",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3860..3883",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@3963..4125",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4060..4079",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4139..4238",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4287..4296",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4474..4515",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@11073..12755",
+      "callee_name": "expandNeighbors"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4532..4578",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4628..4860",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4751..4774",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4817..4836",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@4984..4993",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@6750..6794",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/astar.ts@6247..6702",
+      "callee_name": "check"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/astar.ts@6842..6886",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/astar.ts@6247..6702",
+      "callee_name": "check"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1343..1366",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1260..1557",
+      "callee_name": "createRunContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1405..1530",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1500..1524",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1813..1953",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1905..1929",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@1959..2103",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2073..2097",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2110..2138",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/bfs.ts@2206..5588",
+      "callee_name": "explore"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2162..2171",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2181..2199",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/bfs.ts@5590..6079",
+      "callee_name": "buildResult"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2495..2524",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@2591..2911",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3070..3113",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3127..3261",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3275..3458",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3378..3397",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3472..3571",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3712..3746",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@3760..4055",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@4123..4292",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@4370..4594",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@4751..4945",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@4963..5146",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@5294..5585",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@5445..5468",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/bfs.ts@5854..5903",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1184..1207",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1260..1557",
+      "callee_name": "createRunContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1246..1369",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1339..1363",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1685..1825",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1777..1801",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1831..1987",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@1942..1966",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@2010..2148",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/dfs.ts@2443..6395",
+      "callee_name": "explore"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@2172..2181",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@2766..2795",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@2805..3083",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@3242..3285",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@3299..3466",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@3480..3659",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@3583..3602",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@3673..3772",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@4181..4215",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@4229..4524",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@4592..4787",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@4865..5046",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@5203..5369",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@5387..5569",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@5748..5944",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@5879..5902",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@6170..6369",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dfs.ts@6326..6345",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1140..1163",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1260..1557",
+      "callee_name": "createRunContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1502..1803",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1626..1650",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1809..1990",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1925..1949",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@1996..2053",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3033..3219",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2059..2231",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2169..2193",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2361..2407",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2445..2744",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2656..2684",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2787..3002",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@2933..2961",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3068..3110",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3124..3331",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3209..3232",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3345..3525",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3460..3479",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3546..3587",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@11073..12755",
+      "callee_name": "expandNeighbors"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@3604..3650",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4215..4833",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4362..4386",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4429..4452",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4668..4692",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4771..4795",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/dijkstra.ts@4957..4966",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@1129..1152",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@589..901",
+      "callee_name": "createGameContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@1266..1493",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@1753..1956",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2047..2384",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2407..2432",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@1159..1291",
+      "callee_name": "initialBound"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2515..2543",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/minimax.ts@1517..2969",
+      "callee_name": "evaluate"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2565..2613",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@970..1150",
+      "callee_name": "combineForPlayer"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2670..2940",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@2994..3022",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/minimax.ts@1517..2969",
+      "callee_name": "evaluate"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3045..3081",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@1672..2319",
+      "callee_name": "reconstructBestPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3087..3138",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/minimax.ts@3667..3978",
+      "callee_name": "emitMoveSelected"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3145..3363",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3387..3416",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/game-shared.ts@2560..3085",
+      "callee_name": "collectLevelWarnings"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3590..3599",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3791..3975",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/minimax.ts@3910..3929",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/game-shared.ts@842..891",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11375..11645",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11578..11601",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11609..11630",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11666..11675",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/astar.ts@1710..1797",
+      "callee_name": "hOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11666..11675",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/dijkstra.ts@2331..2341",
+      "callee_name": "hOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11666..11675",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/ucs.ts@2376..2386",
+      "callee_name": "hOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@11844..12131",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@7664..10176",
+      "callee_name": "relax"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@12210..12273",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3033..3219",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@12287..12736",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@12543..12564",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@12640..12661",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@1440..1461",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@7876..8724",
+      "callee_name": "buildAdjacency"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@3176..3212",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3600..3908",
+      "callee_name": "siftUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@3500..3516",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3914..4511",
+      "callee_name": "siftDown"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@3755..3809",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@2489..2652",
+      "callee_name": "entryBefore"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@3830..3863",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@2654..2782",
+      "callee_name": "swap"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@4228..4280",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@2489..2652",
+      "callee_name": "entryBefore"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@4349..4406",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@2489..2652",
+      "callee_name": "entryBefore"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@4427..4463",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@2654..2782",
+      "callee_name": "swap"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@5323..5337",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@2959..3027",
+      "callee_name": "isEmpty"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@5362..5372",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3225..3594",
+      "callee_name": "pop"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@5492..5811",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@5708..5742",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@5903..6200",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@6090..6124",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@7835..7858",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@7880..7901",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@8117..8410",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@8470..8748",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@9017..9408",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@9415..9789",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/shared.ts@9850..10116",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@1190..1213",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1260..1557",
+      "callee_name": "createRunContext"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@1593..1854",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@1711..1735",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@1860..2035",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@1976..2000",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2041..2098",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@3033..3219",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2104..2276",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2214..2238",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2406..2452",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2490..2785",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2701..2729",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@2865..3163",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3017..3045",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3229..3271",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@1701..2146",
+      "callee_name": "reconstructPath"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3285..3435",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3370..3393",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3449..3619",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3554..3573",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3633..3743",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3774..3783",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3875..3916",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@11073..12755",
+      "callee_name": "expandNeighbors"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@3933..3979",
+      "syntax": "identifier",
+      "callee": "src/graphs/algorithms/shared.ts@5126..6281",
+      "callee_name": "popFrontier"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@4029..4261",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@594..669",
+      "callee_name": "push"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@4152..4175",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@4218..4237",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1498..1547",
+      "callee_name": "labelOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/algorithms/ucs.ts@4367..4376",
+      "syntax": "member",
+      "callee": "src/graphs/trace/events.ts@675..740",
+      "callee_name": "all"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/game-tree.ts@2885..2907",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@7535..10692",
+      "callee_name": "validateGameTree"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/game-tree.ts@2970..3001",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@10701..10820",
+      "callee_name": "formatIssues"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@1998..2028",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1506..1801",
+      "callee_name": "generateLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@2808..2830",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@3159..3215",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@4420..4755",
+      "callee_name": "updateNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@3336..3358",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@3717..3780",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@4420..4755",
+      "callee_name": "updateNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@3937..3959",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4219..4408",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@4420..4755",
+      "callee_name": "updateNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4565..4587",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4718..4733",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@3185..3214",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4718..4733",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@3743..3779",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4718..4733",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@4245..4407",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4935..4959",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@4980..5004",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1132..1274",
+      "callee_name": "getNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@5418..5492",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@7322..7687",
+      "callee_name": "areSameEdge"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@6063..6085",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1283..1425",
+      "callee_name": "getEdge"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/core/model.ts@6296..6318",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1283..1425",
+      "callee_name": "getEdge"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/examples/game-examples.ts@1858..1883",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/game-tree.ts@1401..3054",
+      "callee_name": "buildGameTree"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/examples/search-examples.ts@1969..1996",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1003..1123",
+      "callee_name": "createGraph"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/examples/search-examples.ts@2114..2302",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@1810..2716",
+      "callee_name": "addNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/examples/search-examples.ts@2530..2604",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/model.ts@4764..5971",
+      "callee_name": "addEdge"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@10047..10104",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@10193..10249",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@10323..10377",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@10552..10619",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@11483..11511",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3139..3727",
+      "callee_name": "createInitialPlaybackState"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@12103..12150",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@4342..11001",
+      "callee_name": "applyPlaybackEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@12457..12477",
+      "syntax": "identifier",
+      "callee": "src/graphs/search-tree.ts@1768..3758",
+      "callee_name": "deriveSearchTree"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@12650..12701",
+      "syntax": "identifier",
+      "callee": "src/graphs/search-tree.ts@1768..3758",
+      "callee_name": "deriveSearchTree"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@5045..5125",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@5608..5662",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@6053..6131",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@6162..6216",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@6612..6673",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@7049..7117",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@7148..7202",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@7230..7285",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3958..4185",
+      "callee_name": "withoutFirstOccurrence"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@7533..7611",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@7687..7764",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@8094..8170",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@8201..8296",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@8396..8474",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@8582..8656",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@9178..9239",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@9444..9526",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@9636..9719",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@9749..9808",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/playback/playback.ts@9933..10017",
+      "syntax": "identifier",
+      "callee": "src/graphs/playback/playback.ts@3729..3884",
+      "callee_name": "withEntry"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/search-tree.ts@2389..2436",
+      "syntax": "identifier",
+      "callee": "src/graphs/search-tree.ts@3760..4041",
+      "callee_name": "findLatestOccurrence"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/validation.ts@2609..2631",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@2065..2243",
+      "callee_name": "toIssues"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/validation.ts@3777..3813",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@3507..3659",
+      "callee_name": "endpointIssue"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/validation.ts@4911..4946",
+      "syntax": "identifier",
+      "callee": "src/graphs/core/types.ts@3411..3636",
+      "callee_name": "isSearchAlgorithm"
+    },
+    {
+      "kind": "call",
+      "site": "src/graphs/validation.ts@7722..7744",
+      "syntax": "identifier",
+      "callee": "src/graphs/validation.ts@2065..2243",
+      "callee_name": "toIssues"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1029..1056",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@569..702",
+      "callee_name": "getHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1058..1086",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@569..702",
+      "callee_name": "getHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1176..1296",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1617..1639",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1649..1671",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1699..1725",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1753..1779",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@1884..2003",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2324..2346",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2356..2378",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2406..2432",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2460..2486",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2639..2664",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@2695..2724",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@3604..3691",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@3715..3764",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@7029..9693",
+      "callee_name": "_insertNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@3774..3841",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@3916..4003",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@4070..4133",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@4621..7023",
+      "callee_name": "_deleteNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@4505..4587",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@4940..5144",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@5207..5282",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@4621..7023",
+      "callee_name": "_deleteNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@5692..5921",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@6536..6722",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@4621..7023",
+      "callee_name": "_deleteNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@6891..6920",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@2520..3545",
+      "callee_name": "rebalance"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@7503..7594",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@7692..7834",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@7897..7948",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@7029..9693",
+      "callee_name": "_insertNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@8018..8070",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@7029..9693",
+      "callee_name": "_insertNode"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@8249..8274",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@921..1098",
+      "callee_name": "updateHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@8300..8329",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@708..915",
+      "callee_name": "getBalanceFactor"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@850..877",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@569..702",
+      "callee_name": "getHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@880..908",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@569..702",
+      "callee_name": "getHeight"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@9418..9534",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@9563..9601",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@1104..1807",
+      "callee_name": "rightRotate"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/avl/engine.ts@9622..9652",
+      "syntax": "member",
+      "callee": "src/trees/avl/engine.ts@1813..2514",
+      "callee_name": "leftRotate"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@1072..1187",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@1201..1264",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@1436..1587",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@2046..2171",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@2500..2626",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@2751..2814",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@4237..4320",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@4531..4773",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@4901..4985",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@4999..5085",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@5500..5740",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@6421..6587",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@6597..6659",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/trees/bst/engine.ts@671..754",
+      "syntax": "member",
+      "callee": "src/trees/trace/events.ts@469..537",
+      "callee_name": "addEvent"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/general-tree-layout.ts@2054..2083",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@1639..2331",
+      "callee_name": "place"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/general-tree-layout.ts@2185..2214",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@1639..2331",
+      "callee_name": "place"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/general-tree-layout.ts@2338..2354",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@1639..2331",
+      "callee_name": "place"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/general-tree-layout.ts@2977..3039",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/general-tree-layout.ts@1269..2558",
+      "callee_name": "calculateGeneralTreeLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@1562..1618",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@1267..1744",
+      "callee_name": "traverse"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@1670..1727",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@1267..1744",
+      "callee_name": "traverse"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@1871..1916",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@1267..1744",
+      "callee_name": "traverse"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@649..685",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@490..837",
+      "callee_name": "findMaxDepth"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@737..774",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@490..837",
+      "callee_name": "findMaxDepth"
+    },
+    {
+      "kind": "call",
+      "site": "src/visualization/layout/tree-layout.ts@861..884",
+      "syntax": "identifier",
+      "callee": "src/visualization/layout/tree-layout.ts@490..837",
+      "callee_name": "findMaxDepth"
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1273..1315",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@1289..1314",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1342..1387",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@1359..1386",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1416..1472",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@1433..1471",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1543..1576",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@1559..1575",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@1593..1626",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@1609..1625",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@16488..17108",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@16511..17107",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@18700..19289",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@18722..19288",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@2659..4820",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@2675..4819",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@4839..7146",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@4855..7145",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@7657..7709",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@7675..7708",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@8169..8934",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@8184..8915",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@8214..8915",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@8235..8914",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/lessons/GraphLessonPage.tsx@8953..11676",
+      "syntax": "member",
+      "callee": "src/features/graphs/lessons/GraphLessonPage.tsx@8968..11675",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/playback/PlaybackControls.tsx@3199..3854",
+      "syntax": "member",
+      "callee": "src/features/graphs/playback/PlaybackControls.tsx@3226..3853",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@1404..1454",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GameTreeCanvas.tsx@1419..1453",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@2109..2942",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GameTreeCanvas.tsx@2124..2927",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@2150..2927",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GameTreeCanvas.tsx@2171..2926",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GameTreeCanvas.tsx@2957..7638",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GameTreeCanvas.tsx@2972..7637",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@1082..1127",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@1099..1126",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@1211..1253",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@1227..1252",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@1272..1305",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@1288..1304",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@1322..1355",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@1338..1354",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@2653..5050",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@2669..5049",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphCanvas.tsx@5065..8471",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphCanvas.tsx@5081..8470",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@10937..11691",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@10986..11690",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@12709..12884",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@12726..12883",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@13846..14021",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@13863..14020",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@15906..16466",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@15933..16465",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@21828..23299",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@21839..23298",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26772..26814",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26789..26813",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26899..26957",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26917..26956",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@27792..27822",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@26752..26827",
+      "callee_name": "label"
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3378..3434",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@3396..3433",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4408..4454",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@4433..4453",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5385..5464",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@5425..5463",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@6437..6473",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@6448..6472",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/GraphWorkspacePage.tsx@9860..10549",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/GraphWorkspacePage.tsx@9879..10548",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@2781..3536",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@2802..3535",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@3551..5764",
+      "syntax": "member",
+      "callee": "src/features/graphs/workspace/OccurrenceTreeCanvas.tsx@3572..5763",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/learning/pages/LearningHub.tsx@3079..4466",
+      "syntax": "member",
+      "callee": "src/features/learning/pages/LearningHub.tsx@3093..4465",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/features/learning/pages/LearningHub.tsx@5575..7136",
+      "syntax": "member",
+      "callee": "src/features/learning/pages/LearningHub.tsx@5595..7135",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/alpha-beta.ts@4807..4854",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/alpha-beta.ts@4826..4853",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/astar.ts@4043..4080",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/astar.ts@4052..4079",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/astar.ts@4796..4837",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/astar.ts@4809..4836",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/bfs.ts@3361..3398",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/bfs.ts@3370..3397",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dfs.ts@3566..3603",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dfs.ts@3575..3602",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dfs.ts@6304..6346",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dfs.ts@6318..6345",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dijkstra.ts@3443..3480",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dijkstra.ts@3452..3479",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dijkstra.ts@3719..3799",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dijkstra.ts@3735..3798",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dijkstra.ts@3887..3982",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dijkstra.ts@3903..3981",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/dijkstra.ts@4020..4103",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/dijkstra.ts@4051..4102",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/game-shared.ts@2066..2140",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/game-shared.ts@2091..2139",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/game-shared.ts@681..722",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/game-shared.ts@696..721",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/minimax.ts@3893..3930",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/minimax.ts@3902..3929",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/shared.ts@1348..1390",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/shared.ts@1364..1389",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/ucs.ts@3537..3574",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/ucs.ts@3546..3573",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/algorithms/ucs.ts@4197..4238",
+      "syntax": "member",
+      "callee": "src/graphs/algorithms/ucs.ts@4210..4237",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/game-tree.ts@2033..2277",
+      "syntax": "member",
+      "callee": "src/graphs/core/game-tree.ts@2043..2276",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/game-tree.ts@2304..2340",
+      "syntax": "member",
+      "callee": "src/graphs/core/game-tree.ts@2314..2339",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@1225..1271",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@1242..1270",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@1376..1422",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@1393..1421",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@2139..2187",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@2156..2186",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@2892..2940",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@2911..2939",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@2957..3035",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@2976..3034",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@3516..3589",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@3533..3588",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@4664..4745",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@4680..4744",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@5391..5493",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@5408..5492",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@6131..6179",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@6150..6178",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@6563..6639",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@6579..6638",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@7965..8013",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@7981..8012",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@8060..8100",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@8076..8099",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/core/model.ts@8478..8692",
+      "syntax": "member",
+      "callee": "src/graphs/core/model.ts@8488..8691",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/examples/search-examples.ts@10423..10474",
+      "syntax": "member",
+      "callee": "src/graphs/examples/search-examples.ts@10443..10473",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@10396..10445",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@10413..10444",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@10771..10807",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@10782..10806",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@2134..2240",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@2151..2239",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@2851..3388",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@2871..3387",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@3438..4150",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@3458..4149",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@5490..5544",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@5507..5543",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@5866..5919",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@5883..5918",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@6077..6130",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@6094..6129",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@6404..6455",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@6421..6454",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@6510..6561",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@6527..6560",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@7876..7918",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@7892..7917",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@8007..9553",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@8027..9552",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/graphs/validation.ts@9033..9545",
+      "syntax": "member",
+      "callee": "src/graphs/validation.ts@9058..9544",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/visualization/layout/general-tree-layout.ts@2895..2957",
+      "syntax": "member",
+      "callee": "src/visualization/layout/general-tree-layout.ts@2910..2956",
+      "callee_name": ""
+    },
+    {
+      "kind": "implicit",
+      "site": "src/features/graphs/playback/usePlayback.ts@2774",
+      "syntax": "implicit",
+      "callee": "src/graphs/playback/playback.ts@11604..11667",
+      "callee_name": "length"
+    },
+    {
+      "kind": "implicit",
+      "site": "src/features/graphs/playback/usePlayback.ts@2848",
+      "syntax": "implicit",
+      "callee": "src/graphs/playback/playback.ts@11604..11667",
+      "callee_name": "length"
+    },
+    {
+      "kind": "implicit",
+      "site": "src/graphs/algorithms/astar.ts@3175",
+      "syntax": "implicit",
+      "callee": "src/graphs/algorithms/shared.ts@2891..2953",
+      "callee_name": "size"
+    },
+    {
+      "kind": "implicit",
+      "site": "src/graphs/algorithms/dijkstra.ts@2622",
+      "syntax": "implicit",
+      "callee": "src/graphs/algorithms/shared.ts@2891..2953",
+      "callee_name": "size"
+    },
+    {
+      "kind": "implicit",
+      "site": "src/graphs/algorithms/shared.ts@12472",
+      "syntax": "implicit",
+      "callee": "src/graphs/algorithms/shared.ts@2891..2953",
+      "callee_name": "size"
+    },
+    {
+      "kind": "implicit",
+      "site": "src/graphs/algorithms/ucs.ts@2667",
+      "syntax": "implicit",
+      "callee": "src/graphs/algorithms/shared.ts@2891..2953",
+      "callee_name": "size"
+    }
+  ]
+}

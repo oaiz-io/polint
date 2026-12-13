@@ -8,12 +8,14 @@
 //   calls    instrument every function in BENCH_FILES, run BENCH_DRIVER, and
 //            record each observed call as (call site, callee) in UTF-8 byte
 //            spans of the original source;
+//   vitest   inject the same probes into TSX before Vite compiles the app,
+//            map worker frames back with the Vite source maps;
 //   exports  load every file in BENCH_FILES without instrumentation and record
 //            the names it exports.
 //
 // BENCH_FILES is a JSON list of paths relative to BENCH_ROOT.
 //
-// Output is one JSON document written to BENCH_OUT when the process exits.
+// Output is one JSON document at exit or one per Vitest worker after its suite.
 //
 // How a call is attributed. Every instrumented function starts with a probe.
 // The probe captures structured stack frames: frame 0 is the callee. When
@@ -27,13 +29,15 @@
 // on behalf of that site. Calls whose stack reaches no in-tree frame (driver
 // calls, promise reactions, timers) are entries, not edges.
 
-import { createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
+import { SourceMap, createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const acorn = require("internal/deps/acorn/acorn/dist/acorn");
+const VITEST = process.env.BENCH_MODE === "vitest";
+const RUNTIME = process.env.BENCH_RUNTIME;
+const acorn = VITEST ? null : require("internal/deps/acorn/acorn/dist/acorn");
 
 const ROOT = path.resolve(process.env.BENCH_ROOT);
 const ROOT_URL = pathToFileURL(ROOT + path.sep).href;
@@ -206,7 +210,7 @@ function loadFormat(url, context, nextLoad) {
   }
 }
 
-registerHooks({
+if (!VITEST) registerHooks({
   resolve(specifier, context, nextResolve) {
     try {
       return nextResolve(specifier, context);
@@ -220,6 +224,27 @@ registerHooks({
     }
   },
   load(url, context, nextLoad) {
+    if (url.startsWith(ROOT_URL) && url.endsWith(".tsx")) {
+      const file = fileURLToPath(url);
+      const original = fs.readFileSync(file, "utf8");
+      const source = MODE === "calls" && SELECTED.has(relative(file))
+        ? instrument(file, original, original, "tsx")
+        : original;
+      // Inject probes before compilation so every function retains its
+      // source span. The emitted map takes stack positions back to TSX.
+      const ts = require("/typescript");
+      const result = ts.transpileModule(source, {
+        fileName: file,
+        compilerOptions: {
+          jsx: ts.JsxEmit.React,
+          target: ts.ScriptTarget.ESNext,
+          module: ts.ModuleKind.ESNext,
+          sourceMap: true,
+        },
+      });
+      if (files.has(file)) files.get(file).map = new SourceMap(JSON.parse(result.sourceMapText));
+      return { format: "module", source: result.outputText, shortCircuit: true };
+    }
     const loaded = loadFormat(url, context, nextLoad);
     if (!url.startsWith(ROOT_URL)) return loaded;
     const file = fileURLToPath(url);
@@ -320,6 +345,12 @@ class FileInfo {
 }
 
 function parse(source, format) {
+  if (VITEST || format === "tsx") {
+    return require("/parser").parse(source, {
+      sourceType: "module",
+      plugins: ["estree", "typescript", ...(format === "tsx" ? ["jsx"] : [])],
+    }).program;
+  }
   return acorn.parse(source, {
     ecmaVersion: "latest",
     sourceType: format === "module" ? "module" : "script",
@@ -413,6 +444,7 @@ function instrument(file, original, executable, format) {
 // Probe.
 
 function syntaxOf(node) {
+  if (node.type === "JSXOpeningElement") return "jsx";
   if (node.type === "NewExpression") return "new";
   if (node.type === "TaggedTemplateExpression") return "tagged-template";
   const callee = node.callee;
@@ -451,6 +483,7 @@ function findCallSite(info, offset) {
   const visit = (node) => {
     if (!node || typeof node.type !== "string") return;
     if (offset < node.start || offset > node.end) return;
+    if (node.type === "JSXOpeningElement" && offset <= node.name.end) best = node;
     const callee =
       node.type === "CallExpression" || node.type === "NewExpression"
         ? node.callee
@@ -514,6 +547,7 @@ function inTreeFrame(frame) {
 
 function isDriverFrame(frame) {
   const name = frame.getFileName();
+  if (RUNTIME && name === pathToFileURL(RUNTIME).href) return false;
   return Boolean(name) && !name.startsWith("node:") && inTreeFrame(frame) === null;
 }
 
@@ -549,7 +583,22 @@ globalThis[PROBE] = function enter(id) {
         runtimeBetween = true;
         continue;
       }
-      const offset = info.originalOffset(frame.getLineNumber(), frame.getColumnNumber());
+      let line = frame.getLineNumber();
+      let column = frame.getColumnNumber();
+      if (VITEST) {
+        // V8 sees Vite's output. First recover the injected TS/TSX, then
+        // undo the probes as for untransformed JavaScript.
+        const graph = globalThis.__vitest_worker__.evaluatedModules;
+        const id = path.join(ROOT, info.rel);
+        info.map ??= new SourceMap(graph.getModuleSourceMapById(id).map);
+      }
+      if (info.map) {
+        const point = info.map.findEntry(line - 1, column - 1);
+        if (point.originalLine == null) return;
+        line = point.originalLine + 1;
+        column = point.originalColumn + 1;
+      }
+      const offset = info.originalOffset(line, column);
       const node = callSiteAt(info, offset);
       if (node === null) {
         if (!runtimeBetween) {
@@ -591,11 +640,14 @@ async function exportsOf(file) {
 // ---------------------------------------------------------------------------
 // Output.
 
-function writeCalls() {
+export function writeCalls() {
   const order = (row) => `${row.kind}\u0000${row.site}\u0000${row.callee}`;
   // Code-unit order, independent of the host locale.
   const rows = [...edges.values()].sort((a, b) => (order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0));
-  const instrumented = [...files.values()].map((info) => info.rel).sort();
+  const loaded = new Set([...files.values()].filter((info) =>
+    !VITEST || globalThis.__vitest_worker__.evaluatedModules.getModuleById(path.join(ROOT, info.rel))?.evaluated
+  ));
+  const instrumented = [...loaded].map((info) => info.rel).sort();
   const key = (fn) => `${fn.file.rel}@${fn.file.byte(fn.start)}..${fn.file.byte(fn.end)}`;
   const enteredRows = [...entered]
     .map((id) => ({ function: key(functions[id]), name: functions[id].name }))
@@ -611,10 +663,25 @@ function writeCalls() {
     entered_functions: enteredRows,
     edges: rows,
   };
-  fs.writeFileSync(OUT, JSON.stringify(document, null, 2) + "\n");
+  if (VITEST) {
+    document.suite = globalThis.__vitest_worker__.filepath;
+    document.functions = functions.filter((fn) => loaded.has(fn.file)).map(key);
+    document.instrumented_functions = document.functions.length;
+  }
+  fs.writeFileSync(VITEST ? `${OUT}/${process.pid}.json` : OUT, JSON.stringify(document, null, 2) + "\n");
 }
 
-if (MODE === "calls") {
+if (RUNTIME) await import(pathToFileURL(RUNTIME).href);
+if (VITEST) {
+  // The driver and each Vitest fork derive identical function IDs from
+  // sorted, read-only originals. Only the driver writes transformed files.
+  for (const rel of SELECTED) {
+    const file = path.join(ROOT, rel);
+    const original = fs.readFileSync(path.join("/input", rel), "utf8");
+    const code = instrument(file, original, original, rel.endsWith("x") ? "tsx" : "ts");
+    if (!globalThis.__vitest_worker__) fs.writeFileSync(file, code);
+  }
+} else if (MODE === "calls") {
   process.on("exit", writeCalls);
   const driver = path.resolve(process.env.BENCH_DRIVER);
   process.on("uncaughtException", (error) => {

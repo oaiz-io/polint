@@ -17,6 +17,17 @@ schema_version = "polint-js-analysis-bench-inputs-1"
 image = "node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54"
 node_version = "v24.22.3"
 
+# Fetched only for recording TSX sources under Docker.
+[recorder.parser]
+origin = "https://registry.npmjs.org/@babel/parser/-/parser-7.29.8.tgz"
+integrity = "sha512-E8lTAYNB1KW+FH+VGJuZM1ioAx2E6oVlvQFRrf5P8ZZmsiJXYAD9vTFV7yyEURNzgh1dFqMZuO6tUwcARbqFCA=="
+sha256 = "20f1459b23066ba65d0dec68ee59ff5e2284c72fe22f98a7153a6cccef903c80"
+
+[recorder.typescript]
+origin = "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+integrity = "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="
+sha256 = "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
+
 [[package]]
 name = "axios"
 version = "1.21.1"
