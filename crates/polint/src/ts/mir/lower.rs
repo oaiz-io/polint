@@ -677,15 +677,15 @@ impl TsMirLowering {
             &prepared,
         ));
 
-        // Resolve bindings only for files with reads under an exception
+        // Resolve bindings only for files with binding accesses under an exception
         // handler. All bodies share the same Oxc scopes and parsed tree.
         let semantic = std::cell::LazyCell::new(|| {
             oxc_semantic::SemanticBuilder::new()
                 .build(parsed.program())
                 .semantic
         });
-        let read_may_throw = |id: &IdentifierReference<'_>| {
-            !parsed.fully_parsed || identifier_may_throw(&semantic, id)
+        let access_may_throw = |id: &IdentifierReference<'_>, access| {
+            !parsed.fully_parsed || identifier_may_throw(&semantic, id, access)
         };
         if let Some(module_function) = matching_module_function(index, file.id, file.language) {
             let span = file.span_from_byte_range(0, file.source.len());
@@ -693,7 +693,7 @@ impl TsMirLowering {
             let mut module_lowering = FunctionLowering::new(
                 interner,
                 file,
-                &read_may_throw,
+                &access_may_throw,
                 module_function.id,
                 &body,
                 closure_bodies.clone(),
@@ -712,7 +712,7 @@ impl TsMirLowering {
             let mut function_lowering = FunctionLowering::new(
                 interner,
                 file,
-                &read_may_throw,
+                &access_may_throw,
                 function_id,
                 &body,
                 closure_bodies.clone(),
@@ -1795,12 +1795,19 @@ fn binding_identifier_name(pattern: &BindingPattern<'_>) -> Option<String> {
     }
 }
 
-/// A lexical read can fail before the call that consumes its value. Use
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingAccess {
+    Read,
+    Write,
+}
+
+/// A binding access can fail before the call that consumes its value. Use
 /// the resolved declaration so shadowing, hoisted functions and `var`
 /// bindings do not depend on textual name matching.
 fn identifier_may_throw(
     semantic: &oxc_semantic::Semantic<'_>,
     id: &IdentifierReference<'_>,
+    access: BindingAccess,
 ) -> bool {
     use oxc_ast::AstKind;
     let Some(reference) = id.reference_id.get() else {
@@ -1808,6 +1815,9 @@ fn identifier_may_throw(
     };
     let reference = semantic.scoping().get_reference(reference);
     let Some(symbol) = reference.symbol_id() else {
+        if access == BindingAccess::Write {
+            return true;
+        }
         // `typeof missing` is safe, but `typeof laterLet` still throws.
         let parent = semantic
             .nodes()
@@ -1817,12 +1827,52 @@ fn identifier_may_throw(
         return !matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity")
             && !matches!(parent, Some(AstKind::UnaryExpression(expr)) if expr.operator.is_typeof());
     };
-    match semantic.symbol_declaration(symbol).kind() {
-        AstKind::VariableDeclarator(decl) => {
-            decl.kind.is_lexical() && id.span.start < decl.span.end
+    let scoping = semantic.scoping();
+    let declaration = semantic.symbol_declaration(symbol);
+    let span = match declaration.kind() {
+        AstKind::VariableDeclarator(decl) if decl.kind.is_lexical() => {
+            if access == BindingAccess::Write && (decl.kind.is_const() || decl.kind.is_using()) {
+                return true;
+            }
+            decl.span
         }
-        AstKind::Class(class) => id.span.start < class.span.end,
+        AstKind::Class(class) => class.span,
+        _ => return access == BindingAccess::Write && scoping.symbol_flags(symbol).is_import(),
+    };
+    if id.span.start < span.end {
+        return true;
+    }
+    // A closure may run before the enclosing scope reaches the binding,
+    // even if its body is written later (a hoisted function, for example).
+    let binding_scope = scoping.symbol_scope_id(symbol);
+    if scoping
+        .scope_ancestors(reference.scope_id())
+        .take_while(|&scope| scope != binding_scope)
+        .any(|scope| scoping.scope_flags(scope).is_function())
+    {
+        return true;
+    }
+    // Switch arms share a scope, but control can enter a later arm
+    // directly. A loop's iterable also precedes its first binding.
+    let parent = semantic
+        .nodes()
+        .ancestors(declaration.id())
+        .map(|node| node.kind())
+        .find(|kind| !matches!(kind, AstKind::VariableDeclaration(_)));
+    match parent {
+        Some(AstKind::SwitchCase(case)) => !case.span.contains_inclusive(id.span),
+        Some(AstKind::ForOfStatement(stmt)) => stmt.right.span().contains_inclusive(id.span),
+        Some(AstKind::ForInStatement(stmt)) => stmt.right.span().contains_inclusive(id.span),
         _ => false,
+    }
+}
+
+fn assignment_identifier<'a>(
+    target: &'a oxc_ast::ast::AssignmentTarget<'a>,
+) -> Option<&'a IdentifierReference<'a>> {
+    match target {
+        oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id),
+        _ => target.get_expression()?.get_identifier_reference(),
     }
 }
 
@@ -1831,7 +1881,7 @@ struct FunctionLowering<'source> {
     file: FileId,
     source_file: &'source SourceFile,
     source: &'source str,
-    read_may_throw: &'source dyn Fn(&IdentifierReference<'_>) -> bool,
+    access_may_throw: &'source dyn Fn(&IdentifierReference<'_>, BindingAccess) -> bool,
     function: FunctionId,
     body: MirBodyId,
     stable_context: PlaceStableContext,
@@ -1847,7 +1897,7 @@ impl<'source> FunctionLowering<'source> {
     fn new(
         interner: &crate::internal_core::StableKeyInterner,
         file: &'source SourceFile,
-        read_may_throw: &'source dyn Fn(&IdentifierReference<'_>) -> bool,
+        access_may_throw: &'source dyn Fn(&IdentifierReference<'_>, BindingAccess) -> bool,
         function: FunctionId,
         body: &MirBody,
         closure_bodies: Rc<BTreeMap<(u32, u32), MirBodyId>>,
@@ -1858,7 +1908,7 @@ impl<'source> FunctionLowering<'source> {
             file: file.id,
             source_file: file,
             source: file.source.as_ref(),
-            read_may_throw,
+            access_may_throw,
             function,
             body: body.id,
             stable_context: PlaceStableContext::new(
@@ -2602,7 +2652,10 @@ impl<'source> FunctionLowering<'source> {
     ) -> Option<PlaceShape> {
         match expression {
             Expression::Identifier(identifier) => {
-                if self.control.handler.is_some() && (self.read_may_throw)(identifier) {
+                if !assignment_destination
+                    && self.control.handler.is_some()
+                    && (self.access_may_throw)(identifier, BindingAccess::Read)
+                {
                     self.implicit_throw(interner, operations, identifier.span);
                 }
                 self.lower_identifier(identifier.name.as_str(), places, assignment_destination)
@@ -3108,8 +3161,8 @@ impl<'source> FunctionLowering<'source> {
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         enum Phase {
             Definition,
-            InstanceDecorator,
-            StaticDecorator,
+            InstanceDecorator(u32),
+            StaticDecorator(u32),
             ClassDecorator,
         }
         let mut steps = Vec::new();
@@ -3143,9 +3196,9 @@ impl<'source> FunctionLowering<'source> {
             {
                 Phase::ClassDecorator
             } else if member.r#static() {
-                Phase::StaticDecorator
+                Phase::StaticDecorator(member.span().start)
             } else {
-                Phase::InstanceDecorator
+                Phase::InstanceDecorator(member.span().start)
             };
             for d in decorators {
                 steps.push((phase, Some(&d.expression)));
@@ -3209,13 +3262,19 @@ impl<'source> FunctionLowering<'source> {
                     self.step(interner, operations, span, Step::Label(label));
                 }
             }
-            let Some((_, expression)) = step else { break };
+            let Some((phase, expression)) = step else {
+                break;
+            };
             if let Some(expr) = expression {
                 self.lower_expression(interner, expr, places, operations, unsupported, false);
             }
-            // Heritage validation, property key coercion and decorator
-            // application can fail even after the expression succeeds.
-            self.implicit_throw(interner, operations, span);
+            // A decorator group evaluates all its expressions before any
+            // application. A factory call itself can still throw earlier.
+            if *phase == Phase::Definition
+                || steps.get(index + 1).is_none_or(|(next, _)| next != phase)
+            {
+                self.implicit_throw(interner, operations, span);
+            }
         }
     }
 
@@ -3337,6 +3396,18 @@ impl<'source> FunctionLowering<'source> {
             operations,
             unsupported,
         );
+        // A compound assignment reads the binding before the right side.
+        // Plain assignment only checks it at PutValue, after the right side.
+        let binding = self
+            .control
+            .handler
+            .and_then(|_| assignment_identifier(&assignment.left));
+        if !assignment.operator.is_assign()
+            && let Some(id) = binding
+            && (self.access_may_throw)(id, BindingAccess::Read)
+        {
+            self.implicit_throw(interner, operations, id.span);
+        }
         // Logical assignment always evaluates the reference, but skips
         // both the right operand and the write on the short-circuit path.
         let skip = assignment.operator.is_logical().then(|| {
@@ -3355,7 +3426,10 @@ impl<'source> FunctionLowering<'source> {
                 .unwrap_or_else(|| ValueDraft::Unknown {
                     evidence: "assignment value".to_string(),
                 });
-            if !target.projections.is_empty() || !assignment.operator.is_assign() {
+            if !target.projections.is_empty()
+                || !assignment.operator.is_assign()
+                || binding.is_some_and(|id| (self.access_may_throw)(id, BindingAccess::Write))
+            {
                 self.implicit_throw(interner, operations, assignment.span);
             }
             self.push_assign(

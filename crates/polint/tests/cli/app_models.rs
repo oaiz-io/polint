@@ -468,6 +468,18 @@ export function initialized() { const x = 1; try { localGuard(x); } catch {} sav
 export function missing() { try { localGuard(noSuchBinding); } catch {} save(); }
 export function typeofMissing() { try { localGuard(typeof noSuchBinding); } catch {} save(); }
 export function selfReference() { try { const x = localGuard(x); } catch {} save(); }
+export function writeBase() { try { class C extends localGuard(x = 1) {} let x; } catch {} save(); }
+export function writeKey() { try { class C { [localGuard(x = 1)]() {} } let x; } catch {} save(); }
+export function mutable() { let x; try { localGuard(x = 1); } catch {} save(); }
+export function immutable() { const x = 0; try { localGuard(x = 1); } catch {} save(); }
+export function rhsFirst() { try { x = localGuard(1); let x; } catch {} save(); }
+export function readFirst() { try { x += localGuard(1); let x; } catch {} save(); }
+export function skipped(k) { switch(k) { case 0: let x = 1; break; case 1: try { class C extends localGuard(x) {} } catch {} save(); } }
+export function sameCase(k) { switch(k) { case 0: let x = 1; try { localGuard(x); } catch {} save(); } }
+export function early() { run(); const x = 1; function run() { try { localGuard(x); } catch {} save(); } }
+function deco() { throw new Error(); }
+export function group() { try { class C { @deco m(@localGuard(1) x: string) {} } } catch {} save(); }
+export function forOf() { try { for (let x of localGuard(x)) {} } catch {} save(); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -494,6 +506,17 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "08 Violation",
             "09 Covered",
             "10 Violation",
+            "11 Violation",
+            "12 Violation",
+            "13 Covered",
+            "14 Violation",
+            "15 Covered",
+            "16 Violation",
+            "17 Violation",
+            "18 Covered",
+            "19 Violation",
+            "21 Covered",
+            "22 Violation",
         ]
     );
 }

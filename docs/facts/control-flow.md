@@ -39,17 +39,22 @@ legacy TypeScript decorators on constructor and method parameters. Parameter
 decorators identify legacy emit. Otherwise the graph includes both standard
 and legacy evaluation orders when they differ. For example, a member
 decorator can throw before a class decorator factory runs under legacy emit.
-Shared paths can overstate failures, as can a harmless initializer.
+Decorator expressions on a member and its parameters run before the group
+is applied. Shared paths can overstate failures, as can a harmless initializer.
 Instance initializers run during construction.
 
-A protected read can throw before a call starts, including when evaluating
-an argument. The analysis uses lexical scope and source order to recognize
-reads before a `let`, `const` or class declaration finishes. It also allows
-unbound names to throw, except for `typeof` checks and the standard values
-`undefined`, `NaN` and `Infinity`. Source order can overstate failures
-for closures invoked after initialization. It can also miss a failure when
-a hoisted function reads a binding before initialization but its body
-appears after the declaration in the source.
+Reading or writing a binding can throw before a call starts, including
+during argument evaluation. A plain assignment evaluates the right side
+before writing. A compound assignment first reads the old value. Writes to
+a `const` or import can throw even after initialization.
+
+For `let`, `const` and class bindings, the analysis allows failure before
+the declaration finishes, across switch arms that can skip initialization,
+and while evaluating a loop's iterable before the first binding. A closure
+can run before a captured binding initializes, even when its body appears
+later in the source. Allowing that path can overstate failures for closures
+that always run after initialization. Unbound reads can throw except in
+`typeof` checks and for `undefined`, `NaN` and `Infinity`.
 
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
