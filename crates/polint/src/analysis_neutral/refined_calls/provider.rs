@@ -542,8 +542,9 @@ fn refined_edge_from_solver_edge<'a>(
                 .find_map(|fact| index.platform.get(&fact.stable_key).copied())
         })
         .flatten();
-    let import = model.and_then(|m| m.strip_prefix("import:"));
-    let external = import.or_else(|| model.and_then(|m| m.strip_prefix("external:")));
+    let boundary = model.map(|m| m.strip_prefix("callback:").unwrap_or(m));
+    let import = boundary.and_then(|m| m.strip_prefix("import:"));
+    let external = import.or_else(|| boundary.and_then(|m| m.strip_prefix("external:")));
     let target_function = index.function_by_node.get(&edge.target).copied();
     if target_function.is_none() && external.is_none() {
         return None;

@@ -86,10 +86,10 @@ impl Boundary {
         }
     }
 
-    fn label(&self) -> Option<(&str, bool)> {
+    fn label(&self) -> Option<(&str, ExternalOrigin)> {
         match self {
-            Self::CommonJs(name) | Self::Export(name) => Some((name, true)),
-            Self::Method(name) | Self::Global(name) => Some((name, false)),
+            Self::CommonJs(name) | Self::Export(name) => Some((name, ExternalOrigin::Import)),
+            Self::Method(name) | Self::Global(name) => Some((name, ExternalOrigin::Model)),
             _ => None,
         }
     }
@@ -125,7 +125,7 @@ impl Solve<'_> {
                 }
             }
             for call in &self.calls_by_callee[node] {
-                let Some((label, import)) = value.label() else {
+                let Some((label, origin)) = value.label() else {
                     continue;
                 };
                 let (file, index) = call.origin;
@@ -148,7 +148,7 @@ impl Solve<'_> {
                     .external
                     .entry(index)
                     .or_default()
-                    .insert((label.to_owned(), import));
+                    .insert((label.to_owned(), origin));
                 for factory in &app.factories {
                     if factory.name == label {
                         pending.push((
@@ -202,7 +202,7 @@ impl Solve<'_> {
                             .external
                             .entry(index)
                             .or_default()
-                            .insert((label.to_owned(), false));
+                            .insert((label.to_owned(), ExternalOrigin::Callback));
                     }
                 }
             }

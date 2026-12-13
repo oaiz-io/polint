@@ -54,6 +54,13 @@ pub(crate) enum Token {
     Outside(u32, Obj),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ExternalOrigin {
+    Model,
+    Import,
+    Callback,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) named: BTreeMap<FlowSpan, u8>,
@@ -76,7 +83,7 @@ pub(crate) struct Described {
     /// `o` may be that the package alone holds and writes by name: the load
     /// reads its elements.
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
-    pub(crate) external: BTreeMap<usize, BTreeSet<(String, bool)>>,
+    pub(crate) external: BTreeMap<usize, BTreeSet<(String, ExternalOrigin)>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
     pub(crate) identities: BTreeSet<usize>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,

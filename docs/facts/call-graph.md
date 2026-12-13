@@ -218,6 +218,8 @@ They identify a binding at the package boundary. The package can be absent,
 its exports can vary by version or runtime, and an unresolved bare path
 alias may look like a package. A call can remain open and have other targets.
 The graph does not traverse dependencies or verify their implementations.
+Call policies can match a direct import by its local binding (`start`) or
+its external label (`@scope/pkg/tools#run`).
 
 Built-in models add `Conservative` edges with the `Model` algorithm.
 A single site can have both the import edge and edges to scheduled functions.

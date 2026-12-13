@@ -1,6 +1,29 @@
 use super::*;
 
 fn edges(source: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    check_rule(
+        source,
+        extra,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Trace app edges", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>, functions: Functions<'_>) -> RuleResult {
+    for edge in graph.edges() {
+        let target = match edge.callee {
+            CallGraphCallee::External(name) => name,
+            CallGraphCallee::Function(id) => functions.iter().find(|f| f.id == id).map_or("?", |f| f.name.as_str()),
+            _ => "symbol",
+        };
+        ctx.report(Diagnostic::info(ctx.rule_id(), ctx.file_path(edge.file),
+            edge.span.diagnostic_range(), format!("{target} {:?} {:?}", edge.precision, edge.algorithm)));
+    }
+    Ok(())
+}
+"#,
+    )
+}
+
+fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write_file(
@@ -21,22 +44,7 @@ paths = [".polint/rules"]
         r#"mod rule;
 fn main() -> std::process::ExitCode { polint::runner::run_cli(vec![rule::boundary()]) }
 "#,
-        r#"use polint::sdk::prelude::*;
-
-#[polint::rule(id = "local/boundary", description = "Trace app edges", severity = "info")]
-pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>, functions: Functions<'_>) -> RuleResult {
-    for edge in graph.edges() {
-        let target = match edge.callee {
-            CallGraphCallee::External(name) => name,
-            CallGraphCallee::Function(id) => functions.iter().find(|f| f.id == id).map_or("?", |f| f.name.as_str()),
-            _ => "symbol",
-        };
-        ctx.report(Diagnostic::info(ctx.rule_id(), ctx.file_path(edge.file),
-            edge.span.diagnostic_range(), format!("{target} {:?} {:?}", edge.precision, edge.algorithm)));
-    }
-    Ok(())
-}
-"#,
+        rule,
     );
     let json = stdout_json(
         polint_cmd()
@@ -240,6 +248,62 @@ export function App() {
             "actions#load Conservative Model",
             "actions#save Conservative Model",
             "react#useEffect Conservative Syntactic"
+        ]
+    );
+}
+
+#[test]
+fn scheduled_callbacks_do_not_prove_guards_or_cleanup_and_aliases_remain_matchable() {
+    let calls = check_rule(
+        r#"import { save as write } from "pkg";
+import { useEffect } from "react";
+import { release } from "locks";
+function authorize() {}
+export function App() {
+    useEffect(authorize, []);
+    write();
+    useEffect(release, []);
+}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check control policies", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, events: Events<'_>, control: ControlFlow<'_>, graph: CallGraph<'_>) -> RuleResult {
+    for name in ["write", "pkg#save"] {
+        for event in events.matching(EventPattern::call(name)) {
+            if event.precision() == PolicyPrecision::Conservative {
+                ctx.report(event.diagnostic(ctx.rule_id(), name));
+            }
+        }
+    }
+    let guard = GuardQuery::new(EventPattern::call("pkg#save"), GuardPattern::call_any(["authorize"]));
+    for result in control.guard_outcomes(guard) {
+        if let Some(d) = result.diagnostic(ctx.rule_id(), "unprotected") {
+            ctx.report(d);
+        }
+    }
+    let cleanup = LifecycleQuery::new(EventPattern::call("pkg#save"), EventPattern::call("locks#release"));
+    for result in control.missing_cleanup(cleanup) {
+        ctx.report(result.diagnostic(ctx.rule_id(), "not released"));
+    }
+    for edge in graph.edges().filter(|e| e.algorithm == CallEdgeAlgorithm::Model) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), ctx.file_path(edge.file),
+            edge.span.diagnostic_range(), "scheduled"));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "not released",
+            "pkg#save",
+            "scheduled",
+            "scheduled",
+            "unprotected",
+            "write"
         ]
     );
 }

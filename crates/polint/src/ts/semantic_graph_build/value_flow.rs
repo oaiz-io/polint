@@ -31,7 +31,7 @@ use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
-    Described, Obj, Token, describe_or_copy, describe_program,
+    Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
 };
 use crate::ts::constraints::{
     CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER, TsValueFlows,
@@ -782,9 +782,14 @@ impl FileProjection<'_, '_> {
         results_by_callsite: &BTreeMap<SemanticNodeId, Vec<SemanticNodeId>>,
     ) {
         if let Some(source) = self.nodes.callsite(call.site) {
-            for (label, imported) in described.external.get(&index).into_iter().flatten() {
+            for (label, origin) in described.external.get(&index).into_iter().flatten() {
                 let target = self.place(format!("external#{label}"));
-                let kind = if *imported { "import" } else { "external" };
+                let kind = match origin {
+                    ExternalOrigin::Import if call.model.is_some() => "callback:import",
+                    ExternalOrigin::Import => "import",
+                    ExternalOrigin::Callback => "callback:external",
+                    ExternalOrigin::Model => "external",
+                };
                 self.push_model_edge(source, target, &format!("{kind}:{label}"));
             }
             for (label, token) in described.callbacks.get(&index).into_iter().flatten() {

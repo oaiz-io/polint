@@ -13,6 +13,12 @@ operation order and source spans remain fallback ordering sources when CFG rows
 are absent. The API remains preview because interprocedural proof, write-field
 events, resource identity pairing, and per-exit cleanup proof are deferred.
 
+In TypeScript and JavaScript a framework can schedule a function to run
+later. The call graph includes the possible callback. Its registration
+cannot establish that a guard ran before an operation or that cleanup ran
+after it. For example, `useEffect(authorize, [])` does not cover a `write()`
+on the next line.
+
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
 and *could not decide* are separate answers rather than presence or absence in

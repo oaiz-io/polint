@@ -1,5 +1,7 @@
 use crate::analysis::aliases::facts::{AliasOperand, AliasStatus};
-use crate::analysis::calls::facts::{CallCallee, CallPrecision, CallSiteFact, CallTargetStatus};
+use crate::analysis::calls::facts::{
+    CallAlgorithm, CallCallee, CallPrecision, CallSiteFact, CallTargetStatus,
+};
 use crate::analysis::cfg::facts::{CfgEdgeKind, CfgView};
 use crate::analysis::cfg::ids::BasicBlockId;
 use crate::analysis::data_flow::facts::{
@@ -1639,6 +1641,9 @@ fn matching_flow_sinks(
     let mut sinks = BTreeMap::<(CallSiteId, DataFlowNodeId), FlowSink>::new();
 
     for edge in db.refined_call_edges() {
+        if scheduled_callback(edge) {
+            continue;
+        }
         let Some(site) = site_by_id.get(&edge.site).copied() else {
             continue;
         };
@@ -1789,7 +1794,7 @@ fn barrier_matches_call_site(
     for edge in db
         .refined_call_edges()
         .iter()
-        .filter(|edge| edge.site == site)
+        .filter(|edge| edge.site == site && !scheduled_callback(edge))
     {
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
         semantic.extend(candidates.semantic);
@@ -2248,6 +2253,16 @@ fn call_sites_by_id(db: &AnalysisDb) -> BTreeMap<CallSiteId, &CallSiteFact> {
     db.call_sites().iter().map(|site| (site.id, site)).collect()
 }
 
+/// Registration is a call site for reachability, but the callback need
+/// not run there. Its parameters, result and order belong to a later call.
+fn scheduled_callback(edge: &RefinedCallEdgeFact) -> bool {
+    edge.language.is_ts_family()
+        && edge
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("platform:callback:"))
+}
+
 fn ordered_control_call_events(
     db: &AnalysisDb,
     minimum_precision: PolicyPrecision,
@@ -2258,7 +2273,7 @@ fn ordered_control_call_events(
     let mut events = Vec::new();
 
     for edge in db.refined_call_edges() {
-        if !precision_meets(edge.precision, minimum_precision) {
+        if scheduled_callback(edge) || !precision_meets(edge.precision, minimum_precision) {
             continue;
         }
         if let Some(event) =
@@ -2648,6 +2663,25 @@ fn call_edge_match_candidates(
         && synthetic_target_is_user_matchable(synthetic_target)
     {
         semantic.push(synthetic_target.clone());
+        if edge.language.is_ts_family()
+            && edge.algorithm == CallAlgorithm::ImportBinding
+            && !scheduled_callback(edge)
+        {
+            // The package edge supersedes the graph's import placeholder.
+            // Keep the names that policies could match on the binding.
+            for target in db.call_targets_by_site(edge.site) {
+                if target.algorithm == CallAlgorithm::ImportBinding
+                    && target.target_function.is_none()
+                    && let Some(symbol) = target.target_symbol.and_then(|id| db.symbol_by_id(id))
+                {
+                    semantic.push(symbol.name.clone());
+                    semantic.push(symbol.qualified_name.clone());
+                }
+            }
+            if let Some(site) = site_by_id.get(&edge.site) {
+                semantic.push(call_site_label(site));
+            }
+        }
     }
     if let Some(symbol) = edge
         .target_symbol
