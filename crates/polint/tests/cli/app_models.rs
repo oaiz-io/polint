@@ -61,7 +61,7 @@ import { run as start } from "@scope/pkg/tools";
 import * as other from "b";
 import { bad } from "@/local";
 import type { Foo } from "types";
-export function go() { foo(); start?.(); other.run(); bad(); require("c")(); }
+export function go() { foo(); foo.run(); start?.(); other.run(); bad(); require("c")(); require("c").run(); }
 export function shadow(start: () => void) { start(); }
 "#,
         &[],
@@ -76,8 +76,10 @@ export function shadow(start: () => void) { start(); }
         [
             "@scope/pkg/tools#run Conservative Syntactic",
             "a#default Conservative Syntactic",
+            "a#default.run Conservative Syntactic",
             "b#run Conservative Syntactic",
-            "c#default Conservative Syntactic"
+            "c#default Conservative Syntactic",
+            "c#run Conservative Syntactic"
         ]
     );
 }
@@ -117,7 +119,7 @@ export const api = make({});"#,
 #[test]
 fn react_hooks_and_jsx_events_schedule_callbacks_conservatively() {
     let calls = edges(
-        r#"import * as React from "react";
+        r#"import React from "react";
 import { useMemo as memo, useCallback } from "react";
 function ready() {}
 function getValue() { return 1; }
@@ -140,8 +142,8 @@ export function App() {
         [
             "getValue Conservative Model",
             "platform#fetch Conservative Model",
+            "react#default.useEffect Conservative Syntactic",
             "react#useCallback Conservative Syntactic",
-            "react#useEffect Conservative Syntactic",
             "react#useMemo Conservative Syntactic",
             "ready Conservative Model",
             "save Conservative Model",
@@ -214,4 +216,30 @@ export function shadow(fetch: any, other: any) { fetch("/"); other.fetch("/"); }
         .map(String::as_str)
         .collect();
     assert_eq!(external, ["platform#fetch Conservative Model"]);
+}
+
+#[test]
+fn callbacks_imported_from_packages_keep_the_scheduling_tier() {
+    let calls = edges(
+        r#"import { load, save } from "actions";
+import { useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
+export function App() {
+    useEffect(load, []);
+    useQuery({ queryFn: load });
+    return <button onClick={save} />;
+}
+"#,
+        &[],
+    );
+    assert_eq!(
+        calls,
+        [
+            "@tanstack/react-query#useQuery Conservative Syntactic",
+            "actions#load Conservative Model",
+            "actions#load Conservative Model",
+            "actions#save Conservative Model",
+            "react#useEffect Conservative Syntactic"
+        ]
+    );
 }

@@ -207,9 +207,10 @@ A rule can match `CallGraphCallee::External("react#useEffect")` even in a
 checkout without `node_modules`. A bare module specifier and the exported
 name form the label. For example, `import { run as start } from "@scope/pkg/tools"`
 followed by `start()` gives `@scope/pkg/tools#run`. A default import or a
-direct call of a CommonJS export uses `#default`. A namespace member uses
-its exported name. The engine follows aliases and statically named properties
-through the value flows it can see. Relative files resolved within the
+direct call of a CommonJS export uses `#default`. A method on a default import keeps that segment, as in
+`axios#default.get`. Namespace and CommonJS members use the property name
+directly, as in `react#useEffect`. The engine follows aliases and statically
+named properties through the value flows it can see. Relative files resolved within the
 analysis retain their local targets.
 
 These edges have `Conservative` precision and the `Syntactic` algorithm.
@@ -220,6 +221,8 @@ The graph does not traverse dependencies or verify their implementations.
 
 Built-in models add `Conservative` edges with the `Model` algorithm.
 A single site can have both the import edge and edges to scheduled functions.
+For example, if `load` comes from `actions`, then `useEffect(load, [])` has
+a `Syntactic` edge to `react#useEffect` and a `Model` edge to `actions#load`.
 
 | Model | What a rule can see |
 |---|---|

@@ -8,6 +8,7 @@ use crate::ts::constraints::platform::{App, embedded};
 pub(super) enum Boundary {
     Module(Rc<str>),
     Namespace(Rc<str>),
+    CommonJs(Rc<str>),
     Export(Rc<str>),
     Client(Rc<str>),
     Method(Rc<str>),
@@ -44,14 +45,16 @@ impl Boundary {
             // CommonJS module.exports can itself be callable, unlike an
             // ESM namespace. Its named properties are package exports too.
             Self::Module(pkg) if name == "exports" => {
-                Some(Self::Export(format!("{pkg}#default").into()))
+                Some(Self::CommonJs(format!("{pkg}#default").into()))
             }
             Self::Namespace(pkg) => Some(Self::Export(format!("{pkg}#{name}").into())),
+            Self::CommonJs(path) => {
+                let pkg = path.strip_suffix("#default")?;
+                Some(Self::Export(format!("{pkg}#{name}").into()))
+            }
             Self::Export(path) => {
-                let (pkg, export) = path.split_once('#')?;
-                if export == "default" {
-                    Some(Self::Export(format!("{pkg}#{name}").into()))
-                } else if !export.contains('.') {
+                let (_, export) = path.split_once('#')?;
+                if !export.contains('.') {
                     Some(Self::Export(format!("{path}.{name}").into()))
                 } else {
                     None
@@ -85,7 +88,7 @@ impl Boundary {
 
     fn label(&self) -> Option<(&str, bool)> {
         match self {
-            Self::Export(name) => Some((name, true)),
+            Self::CommonJs(name) | Self::Export(name) => Some((name, true)),
             Self::Method(name) | Self::Global(name) => Some((name, false)),
             _ => None,
         }
@@ -105,6 +108,7 @@ impl Solve<'_> {
         }
         let mut seen = HashSet::new();
         let mut identities = Vec::new();
+        let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
         while let Some((node, value)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, value.clone())) {
                 continue;
@@ -126,8 +130,12 @@ impl Solve<'_> {
                 };
                 let (file, index) = call.origin;
                 let flow = &self.files[file].calls[index];
-                // A platform callback is not the package export written at
-                // the call. JSX, in contrast, calls the tag itself.
+                // A JSX tag names the component directly. An event prop
+                // reaches its value only through the runtime model.
+                if flow.model.as_deref() == Some(app.jsx_event.as_str()) {
+                    scheduled.entry(node).or_default().push(call.origin);
+                    continue;
+                }
                 if flow
                     .model
                     .as_deref()
@@ -160,12 +168,17 @@ impl Solve<'_> {
                     if !callback.names.iter().any(|n| n == label) {
                         continue;
                     }
-                    for token in self.callback_targets(arg, callback) {
-                        self.descriptions[file]
-                            .callbacks
-                            .entry(index)
-                            .or_default()
-                            .insert((label.to_owned(), token));
+                    for slot in self.callback_slots(arg, callback) {
+                        scheduled.entry(slot).or_default().push(call.origin);
+                        for token in self.sets[slot].iter() {
+                            if let function @ Token::Function(..) = self.tokens[token as usize] {
+                                self.descriptions[file]
+                                    .callbacks
+                                    .entry(index)
+                                    .or_default()
+                                    .insert((label.to_owned(), function));
+                            }
+                        }
                     }
                     if callback.identity {
                         // Retain the open return as well as the supplied function.
@@ -176,16 +189,34 @@ impl Solve<'_> {
                 }
             }
         }
+        // The import and the framework call can arrive in either order.
+        // Join them after propagation so callbacks imported from packages
+        // get the same scheduling tier as callbacks defined in the app.
+        if !scheduled.is_empty() {
+            for (slot, value) in seen {
+                if let Some(sites) = scheduled.get(&slot)
+                    && let Some((label, _)) = value.label()
+                {
+                    for &(file, index) in sites {
+                        self.descriptions[file]
+                            .external
+                            .entry(index)
+                            .or_default()
+                            .insert((label.to_owned(), false));
+                    }
+                }
+            }
+        }
         for (src, dst) in identities {
             self.edge(src, dst);
         }
     }
 
-    fn callback_targets(
+    fn callback_slots(
         &self,
         arg: usize,
         callback: &super::super::platform::Callback,
-    ) -> BTreeSet<Token> {
+    ) -> BTreeSet<usize> {
         let mut roots = BTreeSet::from([arg]);
         if let Some(descend) = &callback.descend {
             // Route trees can be cyclic through aliases or a flow-insensitive
@@ -206,11 +237,6 @@ impl Solve<'_> {
                     .paths
                     .iter()
                     .flat_map(move |path| self.follow(root, path))
-            })
-            .flat_map(|node| self.sets[node].iter())
-            .filter_map(|tok| match self.tokens[tok as usize] {
-                function @ Token::Function(..) => Some(function),
-                _ => None,
             })
             .collect()
     }

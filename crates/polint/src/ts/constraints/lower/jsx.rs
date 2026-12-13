@@ -109,7 +109,7 @@ impl Lowerer<'_> {
             return;
         };
         if crate::ts::jsx::is_event(name, &app.jsx_event_prefix) {
-            self.schedule(site, value, Vec::new(), &app.jsx_component);
+            self.schedule(site, value, Vec::new(), &app.jsx_event);
         } else if app
             .callbacks
             .iter()

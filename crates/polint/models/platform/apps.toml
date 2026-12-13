@@ -5,6 +5,7 @@ globals = ["fetch"]
 # @types/react 19.3.3, DOMAttributes and JSX.ElementType
 jsx_event_prefix = "on"
 jsx_component = "react#JSX"
+jsx_event = "react#JSXEvent"
 
 # @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
 [[app.factories]]
@@ -15,11 +16,11 @@ methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.g
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.
 [[app.callbacks]]
-names = ["react#useEffect", "react#useMemo"]
+names = ["react#useEffect", "react#useMemo", "react#default.useEffect", "react#default.useMemo"]
 paths = [""]
 
 [[app.callbacks]]
-names = ["react#useCallback"]
+names = ["react#useCallback", "react#default.useCallback"]
 paths = [""]
 identity = true
 

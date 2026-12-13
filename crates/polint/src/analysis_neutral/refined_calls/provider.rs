@@ -180,7 +180,7 @@ pub fn derive_refined_calls_with_cache_stats(
         derive_solver_refinements_with_inputs(db, go_semantic_functions, go_semantic_callsites)
             .edges,
     );
-    // A named boundary replaces a symbol placeholder at the same site.
+    // A named boundary replaces the import placeholder at the same site.
     // Keep local function candidates and open rows for mixed bindings.
     let named = output
         .edges
@@ -195,7 +195,10 @@ pub fn derive_refined_calls_with_cache_stats(
         .map(|e| e.site)
         .collect::<std::collections::HashSet<_>>();
     output.edges.retain(|e| {
-        e.target_symbol.is_none() || e.target_function.is_some() || !named.contains(&e.site)
+        e.algorithm != CallAlgorithm::ImportBinding
+            || e.target_symbol.is_none()
+            || e.target_function.is_some()
+            || !named.contains(&e.site)
     });
     checkpoint("solver");
     tier_edges("solver", &output.edges);

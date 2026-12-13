@@ -21,6 +21,7 @@ pub(crate) struct App {
     pub(crate) globals: Vec<String>,
     pub(crate) jsx_event_prefix: String,
     pub(crate) jsx_component: String,
+    pub(crate) jsx_event: String,
     pub(crate) factories: Vec<Factory>,
     pub(crate) callbacks: Vec<Callback>,
 }
@@ -141,6 +142,9 @@ fn parse(source: &str) -> Result<Platform, String> {
     if let Some(app) = &model.app {
         let mut selectors = BTreeSet::new();
         if app.jsx_event_prefix.is_empty()
+            || app.jsx_component == app.jsx_event
+            || !app.jsx_component.contains('#')
+            || !app.jsx_event.contains('#')
             || app.globals.iter().any(String::is_empty)
             || app.factories.iter().any(|f| {
                 !f.name.contains('#')

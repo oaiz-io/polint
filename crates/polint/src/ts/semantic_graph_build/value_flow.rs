@@ -803,15 +803,17 @@ impl FileProjection<'_, '_> {
             self.push(ConstraintKind::CopyEdge { dst, src });
         }
         if let Some(model) = &call.model {
+            let jsx = crate::ts::constraints::platform::embedded()
+                .and_then(|p| p.app.as_ref())
+                .is_some_and(|app| {
+                    app.jsx_component == model.as_ref() || app.jsx_event == model.as_ref()
+                });
             if let Some(source) = self.nodes.callsite(call.site) {
                 for token in described.model_targets.get(&index).into_iter().flatten() {
                     if let Token::Function(file, span) = token
                         && let Some(target) = self.function_target(*file, *span)
                     {
-                        if crate::ts::constraints::platform::embedded()
-                            .and_then(|p| p.app.as_ref())
-                            .is_some_and(|app| &*app.jsx_component == model.as_ref())
-                        {
+                        if jsx {
                             self.push_model_edge(source, target, &format!("callback:{model}"));
                         } else {
                             self.push_model_edge(source, target, model);
@@ -819,10 +821,7 @@ impl FileProjection<'_, '_> {
                     }
                 }
             }
-            if crate::ts::constraints::platform::embedded()
-                .and_then(|p| p.app.as_ref())
-                .is_some_and(|app| &*app.jsx_component == model.as_ref())
-            {
+            if jsx {
                 // JSX passes the component and props to the runtime. Neither
                 // the callback's arguments nor its return are visible here.
                 return;
