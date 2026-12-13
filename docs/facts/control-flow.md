@@ -32,6 +32,12 @@ throws and a catch block swallows the exception. An indirect call inside a
 protected region can instead throw *before* invocation if its value is
 non-callable. A single known callable target then cannot prove coverage.
 
+Class declarations and expressions evaluate their base and computed names
+in the surrounding scope. Static field initializers, static blocks and
+decorator application can also transfer control to a handler. The analysis
+allows this exceptional path even when a particular initializer is harmless.
+Instance initializers run during construction.
+
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
 and *could not decide* are separate answers rather than presence or absence in

@@ -1894,12 +1894,15 @@ impl<'source> FunctionLowering<'source> {
                     );
                 }
             }
-            // `export` only changes a module-level binding's visibility, not when
-            // its initializer runs: `export const x = make()` calls `make` while
-            // the module body executes, exactly like `const x = make()`. Function
-            // and class declarations stay out of the body, as unexported ones do.
+            Statement::ClassDeclaration(class) => {
+                self.lower_class_definition(interner, class, places, operations, unsupported);
+            }
+            // Exported declarations execute the same initializers as local ones.
             Statement::ExportNamedDeclaration(export) => {
-                if let Some(Declaration::VariableDeclaration(variable)) = &export.declaration {
+                if let Some(Declaration::ClassDeclaration(class)) = &export.declaration {
+                    self.lower_class_definition(interner, class, places, operations, unsupported);
+                } else if let Some(Declaration::VariableDeclaration(variable)) = &export.declaration
+                {
                     for declarator in &variable.declarations {
                         self.lower_variable_declarator(
                             interner,
@@ -1912,7 +1915,9 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             Statement::ExportDefaultDeclaration(export) => {
-                if let Some(expression) = export.declaration.as_expression()
+                if let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration {
+                    self.lower_class_definition(interner, class, places, operations, unsupported);
+                } else if let Some(expression) = export.declaration.as_expression()
                     && let Some(shape) = self.lower_expression(
                         interner,
                         expression,
@@ -3032,20 +3037,18 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
-    fn lower_class_expression(
+    fn lower_class_definition(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
-        class: &oxc_ast::ast::Class<'_>,
+        class: &Class<'_>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) -> Option<PlaceShape> {
-        // Method bodies, field initializers and static blocks have
-        // separate owners. Heritage and computed names run here.
-        if let Some(parent) = &class.super_class {
-            self.lower_expression(interner, parent, places, operations, unsupported, false);
-            self.implicit_throw(interner, operations, parent.span());
+    ) {
+        if class.declare {
+            return;
         }
+        let mut may_throw_on_initialization = !class.decorators.is_empty();
         for decorator in &class.decorators {
             self.lower_expression(
                 interner,
@@ -3056,17 +3059,28 @@ impl<'source> FunctionLowering<'source> {
                 false,
             );
         }
+        if let Some(parent) = &class.super_class {
+            self.lower_expression(interner, parent, places, operations, unsupported, false);
+            self.implicit_throw(interner, operations, parent.span());
+        }
         for member in &class.body.body {
             let (key, computed, decorators) = match member {
                 ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
-                ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
-                ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
+                ClassElement::PropertyDefinition(p) => {
+                    may_throw_on_initialization |= p.r#static && p.value.is_some();
+                    (&p.key, p.computed, &p.decorators)
+                }
+                ClassElement::AccessorProperty(p) => {
+                    may_throw_on_initialization |= p.r#static && p.value.is_some();
+                    (&p.key, p.computed, &p.decorators)
+                }
+                ClassElement::StaticBlock(block) => {
+                    may_throw_on_initialization |= !block.body.is_empty();
+                    continue;
+                }
                 _ => continue,
             };
-            if computed && let Some(expr) = key.as_expression() {
-                self.lower_expression(interner, expr, places, operations, unsupported, false);
-                self.implicit_throw(interner, operations, expr.span());
-            }
+            may_throw_on_initialization |= !decorators.is_empty();
             for decorator in decorators {
                 self.lower_expression(
                     interner,
@@ -3077,7 +3091,29 @@ impl<'source> FunctionLowering<'source> {
                     false,
                 );
             }
+            if computed && let Some(expr) = key.as_expression() {
+                self.lower_expression(interner, expr, places, operations, unsupported, false);
+                self.implicit_throw(interner, operations, expr.span());
+            }
         }
+        // Static blocks and field initializers have their own call-site
+        // owners. After all computed keys, their failures and decorator
+        // application can still unwind the defining scope. Instance fields
+        // run only at construction.
+        if may_throw_on_initialization {
+            self.implicit_throw(interner, operations, class.span);
+        }
+    }
+
+    fn lower_class_expression(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        class: &Class<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        self.lower_class_definition(interner, class, places, operations, unsupported);
         let constructor = self.temporary_shape_typed(
             places,
             class.span,
@@ -5495,6 +5531,11 @@ export function flow(user, index, enabled) {
             "({...p})",
             "const T = class extends p {}",
             "const T = class { [key]() {} }",
+            "class T extends p {}",
+            "class T { [key]() {} }",
+            "class T { static x = p.value }",
+            "const T = class { static { throw p; } }",
+            "class T { static accessor x = p.value }",
             "const o = { [key]: p }",
             "const {a} = p",
             "let [x] = p",

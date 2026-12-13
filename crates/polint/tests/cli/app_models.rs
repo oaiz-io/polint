@@ -361,6 +361,12 @@ export function assign(p) { let a; try { [a] = p; localGuard(); } catch {} save(
 export function cleanup(p) { begin(); try { const [x] = p; release(); } catch {} }
 export function rhs(p) { let a; try { ({ a } = (localGuard(), p)); } catch {} save(); }
 export function fallback(p) { const { a = localGuard() } = p; save(); }
+function fail(): never { throw new Error(); }
+export function heritage() { try { class C extends fail() {} localGuard(); } catch {} save(); }
+export function field() { try { class C { static x = fail(); } localGuard(); } catch {} save(); }
+export function block() { try { const C = class { static { fail(); } }; localGuard(); } catch {} save(); }
+export function instance() { try { class C { x = fail(); } localGuard(); } catch {} save(); }
+export function staticCleanup() { begin(); try { class C { static { fail(); } } release(); } catch {} }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -388,10 +394,15 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         [
             "cleanup Heuristic",
             "cleanup Heuristic",
+            "cleanup Heuristic",
             "cleanup Unknown",
             "pkg#save Covered",
             "pkg#save Covered",
+            "pkg#save Covered",
             "pkg#save Unknown",
+            "pkg#save Violation",
+            "pkg#save Violation",
+            "pkg#save Violation",
             "pkg#save Violation",
             "pkg#save Violation",
             "pkg#save Violation",
