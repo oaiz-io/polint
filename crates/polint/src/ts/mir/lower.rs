@@ -8,8 +8,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BinaryOperator, BindingPattern, Class, ClassElement, Declaration,
     ExportDefaultDeclarationKind, Expression, FormalParameters, Function, FunctionBody,
-    LogicalOperator, MethodDefinition, MethodDefinitionKind, ObjectPropertyKind, Program,
-    PropertyKey, Statement, VariableDeclarator,
+    IdentifierReference, LogicalOperator, MethodDefinition, MethodDefinitionKind,
+    ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclarator,
 };
 use oxc_span::GetSpan;
 
@@ -677,13 +677,23 @@ impl TsMirLowering {
             &prepared,
         ));
 
+        // Resolve bindings only for files with reads under an exception
+        // handler. All bodies share the same Oxc scopes and parsed tree.
+        let semantic = std::cell::LazyCell::new(|| {
+            oxc_semantic::SemanticBuilder::new()
+                .build(parsed.program())
+                .semantic
+        });
+        let read_may_throw = |id: &IdentifierReference<'_>| {
+            !parsed.fully_parsed || identifier_may_throw(&semantic, id)
+        };
         if let Some(module_function) = matching_module_function(index, file.id, file.language) {
             let span = file.span_from_byte_range(0, file.source.len());
             let body = self.push_body(interner, index, file, module_function, span);
             let mut module_lowering = FunctionLowering::new(
                 interner,
                 file,
-                file.source.as_ref(),
+                &read_may_throw,
                 module_function.id,
                 &body,
                 closure_bodies.clone(),
@@ -702,7 +712,7 @@ impl TsMirLowering {
             let mut function_lowering = FunctionLowering::new(
                 interner,
                 file,
-                file.source.as_ref(),
+                &read_may_throw,
                 function_id,
                 &body,
                 closure_bodies.clone(),
@@ -1785,11 +1795,43 @@ fn binding_identifier_name(pattern: &BindingPattern<'_>) -> Option<String> {
     }
 }
 
+/// A lexical read can fail before the call that consumes its value. Use
+/// the resolved declaration so shadowing, hoisted functions and `var`
+/// bindings do not depend on textual name matching.
+fn identifier_may_throw(
+    semantic: &oxc_semantic::Semantic<'_>,
+    id: &IdentifierReference<'_>,
+) -> bool {
+    use oxc_ast::AstKind;
+    let Some(reference) = id.reference_id.get() else {
+        return true;
+    };
+    let reference = semantic.scoping().get_reference(reference);
+    let Some(symbol) = reference.symbol_id() else {
+        // `typeof missing` is safe, but `typeof laterLet` still throws.
+        let parent = semantic
+            .nodes()
+            .ancestors(reference.node_id())
+            .map(|node| node.kind())
+            .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)));
+        return !matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity")
+            && !matches!(parent, Some(AstKind::UnaryExpression(expr)) if expr.operator.is_typeof());
+    };
+    match semantic.symbol_declaration(symbol).kind() {
+        AstKind::VariableDeclarator(decl) => {
+            decl.kind.is_lexical() && id.span.start < decl.span.end
+        }
+        AstKind::Class(class) => id.span.start < class.span.end,
+        _ => false,
+    }
+}
+
 struct FunctionLowering<'source> {
     language: Language,
     file: FileId,
     source_file: &'source SourceFile,
     source: &'source str,
+    read_may_throw: &'source dyn Fn(&IdentifierReference<'_>) -> bool,
     function: FunctionId,
     body: MirBodyId,
     stable_context: PlaceStableContext,
@@ -1805,7 +1847,7 @@ impl<'source> FunctionLowering<'source> {
     fn new(
         interner: &crate::internal_core::StableKeyInterner,
         file: &'source SourceFile,
-        source: &'source str,
+        read_may_throw: &'source dyn Fn(&IdentifierReference<'_>) -> bool,
         function: FunctionId,
         body: &MirBody,
         closure_bodies: Rc<BTreeMap<(u32, u32), MirBodyId>>,
@@ -1815,7 +1857,8 @@ impl<'source> FunctionLowering<'source> {
             language: file.language,
             file: file.id,
             source_file: file,
-            source,
+            source: file.source.as_ref(),
+            read_may_throw,
             function,
             body: body.id,
             stable_context: PlaceStableContext::new(
@@ -2559,6 +2602,9 @@ impl<'source> FunctionLowering<'source> {
     ) -> Option<PlaceShape> {
         match expression {
             Expression::Identifier(identifier) => {
+                if self.control.handler.is_some() && (self.read_may_throw)(identifier) {
+                    self.implicit_throw(interner, operations, identifier.span);
+                }
                 self.lower_identifier(identifier.name.as_str(), places, assignment_destination)
             }
             Expression::StaticMemberExpression(member) => self.lower_static_member(

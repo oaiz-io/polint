@@ -78,7 +78,9 @@ The second command uses the specified release CLI and an SDK rule pack on
 each public app. Compare its JSON on the two CLI builds. The `package_exports`
 count covers named import edges. The broader `external` count also includes
 modeled targets such as client methods and global fetch. Divide `symbols` by
-`edges` for the unresolved share. The `exact_sites / calls` ratio is approximate
+`edges` for the share of edges targeting a symbol. Unresolved rows are
+absent from `CallGraph::edges()`, so a zero share does not imply that
+all call sites are closed. The `exact_sites / calls` ratio is approximate
 because `Functions` counts calls inside functions and the graph can contain
 module-level and synthetic sites. The census includes cold and warm time
 after a rule-host build on a stub, plus counts of complete flow answers and

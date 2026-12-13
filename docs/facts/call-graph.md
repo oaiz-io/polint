@@ -215,7 +215,10 @@ from `require("pkg")()`. Generic exports support one additional member
 step. For example, `require("axios").default.get(url)` gives
 `axios#default.default.get`. A dot inside a quoted export or property
 name is escaped as `%2E`, so the single export `"default.get"` gives
-`pkg#default%2Eget`. The engine follows aliases and statically
+`pkg#default%2Eget`. Export and property names must be nonempty and contain
+only letters, numbers, `_`, `-`, `$` or single dots. Names with spaces,
+percent signs or consecutive dots do not receive package labels.
+The engine follows aliases and statically
 named properties through the value flows it can see. Relative files resolved within the
 analysis retain their local targets.
 

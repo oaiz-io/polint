@@ -423,6 +423,49 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 }
 
 #[test]
+fn argument_evaluation_can_throw_before_a_guard_starts() {
+    let calls = check_rule(
+        r#"import { save } from "pkg";
+function localGuard(x: unknown) {}
+export function baseArg() { try { class C extends localGuard(x) {} } catch {} save(); const x = 1; }
+export function keyArg() { try { class C { [localGuard(x)]() {} } } catch {} save(); let x = 1; }
+export function shadow(x: number) { try { localGuard(x); const x = 1; } catch {} save(); }
+export function hoisted() { try { localGuard(x); } catch {} save(); var x = 1; }
+export function initialized() { const x = 1; try { localGuard(x); } catch {} save(); }
+export function missing() { try { localGuard(noSuchBinding); } catch {} save(); }
+export function typeofMissing() { try { localGuard(typeof noSuchBinding); } catch {} save(); }
+export function selfReference() { try { const x = localGuard(x); } catch {} save(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check guard arguments", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let query = GuardQuery::new(EventPattern::call("pkg#save"), GuardPattern::call_any(["localGuard"]));
+    for result in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+            format!("{:02} {:?}", result.range().start_line, result.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Violation",
+            "04 Violation",
+            "05 Violation",
+            "06 Covered",
+            "07 Covered",
+            "08 Violation",
+            "09 Covered",
+            "10 Violation",
+        ]
+    );
+}
+
+#[test]
 fn parameter_decorator_factories_are_calls_in_the_defining_scope() {
     let calls = edges(
         r#"import { inject, validate } from "decorators";

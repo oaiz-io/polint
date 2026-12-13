@@ -24,7 +24,7 @@ pub(super) struct Control {
     named: Vec<NamedTarget>,
     pub(super) cleanups: Vec<Cleanup>,
     pub(super) short_circuit: Option<Label>,
-    handler: Option<Label>,
+    pub(super) handler: Option<Label>,
 }
 
 struct NamedTarget {

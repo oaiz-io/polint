@@ -39,6 +39,13 @@ legacy TypeScript decorators on constructor and method parameters. The analysis
 allows this exceptional path even when a particular initializer is harmless.
 Instance initializers run during construction.
 
+A protected read can throw before a call starts, including when evaluating
+an argument. The analysis uses lexical scope and source order to recognize
+reads before a `let`, `const` or class declaration finishes. It also allows
+unbound names to throw, except for `typeof` checks and the standard values
+`undefined`, `NaN` and `Infinity`. Source order can overstate failures
+for closures invoked after initialization.
+
 `missing_guard` and `missing_cleanup` return violations. `guard_outcomes`
 returns one [`PolicyResult`] per protected operation, so *proved*, *refuted*,
 and *could not decide* are separate answers rather than presence or absence in
