@@ -209,7 +209,9 @@ name form the label. For example, `import { run as start } from "@scope/pkg/tool
 followed by `start()` gives `@scope/pkg/tools#run`. A default import or a
 direct call of a CommonJS export uses `#default`. A method on a default import keeps that segment, as in
 `axios#default.get`. Namespace and CommonJS members use the property name
-directly, as in `react#useEffect`. A dot inside a quoted export or property
+directly, as in `react#useEffect`. The CommonJS property named `default`
+uses `pkg#default.default` to distinguish `require("pkg").default()`
+from `require("pkg")()`. A dot inside a quoted export or property
 name is escaped as `%2E`, so the single export `"default.get"` gives
 `pkg#default%2Eget`. The engine follows aliases and statically
 named properties through the value flows it can see. Relative files resolved within the
@@ -241,8 +243,11 @@ Both kinds of JSX edges describe possible work by the renderer.
 | React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
 | Web platform | An unshadowed global `fetch` gives `External("platform#fetch")`. A parameter called `fetch` or an arbitrary object's `fetch` method does not select this model. |
 
-Scheduling means the function may run later. For example, React returns a
-memoized callback and a consumer may invoke it. No execution order, render,
+Scheduling means the function may run later. React's `useCallback` returns
+a memoized function without invoking or scheduling it. The model includes a
+conservative registration edge for possible use by a consumer, even when
+the return value is discarded. A later call through that value can have its
+own edge to the original target. No execution order, render,
 event delivery or route match is guaranteed. JSX event props use the
 `on` plus uppercase-letter convention, including on custom components.
 Computed keys, opaque spreads, wrapper functions and callbacks whose values

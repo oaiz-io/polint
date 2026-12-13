@@ -51,6 +51,11 @@ impl Boundary {
                 Some(Self::CommonJs(format!("{pkg}#default").into()))
             }
             Self::Namespace(pkg) => Some(Self::Export(format!("{pkg}#{name}").into())),
+            // The callable module.exports and its own "default" property
+            // can be distinct functions.
+            Self::CommonJs(path) if name == "default" => {
+                Some(Self::Export(format!("{path}.default").into()))
+            }
             Self::CommonJs(path) => {
                 let pkg = path.strip_suffix("#default")?;
                 Some(Self::Export(format!("{pkg}#{name}").into()))
