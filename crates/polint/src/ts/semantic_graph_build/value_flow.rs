@@ -17,7 +17,9 @@ use std::fmt::Write as _;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::analysis_api::{FunctionFact, ImportSyntax, ResolutionStatus};
+use crate::analysis_api::{
+    FunctionFact, ImportSyntax, ResolutionStatus, is_synthetic_ts_js_module_function,
+};
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::platform;
 use crate::analysis_neutral::ids::SemanticNodeId;
@@ -139,7 +141,9 @@ impl GraphBuilder {
 
         let mut nodes = BTreeMap::<FileId, FileNodes<'_>>::new();
         for function in db.functions() {
-            if !function.language.is_ts_family() {
+            // A whole-file declaration shares its span with the synthetic
+            // module. Only the declaration is a callable value.
+            if !function.language.is_ts_family() || is_synthetic_ts_js_module_function(function) {
                 continue;
             }
             let key = function_node_key(db, function);
