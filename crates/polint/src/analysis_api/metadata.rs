@@ -858,25 +858,34 @@ fn push_length_prefixed_path(buffer: &mut String, value: &str) {
     buffer.push_str(rest);
 }
 
+#[inline]
 fn push_decimal(buffer: &mut String, value: usize) {
-    let mut digits = [0_u8; 20];
-    let mut index = digits.len();
-    let mut value = value;
-    loop {
-        index -= 1;
-        digits[index] = b'0' + u8::try_from(value % 10).expect("a decimal digit fits in a byte");
-        value /= 10;
-        if value == 0 {
-            break;
+    // Family names, field labels and compacted digests all have one or
+    // two digits in their length prefix. Write those directly as ASCII.
+    if value < 100 {
+        if value >= 10 {
+            buffer.push(char::from(b'0' + (value / 10) as u8));
         }
+        buffer.push(char::from(b'0' + (value % 10) as u8));
+    } else {
+        use std::fmt::Write as _;
+        write!(buffer, "{value}").expect("writing to a String cannot fail");
     }
-    buffer.push_str(std::str::from_utf8(&digits[index..]).expect("decimal digits are ASCII"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::internal_core::stable_key_for_test;
+
+    #[test]
+    fn stable_key_length_prefixes_match_decimal_formatting() {
+        for len in (0..=101).chain([999, 1000, usize::MAX]) {
+            let mut prefix = String::from("key|");
+            push_decimal(&mut prefix, len);
+            assert_eq!(prefix, format!("key|{len}"));
+        }
+    }
 
     #[test]
     fn deep_families_embed_long_part_values_by_digest_and_others_verbatim() {

@@ -552,7 +552,7 @@ fn refined_edge_from_solver_edge<'a>(
     let site = if modeled {
         model_site?
     } else {
-        index.callsite_for_solver_edge(interner, edge)?
+        index.callsite_for_solver_edge(edge)?
     };
     if site.caller != caller {
         return None;
@@ -607,14 +607,16 @@ fn refined_edge_from_solver_edge<'a>(
 
 struct SolverProjectionIndex<'a> {
     platform: HashMap<StableKeyId, &'a str>,
-    callsite_by_node: BTreeMap<crate::analysis_neutral::ids::SemanticNodeId, &'a CallSiteFact>,
-    function_by_node: BTreeMap<crate::analysis_neutral::ids::SemanticNodeId, FunctionId>,
-    callsite_by_stable_key: BTreeMap<String, &'a CallSiteFact>,
+    callsite_by_node: HashMap<crate::analysis_neutral::ids::SemanticNodeId, &'a CallSiteFact>,
+    function_by_node: HashMap<crate::analysis_neutral::ids::SemanticNodeId, FunctionId>,
+    // The host and the solver share one interner for this run. Only use
+    // these handles for lookup, never for output ordering or persistence.
+    callsite_by_stable_key: HashMap<StableKeyId, &'a CallSiteFact>,
     /// The call site of each callsite node, by the node's stable key. A
     /// derived edge names the node of the site it was derived at, and also
     /// the calls whose bindings carried the target there, which are other
     /// sites: the node decides.
-    callsite_by_node_key: BTreeMap<String, &'a CallSiteFact>,
+    callsite_by_node_key: HashMap<StableKeyId, &'a CallSiteFact>,
 }
 
 impl<'a> SolverProjectionIndex<'a> {
@@ -637,7 +639,7 @@ impl<'a> SolverProjectionIndex<'a> {
             .call_sites()
             .iter()
             .map(|site| (site.id, site))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         let callsite_id_by_node = db
             .semantic_nodes()
             .iter()
@@ -647,7 +649,7 @@ impl<'a> SolverProjectionIndex<'a> {
                 };
                 Some((node.id, callsite))
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         let callsite_by_node_key = db
             .semantic_nodes()
             .iter()
@@ -656,14 +658,14 @@ impl<'a> SolverProjectionIndex<'a> {
                     return None;
                 };
                 let site = callsite_by_id.get(&callsite).copied()?;
-                Some((db.resolve_stable_key(node.stable_key).to_string(), site))
+                Some((node.stable_key, site))
             })
             .collect();
         let mut callsite_by_stable_key = db
             .call_sites()
             .iter()
-            .map(|site| (db.resolve_stable_key(site.stable_key).to_string(), site))
-            .collect::<BTreeMap<_, _>>();
+            .map(|site| (site.stable_key, site))
+            .collect::<HashMap<_, _>>();
         let mut platform = HashMap::new();
         for constraint in db.semantic_constraints() {
             if let ConstraintKind::ModelEdge { evidence, .. } = &constraint.kind
@@ -686,18 +688,14 @@ impl<'a> SolverProjectionIndex<'a> {
             else {
                 continue;
             };
-            callsite_by_stable_key.insert(
-                db.resolve_stable_key(constraint.stable_key).to_string(),
-                site,
-            );
+            callsite_by_stable_key.insert(constraint.stable_key, site);
         }
         let join = GoSemanticJoinIndex::build(db, go_semantic_functions);
         for callsite in go_semantic_callsites {
             let Some(site) = core_callsite_for_go_semantic_callsite(db, &join, callsite) else {
                 continue;
             };
-            callsite_by_stable_key
-                .insert(db.resolve_stable_key(callsite.stable_key).to_string(), site);
+            callsite_by_stable_key.insert(callsite.stable_key, site);
         }
         let callsite_by_node = callsite_id_by_node
             .iter()
@@ -712,17 +710,12 @@ impl<'a> SolverProjectionIndex<'a> {
         }
     }
 
-    fn callsite_for_solver_edge(
-        &self,
-        interner: &StableKeyInterner,
-        edge: &DerivedEdgeFact,
-    ) -> Option<&'a CallSiteFact> {
-        let site_by = |index: &BTreeMap<String, &'a CallSiteFact>| {
-            edge.provenance.contributing_facts.iter().find_map(|fact| {
-                index
-                    .get(interner.resolve(fact.stable_key).as_ref())
-                    .copied()
-            })
+    fn callsite_for_solver_edge(&self, edge: &DerivedEdgeFact) -> Option<&'a CallSiteFact> {
+        let site_by = |index: &HashMap<StableKeyId, &'a CallSiteFact>| {
+            edge.provenance
+                .contributing_facts
+                .iter()
+                .find_map(|fact| index.get(&fact.stable_key).copied())
         };
         site_by(&self.callsite_by_node_key).or_else(|| site_by(&self.callsite_by_stable_key))
     }

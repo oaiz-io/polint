@@ -32,16 +32,14 @@ use crate::analysis_neutral::adaptation::store::AdaptationModelStore;
 use crate::analysis_neutral::ids::{ObjectTokenId, PlaceId, SemanticNodeId};
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::semantic_graph::build::TS_DIRECT_BINDING_ORIGIN;
-use crate::analysis_neutral::semantic_graph::build::{
-    function_node_key, node_key_from_identity, place_node_key,
-};
+use crate::analysis_neutral::semantic_graph::build::{node_key_from_identity, place_node_key};
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 #[cfg(all(test, feature = "lang-typescript"))]
 use crate::analysis_neutral::semantic_graph::facts::SemanticPrecision;
 use crate::analysis_neutral::semantic_graph::facts::{EdgeKind, NodeKind};
 use crate::analysis_neutral::semantic_graph::store::SemanticGraphOutput;
 use crate::analysis_neutral::stable_key::semantic_stable_key;
-use crate::internal_core::{FileId, ResolvedImportId, StableKeyInterner};
+use crate::internal_core::{FileId, FunctionId, ResolvedImportId, StableKeyInterner};
 use crate::ts::binding::direct::{
     ModuleBindingIndex, TsDirectBindingModuleFile, TsDirectBindingModuleInput,
 };
@@ -176,13 +174,14 @@ fn build_semantic_graph_with_inputs<H: AnalysisHost>(
     builder.project_nodes(db);
     builder.project_call_edges_and_constraints(db);
     project_additional_facts(db, &mut builder.inner);
-    builder.project_ts_direct_bindings(db, ts_direct_bindings);
-    builder.project_ts_object_model(db, object_model);
+    let direct = TsDirectBindingNodeContext::new(db, &builder);
+    builder.project_ts_direct_bindings(db, ts_direct_bindings, &direct);
+    builder.project_ts_object_model(db, object_model, direct);
     builder.project_adaptation_models(interner, adaptation_models);
     builder.project_member_of_edges(db);
     builder.project_value_constraints(db);
-    builder.project_ts_function_places(db);
-    builder.project_ts_value_flows(db, ts_analyses);
+    let places = builder.project_ts_function_places(db);
+    builder.project_ts_value_flows(db, ts_analyses, places);
     // TypeConstraint intentionally emits zero rows in this pass (see module docs).
     // The base places for access-path projections are already projected as nodes
     // above.
@@ -475,6 +474,12 @@ struct GraphBuilder {
     inner: crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
 }
 
+struct FunctionPlaces {
+    node: SemanticNodeId,
+    this: SemanticNodeId,
+    ret: SemanticNodeId,
+}
+
 impl GraphBuilder {
     fn intern_node(
         &mut self,
@@ -504,10 +509,6 @@ impl GraphBuilder {
         self.inner.push_constraint(interner, kind, identity);
     }
 
-    fn node_for_key(&self, interner: &StableKeyInterner, key: &str) -> Option<SemanticNodeId> {
-        self.inner.node_for_key(interner, key)
-    }
-
     fn project_nodes(&mut self, db: &impl AnalysisHost) {
         self.inner.project_nodes(db);
     }
@@ -531,14 +532,17 @@ impl GraphBuilder {
         &mut self,
         db: &impl AnalysisHost,
         bindings: &[TsDirectBindingFact],
+        context: &TsDirectBindingNodeContext<'_>,
     ) {
+        if bindings.is_empty() {
+            return;
+        }
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
         // Semantic-graph-only projection: TS direct binding rows emit
         // CopyEdge/CallConstraint rows here and do not create CallTargetFact rows.
         // The calls/refined-calls contract remains owned by analysis::calls; direct TS
         // bindings are not part of that fact family.
-        let context = TsDirectBindingNodeContext::new(interner, db, self);
         let across_packages = imports_across_packages(db);
         for binding in bindings {
             if binding.status != TsDirectBindingStatus::Resolved {
@@ -593,6 +597,7 @@ impl GraphBuilder {
         &mut self,
         db: &impl AnalysisHost,
         object_model: &TsObjectModelOutput,
+        direct: TsDirectBindingNodeContext<'_>,
     ) {
         // Every projection below walks one of these lists; without any rows there
         // is nothing to project, and the lookup context indexes every MIR place.
@@ -606,7 +611,7 @@ impl GraphBuilder {
         }
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
-        let context = TsObjectModelNodeContext::new(interner, db, self, object_model);
+        let context = TsObjectModelNodeContext::new(interner, db, direct, object_model);
 
         for allocation in &object_model.allocations {
             if !is_lowerable_object_model_status(&allocation.status) {
@@ -766,21 +771,24 @@ impl GraphBuilder {
     /// `SummaryProjected`: it merges every path of the function and leaves out
     /// returned values that lower to no place, so a call result read through
     /// it is never an exact claim.
-    fn project_ts_function_places(&mut self, db: &impl AnalysisHost) {
+    fn project_ts_function_places(
+        &mut self,
+        db: &impl AnalysisHost,
+    ) -> foldhash::HashMap<FunctionId, FunctionPlaces> {
         use crate::analysis_neutral::mir_op::{MirOperationKind, MirValue};
         use crate::analysis_neutral::points_to::facts::PointsToPrecision;
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
-        let mut returns = BTreeMap::new();
+        let mut places = foldhash::HashMap::default();
         for function in db.functions() {
             if !function.language.is_ts_family() {
                 continue;
             }
-            let key = function_node_key(db, function);
-            if self.node_for_key(interner, &key).is_none() {
+            let Some(node) = self.inner.function_node(function.id) else {
                 continue;
-            }
-            self.inner.intern_node(
+            };
+            let key = interner.resolve(self.inner.node_key_for(node));
+            let this = self.inner.intern_node(
                 interner,
                 NodeKind::FunctionThis(function.id),
                 node_key_from_identity("function_this", &key),
@@ -790,10 +798,10 @@ impl GraphBuilder {
                 NodeKind::FunctionReturn(function.id),
                 node_key_from_identity("function_return", &key),
             );
-            returns.insert(function.id, ret);
+            places.insert(function.id, FunctionPlaces { node, this, ret });
         }
-        if returns.is_empty() {
-            return;
+        if places.is_empty() {
+            return places;
         }
         let function_by_body = db
             .mir_bodies()
@@ -822,10 +830,10 @@ impl GraphBuilder {
                 },
                 _ => continue,
             };
-            let (Some(&ret), Some(stable)) = (
+            let (Some(function), Some(stable)) = (
                 function_by_body
                     .get(&operation.body)
-                    .and_then(|function| returns.get(function)),
+                    .and_then(|function| places.get(function)),
                 place_key_by_id.get(&place),
             ) else {
                 continue;
@@ -837,11 +845,15 @@ impl GraphBuilder {
             );
             self.inner.push_constraint_with_precision(
                 interner,
-                ConstraintKind::CopyEdge { dst: ret, src },
+                ConstraintKind::CopyEdge {
+                    dst: function.ret,
+                    src,
+                },
                 &interner.resolve(operation.stable_key),
                 PointsToPrecision::SummaryProjected,
             );
         }
+        places
     }
 
     fn into_output(self) -> SemanticGraphOutput {
@@ -868,11 +880,7 @@ struct TsDirectBindingNodeContext<'a> {
 }
 
 impl<'a> TsDirectBindingNodeContext<'a> {
-    fn new(
-        interner: &StableKeyInterner,
-        db: &'a impl AnalysisHost,
-        builder: &GraphBuilder,
-    ) -> Self {
+    fn new(db: &'a impl AnalysisHost, builder: &GraphBuilder) -> Self {
         let file_by_relative_path = db
             .files()
             .iter()
@@ -883,8 +891,7 @@ impl<'a> TsDirectBindingNodeContext<'a> {
             .call_sites()
             .iter()
             .filter_map(|site| {
-                let key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
-                let node = builder.node_for_key(interner, &key)?;
+                let node = builder.inner.callsite_node(site.id)?;
                 Some(((site.file, site.span.start_byte, site.span.end_byte), node))
             })
             .collect();
@@ -892,8 +899,7 @@ impl<'a> TsDirectBindingNodeContext<'a> {
         let mut function_nodes_by_location =
             BTreeMap::<(FileId, u32, u32), Vec<(String, SemanticNodeId)>>::new();
         for function in db.functions() {
-            let key = function_node_key(db, function);
-            let Some(node) = builder.node_for_key(interner, &key) else {
+            let Some(node) = builder.inner.function_node(function.id) else {
                 continue;
             };
             function_nodes_by_location
@@ -956,11 +962,10 @@ struct TsObjectModelNodeContext<'a> {
 impl<'a> TsObjectModelNodeContext<'a> {
     fn new(
         interner: &StableKeyInterner,
-        db: &'a impl AnalysisHost,
-        builder: &GraphBuilder,
+        db: &impl AnalysisHost,
+        direct: TsDirectBindingNodeContext<'a>,
         object_model: &TsObjectModelOutput,
     ) -> Self {
-        let direct = TsDirectBindingNodeContext::new(interner, db, builder);
         let view = interner.read_view();
         let mut unique_allocations = BTreeMap::new();
         for allocation in &object_model.allocations {
@@ -1491,6 +1496,35 @@ mod tests {
             unresolved: Vec::new(),
         })
         .expect("call replace");
+    }
+
+    #[test]
+    fn projected_handles_match_source_nodes_and_skip_excluded_languages() {
+        let db = fixture_db();
+        let site = &db.call_sites()[0];
+        let mut builder = GraphBuilder::default();
+        builder.project_nodes(&db);
+        let caller = builder.inner.function_node(site.caller).unwrap();
+        let call = builder.inner.callsite_node(site.id).unwrap();
+        builder.project_call_edges_and_constraints(&db);
+        let graph = builder.into_output();
+        assert_eq!(
+            graph.nodes[caller.0 as usize].kind,
+            NodeKind::Function(site.caller)
+        );
+        assert_eq!(
+            graph.nodes[call.0 as usize].kind,
+            NodeKind::Callsite(site.id)
+        );
+        assert!(graph.edges.iter().any(|edge| edge.kind == EdgeKind::Call
+            && edge.source == caller
+            && edge.target == call));
+
+        let mut excluded = GraphBuilder::default();
+        excluded.inner.exclude_language(site.language);
+        excluded.project_nodes(&db);
+        assert_eq!(excluded.inner.function_node(site.caller), None);
+        assert_eq!(excluded.inner.callsite_node(site.id), None);
     }
 
     #[test]

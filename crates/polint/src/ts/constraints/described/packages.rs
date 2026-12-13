@@ -44,7 +44,13 @@ impl Boundary {
         let name = field.strip_prefix("exact:").filter(|p| valid_part(p))?;
         // Dots in quoted exports belong to a single segment. A literal
         // percent sign is outside valid_part, so this escape is injective.
-        let name = name.replace('.', "%2E");
+        let escaped;
+        let name = if name.contains('.') {
+            escaped = name.replace('.', "%2E");
+            &escaped
+        } else {
+            name
+        };
         match self {
             // CommonJS module.exports can itself be callable, unlike an
             // ESM namespace. Its named properties are package exports too.

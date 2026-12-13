@@ -553,7 +553,7 @@ fn project_constraints(
     interner: &crate::internal_core::StableKeyInterner,
     inputs: &TsPointsToInputs,
 ) -> Vec<PointsToConstraintFact> {
-    let mut projected = Vec::new();
+    let mut projected = Vec::with_capacity(inputs.constraints.len());
     for (&object, &(node, node_stable_key)) in &inputs.callable_objects {
         // A copy holds its own object; see `ConstraintKind::FunctionCopy`.
         if object != object_for_node(node) {

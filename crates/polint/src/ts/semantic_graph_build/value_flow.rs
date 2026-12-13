@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -25,10 +26,10 @@ use crate::analysis_neutral::adaptation::platform;
 use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::PointsToPrecision;
-use crate::analysis_neutral::semantic_graph::build::{function_node_key, node_key_from_identity};
+use crate::analysis_neutral::semantic_graph::build::node_key_from_identity;
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
-use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
+use crate::internal_core::{FileId, FunctionId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
     Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
@@ -38,13 +39,15 @@ use crate::ts::constraints::{
     lower_ts_source_value_flows,
 };
 
-use super::{GraphBuilder, TsFileAnalysis};
+use super::{FunctionPlaces, GraphBuilder, TsFileAnalysis};
 
 /// A function node of one file, with the key its signature places derive from.
 struct FunctionNode<'a> {
     function: &'a FunctionFact,
     node: SemanticNodeId,
-    key: String,
+    this: SemanticNodeId,
+    ret: SemanticNodeId,
+    key: Arc<str>,
 }
 
 /// A copy of a function made for one call site: the place that holds the
@@ -116,6 +119,7 @@ impl GraphBuilder {
         &mut self,
         db: &impl AnalysisHost,
         ts_analyses: Option<&[TsFileAnalysis]>,
+        places: HashMap<FunctionId, FunctionPlaces>,
     ) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
@@ -146,10 +150,10 @@ impl GraphBuilder {
             if !function.language.is_ts_family() || is_synthetic_ts_js_module_function(function) {
                 continue;
             }
-            let key = function_node_key(db, function);
-            let Some(node) = self.node_for_key(interner, &key) else {
+            let Some(&FunctionPlaces { node, this, ret }) = places.get(&function.id) else {
                 continue;
             };
+            let key = interner.resolve(self.inner.node_key_for(node));
             nodes
                 .entry(function.file)
                 .or_default()
@@ -159,9 +163,12 @@ impl GraphBuilder {
                 .push(FunctionNode {
                     function,
                     node,
+                    this,
+                    ret,
                     key,
                 });
         }
+        drop(places);
         for &(file, _) in &flows {
             nodes.entry(file).or_default();
         }
@@ -170,8 +177,7 @@ impl GraphBuilder {
             if !site.language.is_ts_family() {
                 continue;
             }
-            let key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
-            let Some(node) = self.node_for_key(interner, &key) else {
+            let Some(node) = self.inner.callsite_node(site.id) else {
                 continue;
             };
             let span = (site.span.start_byte, site.span.end_byte);
@@ -618,26 +624,24 @@ impl FileProjection<'_, '_> {
                 call: function.invocable.call,
                 construct: function.invocable.construct,
             });
-            let ret = self.signature_node(node, "function_return", None);
-            self.pending.returns.insert(ret);
-            let this = self.signature_node(node, "function_this", None);
+            self.pending.returns.insert(node.ret);
             self.push(ConstraintKind::CopyEdge {
-                dst: ret,
+                dst: node.ret,
                 src: prim,
             });
             self.push(ConstraintKind::CopyEdge {
-                dst: this,
+                dst: node.this,
                 src: prim,
             });
             for position in 0..function.params {
-                let param = self.signature_node(node, "function_param", Some(position));
+                let param = self.var(FlowVar::Param(function.span, position), false);
                 self.push(ConstraintKind::CopyEdge {
                     dst: param,
                     src: prim,
                 });
             }
             if flows.rests.contains(&function.span) {
-                let rest = self.signature_node(node, "function_rest", None);
+                let rest = self.var(FlowVar::Rest(function.span), false);
                 self.push(ConstraintKind::CopyEdge {
                     dst: rest,
                     src: prim,
@@ -1161,48 +1165,35 @@ impl FileProjection<'_, '_> {
                 None => self.var(missing, written),
             },
             FlowVar::Param(span, position) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_param", Some(position)),
+                Some(function) => self.builder.intern_node(
+                    self.interner,
+                    NodeKind::FunctionParam(function.function.id, position),
+                    node_key_from_identity(
+                        "function_param",
+                        &format!("{}#{position}", function.key),
+                    ),
+                ),
                 None => self.var(missing, written),
             },
             FlowVar::This(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_this", None),
+                Some(function) => function.this,
                 None => self.var(missing, written),
             },
             FlowVar::Return(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_return", None),
+                Some(function) => function.ret,
                 None => self.var(missing, written),
             },
             FlowVar::Rest(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_rest", None),
+                Some(function) => self.builder.intern_node(
+                    self.interner,
+                    NodeKind::FunctionRest(function.function.id),
+                    node_key_from_identity("function_rest", &function.key),
+                ),
                 None => self.var(missing, written),
             },
         };
         self.places.insert((var, written), node);
         node
-    }
-
-    /// A parameter, `this` or return place of a function node.
-    fn signature_node(
-        &mut self,
-        function: &FunctionNode<'_>,
-        kind: &str,
-        position: Option<u8>,
-    ) -> SemanticNodeId {
-        let id = function.function.id;
-        let (node_kind, identity) = match (kind, position) {
-            ("function_param", Some(position)) => (
-                NodeKind::FunctionParam(id, position),
-                format!("{}#{position}", function.key),
-            ),
-            ("function_this", _) => (NodeKind::FunctionThis(id), function.key.clone()),
-            ("function_rest", _) => (NodeKind::FunctionRest(id), function.key.clone()),
-            _ => (NodeKind::FunctionReturn(id), function.key.clone()),
-        };
-        self.builder.intern_node(
-            self.interner,
-            node_kind,
-            node_key_from_identity(kind, &identity),
-        )
     }
 
     fn object_place(&mut self, file: usize, object: Obj) -> SemanticNodeId {

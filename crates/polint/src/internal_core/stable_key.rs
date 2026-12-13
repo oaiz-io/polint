@@ -386,12 +386,8 @@ impl StableKeyInterner {
         }
         let base = self.base();
         let mut state = self.write();
-        if let Some(id) = state.find(base, hash, key) {
-            return (id, Arc::clone(state.text(base, id)));
-        }
-        let text: Arc<str> = Arc::from(key);
-        let id = state.push_from(base, hash, Arc::clone(&text));
-        (id, text)
+        let id = state.intern_str(base, hash, key);
+        (id, Arc::clone(state.text(base, id)))
     }
 
     /// Number of distinct keys interned so far.
