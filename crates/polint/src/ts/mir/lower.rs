@@ -353,7 +353,19 @@ fn lower_control_flow(
                             value: value.clone(),
                             resume: drafts[resume].id,
                         });
-                        current = resume;
+                        // A rejected await or a throw into a suspended generator
+                        // resumes exceptionally before the result is consumed.
+                        if let Some(target) = handler {
+                            let normal = push_block_draft(&mut drafts, blocks.len(), body.id);
+                            drafts[resume].terminator = Some(MirTerminatorKind::Jump {
+                                kind: JumpKind::ImplicitThrow,
+                                target: drafts[target].id,
+                                fallthrough: Some(drafts[normal].id),
+                            });
+                            current = normal;
+                        } else {
+                            current = resume;
+                        }
                     }
                 }
             }
@@ -3245,6 +3257,7 @@ impl<'source> FunctionLowering<'source> {
             evidence: format!("#{}", private.field.name),
         });
         shape.key = self.insert_shape(places, &shape);
+        self.implicit_throw(interner, operations, private.span);
         self.insert_temporary(places, private.span, PlaceStatus::Partial);
         Some(shape)
     }
@@ -3442,6 +3455,7 @@ impl<'source> FunctionLowering<'source> {
             .projections
             .push(PlaceProjection::Property(member.property.name.to_string()));
         shape.key = self.insert_shape(places, &shape);
+        self.implicit_throw(interner, operations, member.span);
         self.insert_temporary(places, member.span, PlaceStatus::Partial);
         Some(shape)
     }
@@ -3492,6 +3506,7 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
+        self.implicit_throw(interner, operations, member.span);
         self.insert_temporary(places, member.span, PlaceStatus::Partial);
         Some(shape)
     }
@@ -5361,6 +5376,54 @@ export function flow(user, index, enabled) {
                 .iter()
                 .any(|terminator| matches!(terminator.kind, MirTerminatorKind::Return { .. }))
         );
+    }
+
+    #[test]
+    fn protected_reads_and_rejected_awaits_unwind_before_the_next_assignment() {
+        for expression in ["await p", "p.value", "p[key]", "p?.value"] {
+            for handler in ["catch { report(s); }", "finally { report(s); }"] {
+                let source = format!(
+                    "export async function f(p, key) {{ let s = 0; try {{ s = 1; {expression}; s = 2; }} {handler} }}"
+                );
+                let (output, _) = lower("src/unwind.ts", &source);
+                let assignment = |prefix: &str| {
+                    output
+                        .blocks
+                        .iter()
+                        .find(|block| {
+                            block.statements.iter().any(|id| {
+                                let op = output.statements[id.0 as usize].operation;
+                                let span =
+                                    &output.operations.iter().find(|o| o.id == op).unwrap().span;
+                                source[span.start_byte as usize..span.end_byte as usize]
+                                    .starts_with(prefix)
+                            })
+                        })
+                        .expect("assignment in the protected block")
+                };
+                let block = assignment("s = 1");
+                let terminator =
+                    |block: &MirBlock| &output.terminators[block.terminator.0 as usize].kind;
+                let next = match terminator(block) {
+                    MirTerminatorKind::Suspend { resume, .. } => &output.blocks[resume.0 as usize],
+                    MirTerminatorKind::Branch { then_target, .. } => {
+                        &output.blocks[then_target.0 as usize]
+                    }
+                    _ => block,
+                };
+                assert!(
+                    matches!(terminator(next), MirTerminatorKind::Jump {
+                    kind: JumpKind::ImplicitThrow,
+                    fallthrough: Some(normal), target,
+                } if normal != target),
+                    "{expression} in {handler}"
+                );
+                assert!(
+                    next.id != assignment("s = 2").id,
+                    "next assignment must be on the success path"
+                );
+            }
+        }
     }
 
     #[test]

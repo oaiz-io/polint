@@ -85,6 +85,22 @@ impl FunctionLowering<'_> {
         );
     }
 
+    pub(super) fn implicit_throw(
+        &self,
+        interner: &StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: OxcSpan,
+    ) {
+        if let Some(target) = self.control.handler {
+            self.step(
+                interner,
+                operations,
+                span,
+                Step::MayJump(target, JumpKind::ImplicitThrow),
+            );
+        }
+    }
+
     /// The target of a loop or switch is allocated on entry. Only cleanups
     /// entered after that point are crossed. A return leaves every region.
     pub(super) fn jump_out(
@@ -368,17 +384,9 @@ impl FunctionLowering<'_> {
         let handler = catch.or(failure);
         self.control.handler = handler;
         self.step(interner, operations, span, Step::Handler(handler));
-        // Calls and explicit throws have their own unwind edges. Operations
-        // such as property reads and await can also fail, so catch remains
-        // possible even in a block with no call.
-        if let Some(target) = handler {
-            self.step(
-                interner,
-                operations,
-                statement.block.span,
-                Step::MayJump(target, JumpKind::ImplicitThrow),
-            );
-        }
+        // Keep an entry edge for implicit operations without explicit MIR,
+        // such as coercion. Reads and suspensions also branch at their use.
+        self.implicit_throw(interner, operations, statement.block.span);
         self.lower_statements(
             interner,
             &statement.block.body,
