@@ -8,14 +8,19 @@ fn app(ctx: &mut RuleCtx<'_>, functions: Functions<'_>, graph: CallGraph<'_>) ->
     };
     let calls: usize = functions.iter().map(|f| f.calls.len()).sum();
     let mut exact = BTreeSet::new();
-    let (mut edges, mut external, mut symbols) = (0, 0, 0);
+    let (mut edges, mut external, mut package_exports, mut symbols) = (0, 0, 0, 0);
     for edge in graph.edges() {
         edges += 1;
         if edge.precision == CallEdgePrecision::Exact {
             exact.insert((edge.file, edge.span.start_byte, edge.span.end_byte));
         }
         match edge.callee {
-            CallGraphCallee::External(_) => external += 1,
+            CallGraphCallee::External(label) => {
+                external += 1;
+                if edge.algorithm == CallEdgeAlgorithm::Syntactic && label.contains('#') {
+                    package_exports += 1;
+                }
+            }
             CallGraphCallee::Symbol(_) => symbols += 1,
             _ => {}
         }
@@ -24,7 +29,10 @@ fn app(ctx: &mut RuleCtx<'_>, functions: Functions<'_>, graph: CallGraph<'_>) ->
         ctx.rule_id(),
         ctx.file_path(anchor.file),
         anchor.span.diagnostic_range(),
-        format!("{calls} {edges} {external} {symbols} {}", exact.len()),
+        format!(
+            "{calls} {edges} {external} {symbols} {} {package_exports}",
+            exact.len()
+        ),
     ));
     Ok(())
 }

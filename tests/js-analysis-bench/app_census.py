@@ -10,7 +10,7 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-COUNTERS = ('calls', 'edges', 'external', 'symbols', 'exact_sites')
+COUNTERS = ('calls', 'edges', 'external', 'symbols', 'exact_sites', 'package_exports')
 
 
 def stage(source, root):

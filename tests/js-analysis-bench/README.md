@@ -75,8 +75,9 @@ applications pinned by Git commit, SHA-256 and SHA-512. The tune set contains
 recording.
 
 The second command uses the specified release CLI and an SDK rule pack on
-each public app. Compare its JSON on the two CLI builds. It counts external
-edges, unresolved symbol edges and distinct exact sites. Divide `symbols` by
+each public app. Compare its JSON on the two CLI builds. The `package_exports`
+count covers named import edges. The broader `external` count also includes
+modeled targets such as client methods and global fetch. Divide `symbols` by
 `edges` for the unresolved share. The `exact_sites / calls` ratio is approximate
 because `Functions` counts calls inside functions and the graph can contain
 module-level and synthetic sites. The census includes cold and warm time
