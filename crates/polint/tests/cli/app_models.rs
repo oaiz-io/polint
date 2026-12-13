@@ -328,6 +328,11 @@ export function uncertain(flag: boolean) {
 export function later() { useEffect(save, []); useEffect(begin, []); }
 function localGuard() {}
 export function first() { try { localGuard(); } catch {} save(); }
+export function decl(p) { try { const { a } = p; localGuard(); } catch {} save(); }
+export function assign(p) { let a; try { [a] = p; localGuard(); } catch {} save(); }
+export function cleanup(p) { begin(); try { const [x] = p; release(); } catch {} }
+export function rhs(p) { let a; try { ({ a } = (localGuard(), p)); } catch {} save(); }
+export function fallback(p) { const { a = localGuard() } = p; save(); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -354,9 +359,14 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         calls,
         [
             "cleanup Heuristic",
+            "cleanup Heuristic",
             "cleanup Unknown",
             "pkg#save Covered",
+            "pkg#save Covered",
             "pkg#save Unknown",
+            "pkg#save Violation",
+            "pkg#save Violation",
+            "pkg#save Violation",
             "pkg#write Unknown",
             "pkg#write Violation",
         ]

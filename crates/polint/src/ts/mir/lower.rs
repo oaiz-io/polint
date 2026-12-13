@@ -2192,14 +2192,7 @@ impl<'source> FunctionLowering<'source> {
     ) {
         for parameter in &parameters.items {
             if let Some(initializer) = &parameter.initializer {
-                self.lower_expression(
-                    interner,
-                    initializer,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
+                self.lower_default(interner, initializer, places, operations, unsupported);
             }
             self.lower_binding_pattern_expressions(
                 interner,
@@ -2220,6 +2213,33 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    /// A binding only evaluates its default when its input is undefined.
+    fn lower_default(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        initializer: &Expression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        let done = self.control.label();
+        self.push_branch(
+            interner,
+            operations,
+            initializer.span(),
+            ControlShape::Guard(done),
+        );
+        self.lower_expression(
+            interner,
+            initializer,
+            places,
+            operations,
+            unsupported,
+            false,
+        );
+        self.step(interner, operations, initializer.span(), Step::Label(done));
+    }
+
     /// Defaults (`{a = f()}`) and computed keys (`{[k()]: a}`) of a binding
     /// pattern, lowered for their operations only.
     fn lower_binding_pattern_expressions(
@@ -2233,6 +2253,9 @@ impl<'source> FunctionLowering<'source> {
         match pattern {
             BindingPattern::BindingIdentifier(_) => {}
             BindingPattern::ObjectPattern(object) => {
+                // Even an empty object pattern rejects a nullish value before
+                // any computed key runs. Each later read can invoke a getter.
+                self.implicit_throw(interner, operations, object.span);
                 for property in &object.properties {
                     if property.computed
                         && let Some(key) = property.key.as_expression()
@@ -2246,6 +2269,7 @@ impl<'source> FunctionLowering<'source> {
                             false,
                         );
                     }
+                    self.implicit_throw(interner, operations, property.span);
                     self.lower_binding_pattern_expressions(
                         interner,
                         &property.value,
@@ -2255,6 +2279,7 @@ impl<'source> FunctionLowering<'source> {
                     );
                 }
                 if let Some(rest) = &object.rest {
+                    self.implicit_throw(interner, operations, rest.span);
                     self.lower_binding_pattern_expressions(
                         interner,
                         &rest.argument,
@@ -2265,6 +2290,8 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             BindingPattern::ArrayPattern(array) => {
+                // Opening, advancing and closing the iterator can all throw.
+                self.implicit_throw(interner, operations, array.span);
                 for element in array.elements.iter().flatten() {
                     self.lower_binding_pattern_expressions(
                         interner,
@@ -2273,6 +2300,7 @@ impl<'source> FunctionLowering<'source> {
                         operations,
                         unsupported,
                     );
+                    self.implicit_throw(interner, operations, element.span());
                 }
                 if let Some(rest) = &array.rest {
                     self.lower_binding_pattern_expressions(
@@ -2285,14 +2313,7 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             BindingPattern::AssignmentPattern(assignment) => {
-                self.lower_expression(
-                    interner,
-                    &assignment.right,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
+                self.lower_default(interner, &assignment.right, places, operations, unsupported);
                 self.lower_binding_pattern_expressions(
                     interner,
                     &assignment.left,
@@ -3127,6 +3148,30 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) -> Option<PlaceShape> {
+        // A destructuring assignment evaluates the source before applying
+        // the pattern. Simple assignments evaluate the target reference first.
+        if matches!(
+            assignment.left,
+            oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(_)
+                | oxc_ast::ast::AssignmentTarget::ArrayAssignmentTarget(_)
+        ) {
+            let source = self.lower_expression(
+                interner,
+                &assignment.right,
+                places,
+                operations,
+                unsupported,
+                false,
+            );
+            self.assignment_target_shape(
+                interner,
+                &assignment.left,
+                places,
+                operations,
+                unsupported,
+            );
+            return source;
+        }
         if let Some(target) = self.assignment_target_shape(
             interner,
             &assignment.left,
@@ -3634,6 +3679,7 @@ impl<'source> FunctionLowering<'source> {
             ),
             oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(_)
             | oxc_ast::ast::AssignmentTarget::ArrayAssignmentTarget(_) => {
+                self.implicit_throw(interner, operations, target.span());
                 self.push_unsupported(
                     interner,
                     operations,
@@ -5414,7 +5460,18 @@ export function flow(user, index, enabled) {
     #[test]
     fn protected_reads_and_rejected_awaits_unwind_before_the_next_assignment() {
         for expression in [
-            "await p", "p.value", "p[key]", "p?.value", "p + 1", "`${p}`", "[...p]", "({...p})",
+            "await p",
+            "p.value",
+            "p[key]",
+            "p?.value",
+            "p + 1",
+            "`${p}`",
+            "[...p]",
+            "({...p})",
+            "const {a} = p",
+            "let [x] = p",
+            "[key] = p",
+            "({key} = p)",
         ] {
             for handler in ["catch { report(s); }", "finally { report(s); }"] {
                 let source = format!(
