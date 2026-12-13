@@ -211,7 +211,9 @@ direct call of a CommonJS export uses `#default`. A method on a default import k
 `axios#default.get`. Namespace and CommonJS members use the property name
 directly, as in `react#useEffect`. The CommonJS property named `default`
 uses `pkg#default.default` to distinguish `require("pkg").default()`
-from `require("pkg")()`. A dot inside a quoted export or property
+from `require("pkg")()`. Generic exports support one additional member
+step. For example, `require("axios").default.get(url)` gives
+`axios#default.default.get`. A dot inside a quoted export or property
 name is escaped as `%2E`, so the single export `"default.get"` gives
 `pkg#default%2Eget`. The engine follows aliases and statically
 named properties through the value flows it can see. Relative files resolved within the

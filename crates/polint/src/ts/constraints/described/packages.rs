@@ -10,6 +10,7 @@ pub(super) enum Boundary {
     Namespace(Rc<str>),
     CommonJs(Rc<str>),
     Export(Rc<str>),
+    Member(Rc<str>),
     Client(Rc<str>),
     Method(Rc<str>),
     Global(Rc<str>),
@@ -60,14 +61,10 @@ impl Boundary {
                 let pkg = path.strip_suffix("#default")?;
                 Some(Self::Export(format!("{pkg}#{name}").into()))
             }
-            Self::Export(path) => {
-                let (_, export) = path.split_once('#')?;
-                if !export.contains('.') {
-                    Some(Self::Export(format!("{path}.{name}").into()))
-                } else {
-                    None
-                }
-            }
+            // Bound generic access by the number of member steps, not by
+            // punctuation in the label. A CommonJS default property is an
+            // export even though its label already contains a dot.
+            Self::Export(path) => Some(Self::Member(format!("{path}.{name}").into())),
             Self::Client(base) => {
                 let full = format!("{base}.{name}");
                 for factory in &app.factories {
@@ -96,7 +93,9 @@ impl Boundary {
 
     fn label(&self) -> Option<(&str, ExternalOrigin)> {
         match self {
-            Self::CommonJs(name) | Self::Export(name) => Some((name, ExternalOrigin::Import)),
+            Self::CommonJs(name) | Self::Export(name) | Self::Member(name) => {
+                Some((name, ExternalOrigin::Import))
+            }
             Self::Method(name) | Self::Global(name) => Some((name, ExternalOrigin::Model)),
             _ => None,
         }

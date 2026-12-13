@@ -16,11 +16,15 @@ methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.g
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.
 [[app.callbacks]]
-names = ["react#useEffect", "react#useMemo", "react#default.useEffect", "react#default.useMemo"]
+names = [
+    "react#useEffect", "react#useMemo",
+    "react#default.useEffect", "react#default.useMemo",
+    "react#default.default.useEffect", "react#default.default.useMemo",
+]
 paths = [""]
 
 [[app.callbacks]]
-names = ["react#useCallback", "react#default.useCallback"]
+names = ["react#useCallback", "react#default.useCallback", "react#default.default.useCallback"]
 paths = [""]
 identity = true
 

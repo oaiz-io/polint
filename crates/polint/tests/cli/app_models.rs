@@ -69,7 +69,7 @@ import { run as start } from "@scope/pkg/tools";
 import * as other from "b";
 import { bad } from "@/local";
 import type { Foo } from "types";
-export function go() { foo(); foo.run(); quoted(); start?.(); other.run(); bad(); require("c")(); require("c").default(); require("c").run(); }
+export function go() { foo(); foo.run(); quoted(); start?.(); other.run(); bad(); require("c")(); require("c").default(); require("c").default.run(); require("c").run(); }
 export function shadow(start: () => void) { start(); }
 "#,
         &[],
@@ -89,6 +89,7 @@ export function shadow(start: () => void) { start(); }
             "b#run Conservative Syntactic",
             "c#default Conservative Syntactic",
             "c#default.default Conservative Syntactic",
+            "c#default.default.run Conservative Syntactic",
             "c#run Conservative Syntactic"
         ]
     );
@@ -158,6 +159,32 @@ export function App() {
             "ready Conservative Model",
             "save Conservative Model",
             "save Conservative Model"
+        ]
+    );
+}
+
+#[test]
+fn commonjs_default_members_keep_package_names_and_callback_models() {
+    let calls = edges(
+        r#"const axios = require("axios").default;
+const hooks = require("react").default;
+function read() { axios.get("/items"); }
+function save() {}
+export function App() {
+    hooks.useEffect(read, []);
+    require("react").default.useCallback(save, []);
+}
+"#,
+        &[],
+    );
+    assert_eq!(
+        calls,
+        [
+            "axios#default.default.get Conservative Syntactic",
+            "react#default.default.useCallback Conservative Syntactic",
+            "react#default.default.useEffect Conservative Syntactic",
+            "read Conservative Model",
+            "save Conservative Model",
         ]
     );
 }
