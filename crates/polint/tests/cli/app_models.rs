@@ -367,6 +367,11 @@ export function field() { try { class C { static x = fail(); } localGuard(); } c
 export function block() { try { const C = class { static { fail(); } }; localGuard(); } catch {} save(); }
 export function instance() { try { class C { x = fail(); } localGuard(); } catch {} save(); }
 export function staticCleanup() { begin(); try { class C { static { fail(); } } release(); } catch {} }
+export function ctor() { try { class C { constructor(@fail() x: string) {} } localGuard(); } catch {} save(); }
+export function method() { try { class C { m(@fail() x: string) {} } localGuard(); } catch {} save(); }
+export function rest() { try { class C { m(@fail() ...xs: string[]) {} } localGuard(); } catch {} save(); }
+export function defaults() { try { class C { m(x = fail()) {} } localGuard(); } catch {} save(); }
+export function order() { try { class C { constructor(@localGuard() x: string) {} m(@fail() y: string) {} } } catch {} save(); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -377,7 +382,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         let query = GuardQuery::new(EventPattern::call(op), GuardPattern::call_any([guard]));
         for result in control.guard_outcomes(query) {
             ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
-                format!("{op} {:?}", result.outcome())));
+                format!("{op} {:02} {:?}", result.range().start_line, result.outcome())));
         }
     }
     let mut cleanup = LifecycleQuery::new(EventPattern::call("pkg#begin"), EventPattern::call("pkg#release"));
@@ -396,18 +401,44 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "cleanup Heuristic",
             "cleanup Heuristic",
             "cleanup Unknown",
-            "pkg#save Covered",
-            "pkg#save Covered",
-            "pkg#save Covered",
-            "pkg#save Unknown",
-            "pkg#save Violation",
-            "pkg#save Violation",
-            "pkg#save Violation",
-            "pkg#save Violation",
-            "pkg#save Violation",
-            "pkg#save Violation",
-            "pkg#write Unknown",
-            "pkg#write Violation",
+            "pkg#save 14 Unknown",
+            "pkg#save 16 Covered",
+            "pkg#save 17 Violation",
+            "pkg#save 18 Violation",
+            "pkg#save 20 Covered",
+            "pkg#save 21 Violation",
+            "pkg#save 23 Violation",
+            "pkg#save 24 Violation",
+            "pkg#save 25 Violation",
+            "pkg#save 26 Covered",
+            "pkg#save 28 Violation",
+            "pkg#save 29 Violation",
+            "pkg#save 30 Violation",
+            "pkg#save 31 Covered",
+            "pkg#save 32 Violation",
+            "pkg#write 05 Violation",
+            "pkg#write 12 Unknown",
+        ]
+    );
+}
+
+#[test]
+fn parameter_decorator_factories_are_calls_in_the_defining_scope() {
+    let calls = edges(
+        r#"import { inject, validate } from "decorators";
+export function define() {
+    class Service {
+        constructor(@inject() client: unknown) {}
+        run(@validate() ...args: string[]) {}
+    }
+}"#,
+        &[],
+    );
+    assert_eq!(
+        calls,
+        [
+            "decorators#inject Conservative Syntactic",
+            "decorators#validate Conservative Syntactic",
         ]
     );
 }

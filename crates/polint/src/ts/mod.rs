@@ -129,5 +129,18 @@ pub(crate) use adapter::{analyze, analyze_with_cache};
 #[cfg(feature = "lang-typescript")]
 pub(crate) use adapter::{class_method_function_span, object_method_function_span};
 
+/// Legacy TypeScript evaluates parameter decorators when defining the class,
+/// including decorators on rest parameters. Defaults run at invocation.
+#[cfg(feature = "lang-typescript")]
+fn parameter_decorators<'a, 'ast>(
+    params: &'a oxc_ast::ast::FormalParameters<'ast>,
+) -> impl Iterator<Item = &'a oxc_ast::ast::Decorator<'ast>> {
+    params
+        .items
+        .iter()
+        .flat_map(|param| &param.decorators)
+        .chain(params.rest.iter().flat_map(|rest| &rest.decorators))
+}
+
 pub use frontend::{FAMILY_TYPESCRIPT_JAVASCRIPT, TS_FRONTEND_PROFILE, TsJsFrontend};
 pub use syntax_store::{TS_SYNTAX_STORE_FAMILY, TsSyntaxStore};

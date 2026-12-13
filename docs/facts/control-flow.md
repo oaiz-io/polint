@@ -34,7 +34,8 @@ non-callable. A single known callable target then cannot prove coverage.
 
 Class declarations and expressions evaluate their base and computed names
 in the surrounding scope. Static field initializers, static blocks and
-decorator application can also transfer control to a handler. The analysis
+decorator application can also transfer control to a handler. This includes
+legacy TypeScript decorators on constructor and method parameters. The analysis
 allows this exceptional path even when a particular initializer is harmless.
 Instance initializers run during construction.
 

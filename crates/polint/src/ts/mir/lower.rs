@@ -1285,6 +1285,13 @@ fn collect_anonymous_functions_from_class<'ast>(
     for element in &class.body.body {
         match element {
             ClassElement::MethodDefinition(method) => {
+                for decorator in crate::ts::parameter_decorators(&method.value.params) {
+                    collect_anonymous_functions_from_expression(
+                        &decorator.expression,
+                        true,
+                        functions,
+                    );
+                }
                 collect_anonymous_functions_from_function(&method.value, functions);
             }
             ClassElement::PropertyDefinition(property) => {
@@ -3048,16 +3055,31 @@ impl<'source> FunctionLowering<'source> {
         if class.declare {
             return;
         }
-        let mut may_throw_on_initialization = !class.decorators.is_empty();
-        for decorator in &class.decorators {
-            self.lower_expression(
-                interner,
-                &decorator.expression,
-                places,
-                operations,
-                unsupported,
-                false,
-            );
+        // A parameter decorator identifies TypeScript's legacy emit. It
+        // evaluates decorators after static initialization, on the prototype
+        // first, then static members, then the class and its constructor.
+        let legacy = class.body.body.iter().any(|member| {
+            matches!(member, ClassElement::MethodDefinition(m)
+                if crate::ts::parameter_decorators(&m.value.params).next().is_some())
+        });
+        let mut instance_decorators = Vec::new();
+        let mut static_decorators = Vec::new();
+        let mut class_decorators = Vec::new();
+        let mut may_throw_on_initialization = false;
+        if legacy {
+            class_decorators.extend(&class.decorators);
+        } else {
+            may_throw_on_initialization = !class.decorators.is_empty();
+            for decorator in &class.decorators {
+                self.lower_expression(
+                    interner,
+                    &decorator.expression,
+                    places,
+                    operations,
+                    unsupported,
+                    false,
+                );
+            }
         }
         if let Some(parent) = &class.super_class {
             self.lower_expression(interner, parent, places, operations, unsupported, false);
@@ -3080,16 +3102,32 @@ impl<'source> FunctionLowering<'source> {
                 }
                 _ => continue,
             };
-            may_throw_on_initialization |= !decorators.is_empty();
-            for decorator in decorators {
-                self.lower_expression(
-                    interner,
-                    &decorator.expression,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
+            if legacy {
+                let pending = if matches!(member, ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor)
+                {
+                    &mut class_decorators
+                } else if member.r#static() {
+                    &mut static_decorators
+                } else {
+                    &mut instance_decorators
+                };
+                pending.extend(decorators);
+                if let ClassElement::MethodDefinition(method) = member {
+                    pending.extend(crate::ts::parameter_decorators(&method.value.params));
+                }
+            } else {
+                may_throw_on_initialization |= !decorators.is_empty();
+                for decorator in decorators {
+                    self.lower_expression(
+                        interner,
+                        &decorator.expression,
+                        places,
+                        operations,
+                        unsupported,
+                        false,
+                    );
+                }
             }
             if computed && let Some(expr) = key.as_expression() {
                 self.lower_expression(interner, expr, places, operations, unsupported, false);
@@ -3102,6 +3140,23 @@ impl<'source> FunctionLowering<'source> {
         // run only at construction.
         if may_throw_on_initialization {
             self.implicit_throw(interner, operations, class.span);
+        }
+        // Applying a decorator can throw even if its expression is just
+        // an identifier. Keep that possible exit in the defining scope.
+        for decorator in instance_decorators
+            .into_iter()
+            .chain(static_decorators)
+            .chain(class_decorators)
+        {
+            self.lower_expression(
+                interner,
+                &decorator.expression,
+                places,
+                operations,
+                unsupported,
+                false,
+            );
+            self.implicit_throw(interner, operations, decorator.span);
         }
     }
 
@@ -5536,6 +5591,8 @@ export function flow(user, index, enabled) {
             "class T { static x = p.value }",
             "const T = class { static { throw p; } }",
             "class T { static accessor x = p.value }",
+            "class T { constructor(@p x: string) {} }",
+            "class T { m(@p ...xs: string[]) {} }",
             "const o = { [key]: p }",
             "const {a} = p",
             "let [x] = p",

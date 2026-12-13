@@ -788,7 +788,11 @@ impl Lowerer<'_> {
                             self.rewrite(base);
                         }
                     }
-                    for decorator in &method.decorators {
+                    for decorator in method
+                        .decorators
+                        .iter()
+                        .chain(crate::ts::parameter_decorators(&method.value.params))
+                    {
                         let decorator = self.expression(&decorator.expression);
                         self.sink(decorator);
                         self.sink(function);
