@@ -1514,12 +1514,16 @@ impl BlockRelation {
     }
 
     fn answer(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> DominanceAnswer {
-        if candidate.alternative {
-            return DominanceAnswer::Unknown(ALTERNATIVE_TARGET);
-        }
-        match (candidate.block, event.block) {
-            (Some(candidate), Some(event)) => self.answer_for_blocks(candidate, event),
-            _ => DominanceAnswer::Unknown(DOMINANCE_MISSING_BLOCK_IDS),
+        let (Some(source), Some(target)) = (candidate.block, event.block) else {
+            return DominanceAnswer::Unknown(DOMINANCE_MISSING_BLOCK_IDS);
+        };
+        // A path that skips this site refutes dominance regardless of the
+        // target. Only a positive proof depends on which callee ran.
+        match self.answer_for_blocks(source, target) {
+            DominanceAnswer::Holds if candidate.alternative => {
+                DominanceAnswer::Unknown(ALTERNATIVE_TARGET)
+            }
+            answer => answer,
         }
     }
 
@@ -1816,12 +1820,12 @@ fn barrier_matches_call_site(
         // The barrier kills every transfer for the site, so matching just
         // one branch of a JavaScript function value is insufficient.
         if edge.language.is_ts_family()
-            && edge.status == CallTargetStatus::Resolved
-            && !explicit_values_match_preferred(
-                barrier.values(),
-                &candidates.semantic,
-                &candidates.syntax,
-            )
+            && (edge.status != CallTargetStatus::Resolved
+                || !explicit_values_match_preferred(
+                    barrier.values(),
+                    &candidates.semantic,
+                    &candidates.syntax,
+                ))
         {
             return false;
         }
@@ -2299,9 +2303,12 @@ fn ordered_control_call_events(
 
     for edge in db.refined_call_edges() {
         let accepted = precision_meets(edge.precision, minimum_precision);
-        let direct = edge.language.is_ts_family()
-            && !edge.is_scheduled_callback()
-            && edge.status == CallTargetStatus::Resolved;
+        let direct = edge.language.is_ts_family() && !edge.is_scheduled_callback();
+        // Open rows describe possible callees for which no name is known.
+        // Matching every named alternative is insufficient at such a site.
+        if direct && edge.status != CallTargetStatus::Resolved {
+            alternatives.insert(edge.site);
+        }
         if !accepted && !direct {
             continue;
         }

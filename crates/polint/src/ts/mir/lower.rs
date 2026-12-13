@@ -2707,12 +2707,6 @@ impl<'source> FunctionLowering<'source> {
                 Some(self.temporary_shape(places, unary.span))
             }
             Expression::ConditionalExpression(conditional) => {
-                let branch = self.push_branch(
-                    interner,
-                    operations,
-                    conditional.span,
-                    ControlShape::Conditional,
-                );
                 let lowered = self.lower_expression(
                     interner,
                     &conditional.test,
@@ -2720,6 +2714,12 @@ impl<'source> FunctionLowering<'source> {
                     operations,
                     unsupported,
                     false,
+                );
+                let branch = self.push_branch(
+                    interner,
+                    operations,
+                    conditional.span,
+                    ControlShape::Conditional,
                 );
                 self.bind_branch_predicate(
                     interner,
@@ -2729,6 +2729,7 @@ impl<'source> FunctionLowering<'source> {
                     &conditional.test,
                     lowered,
                 );
+                let then_start = operations.len();
                 self.lower_expression(
                     interner,
                     &conditional.consequent,
@@ -2737,34 +2738,21 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
-                self.lower_expression(
+                let then_end = operations[then_start..].last().map(|op| op.id);
+                let else_start = operations.len();
+                let result = self.lower_expression(
                     interner,
                     &conditional.alternate,
                     places,
                     operations,
                     unsupported,
                     false,
-                )
+                );
+                let else_end = operations[else_start..].last().map(|op| op.id);
+                set_branch_region(operations, branch, BranchRegion { then_end, else_end });
+                result
             }
             Expression::LogicalExpression(logical) => {
-                let branch = matches!(
-                    logical.operator,
-                    LogicalOperator::And | LogicalOperator::Or | LogicalOperator::Coalesce
-                )
-                .then(|| {
-                    self.push_branch(
-                        interner,
-                        operations,
-                        logical.span,
-                        ControlShape::Conditional,
-                    )
-                });
-                // `??` short-circuits on nullishness, not truthiness, so its left
-                // operand is not bound: a bound predicate place without a nil test
-                // is consumed as a truthiness assumption.
-                let truthiness_branch = branch.filter(|_| {
-                    matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or)
-                });
                 let lowered = self.lower_expression(
                     interner,
                     &logical.left,
@@ -2773,7 +2761,14 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
-                if let Some(branch) = truthiness_branch {
+                let branch = self.push_branch(
+                    interner,
+                    operations,
+                    logical.span,
+                    ControlShape::Conditional,
+                );
+                // A nullish test carries no truthiness assumption.
+                if logical.operator != LogicalOperator::Coalesce {
                     self.bind_branch_predicate(
                         interner,
                         places,
@@ -2783,14 +2778,24 @@ impl<'source> FunctionLowering<'source> {
                         lowered,
                     );
                 }
-                self.lower_expression(
+                let start = operations.len();
+                let result = self.lower_expression(
                     interner,
                     &logical.right,
                     places,
                     operations,
                     unsupported,
                     false,
-                )
+                );
+                let end = operations[start..].last().map(|op| op.id);
+                let mut region = BranchRegion::default();
+                if logical.operator == LogicalOperator::And {
+                    region.then_end = end;
+                } else {
+                    region.else_end = end;
+                }
+                set_branch_region(operations, branch, region);
+                result
             }
             Expression::TemplateLiteral(template) => {
                 for expression in &template.expressions {

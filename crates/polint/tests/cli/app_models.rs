@@ -372,3 +372,93 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         ]
     );
 }
+
+#[test]
+fn use_callback_forwards_an_import_without_another_hook_to_drive_propagation() {
+    let calls = edges(
+        r#"import { useCallback } from "react";
+import { target } from "demo";
+export function memo() {
+    const local = useCallback(target, []);
+    local();
+}
+"#,
+        &[],
+    );
+    assert_eq!(
+        calls,
+        [
+            "demo#target Conservative Model",
+            "demo#target Conservative Syntactic",
+            "react#useCallback Conservative Syntactic",
+        ]
+    );
+}
+
+#[test]
+fn open_targets_cannot_prove_guards_cleanup_or_sanitization() {
+    let calls = check_rule(
+        r#"import { authorize, release } from "pkg";
+function write() {}
+function begin() {}
+function localGuard() {}
+function clean(_: string) { return "masked"; }
+export function guard(flag: boolean, other: () => void) {
+    const check = flag ? authorize : other;
+    check();
+    write();
+}
+export function cleanup(flag: boolean, other: () => void) {
+    begin();
+    const close = flag ? release : other;
+    close();
+}
+export function sanitize(flag: boolean, token: string, opaque: (value: string) => string) {
+    const format = flag ? clean : opaque;
+    const formatted = format(token);
+    console.log(formatted);
+}
+export function and(flag: boolean) { flag && localGuard(); write(); }
+export function or(flag: boolean) { flag || localGuard(); write(); }
+export function fallback(value?: string) { value ?? localGuard(); write(); }
+export function ternary(flag: boolean) { flag ? localGuard() : undefined; write(); }
+export function test() { localGuard() && true; write(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check open sites", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>, data: DataFlow<'_>) -> RuleResult {
+    let guards = GuardPattern::call_any(["pkg#authorize", "localGuard"]);
+    for item in control.guard_outcomes(GuardQuery::new(EventPattern::call("write"), guards)) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), item.file(), item.range(), format!("guard {:?}", item.outcome())));
+    }
+    let mut lifecycle = LifecycleQuery::new(EventPattern::call("begin"), EventPattern::call("pkg#release"));
+    lifecycle.report_unknown_coverage = true;
+    for item in control.missing_cleanup(lifecycle) {
+        ctx.report(item.diagnostic(ctx.rule_id(), format!("cleanup {:?}", item.status())));
+    }
+    let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
+    flow.minimum_precision = PolicyPrecision::Heuristic;
+    flow.barriers = BarrierPattern::call_any(["clean"]);
+    for item in data.forbidden(flow) {
+        ctx.report(item.diagnostic(ctx.rule_id(), "unsanitized"));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "cleanup Unknown",
+            "guard Covered",
+            "guard Unknown",
+            "guard Violation",
+            "guard Violation",
+            "guard Violation",
+            "guard Violation",
+            "unsanitized",
+        ]
+    );
+}
