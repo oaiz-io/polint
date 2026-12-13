@@ -23,7 +23,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>, functions: F
     )
 }
 
-fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {
+fn check_report(source: &str, extra: &[(&str, &str)], rule: &str) -> serde_json::Value {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write_file(
@@ -46,13 +46,17 @@ fn main() -> std::process::ExitCode { polint::runner::run_cli(vec![rule::boundar
 "#,
         rule,
     );
-    let json = stdout_json(
+    stdout_json(
         polint_cmd()
             .current_dir(root)
             .args(["check", "--format", "json", "--fail-on", "none"])
             .assert()
             .success(),
-    );
+    )
+}
+
+fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {
+    let json = check_report(source, extra, rule);
     let mut messages: Vec<_> = diagnostics_for_rule(&json, "local/boundary")
         .into_iter()
         .map(|d| d["message"].as_str().unwrap().to_owned())
@@ -302,6 +306,114 @@ export function App() {
             "react#useCallback Conservative Syntactic",
         ]
     );
+}
+
+#[test]
+fn reachability_keeps_the_weakest_precision_and_each_call_hop() {
+    let report = check_report(
+        r#"import { useCallback } from "react";
+function dangerous() {}
+const callIt = dangerous;
+function body() { callIt(); }
+export function scheduled() { useCallback(body, []); }
+export function direct() { body(); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Trace reachable calls", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
+    for root in ["scheduled", "direct"] {
+        let mut query = ReachQuery::new(EventPattern::call("dangerous"));
+        query.roots = vec![EventPattern::call(root)];
+        for hit in calls.forbidden_reachable(query.clone()) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), root));
+        }
+        query.minimum_precision = PolicyPrecision::Exact;
+        for hit in calls.forbidden_reachable(query) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("exact {root}")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    for (message, status, precision, first) in [
+        ("scheduled", "heuristic", "conservative", "Conservative"),
+        ("direct", "exact", "exact", "Exact"),
+        ("exact direct", "exact", "exact", "Exact"),
+    ] {
+        let hit = hits.iter().find(|d| d["message"] == message).unwrap();
+        assert!(diagnostic_has_evidence(hit, "policy_status", status));
+        assert!(diagnostic_has_evidence(hit, "policy_precision", precision));
+        assert!(diagnostic_has_evidence(hit, "call_precision", "exact"));
+        let evidence = &hit["evidence_v1"];
+        assert_eq!(evidence["bundle"]["precision"], first);
+        let edges = evidence["paths"][0]["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0]["precision"], first);
+        assert_eq!(edges[1]["precision"], "Exact");
+    }
+}
+
+#[test]
+fn a_direct_guard_cannot_prove_coverage_for_a_matching_scheduled_role() {
+    let report = check_report(
+        r#"import { useCallback } from "react";
+function localGuard() {}
+function body() {}
+export function both() { localGuard(); useCallback(useCallback, []); }
+export function alias() { localGuard(); const cb = useCallback; useCallback(cb, []); }
+export function neither() { useCallback(useCallback, []); }
+export function guarded() { localGuard(); useCallback(body, []); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check direct and scheduled roles", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("react#useCallback"), GuardPattern::call_any(["localGuard"]));
+    query.report_unknown_coverage = true;
+    for result in control.guard_outcomes(query.clone()) {
+        let msg = format!("{} {:?}", result.range().start_line, result.outcome());
+        let diagnostic = result.diagnostic(ctx.rule_id(), msg.clone()).unwrap_or_else(||
+            Diagnostic::info(ctx.rule_id(), result.file(), result.range(), msg));
+        ctx.report(diagnostic);
+    }
+    for hit in control.missing_guard(query) {
+        ctx.report(hit.diagnostic(ctx.rule_id(), "missing"));
+    }
+    Ok(())
+}
+"#,
+    );
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    let mut outcomes: Vec<_> = hits
+        .iter()
+        .filter_map(|hit| {
+            let message = hit["message"].as_str()?;
+            (message != "missing").then_some(message)
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(
+        outcomes,
+        ["4 Unknown", "5 Unknown", "6 Violation", "7 Covered"]
+    );
+    for line in [4, 5] {
+        let both: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit["range"]["start_line"] == line)
+            .collect();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|hit| diagnostic_has_evidence(
+            hit,
+            "dominance_evidence",
+            "scheduled_callback"
+        )));
+    }
 }
 
 #[test]

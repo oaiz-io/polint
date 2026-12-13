@@ -16,8 +16,8 @@ pub(crate) const POLICY_QUERY_VERSION: &str = "policy-query-preview-v1";
 
 /// Edge taxonomy used when rendering policy-query path hops into `evidence_v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PolicyEvidenceEdgeKind {
-    Call,
+pub(crate) enum PolicyEvidenceEdgeKind<'a> {
+    Call(&'a [(PolicyStatus, PolicyPrecision)]),
     Control,
     DataTaint,
 }
@@ -143,7 +143,7 @@ impl PolicyViolation {
     pub(crate) fn with_path_evidence(
         mut self,
         hops: impl IntoIterator<Item = impl Into<String>>,
-        edge_kind: PolicyEvidenceEdgeKind,
+        edge_kind: PolicyEvidenceEdgeKind<'_>,
     ) -> Self {
         let hops = hops.into_iter().map(Into::into).collect::<Vec<_>>();
         if hops.len() < 2 {
@@ -1015,13 +1015,18 @@ fn render_policy_path_evidence(
     status: PolicyStatus,
     precision: PolicyPrecision,
     hops: &[String],
-    edge_kind: PolicyEvidenceEdgeKind,
+    edge_kind: PolicyEvidenceEdgeKind<'_>,
 ) -> Result<StructuredEvidenceV1, String> {
     const MAX_PATHS: u64 = 5;
     const MAX_EDGES_PER_PATH: u64 = 96;
     const MAX_UNKNOWNS: u64 = 32;
     const MAX_OMITTED_REGIONS: u64 = 32;
 
+    if let PolicyEvidenceEdgeKind::Call(edges) = edge_kind
+        && edges.len() != hops.len().saturating_sub(1)
+    {
+        return Err("call evidence needs one precision per edge".into());
+    }
     let max_edges = usize::try_from(MAX_EDGES_PER_PATH).unwrap_or(usize::MAX);
     let hop_limit = max_edges.saturating_add(1);
     let hops = if hops.len() > hop_limit {
@@ -1039,6 +1044,10 @@ fn render_policy_path_evidence(
         .take(rendered_edges as usize)
         .enumerate()
         .map(|(index, pair)| {
+            let (status, precision) = match edge_kind {
+                PolicyEvidenceEdgeKind::Call(hops) => hops[index],
+                _ => (status, precision),
+            };
             serde_json::json!({
                 "id": index as u64,
                 "stable_key": format!("edge:{}:{}:{}", index, pair[0], pair[1]),
@@ -1107,9 +1116,9 @@ fn render_policy_path_evidence(
     StructuredEvidenceV1::try_from_value(value)
 }
 
-fn edge_kind_label(kind: PolicyEvidenceEdgeKind) -> &'static str {
+fn edge_kind_label(kind: PolicyEvidenceEdgeKind<'_>) -> &'static str {
     match kind {
-        PolicyEvidenceEdgeKind::Call => "Call",
+        PolicyEvidenceEdgeKind::Call(_) => "Call",
         PolicyEvidenceEdgeKind::Control => "Control",
         PolicyEvidenceEdgeKind::DataTaint => "DataTaint",
     }
@@ -1188,7 +1197,7 @@ mod tests {
         )
         .with_path_evidence(
             ["main", "helper", "dangerous"],
-            PolicyEvidenceEdgeKind::Call,
+            PolicyEvidenceEdgeKind::Call(&[(PolicyStatus::Exact, PolicyPrecision::SetupAware); 2]),
         );
         let diagnostic = violation.diagnostic("local/reach", "reachable");
         let evidence = diagnostic

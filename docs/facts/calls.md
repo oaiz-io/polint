@@ -48,6 +48,15 @@ precision, and confidence evidence where available. Budget truncation is
 surfaced as budget evidence instead of being treated as a complete absence
 proof.
 
+The weakest call in a reported path determines `policy_precision` and the
+precision of the structured evidence bundle. Each hop retains its own
+precision. For example, if React may schedule `body` and `body` calls
+`dangerous()` directly, the path can have a conservative first hop and an
+exact last hop. The result has `heuristic` status and `conservative`
+precision. Setting `minimum_precision` to `Exact` excludes this path.
+The flat `call_status`, `call_precision` and `confidence` fields describe
+the final call.
+
 `Calls<'_>` is not the `CallGraph<'_>` view. `CallGraph<'_>`
 ([call-graph.md](call-graph.md)) exposes the call edges themselves, keyed by
 the `FunctionId`s of `Functions<'_>`, for rules that walk the graph; `Calls<'_>`

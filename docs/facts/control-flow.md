@@ -21,6 +21,12 @@ on the next line. When the scheduled callback itself is the protected
 operation, `guard_outcomes` reports `Unknown`. Set `report_unknown_coverage`
 for the same evidence in `missing_guard` or `missing_cleanup`.
 
+If a protected target matches both the direct call and a scheduled
+callback at one site, `guard_outcomes` returns one result. A refuted guard
+on the direct call still yields `Violation`. A guard covering the direct
+call alone yields `Unknown` with reason `scheduled_callback`. A callback
+that does not match the protected target has no effect on that proof.
+
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.
 When a separate TS/JS call might invoke a guard or a different target,

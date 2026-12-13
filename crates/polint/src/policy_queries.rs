@@ -327,6 +327,7 @@ fn matching_call_events(
                     &site_by_id,
                     PolicyOperation::EventsMatching,
                     query_digest,
+                    policy_precision_from_call_precision(edge.precision),
                     vec![
                         ("event", "call".to_string()),
                         ("target", best_call_target_label(db, edge, &site_by_id)),
@@ -395,8 +396,7 @@ fn forbidden_reachable_calls(
         let mut visited = BTreeSet::new();
         queue.push_back(SearchState {
             function: root.target_function,
-            depth: 0,
-            path: vec![root_label.clone()],
+            path: Vec::new(),
         });
         visited.insert(root.target_function);
 
@@ -405,21 +405,31 @@ fn forbidden_reachable_calls(
                 continue;
             };
 
-            for edge in edges {
-                let edge_depth = state.depth + 1;
+            for &edge in edges {
+                let edge_depth = state.path.len() + 1;
                 if edge_depth > query.max_depth {
                     truncated = true;
                     continue;
                 }
 
-                let target_label = best_call_target_label(db, edge, &site_by_id);
-                let mut path = state.path.clone();
-                path.push(target_label.clone());
-
                 if call_pattern_matches_edge(db, &query.target, edge, &site_by_id) {
                     if results.len() >= query.max_paths {
                         truncated = true;
                         break 'roots;
+                    }
+                    // Only materialize labels for reported paths. An exact
+                    // terminal call cannot strengthen a modeled earlier hop.
+                    let mut labels = vec![root_label.clone()];
+                    let mut hops = Vec::with_capacity(edge_depth);
+                    let mut precision = PolicyPrecision::Exact;
+                    for hop in state.path.iter().copied().chain([edge]) {
+                        labels.push(best_call_target_label(db, hop, &site_by_id));
+                        let level = policy_precision_from_call_precision(hop.precision);
+                        hops.push((
+                            policy_status_from_call_status_and_precision(hop.status, level),
+                            level,
+                        ));
+                        precision = min_policy_precision([precision, level]);
                     }
                     results.push(
                         violation_for_edge(
@@ -428,14 +438,15 @@ fn forbidden_reachable_calls(
                             &site_by_id,
                             PolicyOperation::CallsForbiddenReachable,
                             query_digest,
+                            precision,
                             vec![
                                 ("root", root_label.clone()),
-                                ("path", path.join(" -> ")),
-                                ("target", target_label),
+                                ("path", labels.join(" -> ")),
+                                ("target", best_call_target_label(db, edge, &site_by_id)),
                                 ("depth", edge_depth.to_string()),
                             ],
                         )
-                        .with_path_evidence(path.clone(), PolicyEvidenceEdgeKind::Call),
+                        .with_path_evidence(labels, PolicyEvidenceEdgeKind::Call(&hops)),
                     );
                 }
 
@@ -443,9 +454,10 @@ fn forbidden_reachable_calls(
                     && let Some(target_function) = edge.target_function
                     && visited.insert(target_function)
                 {
+                    let mut path = state.path.clone();
+                    path.push(edge);
                     queue.push_back(SearchState {
                         function: target_function,
-                        depth: edge_depth,
                         path,
                     });
                 }
@@ -605,18 +617,25 @@ fn guard_outcome_results(
     let index = GuardOutcomeIndex::new(db);
     let mut results = Vec::new();
     let mut truncated = false;
-    // One call site can carry several refined call edges (one per resolved
-    // target). A protected operation is one site, so it gets one outcome.
-    let mut decided = BTreeSet::new();
-
+    // ControlOrder includes the stable site key, so all roles of a
+    // protected operation are adjacent. A refuted direct guard is still
+    // a violation, but a proof must cover scheduled work as well.
     'functions: for function_events in by_function.values() {
-        for (position, event) in function_events.iter().enumerate() {
-            if !event_matches_pattern(event, &query.event) {
+        let mut offset = 0;
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let position = offset;
+            offset += site.len();
+            let mut matching = site
+                .iter()
+                .copied()
+                .filter(|event| event_matches_pattern(event, &query.event));
+            let Some(event) = matching
+                .clone()
+                .find(|event| !event.scheduled)
+                .or_else(|| matching.next())
+            else {
                 continue;
-            }
-            if !decided.insert(event.site) {
-                continue;
-            }
+            };
             observe_events(1);
             if results.len() >= query.max_paths {
                 truncated = true;
@@ -631,6 +650,16 @@ fn guard_outcome_results(
                 &dominators,
                 &index,
             );
+            let (event, verdict) = if verdict.outcome == PolicyOutcome::Covered
+                && let Some(scheduled) = matching.find(|event| event.scheduled)
+            {
+                (
+                    scheduled,
+                    GuardVerdict::unknown(SCHEDULED_CALLBACK, SCHEDULED_CALLBACK),
+                )
+            } else {
+                (event, verdict)
+            };
             results.push(guard_outcome_result(
                 db,
                 event,
@@ -2232,10 +2261,9 @@ fn policy_precision_label(precision: PolicyPrecision) -> &'static str {
 }
 
 #[derive(Debug, Clone)]
-struct SearchState {
+struct SearchState<'a> {
     function: FunctionId,
-    depth: usize,
-    path: Vec<String>,
+    path: Vec<&'a RefinedCallEdgeFact>,
 }
 
 #[derive(Debug, Clone)]
@@ -2871,6 +2899,7 @@ fn violation_for_edge(
     site_by_id: &BTreeMap<CallSiteId, &CallSiteFact>,
     query: PolicyOperation,
     query_digest: &str,
+    precision: PolicyPrecision,
     mut evidence: Vec<(&'static str, String)>,
 ) -> PolicyViolation {
     let (file, range) = site_by_id.get(&edge.site).map_or_else(
@@ -2898,8 +2927,8 @@ fn violation_for_edge(
         query_digest,
         file,
         range,
-        policy_status_from_call_status_and_precision(edge.status, edge.precision),
-        policy_precision_from_call_precision(edge.precision),
+        policy_status_from_call_status_and_precision(edge.status, precision),
+        precision,
         evidence
             .into_iter()
             .map(|(label, value)| (label.to_string(), value))
@@ -2932,11 +2961,10 @@ fn edge_is_query_candidate(edge: &RefinedCallEdgeFact, query: &ReachQuery) -> bo
 
 fn policy_status_from_call_status_and_precision(
     status: CallTargetStatus,
-    precision: CallPrecision,
+    precision: PolicyPrecision,
 ) -> PolicyStatus {
     match status {
         CallTargetStatus::Resolved => {
-            let precision = policy_precision_from_call_precision(precision);
             if matches!(
                 precision,
                 PolicyPrecision::Exact | PolicyPrecision::SetupAware
