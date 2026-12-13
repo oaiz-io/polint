@@ -46,6 +46,8 @@ use crate::ts::{
     },
 };
 
+type PlaceIds = foldhash::HashMap<std::sync::Arc<str>, PlaceId>;
+
 #[doc(hidden)]
 pub fn lower_ts_mir(db: &impl AnalysisHost) -> MirOutput {
     let interner_handle = db.stable_key_interner();
@@ -66,8 +68,8 @@ pub fn lower_ts_mir(db: &impl AnalysisHost) -> MirOutput {
     let (places, place_types) = std::mem::take(&mut lowering.places).finish_with_types(interner);
     let place_ids = places
         .iter()
-        .map(|place| (interner.resolve(place.stable_key).to_string(), place.id))
-        .collect::<BTreeMap<_, _>>();
+        .map(|place| (interner.resolve(place.stable_key), place.id))
+        .collect::<PlaceIds>();
     let operations = lowering.finish_operations(&place_ids);
     let unsupported = lowering.finish_unsupported(interner, &place_ids);
     let control_effects = lowering
@@ -793,7 +795,7 @@ impl TsMirLowering {
         body
     }
 
-    fn finish_operations(&self, place_ids: &BTreeMap<String, PlaceId>) -> Vec<MirOperation> {
+    fn finish_operations(&self, place_ids: &PlaceIds) -> Vec<MirOperation> {
         self.operations
             .iter()
             .filter_map(|draft| draft.to_operation(place_ids))
@@ -803,7 +805,7 @@ impl TsMirLowering {
     fn finish_unsupported(
         &self,
         interner: &crate::internal_core::StableKeyInterner,
-        place_ids: &BTreeMap<String, PlaceId>,
+        place_ids: &PlaceIds,
     ) -> Vec<UnsupportedSemanticFact> {
         self.unsupported
             .iter()
@@ -4274,7 +4276,7 @@ impl OperationDraft {
         }
     }
 
-    fn to_operation(&self, place_ids: &BTreeMap<String, PlaceId>) -> Option<MirOperation> {
+    fn to_operation(&self, place_ids: &PlaceIds) -> Option<MirOperation> {
         let kind = self.kind.to_kind(place_ids)?;
         Some(MirOperation {
             id: self.id,
@@ -4287,7 +4289,7 @@ impl OperationDraft {
         })
     }
 
-    fn to_control_effect(&self, place_ids: &BTreeMap<String, PlaceId>) -> Option<ControlEffect> {
+    fn to_control_effect(&self, place_ids: &PlaceIds) -> Option<ControlEffect> {
         let kind = match &self.kind {
             OperationKindDraft::Step(step) => ControlEffectKind::Step(*step),
             OperationKindDraft::Throw { value } => ControlEffectKind::Throw {
@@ -4350,22 +4352,22 @@ enum OperationKindDraft {
 }
 
 impl OperationKindDraft {
-    fn to_kind(&self, place_ids: &BTreeMap<String, PlaceId>) -> Option<MirOperationKind> {
+    fn to_kind(&self, place_ids: &PlaceIds) -> Option<MirOperationKind> {
         match self {
             Self::StorageLive { place_key } => Some(MirOperationKind::StorageLive {
-                place: *place_ids.get(place_key)?,
+                place: *place_ids.get(place_key.as_str())?,
             }),
             Self::Assign {
                 place_key,
                 value,
                 mode,
             } => Some(MirOperationKind::Assign {
-                place: *place_ids.get(place_key)?,
+                place: *place_ids.get(place_key.as_str())?,
                 value: value.to_value(place_ids),
                 mode: *mode,
             }),
             Self::Read { place_key } => Some(MirOperationKind::Read {
-                place: *place_ids.get(place_key)?,
+                place: *place_ids.get(place_key.as_str())?,
             }),
             Self::Branch {
                 predicate,
@@ -4376,7 +4378,7 @@ impl OperationKindDraft {
                 predicate: *predicate,
                 predicate_place: predicate_place_key
                     .as_ref()
-                    .and_then(|key| place_ids.get(key))
+                    .and_then(|key| place_ids.get(key.as_str()))
                     .copied(),
                 nil_test: *nil_test,
             }),
@@ -4388,7 +4390,9 @@ impl OperationKindDraft {
                 ..
             } => {
                 debug_assert!(
-                    arguments.iter().all(|key| place_ids.contains_key(key)),
+                    arguments
+                        .iter()
+                        .all(|key| place_ids.contains_key(key.as_str())),
                     "MIR call argument place key missing from place table"
                 );
                 Some(MirOperationKind::Call {
@@ -4396,9 +4400,9 @@ impl OperationKindDraft {
                     callee: callee.to_value(place_ids),
                     arguments: arguments
                         .iter()
-                        .map(|key| place_ids.get(key).copied())
+                        .map(|key| place_ids.get(key.as_str()).copied())
                         .collect::<Option<Vec<_>>>()?,
-                    return_place: *place_ids.get(return_place_key)?,
+                    return_place: *place_ids.get(return_place_key.as_str())?,
                 })
             }
             Self::Return { value } => Some(MirOperationKind::Return {
@@ -4500,9 +4504,9 @@ enum ValueDraft {
 }
 
 impl ValueDraft {
-    fn to_value(&self, place_ids: &BTreeMap<String, PlaceId>) -> MirValue {
+    fn to_value(&self, place_ids: &PlaceIds) -> MirValue {
         match self {
-            Self::PlaceKey(key) => place_ids.get(key).copied().map_or_else(
+            Self::PlaceKey(key) => place_ids.get(key.as_str()).copied().map_or_else(
                 || MirValue::Unknown {
                     evidence: key.clone(),
                 },
@@ -4533,7 +4537,7 @@ impl ValueDraft {
                 body: *body,
                 captures: capture_keys
                     .iter()
-                    .filter_map(|key| place_ids.get(key).copied())
+                    .filter_map(|key| place_ids.get(key.as_str()).copied())
                     .collect(),
             },
             Self::Unknown { evidence } => MirValue::Unknown {
@@ -4619,7 +4623,7 @@ impl UnsupportedDraft {
     fn to_fact(
         &self,
         interner: &crate::internal_core::StableKeyInterner,
-        place_ids: &BTreeMap<String, PlaceId>,
+        place_ids: &PlaceIds,
     ) -> UnsupportedSemanticFact {
         UnsupportedSemanticFact {
             id: self.id,
@@ -4634,7 +4638,7 @@ impl UnsupportedDraft {
                 let affected_places = self
                     .affected_place_keys
                     .iter()
-                    .map(|key| place_ids.get(key).copied())
+                    .map(|key| place_ids.get(key.as_str()).copied())
                     .collect::<Option<Vec<_>>>();
                 debug_assert!(
                     affected_places.is_some(),

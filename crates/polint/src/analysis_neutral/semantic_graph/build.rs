@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use foldhash::HashMap;
 use rayon::prelude::*;
 
@@ -325,13 +323,11 @@ impl SemanticGraphBuilder {
                     .map(|node| (function.id, node))
             })
             .collect();
-        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
-            let view = interner.read_view();
-            db.mir_places()
-                .iter()
-                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
-                .collect()
-        };
+        let place_key_by_id: HashMap<_, _> = db
+            .mir_places()
+            .iter()
+            .map(|place| (place.id, place.stable_key))
+            .collect();
 
         for site in db.call_sites() {
             if !self.projects(site.language) {
@@ -364,13 +360,17 @@ impl SemanticGraphBuilder {
     fn ts_call_constraint(
         &mut self,
         interner: &StableKeyInterner,
-        place_key_by_id: &HashMap<PlaceId, Arc<str>>,
+        place_key_by_id: &HashMap<PlaceId, StableKeyId>,
         site: &CallSiteFact,
         callsite: SemanticNodeId,
     ) -> ConstraintKind {
         let mut place_node = |place: PlaceId| {
             place_key_by_id.get(&place).map(|stable| {
-                self.intern_node(interner, NodeKind::Place(place), place_node_key(stable))
+                self.intern_node(
+                    interner,
+                    NodeKind::Place(place),
+                    place_node_key(&interner.resolve(*stable)),
+                )
             })
         };
         let callee = match site.callee {
@@ -465,13 +465,11 @@ impl SemanticGraphBuilder {
         // copy chains through a shared place. A place absent from the MIR place table
         // has no honest stable identity at this layer, so its copy is skipped rather
         // than fabricated (D-07), mirroring the Alloc/Field deferrals.
-        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
-            let view = interner.read_view();
-            db.mir_places()
-                .iter()
-                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
-                .collect()
-        };
+        let place_key_by_id: HashMap<_, _> = db
+            .mir_places()
+            .iter()
+            .map(|place| (place.id, place.stable_key))
+            .collect();
 
         for value in db.value_facts() {
             // Only project where the value's subject is a concrete place — that is the
@@ -498,12 +496,12 @@ impl SemanticGraphBuilder {
             let dst_node = self.intern_node(
                 interner,
                 NodeKind::Place(dst_place),
-                place_node_key(dst_stable),
+                place_node_key(&interner.resolve(*dst_stable)),
             );
             let src_node = self.intern_node(
                 interner,
                 NodeKind::Place(*src_place),
-                place_node_key(src_stable),
+                place_node_key(&interner.resolve(*src_stable)),
             );
             self.push_constraint(
                 interner,

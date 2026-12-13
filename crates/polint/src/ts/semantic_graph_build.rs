@@ -803,8 +803,8 @@ impl GraphBuilder {
         let place_key_by_id = db
             .mir_places()
             .iter()
-            .map(|place| (place.id, interner.resolve(place.stable_key)))
-            .collect::<BTreeMap<_, _>>();
+            .map(|place| (place.id, place.stable_key))
+            .collect::<foldhash::HashMap<_, _>>();
         let result_by_site = db
             .call_sites()
             .iter()
@@ -830,9 +830,11 @@ impl GraphBuilder {
             ) else {
                 continue;
             };
-            let src =
-                self.inner
-                    .intern_node(interner, NodeKind::Place(place), place_node_key(stable));
+            let src = self.inner.intern_node(
+                interner,
+                NodeKind::Place(place),
+                place_node_key(&interner.resolve(*stable)),
+            );
             self.inner.push_constraint_with_precision(
                 interner,
                 ConstraintKind::CopyEdge { dst: ret, src },
