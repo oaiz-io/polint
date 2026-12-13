@@ -1673,6 +1673,18 @@ impl Lowerer<'_> {
                     arguments.push(self.expression(options));
                 }
                 let result = self.temp();
+                if let Expression::StringLiteral(path) = &import.source {
+                    // A dynamic import yields a promise, not the namespace itself.
+                    // Keep the open call result too: a callable export named
+                    // `then` can change what awaiting this promise produces.
+                    let module = self.request(path.value.as_str(), ImportSyntax::Import, true);
+                    self.flows.rows.push(FlowRow::Alloc {
+                        dst: result,
+                        object: FlowObject::Site(flow_span(import.span)),
+                    });
+                    self.store(result, "$fulfilled".into(), module);
+                    self.store(result, "$fulfilled".into(), FlowVar::Open);
+                }
                 self.flows.calls.push(FlowCall {
                     site: flow_span(import.span),
                     callee: FlowVar::Open,

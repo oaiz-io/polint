@@ -1425,3 +1425,26 @@ fn a_call_reaching_copies_of_a_function_gives_one_edge() {
         named(&answer.conservative)
     );
 }
+
+#[test]
+fn awaited_literal_import_exposes_the_namespace_as_a_candidate() {
+    let files = [
+        (
+            "main.mjs",
+            "const plugin = await import('./plugin.mjs'); plugin.activate();",
+        ),
+        ("plugin.mjs", "export function activate() {}"),
+    ];
+    for capabilities in [BASE, REFINED] {
+        assert_eq!(
+            served_in(&files, "plugin.activate()", capabilities),
+            candidates(&["activate"])
+        );
+    }
+    let unknown = served_in(
+        &[("main.mjs", "const plugin = await import(path); plugin.activate();")],
+        "plugin.activate()",
+        REFINED,
+    );
+    assert!(unknown.exact.is_empty() && unknown.open);
+}
