@@ -2308,6 +2308,8 @@ fn cfg_edge_kind_label(kind: CfgEdgeKind) -> &'static str {
         CfgEdgeKind::Unknown => "unknown",
         CfgEdgeKind::Synthetic => "synthetic",
         CfgEdgeKind::Extension => "extension",
+        CfgEdgeKind::SourceOrder => "source_order",
+        CfgEdgeKind::DeferredOrder => "deferred_order",
     }
 }
 

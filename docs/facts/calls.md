@@ -47,6 +47,10 @@ pub(crate) fn no_dangerous_reachable(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) ->
   still yield an `unknown` result even at `Exact` precision. For example,
   matching a package import by its local name can find the open site
   after the precision filter excludes the conservative package edge.
+  A query for the package label itself, such as `pkg#save`, needs
+  `Conservative` or lower to match that edge. The `Syntactic` algorithm
+  identifies where the name came from. It does not give the edge
+  `Syntax` precision. An empty filtered result leaves lower tiers untested.
   Check `policy_status` before treating a result as proof of reachability.
 
 Returned diagnostics include the common policy evidence header documented in

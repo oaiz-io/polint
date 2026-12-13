@@ -282,7 +282,7 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                         JumpKind::Continue => CfgNodeKind::Continue,
                         JumpKind::Finally => CfgNodeKind::FinallyEnter,
                         JumpKind::Cleanup => CfgNodeKind::FinallyExit,
-                        JumpKind::OptionalChain => CfgNodeKind::Condition,
+                        JumpKind::OptionalChain | JumpKind::DeferredOrder => CfgNodeKind::Condition,
                         JumpKind::ImplicitThrow => CfgNodeKind::Synthetic,
                     },
                     MirTerminatorKind::Throw { .. } => CfgNodeKind::Throw,
@@ -377,6 +377,7 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                         JumpKind::Finally => CfgEdgeKind::Finally,
                         JumpKind::Cleanup => CfgEdgeKind::Cleanup,
                         JumpKind::OptionalChain => CfgEdgeKind::OptionalChain,
+                        JumpKind::DeferredOrder => CfgEdgeKind::DeferredOrder,
                     };
                     if let Some(next) = fallthrough {
                         self.builder
@@ -385,7 +386,11 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                             interner,
                             from,
                             cfg_blocks[next],
-                            CfgEdgeKind::Normal,
+                            if edge == CfgEdgeKind::DeferredOrder {
+                                CfgEdgeKind::SourceOrder
+                            } else {
+                                CfgEdgeKind::Normal
+                            },
                         );
                     } else {
                         self.add_mir_edge(interner, from, *target, &cfg_blocks, edge);

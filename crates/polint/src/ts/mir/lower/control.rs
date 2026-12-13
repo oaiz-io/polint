@@ -93,6 +93,28 @@ impl FunctionLowering<'_> {
         boundaries
     }
 
+    pub(super) fn jsx_order_boundary(
+        &self,
+        interner: &StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: OxcSpan,
+        boundary: &OrderBoundary,
+    ) {
+        // All transfers depend on the same JSX transform. Mixing their
+        // successors would admit paths skipping the key or the props.
+        if let Some(target) = boundary.branch {
+            self.step(
+                interner,
+                operations,
+                span,
+                Step::MayJump(target, JumpKind::DeferredOrder),
+            );
+        }
+        if let Some(label) = boundary.entry {
+            self.step(interner, operations, span, Step::Label(label));
+        }
+    }
+
     pub(super) fn order_boundary(
         &self,
         interner: &StableKeyInterner,

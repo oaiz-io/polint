@@ -3678,16 +3678,23 @@ impl<'source> FunctionLowering<'source> {
         // A self-closing tag ends at the end of its opening element.
         // Only give children a separate step when there are any to visit.
         let steps = attributes.len() + usize::from(!element.children.is_empty());
-        let boundaries = if attributes.iter().any(is_key) {
+        // TypeScript falls back to createElement for a key after a spread.
+        // Otherwise the automatic transform extracts the first key.
+        let boundaries = if let Some(key) = attributes.iter().position(is_key)
+            && key + 1 < steps
+            && !attributes[..key]
+                .iter()
+                .any(|a| matches!(a, JSXAttributeItem::SpreadAttribute(_)))
+        {
             let mut order: Vec<_> = (0..steps).collect();
-            order.sort_by_key(|&i| attributes.get(i).is_some_and(is_key));
+            order[key..].rotate_left(1);
             self.alternate_order(order)
         } else {
             Vec::new()
         };
         for (index, attribute) in attributes.iter().enumerate() {
             if let Some(boundary) = boundaries.get(index) {
-                self.order_boundary(interner, operations, attribute.span(), boundary);
+                self.jsx_order_boundary(interner, operations, attribute.span(), boundary);
             }
             match attribute {
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
@@ -3718,7 +3725,7 @@ impl<'source> FunctionLowering<'source> {
         if !element.children.is_empty()
             && let Some(boundary) = boundaries.get(attributes.len())
         {
-            self.order_boundary(
+            self.jsx_order_boundary(
                 interner,
                 operations,
                 oxc_span::Span::empty(element.opening_element.span.end),
@@ -3727,7 +3734,7 @@ impl<'source> FunctionLowering<'source> {
         }
         self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
         if let Some(boundary) = boundaries.get(steps) {
-            self.order_boundary(
+            self.jsx_order_boundary(
                 interner,
                 operations,
                 oxc_span::Span::empty(element.span.end),

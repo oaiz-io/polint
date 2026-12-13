@@ -32,7 +32,11 @@ target, for example `const Fetch = fetch` used in `<Fetch/>`. A direct
 `fetch(url)` still runs at the call site. JSX evaluation allows both
 classic and automatic output. In `<div key={guard()} title={save()}/>`,
 the automatic runtime can evaluate `save()` before `guard()`. A key
-expression cannot prove that a later prop or child was guarded.
+expression cannot prove that a later prop or child was guarded. Both
+orders still evaluate an unconditional key before the next statement
+on normal completion. Guard and cleanup checks keep each order consistent
+across the element, including nested tags. A key after a spread uses
+source order because TypeScript falls back to `createElement`.
 
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.

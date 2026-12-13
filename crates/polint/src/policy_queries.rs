@@ -2,7 +2,7 @@ use crate::analysis::aliases::facts::{AliasOperand, AliasStatus};
 use crate::analysis::calls::facts::{
     CallAlgorithm, CallCallee, CallPrecision, CallSiteFact, CallTargetStatus,
 };
-use crate::analysis::cfg::facts::{CfgEdgeKind, CfgView};
+use crate::analysis::cfg::facts::{BasicBlockKind, CfgEdgeKind, CfgView};
 use crate::analysis::cfg::ids::BasicBlockId;
 use crate::analysis::data_flow::facts::{
     DataFlowConfidence, DataFlowEdgeFact, DataFlowEdgeKind, DataFlowNodeFact, DataFlowNodeKind,
@@ -1519,18 +1519,104 @@ enum DominanceAnswer {
     Unknown(&'static str),
 }
 
+/// A transform chooses one evaluation order throughout a function. The
+/// union CFG is conservative, but can switch orders midway through a tag.
+/// Only index functions with a choice, and only refine negative answers.
+#[derive(Default)]
+struct EvaluationOrders {
+    paths: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
+    boundaries: BTreeSet<BasicBlockId>,
+}
+
+impl EvaluationOrders {
+    fn new(db: &AnalysisDb, reverse: bool) -> Self {
+        let functions = db
+            .cfg_edges()
+            .iter()
+            .filter(|edge| edge.kind == CfgEdgeKind::DeferredOrder)
+            .map(|edge| edge.cfg_function)
+            .collect::<BTreeSet<_>>();
+        let mut orders = Self::default();
+        if functions.is_empty() {
+            return orders;
+        }
+        // Walk from the event toward entry for guards, toward exits for cleanup.
+        for edge in db.cfg_edges() {
+            if edge.view != CfgView::NormalControl
+                || edge.from_block == edge.to_block
+                || !functions.contains(&edge.cfg_function)
+            {
+                continue;
+            }
+            let (from, to) = if reverse {
+                (edge.from_block, edge.to_block)
+            } else {
+                (edge.to_block, edge.from_block)
+            };
+            orders.paths.entry(from).or_default().push((to, edge.kind));
+        }
+        for block in db.cfg_blocks() {
+            if !functions.contains(&block.cfg_function) {
+                continue;
+            }
+            let boundary = if reverse {
+                matches!(
+                    block.kind,
+                    BasicBlockKind::ExitNormal | BasicBlockKind::ExitExceptional
+                ) || !orders.paths.contains_key(&block.id)
+            } else {
+                block.kind == BasicBlockKind::Entry
+            };
+            if boundary {
+                orders.boundaries.insert(block.id);
+            }
+        }
+        orders
+    }
+
+    fn requires(&self, candidate: BasicBlockId, event: BasicBlockId) -> bool {
+        if !self.paths.contains_key(&event) {
+            return false;
+        }
+        [CfgEdgeKind::SourceOrder, CfgEdgeKind::DeferredOrder]
+            .into_iter()
+            .all(|excluded| {
+                let mut seen = BTreeSet::new();
+                let mut pending = vec![event];
+                while let Some(block) = pending.pop() {
+                    if !seen.insert(block) || block == candidate {
+                        continue;
+                    }
+                    if self.boundaries.contains(&block) {
+                        return false;
+                    }
+                    for &(next, kind) in self.paths.get(&block).into_iter().flatten() {
+                        if kind != excluded {
+                            pending.push(next);
+                        }
+                    }
+                }
+                seen.contains(&candidate)
+            })
+    }
+}
+
 /// Adjacency over one CFG block relation, built once per query.
 struct BlockRelation {
     by_source: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
+    orders: EvaluationOrders,
 }
 
 impl BlockRelation {
-    fn new(edges: impl IntoIterator<Item = (BasicBlockId, BasicBlockId)>) -> Self {
+    fn new(
+        edges: impl IntoIterator<Item = (BasicBlockId, BasicBlockId)>,
+        orders: EvaluationOrders,
+    ) -> Self {
         let mut by_source = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
         for (source, destination) in edges {
             by_source.entry(source).or_default().push(destination);
         }
-        Self { by_source }
+        Self { by_source, orders }
     }
 
     fn dominators(db: &AnalysisDb) -> Self {
@@ -1538,6 +1624,7 @@ impl BlockRelation {
             db.cfg_dominators()
                 .iter()
                 .map(|fact| (fact.dominated, fact.dominator)),
+            EvaluationOrders::new(db, false),
         )
     }
 
@@ -1546,6 +1633,7 @@ impl BlockRelation {
             db.cfg_postdominators()
                 .iter()
                 .map(|fact| (fact.postdominated, fact.postdominator)),
+            EvaluationOrders::new(db, true),
         )
     }
 
@@ -1570,7 +1658,7 @@ impl BlockRelation {
         if self.by_source.is_empty() {
             return DominanceAnswer::Unknown(DOMINANCE_EMPTY_RELATION);
         }
-        if self.reaches(event, candidate) {
+        if self.reaches(event, candidate) || self.orders.requires(candidate, event) {
             DominanceAnswer::Holds
         } else {
             DominanceAnswer::DoesNotHold

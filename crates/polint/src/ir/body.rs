@@ -104,6 +104,7 @@ pub enum JumpKind {
     Finally,
     Cleanup,
     OptionalChain,
+    DeferredOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

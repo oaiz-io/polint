@@ -326,6 +326,14 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, control: Control
     for hit in calls.forbidden_reachable(reach) {
         ctx.report(hit.diagnostic(ctx.rule_id(), "reach"));
     }
+    for precision in [PolicyPrecision::Conservative, PolicyPrecision::Syntax, PolicyPrecision::SetupAware, PolicyPrecision::Exact] {
+        let mut query = ReachQuery::new(EventPattern::call("some-pkg#dangerous"));
+        query.roots = vec![EventPattern::call("root")];
+        query.minimum_precision = precision;
+        for hit in calls.forbidden_reachable(query) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("label {precision:?}")));
+        }
+    }
     let guard = GuardQuery::new(EventPattern::call("dangerous"), GuardPattern::call_any(["guard"]));
     for hit in control.guard_outcomes(guard) {
         ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(), format!("{:?}", hit.outcome())));
@@ -335,7 +343,8 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, control: Control
 "#,
     );
     let hits = diagnostics_for_rule(&report, "local/boundary");
-    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(hits.iter().any(|d| d["message"] == "label Conservative"));
     assert!(hits.iter().any(|d| d["message"] == "Unknown"));
     let reach = hits.iter().find(|d| d["message"] == "reach").unwrap();
     assert!(diagnostic_has_evidence(reach, "policy_status", "unknown"));
@@ -907,12 +916,65 @@ export function App() { return <button onClick={() => <div key={localGuard()} ti
 export function Child() { return <div key={localGuard()}>{save()}</div>; }
 export function Other() { return <div title={localGuard()} key={save()} />; }
 export function Plain() { return <div title={localGuard()}>{save()}</div>; }
+export function Text() { const e = <div key={localGuard()}>text</div>; save(); return e; }
+export function Literal() { const e = <div key={localGuard()} title="t"/>; save(); return e; }
+export function Both(other) { const e = <div key={localGuard()} title={other()}/>; save(); return e; }
+export function Prop(other) { const e = <div key={other()} title={localGuard()}/>; save(); return e; }
+export function Throws(other) { try { const e = <div key={localGuard()} title={other()}/>; } catch {} save(); }
+export function Conditional(b) { const e = <div key={b && localGuard()}>t</div>; save(); return e; }
+export function Nested() { const e = <div key={1}><b key={localGuard()}>t</b></div>; save(); return e; }
+export function Spread(x) { return <div {...x} key={localGuard()} title={save()}/>; }
 "#,
     );
     assert_eq!(
         calls,
-        ["03 Violation", "04 Violation", "05 Covered", "06 Covered"]
+        [
+            "03 Violation",
+            "04 Violation",
+            "05 Covered",
+            "06 Covered",
+            "07 Covered",
+            "08 Covered",
+            "09 Covered",
+            "10 Covered",
+            "11 Violation",
+            "12 Violation",
+            "13 Covered",
+            "14 Covered"
+        ]
     );
+}
+
+#[test]
+fn jsx_cleanup_must_run_in_both_evaluation_orders() {
+    let report = check_report(
+        r#"function begin() {}
+function release() { return "key"; }
+export function Before() { begin(); return <div key={release()} title="t"/>; }
+export function Nested() { begin(); return <div key={1}><b key={release()}>text</b></div>; }
+export function After() { return <div key={begin()} title={release()}/>; }
+export function Conditional(b) { begin(); return <div key={b && release()}>text</div>; }
+export function Throws(other) { begin(); try { return <div key={release()} title={other()}/>; } catch {} }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check cleanup in JSX", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = LifecycleQuery::new(EventPattern::call("begin"), EventPattern::call("release"));
+    query.report_unknown_coverage = true;
+    for result in control.missing_cleanup(query) {
+        ctx.report(result.diagnostic(ctx.rule_id(), "missing cleanup"));
+    }
+    Ok(())
+}
+"#,
+    );
+    let lines: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+        .into_iter()
+        .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [5, 6, 7]);
 }
 
 #[test]
