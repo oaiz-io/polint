@@ -499,17 +499,15 @@ fn missing_guard_calls(
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for (index, event) in function_events.iter().enumerate() {
+        for event in function_events {
             if !event_matches_pattern(event, &query.event) {
                 continue;
             }
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[..index].iter().filter(|candidate| {
-                    !candidate.scheduled
-                        && candidate.site != event.site
-                        && guard_matches_event(candidate, &query.guard)
-                }),
+                function_events
+                    .iter()
+                    .filter(|candidate| guard_candidate(candidate, event, query, &dominators)),
                 event,
                 &dominators,
             );
@@ -749,6 +747,18 @@ impl GuardVerdict {
     }
 }
 
+fn guard_candidate(
+    candidate: &ControlCallEvent,
+    event: &ControlCallEvent,
+    query: &GuardQuery,
+    dominators: &BlockRelation,
+) -> bool {
+    !candidate.scheduled
+        && candidate.site != event.site
+        && guard_matches_event(candidate, &query.guard)
+        && (candidate.order < event.order || dominators.proves_block_order(candidate, event))
+}
+
 fn guard_verdict(
     db: &AnalysisDb,
     function_events: &[&ControlCallEvent],
@@ -762,11 +772,10 @@ fn guard_verdict(
         return GuardVerdict::unknown(SCHEDULED_CALLBACK, SCHEDULED_CALLBACK);
     }
     let mut best: Option<GuardVerdict> = None;
-    for candidate in function_events[..position].iter().filter(|candidate| {
-        !candidate.scheduled
-            && candidate.site != event.site
-            && guard_matches_event(candidate, &query.guard)
-    }) {
+    for candidate in function_events
+        .iter()
+        .filter(|candidate| guard_candidate(candidate, event, query, dominators))
+    {
         let verdict = guard_candidate_verdict(db, candidate, event, query, dominators, index);
         if best.is_none_or(|current| verdict.rank() < current.rank()) {
             best = Some(verdict);
@@ -1359,16 +1368,18 @@ fn missing_cleanup_calls(
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for (index, event) in function_events.iter().enumerate() {
+        for event in function_events {
             if !event_matches_pattern(event, &query.start) {
                 continue;
             }
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[index + 1..].iter().filter(|candidate| {
+                function_events.iter().filter(|candidate| {
                     !candidate.scheduled
                         && candidate.site != event.site
                         && event_matches_pattern(candidate, &query.cleanup)
+                        && (candidate.order > event.order
+                            || postdominators.proves_block_order(candidate, event))
                 }),
                 event,
                 &postdominators,
@@ -1635,6 +1646,14 @@ impl BlockRelation {
                 .map(|fact| (fact.postdominated, fact.postdominator)),
             EvaluationOrders::new(db, true),
         )
+    }
+
+    /// Switch tests and transformed decorators can execute in a different
+    /// order from the MIR list. Only a proven relation between distinct
+    /// blocks can override the operation order within the list.
+    fn proves_block_order(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> bool {
+        matches!((candidate.block, event.block), (Some(a), Some(b))
+            if a != b && matches!(self.answer_for_blocks(a,b), DominanceAnswer::Holds))
     }
 
     fn answer(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> DominanceAnswer {

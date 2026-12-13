@@ -274,6 +274,10 @@ unary and binary expressions (`!function () { ... }()`). A call through a
 comma sequence, `(0, m.f)(x)` as compilers emit for imports, is a call of its
 last operand, `m.f`, run with `this` undefined.
 
+Computed class keys and decorators evaluate `super` against the enclosing
+method. A member body uses the class it belongs to. Functions passed to a
+decorator or created in a computed key own the calls inside those functions.
+
 A class decorator can replace the constructor. A call such as `new Alias()`
 can therefore list the original decorated class as a conservative candidate
 even when it is the only known target. The site stays open through aliases

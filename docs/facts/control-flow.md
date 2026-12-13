@@ -51,6 +51,11 @@ throws and a catch block swallows the exception. An indirect call inside a
 protected region can instead throw *before* invocation if its value is
 non-callable. A single known callable target then cannot prove coverage.
 
+A switch tests the case expressions before entering its default arm, even
+when that arm appears first. Where control flow establishes the order across
+blocks, guard and cleanup queries follow it. Within a block they follow
+operation order.
+
 Class declarations and expressions evaluate their base and computed names
 in the surrounding scope. Static field initializers, static blocks and
 decorator application can also transfer control to a handler. This includes
@@ -68,7 +73,11 @@ Instance initializers run during construction.
 Reading or writing a binding can throw before a call starts, including
 during argument evaluation. A plain assignment evaluates the right side
 before writing. A compound assignment first reads the old value. Writes to
-a `const` or import can throw even after initialization.
+a `const` or import can throw even after initialization. A `var` binding may
+still hold `undefined` when called. Its arguments run before the call fails.
+Inside a protected region, a preceding initializer in an enclosing statement
+list can establish initialization. A skipped branch or a call from a closure
+can leave it uncertain even when the closure happens to run later.
 
 For `obj[key] = guard()`, evaluating `obj` or `key` can fail before the call.
 The property write itself can fail only after the call returns. In JSX,

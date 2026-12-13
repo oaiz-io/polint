@@ -825,7 +825,7 @@ export function forOf() { try { for (let x of localGuard(x)) {} } catch {} save(
 }
 
 #[test]
-fn parameter_decorator_callbacks_own_their_calls() {
+fn class_decorator_and_computed_key_callbacks_own_their_calls() {
     let calls = check_rule(
         r#"function dangerous() { return "danger"; }
 function inject(_factory: () => string) { return () => {}; }
@@ -835,6 +835,12 @@ export class C {
 }
 export function main() { new C("ok").method("ok"); }
 export function direct() { dangerous(); }
+@inject(() => dangerous()) class More {
+  @inject(() => dangerous()) m() {}
+  @inject(() => dangerous()) field;
+  [inject(() => dangerous())]() {}
+  static [inject(() => dangerous())];
+}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -864,10 +870,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, graph: CallGraph
 }
 "#,
     );
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls.len(), 9, "{calls:?}");
     assert!(calls.iter().any(|c| c == "direct"));
     assert!(calls.iter().any(|c| c == "8 direct"));
-    for line in ["4 ", "5 "] {
+    for line in ["4 ", "5 ", "9 ", "10 ", "11 ", "12 ", "13 "] {
         assert!(
             calls
                 .iter()
@@ -1313,5 +1319,70 @@ export function App() {
     assert!(
         calls.iter().any(|c| c == "stable Exact PointsTo"),
         "{calls:?}"
+    );
+}
+
+#[test]
+fn class_keys_use_the_enclosing_super_and_bodies_use_the_new_class() {
+    let calls = edges(
+        r#"class A { static key() { return "outer"; } }
+class B { static key() { return "inner"; } }
+class X extends A {
+    static run() {
+        class C extends B {
+            static [super.key()];
+            [super.key()]() {}
+            static own() { super.key(); }
+        }
+        C.own();
+    }
+}
+X.run();"#,
+        &[],
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| *c == "A.key Exact PointsTo")
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| *c == "B.key Exact PointsTo")
+            .count(),
+        1,
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn guard_proofs_respect_var_initialization_and_switch_dispatch_order() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+export function early() { try { class C extends localGuard() {} } catch {} save(); }
+early();
+var localGuard = () => Object;
+try { localGuard(); } catch {} save();
+export function skipped(x) { if (x) var localGuard = () => Object; try { localGuard(); } catch {} save(); }
+export function argument() { function localGuard() {} try { absent(localGuard()); } catch {} save(); var absent = () => {}; }
+export function dispatch(x) { switch (x) { default: save(); break; case localGuard(): break; } }
+export function ordinary() { save(); localGuard(); }
+export function bypass(x) { switch (x) { case 1: default: save(); break; case localGuard(): break; } }
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "02 Violation",
+            "05 Covered",
+            "06 Violation",
+            "07 Covered",
+            "08 Covered",
+            "09 Violation",
+            "10 Violation"
+        ]
     );
 }

@@ -1289,19 +1289,12 @@ fn collect_anonymous_functions_from_class<'ast>(
     // shared with the frontend so the names always agree.
     let class_name = class_callable_name(class);
     collect_class_functions(&class_name, class, functions);
-    if let Some(super_class) = &class.super_class {
-        collect_anonymous_functions_from_expression(super_class, true, functions);
-    }
+    crate::ts::visit_class_definition_expressions(class, |expr| {
+        collect_anonymous_functions_from_expression(expr, true, functions);
+    });
     for element in &class.body.body {
         match element {
             ClassElement::MethodDefinition(method) => {
-                for decorator in crate::ts::parameter_decorators(&method.value.params) {
-                    collect_anonymous_functions_from_expression(
-                        &decorator.expression,
-                        true,
-                        functions,
-                    );
-                }
                 collect_anonymous_functions_from_function(&method.value, functions);
             }
             ClassElement::PropertyDefinition(property) => {
@@ -1798,6 +1791,7 @@ fn binding_identifier_name(pattern: &BindingPattern<'_>) -> Option<String> {
 enum BindingAccess<'r, 'ast> {
     Read(&'r IdentifierReference<'ast>),
     Write(&'r IdentifierReference<'ast>),
+    Invoke(&'r IdentifierReference<'ast>),
     Receiver(&'r std::cell::Cell<oxc_semantic::NodeId>),
 }
 
@@ -1861,6 +1855,46 @@ fn receiver_may_throw(semantic: &oxc_semantic::Semantic<'_>, node: oxc_semantic:
 fn binding_may_throw(semantic: &oxc_semantic::Semantic<'_>, access: BindingAccess<'_, '_>) -> bool {
     use oxc_ast::AstKind;
     let (id, write) = match access {
+        BindingAccess::Invoke(id) => {
+            // A var binding exists before its initializer runs. Reading
+            // undefined succeeds, but calling it fails after the arguments.
+            let nodes = semantic.nodes();
+            let Some(symbol) = crate::ts::reference_symbol(semantic.scoping(), nodes, id) else {
+                return false;
+            };
+            let declaration = semantic.symbol_declaration(symbol);
+            let AstKind::VariableDeclarator(decl) = declaration.kind() else {
+                return false;
+            };
+            if !decl.kind.is_var() {
+                return false;
+            }
+            if decl.init.is_none() || id.span.start < decl.span.end {
+                return true;
+            }
+            // Only rely on a preceding declaration in an enclosing statement
+            // list. A closure can run earlier, and a branch can skip it.
+            let Some(parent) = nodes.ancestors(declaration.id()).find(|node| {
+                !matches!(
+                    node.kind(),
+                    AstKind::VariableDeclaration(_) | AstKind::ExportNamedDeclaration(_)
+                )
+            }) else {
+                return true;
+            };
+            return !matches!(
+                parent.kind(),
+                AstKind::Program(_) | AstKind::BlockStatement(_) | AstKind::FunctionBody(_)
+            ) || !nodes
+                .ancestors(id.node_id.get())
+                .take_while(|n| {
+                    !matches!(
+                        n.kind(),
+                        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                    )
+                })
+                .any(|n| n.id() == parent.id());
+        }
         BindingAccess::Read(id) => (id, false),
         BindingAccess::Write(id) => (id, true),
         BindingAccess::Receiver(node) => return receiver_may_throw(semantic, node.get()),
@@ -4293,6 +4327,20 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    fn check_invocation(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        callee: &Expression<'_>,
+    ) {
+        if self.control.handler.is_some()
+            && let Some(id) = callee.get_identifier_reference()
+            && (self.access_may_throw)(BindingAccess::Invoke(id))
+        {
+            self.implicit_throw(interner, operations, id.span);
+        }
+    }
+
     fn lower_call(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -4363,6 +4411,7 @@ impl<'source> FunctionLowering<'source> {
                 arguments.push(shape.key);
             }
         }
+        self.check_invocation(interner, operations, &call.callee);
         self.push_operation(
             interner,
             operations,
@@ -4422,6 +4471,7 @@ impl<'source> FunctionLowering<'source> {
                 arguments.push(shape.key);
             }
         }
+        self.check_invocation(interner, operations, &tagged.tag);
         self.push_operation(
             interner,
             operations,
@@ -4492,6 +4542,7 @@ impl<'source> FunctionLowering<'source> {
                 arguments.push(shape.key);
             }
         }
+        self.check_invocation(interner, operations, &expression.callee);
         self.push_operation(
             interner,
             operations,

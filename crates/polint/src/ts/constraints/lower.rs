@@ -88,6 +88,7 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
+        spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
@@ -196,6 +197,11 @@ struct ClassFrame {
     static_member: bool,
 }
 
+struct SpreadSnapshot {
+    source: FlowVar,
+    stores: std::ops::Range<usize>,
+}
+
 struct Lowerer<'s> {
     source: &'s str,
     scoping: &'s Scoping,
@@ -205,6 +211,7 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
+    spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     classes: Vec<ClassFrame>,
     frames: Vec<Frame>,
@@ -420,18 +427,24 @@ impl Lowerer<'_> {
             self.store(base, "$elements".into(), FlowVar::Open);
             self.sink(src);
         }
-        self.field_sources
-            .entry(base)
-            .or_default()
-            .entry(field.clone())
-            .or_default()
-            .push(src);
+        self.emit_store(base, field, src, true);
+    }
+
+    fn emit_store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, index: bool) {
+        if index {
+            self.field_sources
+                .entry(base)
+                .or_default()
+                .entry(field.clone())
+                .or_default()
+                .push(src);
+        }
         let numeric = field
             .strip_prefix("exact:")
             .is_some_and(|key| key.parse::<usize>().is_ok());
         self.flows.rows.push(FlowRow::Store { base, field, src });
         if numeric {
-            self.store(base, "$elements".into(), src);
+            self.emit_store(base, "$elements".into(), src, index);
         }
     }
 
@@ -745,11 +758,13 @@ impl Lowerer<'_> {
             self.sink(decorator);
             self.rewrite(value);
         }
-        self.classes.push(ClassFrame {
+        // A computed name or decorator reads super from the surrounding
+        // method. Only the member body has the new class as its home.
+        let home = |static_member| ClassFrame {
             constructor: value,
             prototype,
-            static_member: false,
-        });
+            static_member,
+        };
         let mut explicit = false;
         for element in &class.body.body {
             if crate::ts::erased_class_member(element) {
@@ -757,12 +772,10 @@ impl Lowerer<'_> {
             }
             match element {
                 ClassElement::MethodDefinition(method) => {
-                    if let Some(frame) = self.classes.last_mut() {
-                        frame.static_member = method.r#static;
-                    }
                     let field = self.key_field(&method.key, method.computed);
                     let constructor = method.kind == MethodDefinitionKind::Constructor;
                     explicit |= constructor;
+                    self.classes.push(home(method.r#static));
                     let function = self.function(
                         if constructor {
                             class.span
@@ -776,6 +789,7 @@ impl Lowerer<'_> {
                             Invocable::CALL
                         },
                     );
+                    self.classes.pop();
                     let base = if method.r#static { value } else { prototype };
                     if !constructor {
                         if method.kind == MethodDefinitionKind::Method
@@ -818,9 +832,6 @@ impl Lowerer<'_> {
                     if property.declare {
                         continue;
                     }
-                    if let Some(frame) = self.classes.last_mut() {
-                        frame.static_member = property.r#static;
-                    }
                     let field = self.key_field(&property.key, property.computed);
                     let this = if property.r#static {
                         value
@@ -830,6 +841,7 @@ impl Lowerer<'_> {
                     if let Some(init) = &property.value {
                         let init_span = Span::new(property.key.span().start, property.span.end);
                         self.copy(FlowVar::This(flow_span(init_span)), this);
+                        self.classes.push(home(property.r#static));
                         self.member_body(init_span, |lowerer| {
                             let init = lowerer.expression(init);
                             if let Some(field) = field {
@@ -839,6 +851,7 @@ impl Lowerer<'_> {
                                 lowerer.sink(init);
                             }
                         });
+                        self.classes.pop();
                     } else if let Some(field) = field {
                         self.store(this, field, FlowVar::Prim);
                     }
@@ -849,11 +862,10 @@ impl Lowerer<'_> {
                     }
                 }
                 ClassElement::StaticBlock(block) => {
-                    if let Some(frame) = self.classes.last_mut() {
-                        frame.static_member = true;
-                    }
+                    self.classes.push(home(true));
                     self.copy(FlowVar::This(flow_span(block.span)), value);
                     self.member_body(block.span, |lowerer| lowerer.statements(&block.body));
+                    self.classes.pop();
                 }
                 ClassElement::AccessorProperty(_) => {
                     self.abort();
@@ -897,7 +909,6 @@ impl Lowerer<'_> {
                 self.copy(FlowVar::Return(span), result);
             }
         }
-        self.classes.pop();
         result
     }
 
@@ -2120,7 +2131,16 @@ impl Lowerer<'_> {
                     // A spread snapshots own enumerable fields. Do not link
                     // later reads to arbitrary (possibly inherited) fields
                     // of an unknown source. The rewrite leaves them open.
-                    self.copy_known_fields(instance, value);
+                    let start = self.flows.rows.len();
+                    if self.copy_known_fields(instance, value, true) {
+                        self.spreads
+                            .entry(instance)
+                            .or_default()
+                            .push(SpreadSnapshot {
+                                source: value,
+                                stores: start..self.flows.rows.len(),
+                            });
+                    }
                     self.sink(value);
                     self.rewrite(instance);
                 }
@@ -2354,6 +2374,28 @@ mod tests {
             .count();
         assert_eq!(handlers, 17);
         assert!(flows.rows.len() < 200, "{} rows", flows.rows.len());
+    }
+
+    #[test]
+    fn growing_spreads_do_not_replay_prior_snapshots_when_collecting_fields() {
+        let mut source = String::from("function f() {} let a = {first: f};");
+        for i in 0..64 {
+            source.push_str(&format!("a = {{...a, k{i}: f}};"));
+        }
+        // Each read sees the 65 keys once, plus one open element. The
+        // detached snapshot must also retain all of its copied fields.
+        source.push_str("const b = {...a}; Object.values(a); Object.values(b);");
+        let flows = lower(&source);
+        assert!(flows.lowered);
+        let elements = flows
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row,
+            FlowRow::Store { field, .. } if field.as_ref() == "$elements")
+            })
+            .count();
+        assert_eq!(elements, 2 * 66);
     }
 
     #[test]

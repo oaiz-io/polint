@@ -33,9 +33,9 @@ use crate::ts::parse::{parse_ts_source, source_type};
 /// binary format, which carries no field names: any change to the cached
 /// TypeScript fact types (a field added, removed or reordered) changes this name,
 /// or an old entry decodes into the wrong fields.
-const TS_CACHE_SCHEMA: &str = "ts-facts-v18";
+const TS_CACHE_SCHEMA: &str = "ts-facts-v19";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
-const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v14";
+const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v15";
 
 // Relationship resolution converts this non-string import expression sentinel to Dynamic.
 pub const DYNAMIC_IMPORT_SPECIFIER: &str = "<dynamic>";
@@ -1212,9 +1212,9 @@ fn collect_require_imports_from_class(
     ctx: TsAstCtx<'_>,
     class: &Class<'_>,
 ) {
-    if let Some(super_class) = &class.super_class {
-        collect_require_imports_from_expression(db, ctx, super_class);
-    }
+    crate::ts::visit_class_definition_expressions(class, |expr| {
+        collect_require_imports_from_expression(db, ctx, expr);
+    });
     for element in &class.body.body {
         match element {
             ClassElement::StaticBlock(block) => {
@@ -1934,9 +1934,9 @@ fn extract_anonymous_callables_from_class(
     ctx: TsAstCtx<'_>,
     class: &Class<'_>,
 ) {
-    if let Some(super_class) = &class.super_class {
-        extract_anonymous_callables_from_expression(db, ctx, super_class, true);
-    }
+    crate::ts::visit_class_definition_expressions(class, |expr| {
+        extract_anonymous_callables_from_expression(db, ctx, expr, true);
+    });
     for element in &class.body.body {
         match element {
             ClassElement::StaticBlock(block) => {
@@ -1945,16 +1945,6 @@ fn extract_anonymous_callables_from_class(
                 }
             }
             ClassElement::MethodDefinition(method) => {
-                // A closure in a parameter decorator owns its body, even
-                // though its span lies inside the method declaration.
-                for decorator in crate::ts::parameter_decorators(&method.value.params) {
-                    extract_anonymous_callables_from_expression(
-                        db,
-                        ctx,
-                        &decorator.expression,
-                        true,
-                    );
-                }
                 extract_anonymous_callables_from_function(db, ctx, &method.value);
             }
             ClassElement::PropertyDefinition(property) => {

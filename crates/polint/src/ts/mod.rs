@@ -149,6 +149,44 @@ fn erased_class_member(member: &oxc_ast::ast::ClassElement<'_>) -> bool {
         || matches!(member, oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.declare)
 }
 
+/// Keep the frontend and MIR walks aligned for closures evaluated while
+/// defining a class. Member bodies and field initializers have their own walk.
+#[cfg(feature = "lang-typescript")]
+fn visit_class_definition_expressions<'a, 'ast>(
+    class: &'a oxc_ast::ast::Class<'ast>,
+    mut visit: impl FnMut(&'a oxc_ast::ast::Expression<'ast>),
+) {
+    use oxc_ast::ast::ClassElement;
+    for decorator in &class.decorators {
+        visit(&decorator.expression);
+    }
+    if let Some(parent) = &class.super_class {
+        visit(parent);
+    }
+    for member in &class.body.body {
+        if erased_class_member(member) {
+            continue;
+        }
+        let (key, computed, decorators) = match member {
+            ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
+            ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
+            ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
+            _ => continue,
+        };
+        for d in decorators {
+            visit(&d.expression);
+        }
+        if computed && let Some(expr) = key.as_expression() {
+            visit(expr);
+        }
+        if let ClassElement::MethodDefinition(method) = member {
+            for d in parameter_decorators(&method.value.params) {
+                visit(&d.expression);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "lang-typescript")]
 fn in_parameter_decorator(function: &oxc_ast::ast::Function<'_>, span: oxc_span::Span) -> bool {
     function.params.span.contains_inclusive(span)

@@ -586,10 +586,23 @@ impl Lowerer<'_> {
     pub(super) fn known_fields(&self, value: FlowVar) -> BTreeMap<Box<str>, Vec<FlowVar>> {
         let bases = self.sources(value);
         let mut fields = BTreeMap::<Box<str>, Vec<FlowVar>>::new();
-        for base in bases {
-            if let Some(stores) = self.field_sources.get(&base) {
+        for base in &bases {
+            if let Some(stores) = self.field_sources.get(base) {
                 for (field, values) in stores {
                     fields.entry(field.clone()).or_default().extend(values);
+                }
+            }
+            // In a = {...a, k: v}, the binding already supplies all
+            // sources copied by prior snapshots. Replaying all of them
+            // at every assignment would cost cubic work for growing keys.
+            for spread in self.spreads.get(base).into_iter().flatten() {
+                if bases.contains(&spread.source) {
+                    continue;
+                }
+                for row in &self.flows.rows[spread.stores.clone()] {
+                    if let FlowRow::Store { field, src, .. } = row {
+                        fields.entry(field.clone()).or_default().push(*src);
+                    }
                 }
             }
         }
@@ -623,7 +636,7 @@ impl Lowerer<'_> {
     }
 
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
-        if !self.copy_known_fields(target, source) && source != FlowVar::Prim {
+        if !self.copy_known_fields(target, source, false) && source != FlowVar::Prim {
             // The rows do not know which fields the source has, so both
             // objects escape. Every field of the source may be one of the
             // target from here on: a read of a field of the target is also
@@ -635,7 +648,12 @@ impl Lowerer<'_> {
         }
     }
 
-    pub(super) fn copy_known_fields(&mut self, target: FlowVar, source: FlowVar) -> bool {
+    pub(super) fn copy_known_fields(
+        &mut self,
+        target: FlowVar,
+        source: FlowVar,
+        snapshot: bool,
+    ) -> bool {
         let fields = self.known_fields(source);
         if fields.is_empty() {
             return false;
@@ -648,7 +666,7 @@ impl Lowerer<'_> {
                 let mut seen = BTreeSet::new();
                 for value in values {
                     if seen.insert(value) {
-                        self.store(target, field.clone(), value);
+                        self.emit_store(target, field.clone(), value, !snapshot);
                     }
                 }
             }
