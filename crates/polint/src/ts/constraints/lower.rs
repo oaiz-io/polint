@@ -2083,6 +2083,9 @@ impl Lowerer<'_> {
             match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     let value = self.expression(&spread.argument);
+                    // Copy known own fields, but keep the destination open:
+                    // a getter or another spread can replace any one of them.
+                    self.copy_fields(instance, value);
                     self.sink(value);
                     self.rewrite(instance);
                 }

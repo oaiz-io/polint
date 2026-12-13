@@ -597,7 +597,7 @@ impl Lowerer<'_> {
         Some(indexed.into_values().collect())
     }
 
-    fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
+    pub(super) fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
         let fields = self.known_fields(source);
         if fields.is_empty() && source != FlowVar::Prim {
             // The rows do not know which fields the source has, so both
