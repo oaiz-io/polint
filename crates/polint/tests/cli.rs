@@ -1,5 +1,8 @@
 #![cfg(feature = "engine")]
 
+#[cfg(feature = "lang-typescript")]
+#[path = "cli/app_models.rs"]
+mod app_models;
 mod common;
 
 use assert_cmd::assert::Assert;
