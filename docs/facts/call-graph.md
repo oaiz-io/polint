@@ -321,8 +321,9 @@ call. The solver follows possible element values through the heap, so
 multiple candidates may reach a parameter. A hook called with a leading
 spread can register any possible first argument, including a later argument
 when the spread is empty. A call such as `reverse()`, `splice()` or `fill()`
-can change the target of an indexed read through an alias. The graph keeps
-those reads open even when the new position is unknown. A custom iterator
+can change the target of an indexed read through an alias. Writing to
+`length` can also let a later `push()` replace a known slot. The graph keeps
+these reads open even when the new position is unknown. A custom iterator
 can yield values outside the known elements. An object spread copies each
 known field source once per snapshot.
 

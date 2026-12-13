@@ -1505,10 +1505,19 @@ impl Lowerer<'_> {
         }
     }
 
+    fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar) {
+        // Shrinking an array lets a later push replace a known slot.
+        // An ordinary append alone leaves existing positions intact.
+        if &*field == "exact:length" {
+            self.rewrite_array_slots(base, self.known_fields(base));
+        }
+        self.store(base, field, value);
+    }
+
     fn write(&mut self, place: &Place, value: FlowVar) {
         match place {
             Place::Var(var) => self.copy(*var, value),
-            Place::Field { base, field } => self.store(*base, field.clone(), value),
+            Place::Field { base, field } => self.write_field(*base, field.clone(), value),
             Place::UnknownField { base, computed } => {
                 // A function installed under a key the rows cannot name is
                 // still a method of the object: kept under a field no read

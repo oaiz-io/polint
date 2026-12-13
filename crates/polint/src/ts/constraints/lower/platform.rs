@@ -68,21 +68,7 @@ impl Lowerer<'_> {
                 return Some(self.ordinary_member_call(call, receiver, &name));
             }
             if matches!(selector.operation, Some(Operation::ArrayMutation)) {
-                // A stored alias can change any numeric slot. Feed the
-                // element union into known positions and leave reads open
-                // even when we cannot see the array literal here.
-                self.rewrite(receiver);
-                if fields.contains_key("$array") {
-                    let elements = self.load(receiver, "$elements".into());
-                    for key in fields.into_keys() {
-                        if key
-                            .strip_prefix("exact:")
-                            .is_some_and(|k| k.parse::<usize>().is_ok())
-                        {
-                            self.store(receiver, key, elements);
-                        }
-                    }
-                }
+                self.rewrite_array_slots(receiver, fields);
             }
             (receiver, static_length(object))
         } else {
@@ -609,6 +595,28 @@ impl Lowerer<'_> {
         fields
     }
 
+    pub(super) fn rewrite_array_slots(
+        &mut self,
+        receiver: FlowVar,
+        fields: BTreeMap<Box<str>, Vec<FlowVar>>,
+    ) {
+        // A stored alias can change any numeric slot. Feed the
+        // element union into known positions and leave reads open
+        // even when we cannot see the array literal here.
+        self.rewrite(receiver);
+        if fields.contains_key("$array") {
+            let elements = self.load(receiver, "$elements".into());
+            for key in fields.into_keys() {
+                if key
+                    .strip_prefix("exact:")
+                    .is_some_and(|k| k.parse::<usize>().is_ok())
+                {
+                    self.store(receiver, key, elements);
+                }
+            }
+        }
+    }
+
     pub(super) fn array_arguments(&self, value: FlowVar) -> Option<Vec<FlowVar>> {
         // Only a fresh literal has a positional snapshot. A binding can
         // point at an array whose slots another alias has since mutated.
@@ -666,7 +674,11 @@ impl Lowerer<'_> {
                 let mut seen = BTreeSet::new();
                 for value in values {
                     if seen.insert(value) {
-                        self.emit_store(target, field.clone(), value, !snapshot);
+                        if snapshot {
+                            self.emit_store(target, field.clone(), value, false);
+                        } else {
+                            self.write_field(target, field.clone(), value);
+                        }
                     }
                 }
             }
@@ -685,7 +697,7 @@ impl Lowerer<'_> {
         let fields = self.known_fields(descriptor);
         if let Some(values) = fields.get("exact:value") {
             for value in values {
-                self.store(target, field.into(), *value);
+                self.write_field(target, field.into(), *value);
             }
         }
         if let Some(getters) = fields.get("exact:get") {

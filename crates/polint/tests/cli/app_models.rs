@@ -1323,6 +1323,44 @@ export function App() {
 }
 
 #[test]
+fn shrinking_an_array_lets_push_replace_a_known_callback() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+function stable() {}
+export function App() {
+    return <button onClick={() => {
+        const a = [old]; const alias = a;
+        alias.length = 0; a.push(fresh); a[0]();
+        const b = [old]; Object.assign(b, {length: 0}); b.push(fresh); b[0]();
+        const c = [old]; Object.defineProperty(c, "length", {value: 0});
+        c.push(fresh); c[0]();
+        const d = [stable]; d.push(fresh); d[0]();
+    }} />;
+}"#,
+        &[],
+    );
+    for name in ["old", "fresh"] {
+        let expected = format!("{name} Conservative PointsTo");
+        assert_eq!(
+            calls.iter().filter(|c| **c == expected).count(),
+            3,
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().any(|c| c == "stable Exact PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn class_keys_use_the_enclosing_super_and_bodies_use_the_new_class() {
     let calls = edges(
         r#"class A { static key() { return "outer"; } }
