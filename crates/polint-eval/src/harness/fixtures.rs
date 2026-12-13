@@ -3089,7 +3089,7 @@ mod cfg_core {
                 .iter()
                 .any(|(family, key, status, precision)| {
                     *family == "UnsupportedControlFlow"
-                        && key.contains("construct=3:try")
+                        && key.contains("construct=15:defer_statement")
                         && *status == Some(ObservedStatus::Unsupported)
                         && *precision == Some("unsupported")
                 })
