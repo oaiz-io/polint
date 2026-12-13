@@ -1,0 +1,36 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 2,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@12..52",
+      "name": "accept"
+    },
+    {
+      "function": "main.js@67..108",
+      "name": "consume"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@160..172",
+      "syntax": "identifier",
+      "callee": "main.js@12..52",
+      "callee_name": "accept"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@203..216",
+      "syntax": "identifier",
+      "callee": "main.js@67..108",
+      "callee_name": "consume"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+construct = "switch"
+held_out = false
+description = "A case falls through to the next arm and a break skips default."

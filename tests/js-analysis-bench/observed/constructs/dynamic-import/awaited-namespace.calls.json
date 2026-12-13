@@ -1,0 +1,26 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "child.js",
+    "main.js"
+  ],
+  "instrumented_functions": 1,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "child.js@25..55",
+      "name": "start"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@73..94",
+      "syntax": "member",
+      "callee": "child.js@25..55",
+      "callee_name": "start"
+    }
+  ]
+}

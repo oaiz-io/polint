@@ -1,0 +1,65 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 4,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@109..311",
+      "name": "route"
+    },
+    {
+      "function": "main.js@12..31",
+      "name": "first"
+    },
+    {
+      "function": "main.js@45..63",
+      "name": "next"
+    },
+    {
+      "function": "main.js@76..95",
+      "name": "other"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@183..190",
+      "syntax": "identifier",
+      "callee": "main.js@12..31",
+      "callee_name": "first"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@226..232",
+      "syntax": "identifier",
+      "callee": "main.js@45..63",
+      "callee_name": "next"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@281..288",
+      "syntax": "identifier",
+      "callee": "main.js@76..95",
+      "callee_name": "other"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@312..320",
+      "syntax": "identifier",
+      "callee": "main.js@109..311",
+      "callee_name": "route"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@338..346",
+      "syntax": "identifier",
+      "callee": "main.js@109..311",
+      "callee_name": "route"
+    }
+  ]
+}
