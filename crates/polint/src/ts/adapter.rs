@@ -2339,13 +2339,14 @@ fn push_ts_function(
     let span = span_from_oxc(db, ctx.file, spec.span);
     // Idempotent by (file, span): a function reached via body recursion (nested
     // declarations) must not duplicate a fact already emitted at a top-level
-    // position (call argument, array element, …). `push_function` does no dedup,
-    // so duplicate same-span FunctionFacts would make span-keyed resolution
-    // (`function_for_span`) order-dependent. Mirrors `push_ts_class`'s guard.
+    // position (call argument, array element, …). A declaration can span the
+    // whole source file, in which case only the synthetic module shares its
+    // span. That module cannot stand in for the callable or own its body.
     if let Some(existing) = db.functions().iter().find(|function| {
         function.file == ctx.file
             && function.span.start_byte == span.start_byte
             && function.span.end_byte == span.end_byte
+            && function.name != TS_JS_MODULE_FUNCTION_NAME
     }) {
         return existing.id;
     }

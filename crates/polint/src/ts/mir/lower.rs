@@ -6161,7 +6161,8 @@ class Box {
     fn ts_return_saves_a_binding_before_the_finalizer_overwrites_it() {
         let (output, _) = lower(
             "src/cleanup.ts",
-            "export function pick(x, y) { try { return x; } finally { x = y; } }\n",
+            // The declaration spans the whole file, just like its synthetic module.
+            "function pick(x, y) { try { return x; } finally { x = y; } }",
         );
         let assignments = output
             .operations

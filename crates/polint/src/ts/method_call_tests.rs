@@ -1474,6 +1474,15 @@ fn object_spread_forwards_fields_without_promoting_overridden_values() {
 }
 
 #[test]
+fn a_function_spanning_the_whole_file_keeps_its_calls() {
+    let result = served(
+        "function walk(list) { if (list) walk(list.next); }",
+        "walk(list.next)",
+    );
+    assert_eq!(result.exact, BTreeSet::from(["walk".to_owned()]));
+}
+
+#[test]
 fn class_expression_evaluates_heritage_and_computed_keys_once() {
     let source = "
         class Parent {}
