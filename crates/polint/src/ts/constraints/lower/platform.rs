@@ -597,9 +597,8 @@ impl Lowerer<'_> {
         Some(indexed.into_values().collect())
     }
 
-    pub(super) fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
-        let fields = self.known_fields(source);
-        if fields.is_empty() && source != FlowVar::Prim {
+    fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
+        if !self.copy_known_fields(target, source) && source != FlowVar::Prim {
             // The rows do not know which fields the source has, so both
             // objects escape. Every field of the source may be one of the
             // target from here on: a read of a field of the target is also
@@ -609,6 +608,13 @@ impl Lowerer<'_> {
             self.rewrite(target);
             self.sink(source);
         }
+    }
+
+    pub(super) fn copy_known_fields(&mut self, target: FlowVar, source: FlowVar) -> bool {
+        let fields = self.known_fields(source);
+        if fields.is_empty() {
+            return false;
+        }
         for (field, values) in fields {
             if field.starts_with("exact:") {
                 for value in values {
@@ -616,6 +622,7 @@ impl Lowerer<'_> {
                 }
             }
         }
+        true
     }
 
     fn define_descriptor(
