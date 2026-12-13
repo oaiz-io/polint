@@ -1380,6 +1380,11 @@ fn collect_anonymous_functions_from_expression<'ast>(
     functions: &mut Vec<TsFunctionCandidate<'ast>>,
 ) {
     match expression {
+        Expression::JSXElement(_) | Expression::JSXFragment(_) => {
+            crate::ts::jsx::expressions(expression, |expr| {
+                collect_anonymous_functions_from_expression(expr, true, functions)
+            });
+        }
         Expression::ArrowFunctionExpression(function) => {
             if include_self {
                 functions.push(TsFunctionCandidate {
@@ -3298,7 +3303,7 @@ impl<'source> FunctionLowering<'source> {
             }
         }
         self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
-        if crate::ts::spans::jsx_callsite(&element.opening_element) {
+        if crate::ts::jsx::is_callsite(&element.opening_element) {
             self.emit_call(
                 interner,
                 places,

@@ -42,10 +42,13 @@ pub enum CallGraphCallee<'a> {
     Function(FunctionId),
     /// A symbol the call resolves to when no function fact backs it.
     Symbol(SymbolId),
-    /// A callee outside the scanned sources, by label: a dependency's function
-    /// or method (`go:func:fmt.Println`), a builtin (`go:builtin:panic`), or the
-    /// abstract callee a type-hierarchy edge names (`go:interface-method:...`,
-    /// `go:func-value:...`).
+    /// A callee outside the scanned sources, by label. TS/JS bare imports
+    /// use `package#export` (for example `react#useEffect`). Models also name
+    /// platform functions and client methods such as `platform#fetch` and
+    /// `@oaiz/sdk#client.from`. These edges are conservative.
+    /// Go labels include dependency functions (`go:func:fmt.Println`), builtins
+    /// (`go:builtin:panic`) and abstract callees from type hierarchy edges
+    /// (`go:interface-method:...`, `go:func-value:...`).
     External(&'a str),
 }
 

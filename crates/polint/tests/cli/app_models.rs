@@ -126,15 +126,20 @@ export function App() {
     React.useEffect(ready, []);
     memo(getValue, []);
     const click = useCallback(save, []);
-    return <button onClick={click} title={ready} />;
+    return <><button onClick={click} title={ready} /><button onClick={() => fetch("/")} /></>;
 }
 "#,
         &[],
     );
+    assert!(
+        calls[0].starts_with("<polint:anonymous:") && calls[0].ends_with(" Conservative Model"),
+        "{calls:?}"
+    );
     assert_eq!(
-        calls,
+        &calls[1..],
         [
             "getValue Conservative Model",
+            "platform#fetch Conservative Model",
             "react#useCallback Conservative Syntactic",
             "react#useEffect Conservative Syntactic",
             "react#useMemo Conservative Syntactic",

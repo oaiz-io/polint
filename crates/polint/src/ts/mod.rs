@@ -15,6 +15,8 @@ mod frontend;
 mod hash;
 pub mod ids;
 pub mod inventory;
+#[cfg(feature = "lang-typescript")]
+mod jsx;
 mod local_db;
 #[cfg(feature = "lang-typescript")]
 mod mir;

@@ -163,27 +163,3 @@ fn next_non_whitespace(bytes: &[u8], after: usize) -> Option<usize> {
     }
     None
 }
-
-/// A component invocation or an intrinsic element that may schedule an
-/// event handler. Plain markup does not need a synthetic call site.
-pub(in crate::ts) fn jsx_callsite(opening: &oxc_ast::ast::JSXOpeningElement<'_>) -> bool {
-    use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName, JSXElementName};
-
-    let Some(app) =
-        super::constraints::platform::embedded().and_then(|platform| platform.app.as_ref())
-    else {
-        return false;
-    };
-    matches!(
-        opening.name,
-        JSXElementName::IdentifierReference(_)
-            | JSXElementName::MemberExpression(_)
-            | JSXElementName::ThisExpression(_)
-    ) || opening.attributes.iter().any(|attr| match attr {
-        JSXAttributeItem::SpreadAttribute(_) => true,
-        JSXAttributeItem::Attribute(attr) => matches!(&attr.name,
-            JSXAttributeName::Identifier(id)
-                if id.name.strip_prefix(&app.jsx_event_prefix).and_then(|s| s.as_bytes().first()).is_some_and(u8::is_ascii_uppercase)
-        ),
-    })
-}

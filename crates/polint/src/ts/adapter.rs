@@ -2016,6 +2016,11 @@ fn extract_anonymous_callables_from_expression(
     include_self: bool,
 ) {
     match expression {
+        Expression::JSXElement(_) | Expression::JSXFragment(_) => {
+            crate::ts::jsx::expressions(expression, |expr| {
+                extract_anonymous_callables_from_expression(db, ctx, expr, true)
+            });
+        }
         Expression::ArrowFunctionExpression(function) => {
             if include_self {
                 push_ts_function(

@@ -48,7 +48,7 @@ impl Lowerer<'_> {
             JSXElementName::ThisExpression(_) => Some(self.this()),
             _ => None,
         };
-        let modeled = crate::ts::spans::jsx_callsite(opening);
+        let modeled = crate::ts::jsx::is_callsite(opening);
         let mut props = None;
         for attr in &opening.attributes {
             let (name, value) = match attr {
@@ -108,11 +108,7 @@ impl Lowerer<'_> {
         else {
             return;
         };
-        if name
-            .strip_prefix(&app.jsx_event_prefix)
-            .and_then(|s| s.as_bytes().first())
-            .is_some_and(u8::is_ascii_uppercase)
-        {
+        if crate::ts::jsx::is_event(name, &app.jsx_event_prefix) {
             self.schedule(site, value, Vec::new(), &app.jsx_component);
         } else if app
             .callbacks
