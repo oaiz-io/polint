@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const POLICY_QUERY_VERSION: &str = "policy-query-preview-v1";
 
+#[cfg(any(feature = "engine", test))]
 /// Edge taxonomy used when rendering policy-query path hops into `evidence_v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolicyEvidenceEdgeKind<'a> {
@@ -140,6 +141,7 @@ impl PolicyViolation {
     }
 
     /// Attaches a bounded `evidence_v1` envelope built from engine path hops.
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn with_path_evidence(
         mut self,
         hops: impl IntoIterator<Item = impl Into<String>>,
@@ -1009,6 +1011,7 @@ fn policy_confidence_label(confidence: PolicyConfidence) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn render_policy_path_evidence(
     diagnostic_stable_key: &str,
     query_digest: &str,
@@ -1116,6 +1119,7 @@ fn render_policy_path_evidence(
     StructuredEvidenceV1::try_from_value(value)
 }
 
+#[cfg(any(feature = "engine", test))]
 fn edge_kind_label(kind: PolicyEvidenceEdgeKind<'_>) -> &'static str {
     match kind {
         PolicyEvidenceEdgeKind::Call(_) => "Call",
@@ -1124,6 +1128,7 @@ fn edge_kind_label(kind: PolicyEvidenceEdgeKind<'_>) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn evidence_status_label(status: PolicyStatus) -> &'static str {
     match status {
         PolicyStatus::Exact | PolicyStatus::Heuristic => "Present",
@@ -1133,6 +1138,7 @@ fn evidence_status_label(status: PolicyStatus) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn evidence_precision_label(precision: PolicyPrecision) -> &'static str {
     match precision {
         PolicyPrecision::Exact => "Exact",
@@ -1144,6 +1150,7 @@ fn evidence_precision_label(precision: PolicyPrecision) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn evidence_confidence_label(status: PolicyStatus, precision: PolicyPrecision) -> &'static str {
     match (status, precision) {
         (PolicyStatus::Exact, PolicyPrecision::Exact | PolicyPrecision::SetupAware) => "High",

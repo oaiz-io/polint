@@ -33,7 +33,7 @@ engine = [
     "toml/parse",
 ]
 all-languages = ["engine", "lang-go", "lang-typescript"]
-lang-go = ["engine", "dep:tree-sitter"]
+lang-go = ["engine", "dep:tree-sitter", "dep:cc"]
 lang-typescript = [
     "engine",
     "dep:oxc_allocator",
@@ -76,7 +76,7 @@ tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
 
 [build-dependencies]
-cc.workspace = true
+cc = { workspace = true, optional = true }
 
 # Unix-only: src/measure.rs reads getrusage(RUSAGE_SELF).ru_maxrss for
 # peak RSS. Windows uses K32GetProcessMemoryInfo (kernel32) with no crate dependency.
