@@ -1442,9 +1442,50 @@ fn awaited_literal_import_exposes_the_namespace_as_a_candidate() {
         );
     }
     let unknown = served_in(
-        &[("main.mjs", "const plugin = await import(path); plugin.activate();")],
+        &[(
+            "main.mjs",
+            "const plugin = await import(path); plugin.activate();",
+        )],
         "plugin.activate()",
         REFINED,
     );
     assert!(unknown.exact.is_empty() && unknown.open);
+}
+
+#[test]
+fn object_spread_forwards_fields_without_promoting_overridden_values() {
+    let source = "
+        function before() {}
+        function after() {}
+        const original = { run: before };
+        const clone = { ...original };
+        const updated = { ...original, run: after };
+        clone.run();
+        updated.run();
+    ";
+    let clone = served(source, "clone.run()");
+    assert!(
+        clone.conservative.contains("before") && clone.open,
+        "{clone:?}"
+    );
+    let updated = served(source, "updated.run()");
+    assert!(updated.exact.is_empty(), "{updated:?}");
+    assert!(updated.conservative.contains("after"), "{updated:?}");
+}
+
+#[test]
+fn class_expression_evaluates_heritage_and_computed_keys_once() {
+    let source = "
+        class Parent {}
+        function base() { return Parent; }
+        function key() { return 'run'; }
+        const Child = class extends base() { [key()]() {} };
+        new Child();
+    ";
+    for (site, name) in [("base()", "base"), ("key()", "key")] {
+        assert_eq!(
+            served(source, site).exact,
+            BTreeSet::from([name.to_owned()])
+        );
+    }
 }

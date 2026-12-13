@@ -1,3 +1,6 @@
+mod control;
+
+use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -20,7 +23,7 @@ use crate::analysis_neutral::ids::{
 };
 use crate::analysis_neutral::lowering_index::LoweringIndex;
 use crate::analysis_neutral::mir_body::{
-    MirBlock, MirBlockId, MirBody, MirOutput, MirStatement, MirStatus, MirTerminator,
+    JumpKind, MirBlock, MirBlockId, MirBody, MirOutput, MirStatement, MirStatus, MirTerminator,
     MirTerminatorKind, SuspendKind,
 };
 use crate::analysis_neutral::mir_op::{
@@ -72,38 +75,12 @@ pub fn lower_ts_mir(db: &impl AnalysisHost) -> MirOutput {
         .iter()
         .filter_map(|operation| operation.to_control_effect(&place_ids))
         .collect::<Vec<_>>();
-    let call_unwinds = lowering
-        .operations
-        .iter()
-        .filter_map(|operation| match operation.kind {
-            OperationKindDraft::Call { unwind: true, .. } => Some(operation.id),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let control_shapes = lowering
-        .operations
-        .iter()
-        .filter_map(|operation| match operation.kind {
-            OperationKindDraft::Branch { shape, .. } => Some((operation.id, shape)),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let branch_regions = lowering
-        .operations
-        .iter()
-        .filter_map(|operation| match operation.kind {
-            OperationKindDraft::Branch { region, .. } => Some((operation.id, region)),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
     let (blocks, statements, terminators) = lower_control_flow(
         interner,
         &lowering.bodies,
         &operations,
-        &control_shapes,
-        &branch_regions,
+        &lowering.operations,
         &control_effects,
-        &call_unwinds,
     );
 
     MirOutput {
@@ -122,48 +99,38 @@ fn lower_control_flow(
     interner: &crate::internal_core::StableKeyInterner,
     bodies: &[MirBody],
     operations: &[MirOperation],
-    control_shapes: &BTreeMap<MirOpId, ControlShape>,
-    branch_regions: &BTreeMap<MirOpId, BranchRegion>,
+    operations_draft: &[OperationDraft],
     control_effects: &[ControlEffect],
-    call_unwinds: &BTreeSet<MirOpId>,
 ) -> (Vec<MirBlock>, Vec<MirStatement>, Vec<MirTerminator>) {
     let mut blocks = Vec::new();
     let mut statements = Vec::new();
     let mut terminators = Vec::new();
 
-    // One pass over each whole-program input instead of one filter per body; see
-    // the Go twin. Operations are the largest MIR family, so this was the
-    // heaviest of the lowerer's quadratic terms (research doc section 3.2).
-    let mut operations_by_body = BTreeMap::<MirBodyId, Vec<&MirOperation>>::new();
+    // Draft ids are positions in the lowering stream. Keep each body's
+    // operations and control effects in that order without allocating a
+    // search tree for every function, including functions with no jumps.
+    #[derive(Clone, Copy)]
+    enum Item<'a> {
+        Operation(&'a MirOperation),
+        Effect(&'a ControlEffect),
+    }
+    impl Item<'_> {
+        fn id(&self) -> MirOpId {
+            match self {
+                Self::Operation(op) => op.id,
+                Self::Effect(effect) => effect.id,
+            }
+        }
+    }
+    let mut by_body = vec![Vec::new(); bodies.len()];
     for operation in operations {
-        operations_by_body
-            .entry(operation.body)
-            .or_default()
-            .push(operation);
+        by_body[operation.body.0 as usize].push(Item::Operation(operation));
     }
-    let mut effects_by_body = BTreeMap::<MirBodyId, Vec<&ControlEffect>>::new();
     for effect in control_effects {
-        effects_by_body.entry(effect.body).or_default().push(effect);
+        by_body[effect.body.0 as usize].push(Item::Effect(effect));
     }
-
-    for body in bodies {
-        let body_operations = operations_by_body
-            .get(&body.id)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .map(|operation| (operation.id, *operation))
-            .collect::<BTreeMap<_, _>>();
-        let body_effects = effects_by_body
-            .get(&body.id)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .map(|effect| (effect.id, *effect))
-            .collect::<BTreeMap<_, _>>();
-        let step_ids = body_operations
-            .keys()
-            .chain(body_effects.keys())
-            .copied()
-            .collect::<BTreeSet<_>>();
+    for (body, mut steps) in bodies.iter().zip(by_body) {
+        steps.sort_unstable_by_key(Item::id);
         let mut drafts = vec![BlockDraft::new(
             MirBlockId(blocks.len() as u64),
             (body.id, 0),
@@ -172,11 +139,42 @@ fn lower_control_flow(
         drafts[0].terminator = Some(MirTerminatorKind::Goto {
             target: drafts[current].id,
         });
-        let step_count = step_ids.len();
+        // Labels are local to a body. Resolve forward jumps before lowering
+        // their predecessors, including a continue into a do-while test.
+        let labels = steps
+            .iter()
+            .filter_map(|step| match step {
+                Item::Effect(ControlEffect {
+                    kind: ControlEffectKind::Step(Step::Label(label)),
+                    ..
+                }) => Some((*label, push_block_draft(&mut drafts, blocks.len(), body.id))),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut handler = None;
+        let step_count = steps.len();
         let mut transitions = BTreeMap::<MirOpId, Vec<RegionTransition>>::new();
 
-        for (step_index, step_id) in step_ids.into_iter().enumerate() {
-            if let Some(operation) = body_operations.get(&step_id).copied() {
+        for (step_index, step) in steps.into_iter().enumerate() {
+            let step_id = step.id();
+            // A transfer followed by a label requires no empty unreachable
+            // block. Only materialize one if the source contains a dead tail.
+            if drafts[current]
+                .terminator
+                .as_ref()
+                .is_some_and(|kind| !matches!(kind, MirTerminatorKind::Unreachable))
+                && !matches!(
+                    step,
+                    Item::Effect(ControlEffect {
+                        kind: ControlEffectKind::Step(Step::Label(_) | Step::Handler(_)),
+                        ..
+                    })
+                )
+            {
+                current = push_block_draft(&mut drafts, blocks.len(), body.id);
+                drafts[current].terminator = Some(MirTerminatorKind::Unreachable);
+            }
+            if let Item::Operation(operation) = step {
                 let operation_stable_key = interner.resolve(operation.stable_key);
                 let operation_stable_key =
                     crate::analysis_api::compact_key_reference(&operation_stable_key);
@@ -197,95 +195,88 @@ fn lower_control_flow(
                         predicate_place,
                         ..
                     } => {
-                        let shape = control_shapes
-                            .get(&operation.id)
-                            .copied()
-                            .unwrap_or(ControlShape::Conditional);
+                        let OperationKindDraft::Branch { shape, region, .. } =
+                            operations_draft[operation.id.0 as usize].kind
+                        else {
+                            unreachable!("each branch keeps its draft id")
+                        };
                         let first = push_block_draft(&mut drafts, blocks.len(), body.id);
-                        let second = push_block_draft(&mut drafts, blocks.len(), body.id);
-                        let join = push_block_draft(&mut drafts, blocks.len(), body.id);
-                        drafts[current].terminator = Some(match shape {
-                            ControlShape::Conditional => MirTerminatorKind::Branch {
-                                predicate: *predicate,
-                                predicate_place: *predicate_place,
-                                then_target: drafts[first].id,
-                                else_target: drafts[second].id,
-                            },
-                            ControlShape::Loop => MirTerminatorKind::Branch {
-                                predicate: *predicate,
-                                predicate_place: *predicate_place,
-                                then_target: drafts[first].id,
-                                else_target: drafts[join].id,
-                            },
-                            ControlShape::Switch => MirTerminatorKind::Switch {
-                                discriminant: MirValue::Unknown {
-                                    evidence: operation_stable_key.to_string(),
-                                },
-                                cases: vec![(
-                                    MirValue::Unknown {
-                                        evidence: "case".to_string(),
-                                    },
-                                    drafts[first].id,
-                                )],
-                                otherwise: drafts[second].id,
-                            },
-                        });
-                        drafts[first].terminator = Some(MirTerminatorKind::Goto {
-                            target: if shape == ControlShape::Loop {
-                                drafts[current].id
-                            } else {
-                                drafts[join].id
-                            },
-                        });
-                        drafts[second].terminator = Some(MirTerminatorKind::Goto {
-                            target: drafts[join].id,
-                        });
-                        if shape == ControlShape::Conditional {
-                            let region = branch_regions
-                                .get(&operation.id)
-                                .copied()
-                                .unwrap_or_default();
-                            match region.then_end {
-                                Some(then_end) => {
-                                    drafts[first].terminator = None;
-                                    current = first;
-                                    transitions.entry(then_end).or_default().push(
-                                        RegionTransition::FinishThen {
-                                            second,
-                                            join,
-                                            has_else: region.else_end.is_some(),
+                        match shape {
+                            ControlShape::Guard(exit) => {
+                                drafts[current].terminator = Some(MirTerminatorKind::Branch {
+                                    predicate: *predicate,
+                                    predicate_place: *predicate_place,
+                                    then_target: drafts[first].id,
+                                    else_target: drafts[labels[&exit]].id,
+                                });
+                                current = first;
+                            }
+                            ControlShape::Case(target) => {
+                                // Compare one case at a time: later case expressions
+                                // do not run after an earlier test succeeds.
+                                drafts[current].terminator = Some(MirTerminatorKind::Switch {
+                                    discriminant: predicate_place
+                                        .map(MirValue::Place)
+                                        .unwrap_or_else(|| MirValue::Unknown {
+                                            evidence: operation_stable_key.to_string(),
+                                        }),
+                                    cases: vec![(
+                                        MirValue::Unknown {
+                                            evidence: "case".into(),
                                         },
-                                    );
-                                    if let Some(else_end) = region.else_end {
+                                        drafts[labels[&target]].id,
+                                    )],
+                                    otherwise: drafts[first].id,
+                                });
+                                current = first;
+                            }
+                            ControlShape::Conditional => {
+                                let second = push_block_draft(&mut drafts, blocks.len(), body.id);
+                                let join = push_block_draft(&mut drafts, blocks.len(), body.id);
+                                drafts[current].terminator = Some(MirTerminatorKind::Branch {
+                                    predicate: *predicate,
+                                    predicate_place: *predicate_place,
+                                    then_target: drafts[first].id,
+                                    else_target: drafts[second].id,
+                                });
+                                set_goto_if_open(&mut drafts, first, join);
+                                set_goto_if_open(&mut drafts, second, join);
+                                match region.then_end {
+                                    Some(then_end) => {
+                                        drafts[first].terminator = None;
+                                        current = first;
+                                        transitions.entry(then_end).or_default().push(
+                                            RegionTransition::FinishThen {
+                                                second,
+                                                join,
+                                                has_else: region.else_end.is_some(),
+                                            },
+                                        );
+                                        if let Some(else_end) = region.else_end {
+                                            drafts[second].terminator = None;
+                                            transitions
+                                                .entry(else_end)
+                                                .or_default()
+                                                .push(RegionTransition::FinishElse { join });
+                                        }
+                                    }
+                                    None if region.else_end.is_some() => {
                                         drafts[second].terminator = None;
+                                        current = second;
                                         transitions
-                                            .entry(else_end)
+                                            .entry(region.else_end.expect("else end"))
                                             .or_default()
                                             .push(RegionTransition::FinishElse { join });
                                     }
+                                    None => current = join,
                                 }
-                                None if region.else_end.is_some() => {
-                                    drafts[second].terminator = None;
-                                    current = second;
-                                    transitions
-                                        .entry(region.else_end.expect("else end"))
-                                        .or_default()
-                                        .push(RegionTransition::FinishElse { join });
-                                }
-                                None => current = join,
                             }
-                        } else {
-                            current = join;
                         }
                     }
                     MirOperationKind::Return { value } => {
                         drafts[current].terminator = Some(MirTerminatorKind::Return {
                             value: value.clone(),
                         });
-                        if step_index + 1 < step_count {
-                            current = push_block_draft(&mut drafts, blocks.len(), body.id);
-                            drafts[current].terminator = Some(MirTerminatorKind::Unreachable);
-                        }
                     }
                     MirOperationKind::Call {
                         site,
@@ -294,11 +285,7 @@ fn lower_control_flow(
                         return_place,
                     } => {
                         let normal = push_block_draft(&mut drafts, blocks.len(), body.id);
-                        let unwind = call_unwinds.contains(&operation.id).then(|| {
-                            let unwind = push_block_draft(&mut drafts, blocks.len(), body.id);
-                            drafts[unwind].terminator = Some(MirTerminatorKind::Unreachable);
-                            drafts[unwind].id
-                        });
+                        let unwind = handler.map(|index: usize| drafts[index].id);
                         drafts[current].terminator = Some(MirTerminatorKind::Call {
                             site: *site,
                             callee: callee.clone(),
@@ -318,19 +305,46 @@ fn lower_control_flow(
                     }
                     _ => {}
                 }
-            } else if let Some(effect) = body_effects.get(&step_id) {
+            } else if let Item::Effect(effect) = step {
                 match &effect.kind {
+                    ControlEffectKind::Step(Step::Handler(label)) => {
+                        handler = label.map(|label| labels[&label]);
+                    }
+                    ControlEffectKind::Step(Step::Label(label)) => {
+                        let target = labels[label];
+                        set_goto_if_open(&mut drafts, current, target);
+                        current = target;
+                    }
+                    ControlEffectKind::Step(Step::MayJump(label, kind)) => {
+                        let next = push_block_draft(&mut drafts, blocks.len(), body.id);
+                        drafts[current].terminator = Some(MirTerminatorKind::Jump {
+                            target: drafts[labels[label]].id,
+                            kind: *kind,
+                            fallthrough: Some(drafts[next].id),
+                        });
+                        current = next;
+                    }
+                    ControlEffectKind::Step(Step::Jump(label, kind)) => {
+                        let target = drafts[labels[label]].id;
+                        drafts[current].terminator = Some(match kind {
+                            Some(kind) => MirTerminatorKind::Jump {
+                                target,
+                                fallthrough: None,
+                                kind: *kind,
+                            },
+                            None => MirTerminatorKind::Goto { target },
+                        });
+                    }
                     ControlEffectKind::Throw { value } => {
-                        let unwind = push_block_draft(&mut drafts, blocks.len(), body.id);
-                        drafts[unwind].terminator = Some(MirTerminatorKind::Unreachable);
+                        let unwind = handler.unwrap_or_else(|| {
+                            let unwind = push_block_draft(&mut drafts, blocks.len(), body.id);
+                            drafts[unwind].terminator = Some(MirTerminatorKind::Unreachable);
+                            unwind
+                        });
                         drafts[current].terminator = Some(MirTerminatorKind::Throw {
                             value: value.clone(),
                             unwind: drafts[unwind].id,
                         });
-                        if step_index + 1 < step_count {
-                            current = push_block_draft(&mut drafts, blocks.len(), body.id);
-                            drafts[current].terminator = Some(MirTerminatorKind::Unreachable);
-                        }
                     }
                     ControlEffectKind::Suspend { kind, value } => {
                         let resume = push_block_draft(&mut drafts, blocks.len(), body.id);
@@ -430,6 +444,7 @@ struct ControlEffect {
 }
 
 enum ControlEffectKind {
+    Step(Step),
     Throw {
         value: Option<MirValue>,
     },
@@ -491,8 +506,8 @@ fn push_block_draft(drafts: &mut Vec<BlockDraft>, base: usize, body: MirBodyId) 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlShape {
     Conditional,
-    Loop,
-    Switch,
+    Guard(Label),
+    Case(Label),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1757,6 +1772,7 @@ struct FunctionLowering<'source> {
     closure_capture_names: Rc<BTreeMap<(u32, u32), Vec<String>>>,
     parameters: BTreeMap<String, PlaceRoot>,
     locals: BTreeMap<String, PlaceRoot>,
+    control: Control,
 }
 
 impl<'source> FunctionLowering<'source> {
@@ -1785,6 +1801,7 @@ impl<'source> FunctionLowering<'source> {
             closure_capture_names,
             parameters: BTreeMap::new(),
             locals: BTreeMap::new(),
+            control: Control::default(),
         }
     }
 
@@ -1898,9 +1915,35 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             Statement::ReturnStatement(statement) => {
-                let value = statement.argument.as_ref().and_then(|argument| {
+                let mut value = statement.argument.as_ref().and_then(|argument| {
                     self.lower_value(interner, argument, places, operations, unsupported)
                 });
+                if !self.control.cleanups.is_empty() {
+                    // Evaluate the return operand before the first cleanup.
+                    // A finalizer can reassign a binding that operand read.
+                    value = value.map(|operand| {
+                        let key =
+                            self.insert_temporary(places, statement.span, PlaceStatus::Partial);
+                        self.push_assign(
+                            interner,
+                            operations,
+                            statement.span,
+                            key.clone(),
+                            operand,
+                            AssignMode::Overwrite,
+                        );
+                        ValueDraft::PlaceKey(key)
+                    });
+                    let resume = self.control.label();
+                    self.jump_out(
+                        interner,
+                        operations,
+                        statement.span,
+                        resume,
+                        JumpKind::Finally,
+                    );
+                    self.step(interner, operations, statement.span, Step::Label(resume));
+                }
                 self.push_operation(
                     interner,
                     operations,
@@ -1949,197 +1992,18 @@ impl<'source> FunctionLowering<'source> {
                     .then(|| operations.last().expect("else operation").id);
                 set_branch_region(operations, branch, BranchRegion { then_end, else_end });
             }
-            Statement::WhileStatement(statement) => {
-                self.push_branch(interner, operations, statement.span, ControlShape::Loop);
-                self.lower_expression(
-                    interner,
-                    &statement.test,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
-            }
-            Statement::DoWhileStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "do while",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.push_branch(interner, operations, statement.span, ControlShape::Loop);
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
-                self.lower_expression(
-                    interner,
-                    &statement.test,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-            }
-            Statement::ForStatement(statement) => {
-                if let Some(init) = &statement.init {
-                    self.lower_for_statement_init(interner, init, places, operations, unsupported);
-                }
-                if let Some(test) = &statement.test {
-                    self.push_branch(interner, operations, test.span(), ControlShape::Loop);
-                    self.lower_expression(interner, test, places, operations, unsupported, false);
-                }
-                if let Some(update) = &statement.update {
-                    self.lower_expression(interner, update, places, operations, unsupported, false);
-                }
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
-            }
-            Statement::ForInStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "for-in",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.lower_for_statement_left(
-                    interner,
-                    &statement.left,
-                    places,
-                    operations,
-                    unsupported,
-                );
-                self.lower_expression(
-                    interner,
-                    &statement.right,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
-            }
-            Statement::ForOfStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "for-of",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.lower_for_statement_left(
-                    interner,
-                    &statement.left,
-                    places,
-                    operations,
-                    unsupported,
-                );
-                let value =
-                    self.lower_value(interner, &statement.right, places, operations, unsupported);
-                if statement.r#await {
-                    self.push_operation(
-                        interner,
-                        operations,
-                        statement.span,
-                        OperationKindDraft::Suspend {
-                            kind: SuspendKind::Await,
-                            value,
-                        },
-                        MirStatus::Partial,
-                    );
-                }
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
+            Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+            | Statement::ForStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::ForOfStatement(_) => {
+                self.lower_loop(interner, statement, places, operations, unsupported)
             }
             Statement::SwitchStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "switch",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                let branch =
-                    self.push_branch(interner, operations, statement.span, ControlShape::Switch);
-                let discriminant = self.lower_expression(
-                    interner,
-                    &statement.discriminant,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                // A switch lowers to a `Switch` terminator whose case and default
-                // edges carry no truthiness or nilness assumption, so the
-                // discriminant is recorded as evidence and never refines a state.
-                set_branch_predicate(
-                    operations,
-                    branch,
-                    discriminant.map(|shape| shape.key),
-                    None,
-                );
-                for case in &statement.cases {
-                    if let Some(test) = &case.test {
-                        // A case tests `discriminant === test`, not the truthiness
-                        // of `test`, so the case branch carries no bound predicate.
-                        self.push_branch(
-                            interner,
-                            operations,
-                            test.span(),
-                            ControlShape::Conditional,
-                        );
-                        self.lower_expression(
-                            interner,
-                            test,
-                            places,
-                            operations,
-                            unsupported,
-                            false,
-                        );
-                    }
-                    for statement in &case.consequent {
-                        self.lower_statement(interner, statement, places, operations, unsupported);
-                    }
-                }
+                self.lower_switch(interner, statement, places, operations, unsupported)
             }
             Statement::TryStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "try",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                for statement in &statement.block.body {
-                    self.lower_statement(interner, statement, places, operations, unsupported);
-                }
-                if let Some(handler) = &statement.handler {
-                    if let Some(param) = &handler.param {
-                        if let Some(name) = binding_identifier_name(&param.pattern) {
-                            self.insert_local(places, &name);
-                        } else {
-                            self.push_unsupported(
-                                interner,
-                                operations,
-                                unsupported,
-                                param.span,
-                                "catch destructuring",
-                                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                            );
-                        }
-                    }
-                    for statement in &handler.body.body {
-                        self.lower_statement(interner, statement, places, operations, unsupported);
-                    }
-                }
-                if let Some(finalizer) = &statement.finalizer {
-                    for statement in &finalizer.body {
-                        self.lower_statement(interner, statement, places, operations, unsupported);
-                    }
-                }
+                self.lower_try(interner, statement, places, operations, unsupported)
             }
             Statement::ThrowStatement(statement) => {
                 let value = self.lower_value(
@@ -2158,35 +2022,47 @@ impl<'source> FunctionLowering<'source> {
                 );
             }
             Statement::BreakStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "break",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
+                if let Some(exit) = self
+                    .control
+                    .break_target(statement.label.as_ref().map(|label| label.name.as_str()))
+                {
+                    self.jump_out(interner, operations, statement.span, exit, JumpKind::Break);
+                } else {
+                    self.push_unsupported(
+                        interner,
+                        operations,
+                        unsupported,
+                        statement.span,
+                        "unresolved break",
+                        (Vec::new(), ConservativeAction::HavocAffectedPlaces),
+                    );
+                }
             }
             Statement::ContinueStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "continue",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
+                if let Some(next) = self
+                    .control
+                    .continue_target(statement.label.as_ref().map(|label| label.name.as_str()))
+                {
+                    self.jump_out(
+                        interner,
+                        operations,
+                        statement.span,
+                        next,
+                        JumpKind::Continue,
+                    );
+                } else {
+                    self.push_unsupported(
+                        interner,
+                        operations,
+                        unsupported,
+                        statement.span,
+                        "unresolved continue",
+                        (Vec::new(), ConservativeAction::HavocAffectedPlaces),
+                    );
+                }
             }
-            Statement::LabeledStatement(statement) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    statement.span,
-                    "labeled statement",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.lower_statement(interner, &statement.body, places, operations, unsupported);
+            Statement::LabeledStatement(_) => {
+                self.lower_labeled(interner, statement, places, operations, unsupported);
             }
             Statement::WithStatement(statement) => {
                 self.push_unsupported(
@@ -2450,61 +2326,6 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
-    fn lower_for_statement_left(
-        &mut self,
-        interner: &crate::internal_core::StableKeyInterner,
-        left: &oxc_ast::ast::ForStatementLeft<'_>,
-        places: &mut PlaceTableBuilder,
-        operations: &mut Vec<OperationDraft>,
-        unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
-        match left {
-            oxc_ast::ast::ForStatementLeft::VariableDeclaration(variable) => {
-                for declarator in &variable.declarations {
-                    self.lower_variable_declarator(
-                        interner,
-                        declarator,
-                        places,
-                        operations,
-                        unsupported,
-                    );
-                }
-            }
-            _ => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    left.span(),
-                    "for left binding",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                if let Some(target) = self.assignment_target_shape(
-                    interner,
-                    left.to_assignment_target(),
-                    places,
-                    operations,
-                    unsupported,
-                ) {
-                    self.push_assign(
-                        interner,
-                        operations,
-                        left.span(),
-                        target.key,
-                        ValueDraft::Unknown {
-                            evidence: "for left binding".to_string(),
-                        },
-                        if target.projections.is_empty() {
-                            AssignMode::Overwrite
-                        } else {
-                            AssignMode::ProjectionMutation
-                        },
-                    );
-                }
-            }
-        }
-    }
-
     fn lower_value(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -2577,83 +2398,52 @@ impl<'source> FunctionLowering<'source> {
                                 }),
                             )
                         }
-                        ObjectPropertyKind::SpreadProperty(spread) => {
-                            self.push_unsupported(
-                                interner,
-                                operations,
-                                unsupported,
-                                spread.span,
-                                "spread",
-                                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                            );
-                            (
-                                None,
-                                self.lower_value(
-                                    interner,
-                                    &spread.argument,
-                                    places,
-                                    operations,
-                                    unsupported,
-                                )
-                                .unwrap_or_else(|| {
-                                    ValueDraft::Unknown {
-                                        evidence: "object spread value".to_string(),
-                                    }
-                                }),
-                            )
-                        }
-                    })
-                    .collect(),
-            }),
-            Expression::ArrayExpression(array) => Some(ValueDraft::Aggregate {
-                kind: MirAggregateKind::Array,
-                fields: array
-                    .elements
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, element)| match element {
-                        oxc_ast::ast::ArrayExpressionElement::Elision(_) => None,
-                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(spread) => {
-                            self.push_unsupported(
-                                interner,
-                                operations,
-                                unsupported,
-                                spread.span,
-                                "spread",
-                                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                            );
-                            Some((
-                                Some(index.to_string()),
-                                self.lower_value(
-                                    interner,
-                                    &spread.argument,
-                                    places,
-                                    operations,
-                                    unsupported,
-                                )
-                                .unwrap_or_else(|| {
-                                    ValueDraft::Unknown {
-                                        evidence: "array spread value".to_string(),
-                                    }
-                                }),
-                            ))
-                        }
-                        _ => Some((
-                            Some(index.to_string()),
+                        ObjectPropertyKind::SpreadProperty(spread) => (
+                            None,
                             self.lower_value(
                                 interner,
-                                element.to_expression(),
+                                &spread.argument,
                                 places,
                                 operations,
                                 unsupported,
                             )
                             .unwrap_or_else(|| ValueDraft::Unknown {
-                                evidence: "array element value".to_string(),
+                                evidence: "object spread value".to_string(),
                             }),
-                        )),
+                        ),
                     })
                     .collect(),
             }),
+            Expression::ArrayExpression(array) => {
+                let mut fields = Vec::new();
+                let mut next = Some(0usize);
+                for element in &array.elements {
+                    use oxc_ast::ast::ArrayExpressionElement;
+                    let expression = match element {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            // Following indices depend on the iterator length.
+                            next = None;
+                            &spread.argument
+                        }
+                        ArrayExpressionElement::Elision(_) => {
+                            next = next.map(|index| index + 1);
+                            continue;
+                        }
+                        _ => element.to_expression(),
+                    };
+                    let value = self
+                        .lower_value(interner, expression, places, operations, unsupported)
+                        .unwrap_or_else(|| ValueDraft::Unknown {
+                            evidence: "array element value".into(),
+                        });
+                    fields.push((next.map(|index| index.to_string()), value));
+                    next = next.map(|index| index + 1);
+                }
+                Some(ValueDraft::Aggregate {
+                    kind: MirAggregateKind::Array,
+                    fields,
+                })
+            }
             Expression::ArrowFunctionExpression(function) => {
                 self.closure_value(function.span, places)
             }
@@ -2721,41 +2511,7 @@ impl<'source> FunctionLowering<'source> {
                 assignment_destination,
             ),
             Expression::AssignmentExpression(assignment) => {
-                if let Some(target) = self.assignment_target_shape(
-                    interner,
-                    &assignment.left,
-                    places,
-                    operations,
-                    unsupported,
-                ) {
-                    let value = self
-                        .lower_value(interner, &assignment.right, places, operations, unsupported)
-                        .unwrap_or_else(|| ValueDraft::Unknown {
-                            evidence: "assignment value".to_string(),
-                        });
-                    self.push_assign(
-                        interner,
-                        operations,
-                        assignment.span,
-                        target.key.clone(),
-                        value,
-                        if target.projections.is_empty() {
-                            AssignMode::Overwrite
-                        } else {
-                            AssignMode::ProjectionMutation
-                        },
-                    );
-                    Some(target)
-                } else {
-                    self.lower_expression(
-                        interner,
-                        &assignment.right,
-                        places,
-                        operations,
-                        unsupported,
-                        false,
-                    )
-                }
+                self.lower_assignment(interner, assignment, places, operations, unsupported)
             }
             Expression::UpdateExpression(update) => {
                 let target = self.simple_assignment_target_shape(
@@ -2777,96 +2533,25 @@ impl<'source> FunctionLowering<'source> {
                 );
                 Some(target)
             }
-            Expression::ObjectExpression(object) => {
-                for property in &object.properties {
-                    match property {
-                        ObjectPropertyKind::ObjectProperty(property) => {
-                            if property.computed {
-                                self.lower_expression(
-                                    interner,
-                                    property.key.to_expression(),
-                                    places,
-                                    operations,
-                                    unsupported,
-                                    false,
-                                );
-                            }
-                            self.lower_expression(
-                                interner,
-                                &property.value,
-                                places,
-                                operations,
-                                unsupported,
-                                false,
-                            );
-                        }
-                        ObjectPropertyKind::SpreadProperty(spread) => {
-                            self.push_unsupported(
-                                interner,
-                                operations,
-                                unsupported,
-                                spread.span,
-                                "spread",
-                                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                            );
-                            self.lower_expression(
-                                interner,
-                                &spread.argument,
-                                places,
-                                operations,
-                                unsupported,
-                                false,
-                            );
-                        }
-                    }
-                }
-                Some(self.temporary_shape_typed(
+            Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
+                // Use the same aggregate representation in expression position
+                // as in an initializer, including unnamed spread operands.
+                let value =
+                    self.lower_value(interner, expression, places, operations, unsupported)?;
+                let shape = self.temporary_shape_typed(
                     places,
                     expression.span(),
-                    TypeShape::Object { shape_id: None },
-                ))
-            }
-            Expression::ArrayExpression(array) => {
-                for element in &array.elements {
-                    match element {
-                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(spread) => {
-                            self.push_unsupported(
-                                interner,
-                                operations,
-                                unsupported,
-                                spread.span,
-                                "spread",
-                                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                            );
-                            self.lower_expression(
-                                interner,
-                                &spread.argument,
-                                places,
-                                operations,
-                                unsupported,
-                                false,
-                            );
-                        }
-                        oxc_ast::ast::ArrayExpressionElement::Elision(_) => {}
-                        _ => {
-                            self.lower_expression(
-                                interner,
-                                element.to_expression(),
-                                places,
-                                operations,
-                                unsupported,
-                                false,
-                            );
-                        }
-                    }
-                }
-                Some(self.temporary_shape_typed(
-                    places,
+                    type_shape_for_ts_expression(expression),
+                );
+                self.push_assign(
+                    interner,
+                    operations,
                     expression.span(),
-                    TypeShape::Structural {
-                        shape_id: "array".to_string(),
-                    },
-                ))
+                    shape.key.clone(),
+                    value,
+                    AssignMode::Overwrite,
+                );
+                Some(shape)
             }
             Expression::ParenthesizedExpression(parenthesized) => self.lower_expression(
                 interner,
@@ -3077,13 +2762,9 @@ impl<'source> FunctionLowering<'source> {
                 }
                 last.or_else(|| Some(self.temporary_shape(places, sequence.span)))
             }
-            Expression::ChainExpression(chain) => self.lower_chain_element(
-                interner,
-                &chain.expression,
-                places,
-                operations,
-                unsupported,
-            ),
+            Expression::ChainExpression(chain) => {
+                self.lower_chain(interner, chain, places, operations, unsupported)
+            }
             Expression::AwaitExpression(await_expression) => {
                 let shape = self.lower_expression(
                     interner,
@@ -3107,35 +2788,13 @@ impl<'source> FunctionLowering<'source> {
                 );
                 shape
             }
-            Expression::ImportExpression(import_expression) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    import_expression.span,
-                    "dynamic import",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.lower_expression(
-                    interner,
-                    &import_expression.source,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                if let Some(options) = &import_expression.options {
-                    self.lower_expression(
-                        interner,
-                        options,
-                        places,
-                        operations,
-                        unsupported,
-                        false,
-                    );
-                }
-                Some(self.temporary_shape(places, import_expression.span))
-            }
+            Expression::ImportExpression(import_expression) => self.lower_dynamic_import(
+                interner,
+                import_expression,
+                places,
+                operations,
+                unsupported,
+            ),
             Expression::YieldExpression(yield_expression) => {
                 let shape = yield_expression.argument.as_ref().and_then(|argument| {
                     self.lower_expression(
@@ -3240,15 +2899,7 @@ impl<'source> FunctionLowering<'source> {
                 Some(shape)
             }
             Expression::ClassExpression(class) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    class.span,
-                    "class expression",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                Some(self.temporary_shape(places, class.span))
+                self.lower_class_expression(interner, class, places, operations, unsupported)
             }
             Expression::ThisExpression(this_expression) => Some(self.keyword_shape(
                 places,
@@ -3277,16 +2928,6 @@ impl<'source> FunctionLowering<'source> {
                 assignment_destination,
             ),
             Expression::JSXElement(element) => {
-                if source_text(self.source, element.span).is_some_and(|text| text.contains("=>")) {
-                    self.push_unsupported(
-                        interner,
-                        operations,
-                        unsupported,
-                        element.span,
-                        "JSX callback scheduling",
-                        (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                    );
-                }
                 self.lower_jsx_element(interner, element, places, operations, unsupported);
                 Some(self.temporary_shape(places, element.span))
             }
@@ -3317,6 +2958,211 @@ impl<'source> FunctionLowering<'source> {
             | Expression::NullLiteral(_)
             | Expression::NumericLiteral(_)
             | Expression::StringLiteral(_) => Some(self.temporary_shape(places, expression.span())),
+        }
+    }
+
+    fn lower_class_expression(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        class: &oxc_ast::ast::Class<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        // Method bodies, field initializers and static blocks have
+        // separate owners. Heritage and computed names run here.
+        if let Some(parent) = &class.super_class {
+            self.lower_expression(interner, parent, places, operations, unsupported, false);
+        }
+        for decorator in &class.decorators {
+            self.lower_expression(
+                interner,
+                &decorator.expression,
+                places,
+                operations,
+                unsupported,
+                false,
+            );
+        }
+        for member in &class.body.body {
+            let (key, computed, decorators) = match member {
+                ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
+                ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
+                ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
+                _ => continue,
+            };
+            if computed && let Some(expr) = key.as_expression() {
+                self.lower_expression(interner, expr, places, operations, unsupported, false);
+            }
+            for decorator in decorators {
+                self.lower_expression(
+                    interner,
+                    &decorator.expression,
+                    places,
+                    operations,
+                    unsupported,
+                    false,
+                );
+            }
+        }
+        let constructor = self.temporary_shape_typed(
+            places,
+            class.span,
+            TypeShape::Callable {
+                signature: "class constructor".into(),
+            },
+        );
+        let value = self
+            .closure_value(class.span, places)
+            .unwrap_or_else(|| ValueDraft::Unknown {
+                evidence: "implicit constructor".into(),
+            });
+        self.push_assign(
+            interner,
+            operations,
+            class.span,
+            constructor.key.clone(),
+            value,
+            AssignMode::Overwrite,
+        );
+        Some(constructor)
+    }
+
+    fn lower_chain(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        chain: &oxc_ast::ast::ChainExpression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        let skip = self.control.label();
+        let done = self.control.label();
+        let outer = self.control.short_circuit.replace(skip);
+        let value =
+            self.lower_chain_element(interner, &chain.expression, places, operations, unsupported);
+        self.control.short_circuit = outer;
+        let result = self.temporary_shape(places, chain.span);
+        if let Some(value) = value {
+            self.push_assign(
+                interner,
+                operations,
+                chain.span,
+                result.key.clone(),
+                ValueDraft::PlaceKey(value.key),
+                AssignMode::Overwrite,
+            );
+        }
+        self.step(interner, operations, chain.span, Step::Jump(done, None));
+        self.step(interner, operations, chain.span, Step::Label(skip));
+        self.push_assign(
+            interner,
+            operations,
+            chain.expression.span(),
+            result.key.clone(),
+            ValueDraft::Literal {
+                value: "undefined".into(),
+            },
+            AssignMode::Overwrite,
+        );
+        self.step(
+            interner,
+            operations,
+            chain.span,
+            Step::Jump(done, Some(JumpKind::OptionalChain)),
+        );
+        self.step(interner, operations, chain.span, Step::Label(done));
+        Some(result)
+    }
+
+    fn lower_assignment(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        assignment: &oxc_ast::ast::AssignmentExpression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        if let Some(target) = self.assignment_target_shape(
+            interner,
+            &assignment.left,
+            places,
+            operations,
+            unsupported,
+        ) {
+            let value = self
+                .lower_value(interner, &assignment.right, places, operations, unsupported)
+                .unwrap_or_else(|| ValueDraft::Unknown {
+                    evidence: "assignment value".to_string(),
+                });
+            self.push_assign(
+                interner,
+                operations,
+                assignment.span,
+                target.key.clone(),
+                value,
+                if target.projections.is_empty() {
+                    AssignMode::Overwrite
+                } else {
+                    AssignMode::ProjectionMutation
+                },
+            );
+            Some(target)
+        } else {
+            self.lower_expression(
+                interner,
+                &assignment.right,
+                places,
+                operations,
+                unsupported,
+                false,
+            )
+        }
+    }
+
+    fn lower_dynamic_import(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        import_expression: &oxc_ast::ast::ImportExpression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        let arguments = std::iter::once(&import_expression.source)
+            .chain(import_expression.options.iter())
+            .filter_map(|expr| {
+                self.lower_expression(interner, expr, places, operations, unsupported, false)
+            })
+            .map(|shape| shape.key)
+            .collect();
+        Some(self.emit_call(
+            interner,
+            places,
+            operations,
+            import_expression.span,
+            "dynamic import",
+            arguments,
+        ))
+    }
+
+    fn guard_chain(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        receiver: Option<String>,
+    ) {
+        // Every optional hop exits the entire chain before evaluating
+        // computed keys or arguments. Parentheses start a fresh chain.
+        if let Some(exit) = self.control.short_circuit {
+            self.push_branch_with_predicate(
+                interner,
+                operations,
+                span,
+                ControlShape::Guard(exit),
+                receiver,
+                Some(BranchNilTest::Exhaustive { nil_on_true: false }),
+            );
         }
     }
 
@@ -3371,16 +3217,6 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
         _assignment_destination: bool,
     ) -> Option<PlaceShape> {
-        if private.optional {
-            self.push_unsupported(
-                interner,
-                operations,
-                unsupported,
-                private.span,
-                "optional chaining",
-                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-            );
-        }
         self.push_unsupported(
             interner,
             operations,
@@ -3397,6 +3233,9 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         )?;
+        if private.optional {
+            self.guard_chain(interner, operations, private.span, Some(shape.key.clone()));
+        }
         shape.projections.push(PlaceProjection::Unknown {
             evidence: format!("#{}", private.field.name),
         });
@@ -3447,14 +3286,6 @@ impl<'source> FunctionLowering<'source> {
                     }
                 }
                 oxc_ast::ast::JSXAttributeItem::SpreadAttribute(spread) => {
-                    self.push_unsupported(
-                        interner,
-                        operations,
-                        unsupported,
-                        spread.span,
-                        "spread",
-                        (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                    );
                     self.lower_expression(
                         interner,
                         &spread.argument,
@@ -3467,6 +3298,16 @@ impl<'source> FunctionLowering<'source> {
             }
         }
         self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
+        if crate::ts::spans::jsx_callsite(&element.opening_element) {
+            self.emit_call(
+                interner,
+                places,
+                operations,
+                element.opening_element.span,
+                "<jsx>",
+                Vec::new(),
+            );
+        }
     }
 
     fn lower_jsx_attribute_value(
@@ -3535,14 +3376,6 @@ impl<'source> FunctionLowering<'source> {
                     );
                 }
                 oxc_ast::ast::JSXChild::Spread(spread) => {
-                    self.push_unsupported(
-                        interner,
-                        operations,
-                        unsupported,
-                        spread.span,
-                        "spread",
-                        (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                    );
                     self.lower_expression(
                         interner,
                         &spread.expression,
@@ -3589,16 +3422,6 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
         _assignment_destination: bool,
     ) -> Option<PlaceShape> {
-        if member.optional {
-            self.push_unsupported(
-                interner,
-                operations,
-                unsupported,
-                member.span,
-                "optional chaining",
-                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-            );
-        }
         let mut shape = self.lower_expression(
             interner,
             &member.object,
@@ -3607,6 +3430,9 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         )?;
+        if member.optional {
+            self.guard_chain(interner, operations, member.span, Some(shape.key.clone()));
+        }
         shape
             .projections
             .push(PlaceProjection::Property(member.property.name.to_string()));
@@ -3624,16 +3450,6 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
         _assignment_destination: bool,
     ) -> Option<PlaceShape> {
-        if member.optional {
-            self.push_unsupported(
-                interner,
-                operations,
-                unsupported,
-                member.span,
-                "optional chaining",
-                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-            );
-        }
         let mut shape = self.lower_expression(
             interner,
             &member.object,
@@ -3642,6 +3458,9 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         )?;
+        if member.optional {
+            self.guard_chain(interner, operations, member.span, Some(shape.key.clone()));
+        }
         shape.projections.push(index_projection(&member.expression));
         shape.key = self.insert_shape(places, &shape);
         if matches!(
@@ -3971,6 +3790,40 @@ impl<'source> FunctionLowering<'source> {
         );
     }
 
+    fn emit_call(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        evidence: &str,
+        arguments: Vec<String>,
+    ) -> PlaceShape {
+        let site = call_site_for_span(span);
+        let root = PlaceRoot::CallReturn { call: site };
+        let key = self.insert_place(places, root.clone(), Vec::new(), PlaceStatus::Partial);
+        self.push_operation(
+            interner,
+            operations,
+            span,
+            OperationKindDraft::Call {
+                site,
+                callee: ValueDraft::Unknown {
+                    evidence: evidence.into(),
+                },
+                arguments,
+                return_place_key: key.clone(),
+            },
+            MirStatus::Partial,
+        );
+        PlaceShape {
+            root,
+            projections: Vec::new(),
+            status: PlaceStatus::Partial,
+            key,
+        }
+    }
+
     fn lower_call(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -3979,16 +3832,6 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) -> Option<String> {
-        if call.optional {
-            self.push_unsupported(
-                interner,
-                operations,
-                unsupported,
-                call.span,
-                "optional chaining",
-                (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-            );
-        }
         if callee_text(&call.callee).as_deref() == Some("eval")
             || crate::ts::sealed_bindings::is_direct_eval(call)
         {
@@ -4021,7 +3864,7 @@ impl<'source> FunctionLowering<'source> {
             Vec::new(),
             PlaceStatus::Partial,
         );
-        self.lower_expression(
+        let receiver = self.lower_expression(
             interner,
             &call.callee,
             places,
@@ -4029,6 +3872,14 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
+        if call.optional {
+            self.guard_chain(
+                interner,
+                operations,
+                call.span,
+                receiver.map(|shape| shape.key),
+            );
+        }
         let callee = callee_text(&call.callee).map_or_else(
             || ValueDraft::Unknown {
                 evidence: "call".to_string(),
@@ -4052,7 +3903,6 @@ impl<'source> FunctionLowering<'source> {
                 callee,
                 arguments,
                 return_place_key: return_key.clone(),
-                unwind: false,
             },
             MirStatus::Partial,
         );
@@ -4112,7 +3962,6 @@ impl<'source> FunctionLowering<'source> {
                 callee,
                 arguments,
                 return_place_key: return_key.clone(),
-                unwind: false,
             },
             MirStatus::Partial,
         );
@@ -4183,7 +4032,6 @@ impl<'source> FunctionLowering<'source> {
                 callee,
                 arguments,
                 return_place_key: return_key.clone(),
-                unwind: false,
             },
             MirStatus::Partial,
         );
@@ -4200,22 +4048,19 @@ impl<'source> FunctionLowering<'source> {
     ) -> Option<PlaceShape> {
         match argument {
             Argument::SpreadElement(spread) => {
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    spread.span,
-                    "spread",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                self.lower_expression(
+                let mut shape = self.lower_expression(
                     interner,
                     &spread.argument,
                     places,
                     operations,
                     unsupported,
                     false,
-                )
+                )?;
+                shape.projections.push(PlaceProjection::IndexUnknown {
+                    evidence: "spread argument".into(),
+                });
+                shape.key = self.insert_shape(places, &shape);
+                Some(shape)
             }
             _ => self.lower_expression(
                 interner,
@@ -4284,7 +4129,11 @@ impl<'source> FunctionLowering<'source> {
             operations,
             span,
             OperationKindDraft::Branch {
-                predicate: MirPredicateId(span.start as u64),
+                predicate: if matches!(shape, ControlShape::Guard(_)) && nil_test.is_some() {
+                    MirPredicateId(call_site_for_span(span).0)
+                } else {
+                    MirPredicateId(span.start as u64)
+                },
                 predicate_place_key,
                 nil_test,
                 shape,
@@ -4375,7 +4224,7 @@ struct OperationDraft {
     ordinal: u32,
     span: Span,
     kind: OperationKindDraft,
-    stable_key: StableKeyId,
+    stable_key: Option<StableKeyId>,
     status: MirStatus,
 }
 
@@ -4390,8 +4239,10 @@ impl OperationDraft {
         pair: (OperationKindDraft, MirStatus),
     ) -> Self {
         let (kind, status) = pair;
-        let stable_key =
-            interner.intern(operation_stable_key(body_stable_key, ordinal, &span, &kind));
+        // Control-only steps do not become operations. Their block and
+        // terminator already have stable identities.
+        let stable_key = (!matches!(kind, OperationKindDraft::Step(_)))
+            .then(|| interner.intern(operation_stable_key(body_stable_key, ordinal, &span, &kind)));
         Self {
             id,
             body,
@@ -4411,13 +4262,14 @@ impl OperationDraft {
             ordinal: self.ordinal,
             span: self.span.clone(),
             kind,
-            stable_key: self.stable_key,
+            stable_key: self.stable_key?,
             status: self.status,
         })
     }
 
     fn to_control_effect(&self, place_ids: &BTreeMap<String, PlaceId>) -> Option<ControlEffect> {
         let kind = match &self.kind {
+            OperationKindDraft::Step(step) => ControlEffectKind::Step(*step),
             OperationKindDraft::Throw { value } => ControlEffectKind::Throw {
                 value: value.as_ref().map(|value| value.to_value(place_ids)),
             },
@@ -4437,6 +4289,7 @@ impl OperationDraft {
 
 #[derive(Debug, Clone)]
 enum OperationKindDraft {
+    Step(Step),
     StorageLive {
         place_key: String,
     },
@@ -4460,7 +4313,6 @@ enum OperationKindDraft {
         callee: ValueDraft,
         arguments: Vec<String>,
         return_place_key: String,
-        unwind: bool,
     },
     Return {
         value: Option<ValueDraft>,
@@ -4532,7 +4384,7 @@ impl OperationKindDraft {
             Self::Return { value } => Some(MirOperationKind::Return {
                 value: value.as_ref().map(|value| value.to_value(place_ids)),
             }),
-            Self::Throw { .. } | Self::Suspend { .. } => None,
+            Self::Step(_) | Self::Throw { .. } | Self::Suspend { .. } => None,
             Self::Unsupported { unsupported_id } => Some(MirOperationKind::Unsupported {
                 unsupported: *unsupported_id,
             }),
@@ -4544,9 +4396,23 @@ impl OperationKindDraft {
             Self::StorageLive { .. } => "storage-live",
             Self::Assign { .. } => "assign",
             Self::Read { .. } => "read",
+            Self::Branch {
+                shape: ControlShape::Guard(_),
+                nil_test: Some(_),
+                ..
+            } => "optional-check",
+            Self::Branch {
+                shape: ControlShape::Guard(_),
+                ..
+            } => "guard",
+            Self::Branch {
+                shape: ControlShape::Case(_),
+                ..
+            } => "case",
             Self::Branch { .. } => "branch",
             Self::Call { .. } => "call",
             Self::Return { .. } => "return",
+            Self::Step(_) => "control",
             Self::Throw { .. } => "throw",
             Self::Suspend { kind, .. } => match kind {
                 SuspendKind::Await => "await",
@@ -4558,33 +4424,33 @@ impl OperationKindDraft {
         }
     }
 
-    fn place_keys(&self) -> Vec<String> {
+    fn visit_places<'a>(&'a self, visit: &mut impl FnMut(&'a str)) {
         match self {
-            Self::StorageLive { place_key } => vec![place_key.clone()],
+            Self::StorageLive { place_key } | Self::Read { place_key } => visit(place_key),
             Self::Assign {
                 place_key, value, ..
             } => {
-                let mut keys = vec![place_key.clone()];
-                keys.extend(value.place_keys());
-                keys
+                visit(place_key);
+                value.visit_places(visit);
             }
-            Self::Read { place_key } => vec![place_key.clone()],
             Self::Call {
                 arguments,
                 return_place_key,
                 callee,
                 ..
             } => {
-                let mut keys = arguments.clone();
-                keys.push(return_place_key.clone());
-                keys.extend(callee.place_keys());
-                keys
+                for arg in arguments {
+                    visit(arg);
+                }
+                visit(return_place_key);
+                callee.visit_places(visit);
             }
-            Self::Return { value } => value.as_ref().map_or_else(Vec::new, ValueDraft::place_keys),
-            Self::Throw { value } | Self::Suspend { value, .. } => {
-                value.as_ref().map_or_else(Vec::new, ValueDraft::place_keys)
+            Self::Return { value } | Self::Throw { value } | Self::Suspend { value, .. } => {
+                if let Some(value) = value {
+                    value.visit_places(visit);
+                }
             }
-            Self::Branch { .. } | Self::Unsupported { .. } => Vec::new(),
+            Self::Step(_) | Self::Branch { .. } | Self::Unsupported { .. } => {}
         }
     }
 }
@@ -4656,20 +4522,24 @@ impl ValueDraft {
         }
     }
 
-    fn place_keys(&self) -> Vec<String> {
+    fn visit_places<'a>(&'a self, visit: &mut impl FnMut(&'a str)) {
         match self {
-            Self::PlaceKey(key) => vec![key.clone()],
+            Self::PlaceKey(key) => visit(key),
             Self::BinOp { lhs, rhs, .. } => {
-                let mut keys = lhs.place_keys();
-                keys.extend(rhs.place_keys());
-                keys
+                lhs.visit_places(visit);
+                rhs.visit_places(visit);
             }
-            Self::Aggregate { fields, .. } => fields
-                .iter()
-                .flat_map(|(_, value)| value.place_keys())
-                .collect(),
-            Self::Closure { capture_keys, .. } => capture_keys.clone(),
-            Self::Literal { .. } | Self::Unknown { .. } => Vec::new(),
+            Self::Aggregate { fields, .. } => {
+                for (_, value) in fields {
+                    value.visit_places(visit);
+                }
+            }
+            Self::Closure { capture_keys, .. } => {
+                for key in capture_keys {
+                    visit(key);
+                }
+            }
+            Self::Literal { .. } | Self::Unknown { .. } => {}
         }
     }
 }
@@ -4771,30 +4641,19 @@ fn unsupported_domains_for(construct: &str) -> Vec<UnsupportedDomain> {
             UnsupportedDomain::DataFlow,
         ],
         "dynamic property key"
-        | "optional chaining"
-        | "switch"
-        | "try"
         | "for initializer"
-        | "for left binding"
         | "for-in"
-        | "for-of"
-        | "do while"
-        | "break"
-        | "continue"
-        | "labeled statement"
+        | "unresolved break"
+        | "unresolved continue"
         | "debugger"
         | "catch destructuring"
         | "getter"
         | "setter"
         | "complex destructuring"
-        | "spread"
         | "rest"
-        | "JSX callback scheduling"
         | "tagged template"
-        | "dynamic import"
         | "private field"
         | "private in"
-        | "class expression"
         | "v8 intrinsic"
         | "unhandled expression" => vec![
             UnsupportedDomain::Mir,
@@ -4821,22 +4680,26 @@ fn operation_stable_key(
     span: &Span,
     kind: &OperationKindDraft,
 ) -> String {
-    let mut parts = vec![
-        ("language", "ts-js".to_string()),
-        ("body", body_stable_key.to_string()),
-        ("ordinal", ordinal.to_string()),
-        ("kind", kind.label().to_string()),
-        ("start_byte", span.start_byte.to_string()),
-        ("end_byte", span.end_byte.to_string()),
-    ];
-    for (index, key) in kind.place_keys().into_iter().enumerate() {
+    let ordinal = ordinal.to_string();
+    let start = span.start_byte.to_string();
+    let end = span.end_byte.to_string();
+    let mut parts = Vec::with_capacity(10);
+    parts.extend([
+        ("language", "ts-js"),
+        ("body", body_stable_key),
+        ("ordinal", &ordinal),
+        ("kind", kind.label()),
+        ("start_byte", &start),
+        ("end_byte", &end),
+    ]);
+    let mut index = 0;
+    kind.visit_places(&mut |key| {
         parts.push((operation_place_label(index), key));
-    }
-    let borrowed = parts
-        .iter()
-        .map(|(label, value)| (*label, value.clone()))
-        .collect::<Vec<_>>();
-    semantic_stable_key(FactFamily::MirOperation, &borrowed).into_string()
+        index += 1;
+    });
+    let mut key = String::new();
+    crate::analysis_api::write_stable_key_text(&mut key, FactFamily::MirOperation, &mut parts);
+    key
 }
 
 fn operation_place_label(index: usize) -> &'static str {
@@ -5520,10 +5383,10 @@ export function flow(flag, other, kind) {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(predicates.len(), 6, "{output:#?}");
+        assert_eq!(predicates.len(), 5, "{output:#?}");
 
-        // The `case` branch stays unbound: a case tests `discriminant === test`,
-        // not the truthiness of the case expression.
+        // A case branch carries its discriminant as evidence for the switch.
+        // No truthiness assumption is made about the case expression.
         let keys = predicates
             .iter()
             .copied()
@@ -5943,11 +5806,8 @@ export async function flow(obj, key, promise, value) {
             "with",
             "Proxy",
             "dynamic property key",
-            "optional chaining",
             "complex destructuring",
-            "spread",
             "dynamic CommonJS require",
-            "JSX callback scheduling",
         ] {
             let row = output
                 .unsupported
@@ -6092,9 +5952,14 @@ export function control(kind, items, errors) {
 "#,
         );
 
-        for construct in [
-            "try", "switch", "break", "for-of", "for-in", "continue", "do while",
-        ] {
+        assert!(
+            output
+                .unsupported
+                .iter()
+                .all(|row| matches!(row.construct.as_str(), "for-in" | "dynamic property key"))
+        );
+        {
+            let construct = "for-in";
             let row = output
                 .unsupported
                 .iter()
@@ -6189,7 +6054,8 @@ export function loop(target, index, items, map) {
             .count();
 
         assert!(projection_mutations >= 2, "{output:#?}");
-        for construct in ["for-of", "for-in", "for left binding"] {
+        {
+            let construct = "for-in";
             let row = output
                 .unsupported
                 .iter()
@@ -6227,12 +6093,11 @@ export function view(a, b, items) {
             .count();
 
         assert_eq!(helper_calls, 5);
-        assert!(
-            output
-                .unsupported
-                .iter()
-                .any(|row| row.construct == "spread" && row.is_complete())
-        );
+        assert!(output.unsupported.is_empty(), "{:?}", output.unsupported);
+        assert!(output.operations.iter().any(|op| matches!(&op.kind,
+            MirOperationKind::Assign { value: MirValue::Aggregate { kind: MirAggregateKind::Array, fields }, .. }
+            if fields[0].name.as_deref() == Some("0") && fields[1..].iter().all(|field| field.name.is_none())
+        )));
     }
 
     #[test]
@@ -6256,7 +6121,8 @@ class Box {
 "#,
         );
 
-        for construct in ["optional chaining", "dynamic import", "private field"] {
+        {
+            let construct = "private field";
             let row = output
                 .unsupported
                 .iter()
@@ -6292,7 +6158,38 @@ class Box {
     }
 
     #[test]
-    fn ts_optional_chaining_emits_unique_mir_and_unsupported_keys() {
+    fn ts_return_saves_a_binding_before_the_finalizer_overwrites_it() {
+        let (output, _) = lower(
+            "src/cleanup.ts",
+            "export function pick(x, y) { try { return x; } finally { x = y; } }\n",
+        );
+        let assignments = output
+            .operations
+            .iter()
+            .filter_map(|op| match op.kind {
+                MirOperationKind::Assign {
+                    place,
+                    value: MirValue::Place(from),
+                    ..
+                } => Some((place, from)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(saved, input), (overwritten, _)] = assignments.as_slice() else {
+            panic!(
+                "expected a snapshot and a finalizer write, got {:?}",
+                output.operations
+            );
+        };
+        assert_eq!(input, overwritten);
+        assert_ne!(saved, input);
+        assert!(output.operations.iter().any(|op| matches!(
+            op.kind, MirOperationKind::Return { value: Some(MirValue::Place(place)) } if place == *saved
+        )));
+    }
+
+    #[test]
+    fn ts_optional_chaining_emits_unique_mir_and_guards_for_each_hop() {
         let (output, interner) = lower(
             "src/optional.ts",
             r#"
@@ -6309,14 +6206,23 @@ export function flow(options, data) {
             .iter()
             .map(|operation| interner.resolve(operation.stable_key))
             .collect::<BTreeSet<_>>();
-        let unsupported_keys = output
-            .unsupported
-            .iter()
-            .map(|row| interner.resolve(row.stable_key))
-            .collect::<BTreeSet<_>>();
-
         assert_eq!(operation_keys.len(), output.operations.len());
-        assert_eq!(unsupported_keys.len(), output.unsupported.len());
+        assert!(output.unsupported.is_empty(), "{:?}", output.unsupported);
+        let guards = output
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.kind,
+                    MirOperationKind::Branch {
+                        predicate_place: Some(_),
+                        nil_test: Some(BranchNilTest::Exhaustive { nil_on_true: false }),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(guards, 2);
     }
 }
 
