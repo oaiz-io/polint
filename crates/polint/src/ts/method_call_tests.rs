@@ -1498,3 +1498,70 @@ fn class_expression_evaluates_heritage_and_computed_keys_once() {
         );
     }
 }
+
+#[test]
+fn control_transfers_preserve_targets_in_both_call_graph_plans() {
+    let source = "
+        function red() {}
+        function blue() {}
+        function first() {}
+        function next() {}
+        function report(error) {}
+        function close() {}
+        function value() { return 1; }
+        function receive(x) {}
+        function run(obj, flag) {
+            for (const invoke of [red, blue]) { invoke(); }
+            switch (flag) { case 1: first(); case 2: next(); break; }
+            try { throw 3; } catch (error) { report(error); } finally { close(); }
+            obj?.receive?.(value());
+        }
+        run({ receive }, 1);
+    ";
+    for (site, names) in [
+        ("invoke()", &["red", "blue"][..]),
+        ("first()", &["first"]),
+        ("next()", &["next"]),
+        ("report(error)", &["report"]),
+        ("close()", &["close"]),
+        ("value()", &["value"]),
+        ("obj?.receive?.(value())", &["receive"]),
+    ] {
+        let answer = served(source, site);
+        assert_sound(&answer, names, site);
+        for name in names {
+            assert!(
+                answer.exact.contains(*name) || answer.conservative.contains(*name),
+                "missing {name} at {site}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jsx_spread_and_inline_handlers_are_conservative_at_the_opening_tag() {
+    let source = "
+        function save() {}
+        function App() {
+            const props = { onClick: save };
+            return <><button {...props} /><button onClick={() => save()} /></>;
+        }
+    ";
+    for plan in [BASE, REFINED] {
+        let files = [("main.tsx", source)];
+        let spread = served_in(&files, "<button {...props} />", plan);
+        assert!(spread.exact.is_empty());
+        assert_eq!(spread.conservative, BTreeSet::from(["save".to_owned()]));
+        let inline = served_in(&files, "<button onClick={() => save()} />", plan);
+        assert!(inline.exact.is_empty());
+        assert_eq!(inline.conservative.len(), 1);
+        assert!(
+            inline
+                .conservative
+                .first()
+                .unwrap()
+                .starts_with("<polint:anonymous:")
+        );
+        assert!(served_in(&files, "save()", plan).exact.contains("save"));
+    }
+}

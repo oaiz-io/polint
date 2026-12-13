@@ -508,6 +508,16 @@ def check_app_workers(root: Path, failures: list[str]) -> None:
 
 
 def check_private_apps(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as work:
+        source, target = Path(work) / "sources", Path(work) / "scan"
+        source.mkdir()
+        (source / "node_modules").mkdir()
+        (source / "node_modules" / "skip.ts").write_text("")
+        for suffix in ("cjs", "mts", "cts"):
+            (source / f"main.{suffix}").write_text("")
+        apps.app_census.stage(source, target)
+        check(sorted(p.name for p in target.iterdir()) == ["main.cjs", "main.cts", "main.mts"],
+              "private census must include module extensions and skip dependencies", failures)
     args = SimpleNamespace(private=[Path("private-a"), Path("private-b")], polint=Path("polint"), graph_only=False)
     output = io.StringIO()
     with (

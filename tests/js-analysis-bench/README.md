@@ -112,7 +112,10 @@ The recall denominator contains calls and callbacks observed **between app
 functions**. Precision is a lower bound at executed sites. An external
 package body is never instrumented. A handler that runs later with no app
 caller on its stack contributes an entered function only. The census counts
-external targets separately. TSX constructs exercise event registration with
+external targets separately. The pinned app recordings contain no JSX call
+sites. Their scores cannot establish the accuracy of framework scheduling
+or package-export labels. The external-rule tests check those models and
+their tiers. TSX constructs exercise event registration with
 an explicit, synchronous click driver so that the JSX site stays on the
 stack. They use the pinned TypeScript transpiler and source maps in the same
 sandbox. The constructs make no claim about browser timing.

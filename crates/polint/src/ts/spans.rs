@@ -119,9 +119,9 @@ fn expand_single_parenthesized_expression(source: &str, span: OxcSpan) -> OxcSpa
     // not the argument list of an enclosing call/index. In `g(f())` the `(`
     // preceding `f()` belongs to `g(...)`, so `f()` must keep its own span
     // rather than rendering as `(f())`. A grouping `(` is not preceded by a
-    // callee token (identifier / `)` / `]`).
+    // callee token or the optional-call operator in `g?.(f())`.
     if let Some(before_open) = previous_non_whitespace(bytes, open)
-        && is_callee_end_byte(bytes[before_open])
+        && (is_callee_end_byte(bytes[before_open]) || bytes[..=before_open].ends_with(b"?."))
     {
         return span;
     }

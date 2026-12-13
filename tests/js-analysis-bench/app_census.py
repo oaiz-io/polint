@@ -21,7 +21,7 @@ def stage(source, root):
         dest = root / Path(folder).relative_to(source)
         for name in files:
             path = Path(folder) / name
-            if path.is_symlink() or not (path.suffix in {'.ts', '.js', '.jsx', '.tsx', '.mjs'}
+            if path.is_symlink() or not (path.suffix in {'.ts', '.js', '.jsx', '.tsx', '.mjs', '.cjs', '.mts', '.cts'}
                                          or name in {'tsconfig.json', 'package.json', 'jsconfig.json'}):
                 continue
             dest.mkdir(parents=True, exist_ok=True)
@@ -43,7 +43,7 @@ polint = {{ path = {sdk}, default-features = false, features = ["sdk"] }}
 [workspace]
 ''')
     (root / '.polint.toml').write_text('''[workspace]
-include = ["**/*.{ts,tsx,js,jsx,mjs}"]
+include = ["**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}"]
 [rules]
 paths = [".polint/rules"]
 ''')
