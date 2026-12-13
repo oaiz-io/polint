@@ -217,6 +217,7 @@ impl FunctionLowering<'_> {
             self.push_branch(interner, operations, test.span(), ControlShape::Guard(exit));
         }
         if let Some(left) = left {
+            self.implicit_throw(interner, operations, span);
             if matches!(statement, Statement::ForOfStatement(s) if s.r#await) {
                 self.push_operation(
                     interner,
@@ -384,9 +385,9 @@ impl FunctionLowering<'_> {
         let handler = catch.or(failure);
         self.control.handler = handler;
         self.step(interner, operations, span, Step::Handler(handler));
-        // Keep an entry edge for implicit operations without explicit MIR,
-        // such as coercion. Reads and suspensions also branch at their use.
-        self.implicit_throw(interner, operations, statement.block.span);
+        // A handler is reachable from throwing operations, not from
+        // entering the protected region. A bypass here would incorrectly
+        // refute dominance of the first call in the block.
         self.lower_statements(
             interner,
             &statement.block.body,

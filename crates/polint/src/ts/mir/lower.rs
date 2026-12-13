@@ -2369,21 +2369,30 @@ impl<'source> FunctionLowering<'source> {
             Expression::NullLiteral(_) => Some(ValueDraft::Literal {
                 value: "null".to_string(),
             }),
-            Expression::BinaryExpression(binary) => Some(ValueDraft::BinOp {
-                op: binary_operator_text(self.source, binary),
-                lhs: Box::new(
-                    self.lower_value(interner, &binary.left, places, operations, unsupported)
-                        .unwrap_or_else(|| ValueDraft::Unknown {
-                            evidence: "binary left operand".to_string(),
-                        }),
-                ),
-                rhs: Box::new(
-                    self.lower_value(interner, &binary.right, places, operations, unsupported)
-                        .unwrap_or_else(|| ValueDraft::Unknown {
-                            evidence: "binary right operand".to_string(),
-                        }),
-                ),
-            }),
+            Expression::BinaryExpression(binary) => {
+                let value = ValueDraft::BinOp {
+                    op: binary_operator_text(self.source, binary),
+                    lhs: Box::new(
+                        self.lower_value(interner, &binary.left, places, operations, unsupported)
+                            .unwrap_or_else(|| ValueDraft::Unknown {
+                                evidence: "binary left operand".to_string(),
+                            }),
+                    ),
+                    rhs: Box::new(
+                        self.lower_value(interner, &binary.right, places, operations, unsupported)
+                            .unwrap_or_else(|| ValueDraft::Unknown {
+                                evidence: "binary right operand".to_string(),
+                            }),
+                    ),
+                };
+                if !matches!(
+                    binary.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) {
+                    self.implicit_throw(interner, operations, binary.span);
+                }
+                Some(value)
+            }
             Expression::ObjectExpression(object) => Some(ValueDraft::Aggregate {
                 kind: MirAggregateKind::Object,
                 fields: object
@@ -2417,19 +2426,21 @@ impl<'source> FunctionLowering<'source> {
                                 }),
                             )
                         }
-                        ObjectPropertyKind::SpreadProperty(spread) => (
-                            None,
-                            self.lower_value(
-                                interner,
-                                &spread.argument,
-                                places,
-                                operations,
-                                unsupported,
-                            )
-                            .unwrap_or_else(|| ValueDraft::Unknown {
-                                evidence: "object spread value".to_string(),
-                            }),
-                        ),
+                        ObjectPropertyKind::SpreadProperty(spread) => {
+                            let value = self
+                                .lower_value(
+                                    interner,
+                                    &spread.argument,
+                                    places,
+                                    operations,
+                                    unsupported,
+                                )
+                                .unwrap_or_else(|| ValueDraft::Unknown {
+                                    evidence: "object spread value".to_string(),
+                                });
+                            self.implicit_throw(interner, operations, spread.span);
+                            (None, value)
+                        }
                     })
                     .collect(),
             }),
@@ -2455,6 +2466,9 @@ impl<'source> FunctionLowering<'source> {
                         .unwrap_or_else(|| ValueDraft::Unknown {
                             evidence: "array element value".into(),
                         });
+                    if let ArrayExpressionElement::SpreadElement(spread) = element {
+                        self.implicit_throw(interner, operations, spread.span);
+                    }
                     fields.push((next.map(|index| index.to_string()), value));
                     next = next.map(|index| index + 1);
                 }
@@ -2540,6 +2554,7 @@ impl<'source> FunctionLowering<'source> {
                     operations,
                     unsupported,
                 )?;
+                self.implicit_throw(interner, operations, update.span);
                 self.push_assign(
                     interner,
                     operations,
@@ -2642,6 +2657,12 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
+                if !matches!(
+                    binary.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) {
+                    self.implicit_throw(interner, operations, binary.span);
+                }
                 Some(self.temporary_shape_typed(
                     places,
                     binary.span,
@@ -2659,6 +2680,9 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
+                if matches!(unary.operator.as_str(), "+" | "-" | "~" | "delete") {
+                    self.implicit_throw(interner, operations, unary.span);
+                }
                 Some(self.temporary_shape(places, unary.span))
             }
             Expression::ConditionalExpression(conditional) => {
@@ -2757,6 +2781,7 @@ impl<'source> FunctionLowering<'source> {
                         unsupported,
                         false,
                     );
+                    self.implicit_throw(interner, operations, expression.span());
                 }
                 Some(self.temporary_shape(places, template.span))
             }
@@ -3114,6 +3139,9 @@ impl<'source> FunctionLowering<'source> {
                 .unwrap_or_else(|| ValueDraft::Unknown {
                     evidence: "assignment value".to_string(),
                 });
+            if !target.projections.is_empty() || !assignment.operator.is_assign() {
+                self.implicit_throw(interner, operations, assignment.span);
+            }
             self.push_assign(
                 interner,
                 operations,
@@ -4078,6 +4106,7 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 )?;
+                self.implicit_throw(interner, operations, spread.span);
                 shape.projections.push(PlaceProjection::IndexUnknown {
                     evidence: "spread argument".into(),
                 });
@@ -5384,7 +5413,9 @@ export function flow(user, index, enabled) {
 
     #[test]
     fn protected_reads_and_rejected_awaits_unwind_before_the_next_assignment() {
-        for expression in ["await p", "p.value", "p[key]", "p?.value"] {
+        for expression in [
+            "await p", "p.value", "p[key]", "p?.value", "p + 1", "`${p}`", "[...p]", "({...p})",
+        ] {
             for handler in ["catch { report(s); }", "finally { report(s); }"] {
                 let source = format!(
                     "export async function f(p, key) {{ let s = 0; try {{ s = 1; {expression}; s = 2; }} {handler} }}"
