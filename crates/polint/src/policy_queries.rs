@@ -388,6 +388,7 @@ fn forbidden_reachable_calls(
     let roots = selected_reachability_roots(db, query);
     let adjacency = refined_adjacency(db, query, &site_by_id);
     let mut results = Vec::new();
+    let mut emitted = BTreeSet::new();
     let mut truncated = false;
 
     'roots: for root in roots {
@@ -413,10 +414,6 @@ fn forbidden_reachable_calls(
                 }
 
                 if call_pattern_matches_edge(db, &query.target, edge, &site_by_id) {
-                    if results.len() >= query.max_paths {
-                        truncated = true;
-                        break 'roots;
-                    }
                     // Only materialize labels for reported paths. An exact
                     // terminal call cannot strengthen a modeled earlier hop.
                     let mut labels = vec![root_label.clone()];
@@ -431,23 +428,33 @@ fn forbidden_reachable_calls(
                         ));
                         precision = min_policy_precision([precision, level]);
                     }
-                    results.push(
-                        violation_for_edge(
-                            db,
-                            edge,
-                            &site_by_id,
-                            PolicyOperation::CallsForbiddenReachable,
-                            query_digest,
-                            precision,
-                            vec![
-                                ("root", root_label.clone()),
-                                ("path", labels.join(" -> ")),
-                                ("target", best_call_target_label(db, edge, &site_by_id)),
-                                ("depth", edge_depth.to_string()),
-                            ],
-                        )
-                        .with_path_evidence(labels, PolicyEvidenceEdgeKind::Call(&hops)),
+                    let violation = violation_for_edge(
+                        db,
+                        edge,
+                        &site_by_id,
+                        PolicyOperation::CallsForbiddenReachable,
+                        query_digest,
+                        precision,
+                        vec![
+                            ("root", root_label.clone()),
+                            ("path", labels.join(" -> ")),
+                            ("target", best_call_target_label(db, edge, &site_by_id)),
+                            ("depth", edge_depth.to_string()),
+                        ],
                     );
+                    // Direct and scheduled edges can yield the same diagnostic.
+                    // Count its original identity before marking any result as
+                    // truncated, and still traverse both roles below.
+                    if emitted.insert(violation.stable_key()) {
+                        if results.len() >= query.max_paths {
+                            truncated = true;
+                            break 'roots;
+                        }
+                        results.push(
+                            violation
+                                .with_path_evidence(labels, PolicyEvidenceEdgeKind::Call(&hops)),
+                        );
+                    }
                 }
 
                 if traversable_status(edge.status)

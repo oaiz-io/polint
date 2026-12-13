@@ -38,7 +38,10 @@ pub(crate) fn no_dangerous_reachable(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) ->
   roots by root kind labels, function names, and symbol names that already exist
   in stored facts.
 - `query.include_tests` defaults to `false`.
-- `query.max_depth` and `query.max_paths` bound search and returned results.
+- `query.max_depth` bounds traversal. `query.max_paths` counts distinct
+  results. If a direct call and a scheduled callback at the same site
+  yield identical policy evidence, they use one slot. A matching call at
+  a different site uses another.
 - `query.minimum_precision` and `query.minimum_confidence` filter the private
   refined-call edges used for traversal.
 

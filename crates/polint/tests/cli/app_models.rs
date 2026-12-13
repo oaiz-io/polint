@@ -359,6 +359,62 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
 }
 
 #[test]
+fn reachability_limits_count_distinct_results_before_marking_truncation() {
+    let report = check_report(
+        r#"import { useCallback } from "react";
+export function twoSites() {
+    useCallback(useCallback, []);
+    const alias = useCallback; useCallback(alias, []);
+}
+export function oneSite() { useCallback(useCallback, []); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Limit reachable paths", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
+    for (root, limit) in [("twoSites", 1), ("twoSites", 2), ("twoSites", 20), ("oneSite", 1)] {
+        let mut query = ReachQuery::new(EventPattern::call("react#useCallback"));
+        query.roots = vec![EventPattern::call(root)];
+        query.max_paths = limit;
+        for (index, hit) in calls.forbidden_reachable(query).into_iter().enumerate() {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{root} {limit} {index}")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    assert_eq!(hits.len(), 6);
+    for query in ["twoSites 1 ", "twoSites 2 ", "twoSites 20 ", "oneSite 1 "] {
+        let mut lines = Vec::new();
+        for hit in hits
+            .iter()
+            .filter(|hit| hit["message"].as_str().unwrap().starts_with(query))
+        {
+            lines.push(hit["range"]["start_line"].as_u64().unwrap());
+            let truncated = query == "twoSites 1 ";
+            assert_eq!(
+                diagnostic_has_evidence(hit, "budget", "reach_query_budget"),
+                truncated
+            );
+            assert_eq!(
+                diagnostic_has_evidence(hit, "policy_status", "budget_exceeded"),
+                truncated
+            );
+        }
+        lines.sort_unstable();
+        // The bounded search uses stable edge identities, not source order.
+        match query {
+            "twoSites 1 " => assert!(matches!(lines.as_slice(), [3] | [4])),
+            "oneSite 1 " => assert_eq!(lines, [6]),
+            _ => assert_eq!(lines, [3, 4]),
+        }
+    }
+}
+
+#[test]
 fn a_direct_guard_cannot_prove_coverage_for_a_matching_scheduled_role() {
     let report = check_report(
         r#"import { useCallback } from "react";
