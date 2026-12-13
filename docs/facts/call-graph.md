@@ -209,7 +209,9 @@ name form the label. For example, `import { run as start } from "@scope/pkg/tool
 followed by `start()` gives `@scope/pkg/tools#run`. A default import or a
 direct call of a CommonJS export uses `#default`. A method on a default import keeps that segment, as in
 `axios#default.get`. Namespace and CommonJS members use the property name
-directly, as in `react#useEffect`. The engine follows aliases and statically
+directly, as in `react#useEffect`. A dot inside a quoted export or property
+name is escaped as `%2E`, so the single export `"default.get"` gives
+`pkg#default%2Eget`. The engine follows aliases and statically
 named properties through the value flows it can see. Relative files resolved within the
 analysis retain their local targets.
 
@@ -218,13 +220,18 @@ They identify a binding at the package boundary. The package can be absent,
 its exports can vary by version or runtime, and an unresolved bare path
 alias may look like a package. A call can remain open and have other targets.
 The graph does not traverse dependencies or verify their implementations.
-Call policies can match a direct import by its local binding (`start`) or
-its external label (`@scope/pkg/tools#run`).
+With call facts available, policies can match a direct import by its local
+binding (`start`) or its external label (`@scope/pkg/tools#run`). A rule
+requesting only `Events` sees syntax names. Request `CallGraph` as well
+to use package labels.
 
 Built-in models add `Conservative` edges with the `Model` algorithm.
 A single site can have both the import edge and edges to scheduled functions.
 For example, if `load` comes from `actions`, then `useEffect(load, [])` has
 a `Syntactic` edge to `react#useEffect` and a `Model` edge to `actions#load`.
+A JSX tag naming an imported component identifies the package binding
+directly (`Syntactic`). A local component or an event handler uses `Model`.
+Both kinds of JSX edges describe possible work by the renderer.
 
 | Model | What a rule can see |
 |---|---|
