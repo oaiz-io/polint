@@ -335,9 +335,14 @@ iterator can yield values outside the known elements, including during
 destructuring. Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a
-possible write. An object spread copies each known field source once per snapshot,
-including preceding writes through local binding aliases. Writes through
-arbitrary function calls or nested aliases can still be missed.
+possible write. Conditional overrides of array mutators and aliases of
+property writers such as `Object.assign` can leave a read open even if the
+graph only knows the original target.
+
+An object spread copies each known field source once per snapshot,
+including preceding writes through local binding aliases. A function
+can also spread a later `const` object literal with named data properties.
+Writes through arbitrary function calls or nested aliases can still be missed.
 
 Arguments that no named parameter takes are kept in an array: a rest
 parameter (`function (...args)`), `arguments`, and the arguments a spread

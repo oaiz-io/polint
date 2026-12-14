@@ -1440,6 +1440,10 @@ export function plain(x,y) { guard(x); x=y; op(x); }
 export function pattern(c,x,y) { switch(c){default:[x]=[y];op(x);break; case guard(x):break;} }
 export function caught(x,y) { guard(x); try {throw {x:y}} catch({x}){op(x)} }
 export function deferred(x,y) { guard(x); return <div key={op(x)} p={([x]=[y])}/>; }
+export function conditional(flag,x,y) { switch(7){default:op(x);break; case guard(flag ? y : x):break;} }
+export function logical(x,y) { switch(7){default:op(x);break; case guard(y || x):break;} }
+export function nullish(x,y) { guard(x); op(y ?? x); }
+export function short(x,y) { guard(x); op(y && x); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -1465,7 +1469,11 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "07 Violation",
             "08 Unknown",
             "09 Unknown",
-            "10 Unknown"
+            "10 Unknown",
+            "11 Unknown",
+            "12 Unknown",
+            "13 Unknown",
+            "14 Unknown"
         ]
     );
 }
@@ -1744,4 +1752,69 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
             "guard 10 Covered"
         ]
     );
+}
+
+#[test]
+fn conditional_mutators_and_aliased_property_writers_do_not_fix_array_slots() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+function override() {return []}
+function stable() {}
+export function App(flag) {
+    return <button onClick={() => {
+        const a = [old, fresh]; if (flag) a.reverse = override;
+        a.reverse(); a[0]();
+        const b = [old, fresh]; b.reverse = Array.prototype.reverse;
+        b.reverse(); b[0]();
+        const c = [old]; const assign = Object.assign;
+        assign(c, {0:fresh}); c[0]();
+        const d = [old]; const {defineProperty} = Object;
+        defineProperty(d, "0", {value:fresh}); d[0]();
+        const e = [old]; const O = Object;
+        O.defineProperties(e, {0:{value:fresh}}); e[0]();
+        const j = [old]; const setProto = Object.setPrototypeOf;
+        setProto(j, { *[Symbol.iterator]() { yield fresh } }); const [g] = j; g();
+        const keep = [stable]; keep[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    for name in ["old", "override"] {
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().any(|c| c == "stable Exact PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn spreads_read_module_constants_declared_after_their_consumer() {
+    let calls = edges(
+        r#"import { save, fetchItems, load } from "pkg";
+import {useQuery} from "@tanstack/react-query";
+import {createBrowserRouter} from "react-router-dom";
+export function App() {
+    useQuery({...options});
+    createBrowserRouter([{...route}]);
+    return <button {...props}/>;
+}
+const props = {onClick: save};
+const options = {queryFn: fetchItems};
+const route = {loader: load};
+"#,
+        &[],
+    );
+    for name in ["save", "fetchItems", "load"] {
+        assert!(
+            calls.contains(&format!("pkg#{name} Conservative Model")),
+            "{calls:?}"
+        );
+    }
 }

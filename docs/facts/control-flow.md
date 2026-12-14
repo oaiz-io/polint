@@ -247,7 +247,9 @@ Switch tests and JSX keys can run in a different order from their source
 positions. If a write outside the source interval can occur between the calls
 on a control-flow path, the identity check returns `Unknown`. The same
 applies when a TypeScript or JavaScript operation such as destructuring
-can overwrite bindings and the affected places are unknown.
+can overwrite bindings and the affected places are unknown. A ternary or
+short-circuit expression can select either operand. For example, a guard
+on `flag ? y : x` does not prove that the argument was `x`.
 
 Positions index a call's source-order arguments and never its receiver. Variadic
 packing is not modelled, so a position past a variadic callee's fixed parameters

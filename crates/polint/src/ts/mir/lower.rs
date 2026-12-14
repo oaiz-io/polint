@@ -2930,8 +2930,9 @@ impl<'source> FunctionLowering<'source> {
                     &conditional.test,
                     lowered,
                 );
+                let result = self.temporary_shape(places, conditional.span);
                 let then_start = operations.len();
-                self.lower_expression(
+                let consequent = self.lower_expression(
                     interner,
                     &conditional.consequent,
                     places,
@@ -2939,9 +2940,16 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
+                self.write_choice(
+                    interner,
+                    operations,
+                    conditional.consequent.span(),
+                    &result,
+                    consequent.as_ref(),
+                );
                 let then_end = operations[then_start..].last().map(|op| op.id);
                 let else_start = operations.len();
-                let result = self.lower_expression(
+                let alternate = self.lower_expression(
                     interner,
                     &conditional.alternate,
                     places,
@@ -2949,9 +2957,16 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
+                self.write_choice(
+                    interner,
+                    operations,
+                    conditional.alternate.span(),
+                    &result,
+                    alternate.as_ref(),
+                );
                 let else_end = operations[else_start..].last().map(|op| op.id);
                 set_branch_region(operations, branch, BranchRegion { then_end, else_end });
-                result
+                Some(result)
             }
             Expression::LogicalExpression(logical) => {
                 let lowered = self.lower_expression(
@@ -2961,6 +2976,14 @@ impl<'source> FunctionLowering<'source> {
                     operations,
                     unsupported,
                     false,
+                );
+                let result = self.temporary_shape(places, logical.span);
+                self.write_choice(
+                    interner,
+                    operations,
+                    logical.left.span(),
+                    &result,
+                    lowered.as_ref(),
                 );
                 let branch = self.push_branch(
                     interner,
@@ -2980,13 +3003,20 @@ impl<'source> FunctionLowering<'source> {
                     );
                 }
                 let start = operations.len();
-                let result = self.lower_expression(
+                let right = self.lower_expression(
                     interner,
                     &logical.right,
                     places,
                     operations,
                     unsupported,
                     false,
+                );
+                self.write_choice(
+                    interner,
+                    operations,
+                    logical.right.span(),
+                    &result,
+                    right.as_ref(),
                 );
                 let end = operations[start..].last().map(|op| op.id);
                 let mut region = BranchRegion::default();
@@ -2996,7 +3026,7 @@ impl<'source> FunctionLowering<'source> {
                     region.else_end = end;
                 }
                 set_branch_region(operations, branch, region);
-                result
+                Some(result)
             }
             Expression::TemplateLiteral(template) => {
                 for expression in &template.expressions {
@@ -3387,6 +3417,31 @@ impl<'source> FunctionLowering<'source> {
             AssignMode::Overwrite,
         );
         Some(constructor)
+    }
+
+    /// Each possible value flows into a common temporary. Using the last
+    /// operand's place directly would assert its identity on both paths.
+    fn write_choice(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        result: &PlaceShape,
+        value: Option<&PlaceShape>,
+    ) {
+        self.push_assign(
+            interner,
+            operations,
+            span,
+            result.key.clone(),
+            value.map_or_else(
+                || ValueDraft::Unknown {
+                    evidence: "conditional value".into(),
+                },
+                |place| ValueDraft::PlaceKey(place.key.clone()),
+            ),
+            AssignMode::Overwrite,
+        );
     }
 
     fn lower_chain(

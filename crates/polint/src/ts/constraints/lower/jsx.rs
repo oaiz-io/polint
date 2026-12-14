@@ -71,7 +71,7 @@ impl Lowerer<'_> {
                 JSXAttributeItem::SpreadAttribute(spread) => {
                     let value = self.expression(&spread.argument);
                     self.sink(value);
-                    for (field, values) in self.known_fields(value) {
+                    for (field, values) in self.spread_fields(value) {
                         if let Some(name) = field.strip_prefix("exact:") {
                             for value in values {
                                 self.jsx_prop(site, name, value, &mut props);

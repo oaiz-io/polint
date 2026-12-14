@@ -1695,6 +1695,7 @@ impl Lowerer<'_> {
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
+                    "Object" => self.intrinsic_value(platform::Intrinsic::Object),
                     "Reflect" => self.intrinsic_value(platform::Intrinsic::Reflect),
                     "globalThis" | "window" | "self" => {
                         self.intrinsic_value(platform::Intrinsic::Global)

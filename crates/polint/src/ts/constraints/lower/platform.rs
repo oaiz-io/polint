@@ -20,6 +20,8 @@ const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intrinsic {
     Global,
+    Object,
+    PropertyWrite,
     Reflect,
     Set,
     ReflectApply,
@@ -63,6 +65,18 @@ impl Lowerer<'_> {
     pub(super) fn track_intrinsic_read(&mut self, dst: FlowVar, base: FlowVar, field: &str) {
         let kind = match field {
             "exact:Reflect" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Reflect,
+            "exact:Object" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Object,
+            "exact:assign" | "exact:defineProperties"
+                if self.has_intrinsic(base, Intrinsic::Object) =>
+            {
+                Intrinsic::PropertyWrite
+            }
+            "exact:defineProperty" | "exact:setPrototypeOf"
+                if self.has_intrinsic(base, Intrinsic::Object)
+                    || self.has_intrinsic(base, Intrinsic::Reflect) =>
+            {
+                Intrinsic::PropertyWrite
+            }
             "exact:set" if self.has_intrinsic(base, Intrinsic::Reflect) => Intrinsic::Set,
             "exact:apply" if self.has_intrinsic(base, Intrinsic::Reflect) => {
                 Intrinsic::ReflectApply
@@ -121,12 +135,17 @@ impl Lowerer<'_> {
         let member_name = member.as_ref().map(|(_, name)| name.clone());
         let (receiver, length) = if let Some((object, name)) = member {
             let receiver = self.expression(object);
-            // A known own implementation takes precedence over a platform method.
             let fields = self.known_fields(receiver);
-            if fields.contains_key(format!("exact:{name}").as_str()) {
+            let mutates = matches!(selector.operation, Some(Operation::ArrayMutation));
+            // An own write on an array might be conditional or store the
+            // built-in itself. Keep both the ordinary call and its possible
+            // mutation effect, including on the method lookup.
+            if fields.contains_key(format!("exact:{name}").as_str())
+                && !(mutates && fields.contains_key("$array"))
+            {
                 return Some(self.ordinary_member_call(call, receiver, &name));
             }
-            if matches!(selector.operation, Some(Operation::ArrayMutation)) {
+            if mutates {
                 self.rewrite_array_slots(receiver, fields);
             }
             (receiver, static_length(object))
@@ -769,13 +788,47 @@ impl Lowerer<'_> {
         }
     }
 
+    /// A function can spread a module constant before the walk reaches
+    /// its initializer. Read the literal's named fields from the heap so
+    /// their values arrive when the binding and its stores are lowered.
+    pub(super) fn spread_fields(&mut self, source: FlowVar) -> BTreeMap<Box<str>, Vec<FlowVar>> {
+        let mut fields = self.known_fields(source);
+        if let FlowVar::Local(id) = source
+            && !self.copy_sources.contains_key(&source)
+            && !self.frames.is_empty()
+        {
+            let symbol = oxc_semantic::SymbolId::from_usize(id as usize);
+            let declaration = self.scoping.symbol_declaration(symbol);
+            if let oxc_ast::AstKind::VariableDeclarator(decl) = self.nodes.kind(declaration)
+                && decl.kind.is_const()
+                && matches!(decl.id, BindingPattern::BindingIdentifier(_))
+                && let Some(Expression::ObjectExpression(object)) =
+                    decl.init.as_ref().map(Expression::get_inner_expression)
+            {
+                for property in &object.properties {
+                    if let ObjectPropertyKind::ObjectProperty(prop) = property
+                        && prop.kind == PropertyKind::Init
+                        && !prop.computed
+                        && let Some(name) = prop.key.static_name()
+                        && name != "__proto__"
+                    {
+                        let key: Box<str> = format!("exact:{name}").into();
+                        let value = self.load(source, key.clone());
+                        fields.entry(key).or_default().push(value);
+                    }
+                }
+            }
+        }
+        fields
+    }
+
     pub(super) fn copy_known_fields(
         &mut self,
         target: FlowVar,
         source: FlowVar,
         snapshot: bool,
     ) -> bool {
-        let fields = self.known_fields(source);
+        let fields = self.spread_fields(source);
         if fields.is_empty() {
             return false;
         }
@@ -834,6 +887,17 @@ impl Lowerer<'_> {
         }
     }
 
+    fn indirect_property_write(&mut self, arguments: &[FlowVar]) {
+        // The property name or descriptor may no longer be available.
+        // Leave reads through any alias open, including iterator reads.
+        if let Some((&target, values)) = arguments.split_first() {
+            self.rewrite(target);
+            for &value in values {
+                self.sink(value);
+            }
+        }
+    }
+
     fn reflect_write(&mut self, arguments: &[FlowVar]) {
         // An indirect call has lost its literal property name.
         if let Some(&target) = arguments.get(3).or_else(|| arguments.first()) {
@@ -871,6 +935,9 @@ impl Lowerer<'_> {
         if self.has_intrinsic(callee, Intrinsic::Set) {
             self.reflect_write(arguments);
         }
+        if self.has_intrinsic(callee, Intrinsic::PropertyWrite) {
+            self.indirect_property_write(arguments);
+        }
     }
 
     fn indirect_write(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
@@ -903,6 +970,7 @@ impl Lowerer<'_> {
         let sources = self.sources(callee);
         for source in &sources {
             match self.intrinsics.get(source) {
+                Some(Intrinsic::PropertyWrite) => self.indirect_property_write(arguments),
                 Some(Intrinsic::Set) => self.reflect_write(arguments),
                 Some(Intrinsic::ReflectApply) => self.reflect_apply(arguments),
                 _ => {}
