@@ -266,6 +266,12 @@ Computed keys, opaque spreads, wrapper functions and callbacks whose values
 are unavailable can leave targets unknown. A hook or SDK factory forwarded
 through `call` or `apply` can lose its model. A platform callback such as
 `items.map(importedFn)` may lack the imported function's package label.
+Passing query options directly can preserve a callback that spreading
+the same imported object loses. An alias of a timer or a qualified
+access such as `window.setTimeout` can miss the scheduling model.
+For a recognized timer, a stored spread can supply both the delay and
+callback arguments. Binding its elements to possible parameter positions
+is heuristic, as with other calls through a spread.
 The models add call edges only.
 See [Data flow](data-flow.md) for what a flow query can answer.
 
@@ -341,8 +347,10 @@ graph only knows the original target.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
-can also spread a later `const` object literal with named data properties.
-Writes through arbitrary function calls or nested aliases can still be missed.
+can also spread a later `const` object literal with named data properties,
+including through a local alias. Later `let` initializers, getters, nested
+spreads and writes through arbitrary function calls can still be missed.
+An array hole can miss a target inherited from `Array.prototype`.
 
 Arguments that no named parameter takes are kept in an array: a rest
 parameter (`function (...args)`), `arguments`, and the arguments a spread

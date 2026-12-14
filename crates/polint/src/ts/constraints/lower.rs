@@ -91,6 +91,7 @@ pub(crate) fn lower_ts_program_value_flows(
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
+        intrinsic_fields: BTreeSet::new(),
         array_unions: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
@@ -216,6 +217,7 @@ struct Lowerer<'s> {
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, platform::Intrinsic>,
+    intrinsic_fields: BTreeSet<Box<str>>,
     array_unions: BTreeMap<FlowVar, FlowVar>,
     classes: Vec<ClassFrame>,
     frames: Vec<Frame>,
@@ -432,6 +434,18 @@ impl Lowerer<'_> {
     }
 
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
+        if !self.intrinsics.is_empty()
+            && field.starts_with("exact:")
+            && !self.intrinsic_fields.contains(&field)
+            && (self.intrinsics.contains_key(&src)
+                || (self.copy_sources.contains_key(&src)
+                    && self
+                        .sources(src)
+                        .iter()
+                        .any(|v| self.intrinsics.contains_key(v))))
+        {
+            self.intrinsic_fields.insert(field.clone());
+        }
         if &*field == SYMBOL_KEY {
             // The runtime reads symbol-keyed members itself (`instanceof`,
             // `for…of`) and calls them with values of its own. A replacement
@@ -1527,6 +1541,11 @@ impl Lowerer<'_> {
     }
 
     fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar) {
+        // Reflect.set can invoke the inherited __proto__ setter, just
+        // like assignment syntax. The new prototype can supply an iterator.
+        if &*field == "exact:__proto__" {
+            self.open_iteration(base);
+        }
         // Shrinking an array lets a later push replace a known slot.
         // An ordinary append alone leaves existing positions intact.
         if &*field == "exact:length" {

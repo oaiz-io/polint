@@ -196,6 +196,7 @@ Every result carries `reason` evidence naming what decided it:
 | `missing_error_edge` | Unknown: the branch block has no `True`/`False` successor. |
 | `missing_guard_operation` | Unknown: the guard call has no MIR operation. |
 | `missing_block_ids`, `empty_relation` | Unknown: see [Unestablished dominance](#unestablished-dominance). |
+| `shared_finally_completion` | Unknown when every apparent bypass crosses a shared `finally` continuation that merges normal and abrupt exits. |
 | `guard_outcome_error_path_budget` | Unknown, `policy_status = budget_exceeded`: the error-path search hit its block cap. |
 
 ### What Covered Means
@@ -250,6 +251,11 @@ applies when a TypeScript or JavaScript operation such as destructuring
 can overwrite bindings and the affected places are unknown. A ternary or
 short-circuit expression can select either operand. For example, a guard
 on `flag ? y : x` does not prove that the argument was `x`.
+Even two identical arms can lose the identity proof. Writes during
+argument evaluation precede invocation, and an intervening call can
+change a binding captured by a closure. An optional guard call can
+appear skippable even when its binding is always a function. This can
+produce a false violation.
 
 Positions index a call's source-order arguments and never its receiver. Variadic
 packing is not modelled, so a position past a variadic callee's fixed parameters

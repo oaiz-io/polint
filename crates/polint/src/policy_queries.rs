@@ -997,6 +997,13 @@ fn reassignment_between(
         .into_iter()
         .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
         .collect::<Vec<_>>();
+    // An intervening call can run a closure that rebinds a captured
+    // argument. The local operation list does not contain its writes.
+    let captured = index.captures.get(&candidate.body).is_some_and(|places| {
+        places
+            .iter()
+            .any(|id| place_by_id(db, *id).is_some_and(|p| roots.contains(&p.root)))
+    });
     let mut answer = Reassignment::None;
     for (position, operation) in operations.iter().enumerate() {
         if position == start || position == end {
@@ -1006,6 +1013,7 @@ fn reassignment_between(
             .and_then(|(id, value)| Some((place_by_id(db, id)?, value)))
             .filter(|(written, _)| roots.contains(&written.root));
         if assignment.is_none()
+            && !(captured && matches!(operation.kind, MirOperationKind::Call { .. }))
             && !index
                 .unknown_writes
                 .contains(&(operation.body, operation.id))
@@ -1253,6 +1261,7 @@ enum BlockReach {
 struct GuardOutcomeIndex<'a> {
     /// MIR operations per body, in evaluation order.
     operations: BTreeMap<MirBodyId, Vec<&'a MirOperation>>,
+    captures: BTreeMap<MirBodyId, BTreeSet<PlaceId>>,
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
     /// Unsupported writes such as destructuring with no known set of roots.
     unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
@@ -1271,8 +1280,28 @@ impl<'a> GuardOutcomeIndex<'a> {
                 .or_default()
                 .push(operation);
         }
-        for body in operations.values_mut() {
-            body.sort_by_key(|operation| (operation.ordinal, operation.id));
+        let mut captures = BTreeMap::<MirBodyId, BTreeSet<PlaceId>>::new();
+        for body in db.mir_bodies() {
+            if let Some(steps) = operations.get_mut(&body.id) {
+                if body.language.is_ts_family() {
+                    // TS ordinals are source offsets. The lowering stream
+                    // evaluates argument writes before invoking the call.
+                    steps.sort_by_key(|operation| operation.id);
+                    for step in steps {
+                        if let Some((
+                            _,
+                            Some(MirValue::Closure {
+                                captures: places, ..
+                            }),
+                        )) = assigned_place_and_value(step)
+                        {
+                            captures.entry(body.id).or_default().extend(places);
+                        }
+                    }
+                } else {
+                    steps.sort_by_key(|operation| (operation.ordinal, operation.id));
+                }
+            }
         }
 
         let mut successors = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
@@ -1295,6 +1324,7 @@ impl<'a> GuardOutcomeIndex<'a> {
 
         Self {
             operations,
+            captures,
             blocks: cfg_blocks_by_operation(db),
             unknown_writes: db
                 .unsupported_semantics()
@@ -1607,7 +1637,7 @@ impl EvaluationOrders {
         let functions = db
             .cfg_edges()
             .iter()
-            .filter(|edge| edge.kind == CfgEdgeKind::DeferredOrder)
+            .filter(|edge| matches!(edge.kind, CfgEdgeKind::DeferredOrder | CfgEdgeKind::Finally))
             .map(|edge| edge.cfg_function)
             .collect::<BTreeSet<_>>();
         let mut orders = Self::default();
@@ -1672,6 +1702,34 @@ impl EvaluationOrders {
                 }
                 seen.contains(&candidate)
             })
+    }
+
+    /// A shared finally block can resume a return or exception at the
+    /// normal continuation. If every bypass depends on a cleanup edge,
+    /// the graph alone cannot establish that the bypass is feasible.
+    fn needs_completion_state(&self, candidate: BasicBlockId, event: BasicBlockId) -> bool {
+        if !self.paths.contains_key(&event) {
+            return false;
+        }
+        let mut pending = vec![event];
+        let mut seen = BTreeSet::new();
+        let mut cleanup = false;
+        while let Some(block) = pending.pop() {
+            if block == candidate || !seen.insert(block) {
+                continue;
+            }
+            if self.boundaries.contains(&block) {
+                return false;
+            }
+            for &(next, kind) in self.paths.get(&block).into_iter().flatten() {
+                if kind == CfgEdgeKind::Cleanup {
+                    cleanup = true;
+                } else {
+                    pending.push(next);
+                }
+            }
+        }
+        cleanup
     }
 }
 
@@ -1742,6 +1800,8 @@ impl BlockRelation {
         }
         if self.reaches(event, candidate) || self.orders.requires(candidate, event) {
             DominanceAnswer::Holds
+        } else if self.orders.needs_completion_state(candidate, event) {
+            DominanceAnswer::Unknown("shared_finally_completion")
         } else {
             DominanceAnswer::DoesNotHold
         }

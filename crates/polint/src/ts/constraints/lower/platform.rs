@@ -63,6 +63,15 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn track_intrinsic_read(&mut self, dst: FlowVar, base: FlowVar, field: &str) {
+        // Keep possible effects of methods stored in a local object. The
+        // actual callee still comes from the solver's heap load.
+        if self.intrinsic_fields.contains(field) {
+            for source in self.sources(base) {
+                if let Some(values) = self.field_sources.get(&source).and_then(|f| f.get(field)) {
+                    self.copy_sources.entry(dst).or_default().extend(values);
+                }
+            }
+        }
         let kind = match field {
             "exact:Reflect" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Reflect,
             "exact:Object" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Object,
@@ -140,9 +149,7 @@ impl Lowerer<'_> {
             // An own write on an array might be conditional or store the
             // built-in itself. Keep both the ordinary call and its possible
             // mutation effect, including on the method lookup.
-            if fields.contains_key(format!("exact:{name}").as_str())
-                && !(mutates && fields.contains_key("$array"))
-            {
+            if !mutates && fields.contains_key(format!("exact:{name}").as_str()) {
                 return Some(self.ordinary_member_call(call, receiver, &name));
             }
             if mutates {
@@ -200,6 +207,7 @@ impl Lowerer<'_> {
             site,
             receiver,
             &arguments,
+            spread,
             length,
             key.as_deref(),
             property.as_deref(),
@@ -254,6 +262,13 @@ impl Lowerer<'_> {
     ) -> FlowVar {
         let callee = self.load(receiver, format!("exact:{name}").into());
         let (arguments, spread_from) = self.arguments_of(&call.arguments);
+        self.invalidate_receiver(callee, receiver, &arguments);
+        self.forward_bound_calls(
+            callee,
+            flow_span(normalized_call_expression_span(self.source, call)),
+            &arguments,
+            spread_from,
+        );
         let result = self.temp();
         self.flows.calls.push(FlowCall {
             site: flow_span(normalized_call_expression_span(self.source, call)),
@@ -275,12 +290,13 @@ impl Lowerer<'_> {
             .methods
             .iter()
             .find(|method| method.names.contains(&name))?;
-        let (arguments, _) = self.arguments_of(&new.arguments);
+        let (arguments, spread) = self.arguments_of(&new.arguments);
         Some(self.instantiate(
             method,
             flow_span(normalized_new_expression_span(self.source, new)),
             FlowVar::Prim,
             &arguments,
+            spread,
             None,
             None,
             None,
@@ -368,17 +384,30 @@ impl Lowerer<'_> {
         model: &str,
         receiver: FlowVar,
         arguments: &[FlowVar],
+        spread: Option<usize>,
         result: FlowVar,
         called: &[FlowVar],
     ) -> FlowVar {
-        let callee = arguments.get(call.param).copied().unwrap_or(FlowVar::Prim);
+        // A stored spread is an element union, not one positional argument.
+        // It can be empty, so a later argument may occupy the callback slot.
+        let callee = if let Some(start) = spread.filter(|&start| start <= call.param) {
+            arguments[start..]
+                .iter()
+                .copied()
+                .fold(FlowVar::Open, |a, b| self.join(a, b))
+        } else {
+            arguments.get(call.param).copied().unwrap_or(FlowVar::Prim)
+        };
         let mut args: Vec<_> = call
             .args
             .iter()
             .map(|path| self.model_value(path, receiver, arguments, result, called))
             .collect();
+        let mut forwarded_spread = None;
         if let Some(position) = call.args_from {
-            args.extend(arguments.iter().skip(position).copied());
+            let start = spread.map_or(position, |at| at.min(position));
+            forwarded_spread = spread.map(|at| args.len() + at.saturating_sub(position));
+            args.extend_from_slice(arguments.get(start..).unwrap_or_default());
         }
         let this = call.this.as_ref().map_or(FlowVar::Prim, |path| {
             self.model_value(path, receiver, arguments, result, called)
@@ -392,7 +421,7 @@ impl Lowerer<'_> {
         } else {
             model
         };
-        self.model_invoke(site, model, callee, this, args, None)
+        self.model_invoke(site, model, callee, this, args, forwarded_spread)
     }
 
     #[expect(
@@ -405,6 +434,7 @@ impl Lowerer<'_> {
         site: FlowSpan,
         receiver: FlowVar,
         arguments: &[FlowVar],
+        spread: Option<usize>,
         length: Option<usize>,
         event: Option<&str>,
         property: Option<&str>,
@@ -428,7 +458,9 @@ impl Lowerer<'_> {
             }
         }
         for call in &method.calls {
-            let value = self.callback(call, site, model, receiver, arguments, result, &called);
+            let value = self.callback(
+                call, site, model, receiver, arguments, spread, result, &called,
+            );
             called.push(value);
         }
         match method.operation {
@@ -793,10 +825,16 @@ impl Lowerer<'_> {
     /// their values arrive when the binding and its stores are lowered.
     pub(super) fn spread_fields(&mut self, source: FlowVar) -> BTreeMap<Box<str>, Vec<FlowVar>> {
         let mut fields = self.known_fields(source);
-        if let FlowVar::Local(id) = source
-            && !self.copy_sources.contains_key(&source)
-            && !self.frames.is_empty()
-        {
+        if self.frames.is_empty() || !matches!(source, FlowVar::Local(_)) {
+            return fields;
+        }
+        for binding in self.sources(source) {
+            let FlowVar::Local(id) = binding else {
+                continue;
+            };
+            if self.copy_sources.contains_key(&binding) {
+                continue;
+            }
             let symbol = oxc_semantic::SymbolId::from_usize(id as usize);
             let declaration = self.scoping.symbol_declaration(symbol);
             if let oxc_ast::AstKind::VariableDeclarator(decl) = self.nodes.kind(declaration)
@@ -813,7 +851,7 @@ impl Lowerer<'_> {
                         && name != "__proto__"
                     {
                         let key: Box<str> = format!("exact:{name}").into();
-                        let value = self.load(source, key.clone());
+                        let value = self.load(binding, key.clone());
                         fields.entry(key).or_default().push(value);
                     }
                 }
@@ -932,11 +970,29 @@ impl Lowerer<'_> {
                 }
             }
         }
-        if self.has_intrinsic(callee, Intrinsic::Set) {
-            self.reflect_write(arguments);
-        }
-        if self.has_intrinsic(callee, Intrinsic::PropertyWrite) {
-            self.indirect_property_write(arguments);
+        let set = self.has_intrinsic(callee, Intrinsic::Set);
+        let writer = self.has_intrinsic(callee, Intrinsic::PropertyWrite);
+        if set || writer {
+            // Explicit invocation replaces neither the bound receiver nor
+            // the arguments already supplied by bind.
+            for source in self.sources(callee) {
+                if let Some(binding) = self.bound_values.get(&source) {
+                    let mut args = binding.prefix.clone();
+                    args.extend_from_slice(arguments);
+                    if set {
+                        self.reflect_write(&args);
+                    }
+                    if writer {
+                        self.indirect_property_write(&args);
+                    }
+                }
+            }
+            if set {
+                self.reflect_write(arguments);
+            }
+            if writer {
+                self.indirect_property_write(arguments);
+            }
         }
     }
 

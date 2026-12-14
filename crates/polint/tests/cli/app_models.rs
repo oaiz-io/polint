@@ -1444,6 +1444,11 @@ export function conditional(flag,x,y) { switch(7){default:op(x);break; case guar
 export function logical(x,y) { switch(7){default:op(x);break; case guard(y || x):break;} }
 export function nullish(x,y) { guard(x); op(y ?? x); }
 export function short(x,y) { guard(x); op(y && x); }
+export function assign(x,y) { switch(0){default:op(x=y);break; case guard(x):break;} }
+export function update(x) { switch(0){default:op(++x);break; case guard(x):break;} }
+export function direct(x,y) { guard(x); op(x=y); }
+export function after(x,y) { guard(x); op(x); x=y; }
+export function captured(x,y) { switch(0){default:op(x);break; case guard(x):case (()=>{x=y})():break;} }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -1473,7 +1478,12 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "11 Unknown",
             "12 Unknown",
             "13 Unknown",
-            "14 Unknown"
+            "14 Unknown",
+            "15 Unknown",
+            "16 Unknown",
+            "17 Violation",
+            "18 Covered",
+            "19 Unknown"
         ]
     );
 }
@@ -1805,6 +1815,12 @@ export function App() {
     createBrowserRouter([{...route}]);
     return <button {...props}/>;
 }
+export function Aliases() {
+    const o = options, r = route, p = props;
+    useQuery({...o});
+    createBrowserRouter([{...r}]);
+    return <button {...p}/>;
+}
 const props = {onClick: save};
 const options = {queryFn: fetchItems};
 const route = {loader: load};
@@ -1813,8 +1829,116 @@ const route = {loader: load};
     );
     for name in ["save", "fetchItems", "load"] {
         assert!(
-            calls.contains(&format!("pkg#{name} Conservative Model")),
+            calls
+                .iter()
+                .filter(|c| **c == format!("pkg#{name} Conservative Model"))
+                .count()
+                == 2,
             "{calls:?}"
         );
     }
+}
+
+#[test]
+fn timer_spreads_can_supply_the_callback_or_its_arguments() {
+    let calls = edges(
+        r#"function run(x) { x() }
+function first() {}
+function other() {}
+function delayed(x,y) { y() }
+function last() {}
+const args = [0, first];
+run(other);
+setTimeout(run, ...args);
+const empty = [];
+const values = [other, last];
+setTimeout(...empty, delayed, 0, ...values);
+"#,
+        &[],
+    );
+    for target in ["first", "other", "last"] {
+        assert!(
+            calls.contains(&format!("{target} Heuristic PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&format!("{target} Exact PointsTo")),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"delayed Conservative Model".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn array_methods_and_property_writers_can_mutate_indirect_receivers() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+function override() {}
+function flip(a, flag) { if (flag) a.reverse = override; a.reverse(); }
+export function App() {
+    return <button onClick={() => {
+        const a = [old, fresh]; flip(a, false); a[0]();
+        const b = [old]; Object.assign.bind(null, b).call(null, {0:fresh}); b[0]();
+        const c = [old]; Object.assign.bind(null, c).apply(null, [{0:fresh}]); c[0]();
+        const d = [old]; const write = Object.assign.bind(null, d);
+        Reflect.apply(write, null, [{0:fresh}]); d[0]();
+        const e = [old]; const obj = {write: Object.assign}; obj.write(e, {0:fresh}); e[0]();
+        const f = [old]; f.push = Array.prototype.unshift; f.push(fresh); f[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("old Exact") || c.starts_with("override Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"flip Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn reflect_set_can_install_an_iterator_through_the_prototype_setter() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+export function App() { return <button onClick={() => {
+    const a = [old];
+    Reflect.set(a, "__proto__", { *[Symbol.iterator]() { yield fresh } });
+    const [f] = a; f();
+}}/>; }"#,
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("old Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c.ends_with("Conservative Model")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn shared_finally_continuations_cannot_refute_guard_coverage() {
+    let outcomes = guard_results(
+        r#"import { save } from "pkg";
+function localGuard() {} function cleanup() {}
+export function early(flag) { try { if (flag) return; localGuard() } finally { cleanup() } save(); }
+export function abrupt(flag) { try { if (flag) throw 1; localGuard() } finally { cleanup() } save(); }
+export function outside(flag) { if (flag) { try { localGuard() } finally { cleanup() } } save(); }
+export function covered() { localGuard(); try {} finally {cleanup()} save(); }
+"#,
+    );
+    assert_eq!(
+        outcomes,
+        ["03 Unknown", "04 Unknown", "05 Violation", "06 Covered"]
+    );
 }
