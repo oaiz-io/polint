@@ -100,6 +100,7 @@ pub(crate) enum Operation {
     Concat,
     Values,
     Entries,
+    IteratorEntries,
     Collection,
     PromiseAll,
     PromiseAllSettled,

@@ -2950,7 +2950,7 @@ impl<'source> FunctionLowering<'source> {
                 ))
             }
             Expression::UnaryExpression(unary) => {
-                self.lower_expression(
+                let operand = self.lower_expression(
                     interner,
                     &unary.argument,
                     places,
@@ -2960,6 +2960,23 @@ impl<'source> FunctionLowering<'source> {
                 );
                 if matches!(unary.operator.as_str(), "+" | "-" | "~" | "delete") {
                     self.implicit_throw(interner, operations, unary.span);
+                }
+                // A successful delete can expose a different inherited
+                // value, including through another alias of the receiver.
+                if unary.operator.as_str() == "delete"
+                    && let Some(place) = operand
+                    && !place.projections.is_empty()
+                {
+                    self.push_assign(
+                        interner,
+                        operations,
+                        unary.span,
+                        place.key,
+                        ValueDraft::Unknown {
+                            evidence: "property deletion".to_string(),
+                        },
+                        AssignMode::UnknownWrite,
+                    );
                 }
                 Some(self.temporary_shape(places, unary.span))
             }

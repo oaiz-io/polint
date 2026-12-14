@@ -359,12 +359,23 @@ applies to a callback receiver and to arguments forwarded by `call`,
 can replace the elements of `a` when `xs` is empty. A property descriptor
 with an explicit prototype can inherit its value or getter.
 
+A getter, a literal prototype or the value in an iterator entry can expose
+a nested array to mutation. A method selected by a dynamic key can also
+write through its arguments. The solver follows possible writes separately
+from target selection. For example, binding the target and key of
+`Reflect.set` still allows its caller to supply a different receiver.
+
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
 can also spread a later `const` object literal with named data properties,
 including through a local alias. Object rest and spreads of objects with
 unknown fields can carry nested aliases. The graph leaves their reads open
-and may include keys the copy excluded. Later `let` initializers, getters, nested
+and may include keys the copy excluded. When a spread and an explicit
+property supply the same field, both targets can remain conservative
+candidates regardless of order. An unrelated assignment on a loaded
+object does not establish its complete shape. A write through a copied
+alias can still leave the replacement target missing at an open site.
+Later `let` initializers, getters, nested
 spreads and writes through arbitrary function calls can still be missed.
 An array hole can miss a target inherited from `Array.prototype`.
 

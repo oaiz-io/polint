@@ -163,6 +163,12 @@ stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
 returns = ["$result"]
 
 [[methods]]
+names = ["member:entries"]
+allocate = "array"
+operation = "iterator_entries"
+returns = ["$result"]
+
+[[methods]]
 names = ["member:flat"]
 allocate = "array"
 operation = "flatten"

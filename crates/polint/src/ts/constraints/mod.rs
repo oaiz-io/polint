@@ -86,6 +86,8 @@ pub(crate) enum Intrinsic {
     PropertyWrite,
     Reflect,
     Set,
+    /// Position of the optional receiver after binding a prefix of Reflect.set.
+    SetReceiver(usize),
     ReflectApply,
     Call,
     Apply,

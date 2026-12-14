@@ -2467,3 +2467,96 @@ export function App() { return <button onClick={()=>{
         );
     }
 }
+
+#[test]
+fn indirect_writes_reach_arrays_through_property_and_iterator_reads() {
+    let calls = edges(
+        r#"function tagged() {}
+function bound() {}
+function iterated() {}
+function accessor() {}
+function inherited() {}
+function dynamic() {}
+function stable() {}
+function fresh() {}
+export function App() { return <>
+    <button onClick={()=>{const a=[tagged], boxes=[]; boxes.push({items:a}); const b=boxes[0]; b.tag=1; const c={...b}; c.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[bound], w=[]; w.push(Reflect.set.bind(null,{},0)); w[0](fresh,a); a[0]();}}/>
+    <button onClick={()=>{const a=[iterated], rows=[a]; for (const [,row] of rows.entries()) row.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[accessor], box={get items(){return a}}; box.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[inherited], box={__proto__:{items:a}}; box.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[dynamic], w={write:Reflect.set}; const k=Object.keys(w)[0]; w[k](a,0,fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[stable], box={__proto__:{items:a}}; const copy={...box}; copy.items?.fill(fresh); a[0]();}}/>
+</>; }"#,
+        &[],
+    );
+    for name in [
+        "tagged",
+        "bound",
+        "iterated",
+        "accessor",
+        "inherited",
+        "dynamic",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn projected_guards_require_a_stable_key_and_no_intervening_mutation() {
+    let calls = check_rule(
+        r#"function guard(x) {}
+function op(x) {}
+export function App() { return <>
+    <button onClick={()=>{const a=[1,2]; let i=0; guard(a[i++]); op(a[i++]);}}/>
+    <button onClick={()=>{const a=[1,2]; let i=0; guard(a[i]); i++; op(a[i]);}}/>
+    <button onClick={()=>{const a={x:1,y:2}, keys={left:'x',right:'y'}; guard(a[keys.left]); op(a[keys.right]);}}/>
+    <button onClick={()=>{const a=[1,2]; guard(a[0]); a.reverse(); op(a[0]);}}/>
+    <button onClick={()=>{const x={p:1}, b=x; guard(x.p); Object.assign(b,{p:2}); op(x.p);}}/>
+    <button onClick={()=>{const x={p:1}, b=x; guard(x.p); delete b.p; op(x.p);}}/>
+    <button onClick={()=>{const x={p:1}, b=x; guard(x.p); Reflect.set(b,"p",2); op(x.p);}}/>
+    <button onClick={()=>{const a=[1,2]; guard(a[0]); op(a[0]);}}/>
+    <button onClick={()=>{const a=[1,2]; guard(a); a.reverse(); op(a);}}/>
+</>; }"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check property identity", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    query.argument_binding = Some(ArgumentBinding::new(0,0));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Unknown",
+            "09 Unknown",
+            "10 Unknown",
+            "11 Covered",
+            "12 Covered"
+        ]
+    );
+}

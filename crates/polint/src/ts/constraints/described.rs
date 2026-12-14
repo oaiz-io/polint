@@ -2261,11 +2261,25 @@ impl<'a> Solve<'a> {
         let mut targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
+        // An unknown key can select any stored writer on this receiver.
+        // Transfer effects alone, without turning every method on the
+        // object into a reported target of the dynamic call.
+        let mut dynamic = HashMap::<usize, Vec<usize>>::new();
+        for &(token, field, dst) in &self.indexed_reads {
+            if field == self.callee_elements {
+                for &slot in &self.slots_of[token as usize] {
+                    dynamic.entry(slot).or_default().push(dst);
+                }
+            }
+        }
         while let Some((node, kind)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
+            if let Some(reads) = dynamic.get(&node) {
+                pending.extend(reads.iter().map(|&dst| (dst, kind)));
+            }
             for load in &self.loads_by_base[node] {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
@@ -2277,10 +2291,33 @@ impl<'a> Solve<'a> {
                     for call in &self.calls_by_callee[load.dst] {
                         match kind {
                             Intrinsic::ArrayMutation => targets.extend(call.candidates(0)),
-                            Intrinsic::Set | Intrinsic::PropertyWrite => {
-                                targets.extend(call.candidates(1));
-                                if kind == Intrinsic::Set {
-                                    targets.extend(call.candidates(4));
+                            Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
+                            Intrinsic::Set | Intrinsic::SetReceiver(_) => {
+                                let position = match kind {
+                                    Intrinsic::SetReceiver(position) => position,
+                                    _ => {
+                                        targets.extend(call.candidates(1));
+                                        3
+                                    }
+                                };
+                                // bind's first argument is thisArg. A later
+                                // invocation can supply the receiver after
+                                // any prefix bound here, even via a heap slot.
+                                targets.extend(call.candidates(position + 1));
+                                let prefix = call
+                                    .spread_from
+                                    .unwrap_or(call.arguments.len())
+                                    .saturating_sub(1);
+                                if prefix <= position {
+                                    let remaining = position - prefix;
+                                    let first = if call.spread_from.is_some() {
+                                        0
+                                    } else {
+                                        remaining
+                                    };
+                                    for offset in first..=remaining {
+                                        pending.push((call.result, Intrinsic::SetReceiver(offset)));
+                                    }
                                 }
                             }
                             _ => {}
@@ -2306,6 +2343,7 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::ReflectApply => applied.push(call),
+                    Intrinsic::SetReceiver(position) => targets.extend(call.candidates(position)),
                     Intrinsic::Set | Intrinsic::PropertyWrite => {
                         // Reflect.set can use an explicit receiver. After
                         // a spread any later argument can fill that slot.
@@ -2340,7 +2378,9 @@ impl<'a> Solve<'a> {
                     for kind in effects.get(method).into_iter().flatten() {
                         match kind {
                             Intrinsic::ArrayMutation => targets.extend(call.candidates(1)),
-                            Intrinsic::PropertyWrite | Intrinsic::Set => writes = true,
+                            Intrinsic::PropertyWrite
+                            | Intrinsic::Set
+                            | Intrinsic::SetReceiver(_) => writes = true,
                             Intrinsic::ArrayInsert(_) => inserts = true,
                             _ => {}
                         }
@@ -2378,6 +2418,7 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        self.link_getter_writes(&targets);
         self.link_snapshot_writes(&targets, &seen);
         let changed = self.edges.len() != before;
         for node in targets {
@@ -2394,6 +2435,44 @@ impl<'a> Solve<'a> {
             }
         }
         changed
+    }
+
+    /// An accessor can return a mutable object. The getter call is already
+    /// recorded separately, but its result must also reach writes through
+    /// the property, even if the getter was inherited.
+    fn link_getter_writes(&mut self, targets: &BTreeSet<usize>) {
+        let fields: HashSet<_> = self
+            .fields
+            .keys()
+            .filter_map(|name| {
+                self.fields
+                    .get(name.strip_prefix(super::GETTER_PREFIX)?)
+                    .copied()
+            })
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+        let mut checked = HashSet::new();
+        for index in 0..self.lookups.len() {
+            let load = self.lookups[index].load;
+            if load.file == OUTSIDE_FIELD
+                || !fields.contains(&load.field)
+                || !checked.insert((load.file, load.row))
+                || !self.reaches_write(load.dst, targets)
+            {
+                continue;
+            }
+            let FlowRow::Load { base, .. } = self.files[load.file].rows[load.row] else {
+                continue;
+            };
+            for getter in self.getters_read(load.file, load.row, base) {
+                if let Token::Function(file, span) = getter {
+                    let result = self.var(file as usize, FlowVar::Return(span));
+                    self.edge(result, load.dst);
+                }
+            }
+        }
     }
 
     /// One field of an opaque spread can carry a nested object that a

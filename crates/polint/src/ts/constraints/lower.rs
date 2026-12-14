@@ -90,6 +90,7 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
+        literal_objects: BTreeSet::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
@@ -216,6 +217,7 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
+    literal_objects: BTreeSet<FlowVar>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
@@ -2207,6 +2209,7 @@ impl Lowerer<'_> {
 
     fn object(&mut self, object: &ObjectExpression<'_>) -> FlowVar {
         let instance = self.temp();
+        self.literal_objects.insert(instance);
         self.flows.rows.push(FlowRow::Alloc {
             dst: instance,
             object: FlowObject::Site(flow_span(object.span)),
@@ -2276,7 +2279,14 @@ impl Lowerer<'_> {
             && field.as_deref() == Some("exact:__proto__");
         match field {
             Some(field) if !sets_prototype => self.store(instance, field, value),
-            _ => {
+            Some(_) => {
+                // A literal __proto__ initializer is a prototype link,
+                // never an own property that a later spread can copy.
+                self.store(instance, "$proto".into(), value);
+                self.rewrite(instance);
+                self.sink(value);
+            }
+            None => {
                 self.rewrite(instance);
                 self.sink(value);
             }

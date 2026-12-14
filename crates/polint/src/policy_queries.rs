@@ -1011,6 +1011,20 @@ fn reassignment_between(
             .iter()
             .flatten()
             .any(|place| !place.projections.is_empty());
+    // The same unknown index represents many possible keys. Equality of
+    // the interned places is not evidence that the two reads used one key.
+    if projected
+        && arguments.iter().flatten().any(|place| {
+            place.projections.iter().any(|projection| {
+                matches!(
+                    projection,
+                    PlaceProjection::IndexUnknown { .. } | PlaceProjection::Unknown { .. }
+                )
+            })
+        })
+    {
+        return Reassignment::Unknown;
+    }
     // An intervening call can run a closure that rebinds a captured
     // argument. The local operation list does not contain its writes.
     let captured = index.captures.get(&candidate.body).is_some_and(|places| {
@@ -1041,7 +1055,9 @@ fn reassignment_between(
                 roots.contains(&written.root) || (projected && !written.projections.is_empty())
             });
         if assignment.is_none()
-            && !(captured && matches!(operation.kind, MirOperationKind::Call { .. }))
+            // Calls can mutate a projected value through the receiver,
+            // an argument or a captured alias, including built-in methods.
+            && !((captured || projected) && matches!(operation.kind, MirOperationKind::Call { .. }))
             && !index
                 .unknown_writes
                 .contains(&(operation.body, operation.id))

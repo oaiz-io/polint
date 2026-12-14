@@ -270,7 +270,12 @@ functions, including writes in destructuring defaults and computed keys,
 can make identity unknown even without an explicit intervening call.
 For a property argument such as `x.p`, a write through another binding
 can invalidate the proof because the two bindings may refer to the same
-object. A write to an unrelated property can therefore cost a proof. Getters and coercion can run code
+object. This includes deleting a property. A call between two reads can
+mutate the object, so it can also prevent a proof, even for an unrelated
+call. The same applies to a write to an unrelated property. When a key is
+unknown, two indexed reads cannot establish identity just because their
+places share the same unknown index. Reads of a stable literal key such
+as `items[0]` can still establish identity. Getters and coercion can run code
 implicitly. A possible write in a body that never runs can therefore cost
 a proof. For a nonlocal name the check considers writes in the same file.
 An imported live binding can change inside another module. In non-strict

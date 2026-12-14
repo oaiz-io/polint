@@ -259,7 +259,9 @@ impl Lowerer<'_> {
         if !complete_shape {
             self.rewrite(value);
         }
-        if global.is_none()
+        // The ordinary bind call records the bound prefix for the heap
+        // solver even when the method is a global such as Reflect.set.
+        if (global.is_none() || matches!(selector.operation, Some(Operation::Bind)))
             && let Some(name) = member_name
         {
             let callee = self.load(receiver, format!("exact:{name}").into());
@@ -640,6 +642,14 @@ impl Lowerer<'_> {
                     }
                 }
             }
+            Some(Operation::IteratorEntries) => {
+                // Array and map iterators yield [key, value] pairs. The
+                // element union also covers values inserted through aliases.
+                let keys = self.load(receiver, "$keys".into());
+                let values = self.load(receiver, "$elements".into());
+                let keys = self.join(keys, FlowVar::Prim);
+                self.entry_pair(site, result, keys, values);
+            }
             Some(Operation::Values | Operation::Entries) => {
                 for (field, values) in self.known_fields(arg(0)) {
                     if !field.starts_with("exact:") {
@@ -647,15 +657,7 @@ impl Lowerer<'_> {
                     }
                     for value in values {
                         if matches!(method.operation, Some(Operation::Entries)) {
-                            let pair = self.temp();
-                            self.flows.rows.push(FlowRow::Alloc {
-                                dst: pair,
-                                object: FlowObject::Site((site.0, site.0)),
-                            });
-                            self.store(pair, "exact:0".into(), FlowVar::Prim);
-                            self.store(pair, "exact:1".into(), value);
-                            self.store(pair, "$elements".into(), value);
-                            self.store(result, "$elements".into(), pair);
+                            self.entry_pair(site, result, FlowVar::Prim, value);
                         } else {
                             self.store(result, "$elements".into(), value);
                         }
@@ -792,6 +794,18 @@ impl Lowerer<'_> {
             self.copy(value, FlowVar::Open);
         }
         value
+    }
+
+    fn entry_pair(&mut self, site: FlowSpan, result: FlowVar, key: FlowVar, value: FlowVar) {
+        let pair = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst: pair,
+            object: FlowObject::Site((site.0, site.0)),
+        });
+        self.store(pair, "exact:0".into(), key);
+        self.store(pair, "exact:1".into(), value);
+        self.store(pair, "$elements".into(), value);
+        self.store(result, "$elements".into(), pair);
     }
 
     /// Follows only binding copies, not properties or calls, to inspect a
@@ -958,7 +972,16 @@ impl Lowerer<'_> {
         if fields.is_empty() {
             return false;
         }
-        if fields.contains_key(SNAPSHOT_SOURCE) {
+        // An assignment to a single field does not describe the rest of
+        // a parameter, heap load or call result. Keep the opaque source
+        // alongside known stores, even when a binding supplied those stores.
+        if fields.contains_key(SNAPSHOT_SOURCE)
+            || self.sources(source).iter().any(|base| {
+                *base != FlowVar::Prim
+                    && !self.copy_sources.contains_key(base)
+                    && !self.literal_objects.contains(base)
+            })
+        {
             // A second snapshot can still carry fields discovered only
             // when the first source reaches the heap.
             self.store(target, SNAPSHOT_SOURCE.into(), source);
