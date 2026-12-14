@@ -251,9 +251,15 @@ applies when a TypeScript or JavaScript operation such as destructuring
 can overwrite bindings and the affected places are unknown. A ternary or
 short-circuit expression can select either operand. For example, a guard
 on `flag ? y : x` does not prove that the argument was `x`.
-Even two identical arms can lose the identity proof. Writes during
-argument evaluation precede invocation, and an intervening call can
-change a binding captured by a closure. Assignments from nested functions,
+Even two identical arms can lose the identity proof. JavaScript saves each
+argument before evaluating the next one. In `op(x, x = y)`, the first
+argument is the original value. In `guard(x, x = y); op(x)`, the guard sees
+the original value and the operation sees the replacement. When a write
+inside either call cannot be ordered against the bound argument's read,
+the identity check returns `Unknown`. A conditional write that does not
+dominate the operation also leaves identity unknown.
+
+An intervening call can change a captured binding. Assignments from nested functions,
 including declarations and methods, can make identity unknown even
 without an explicit intervening call. Getters and coercion can run code
 implicitly. A possible write in a body that never runs can therefore cost

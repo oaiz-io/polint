@@ -853,7 +853,7 @@ fn guard_candidate_verdict(
     if control.outcome != PolicyOutcome::Covered {
         return control;
     }
-    match identity_answer(db, candidate, event, binding, index) {
+    match identity_answer(db, candidate, event, binding, index, dominators) {
         IdentityAnswer::Bound(identity) => control.with_identity(identity),
         IdentityAnswer::Mismatch(reason) => {
             GuardVerdict::violation(reason, DOMINANCE_FROM_RELATION).with_identity(reason)
@@ -887,6 +887,7 @@ fn identity_answer(
     event: &ControlCallEvent,
     binding: ArgumentBinding,
     index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
 ) -> IdentityAnswer {
     let (Some(guard_argument), Some(event_argument)) = (
         candidate.arguments.get(binding.guard_position).copied(),
@@ -908,7 +909,7 @@ fn identity_answer(
         return bound;
     };
 
-    match reassignment_between(db, candidate, event, guard_argument, event_argument, index) {
+    match reassignment_between(db, candidate, event, binding, index, dominators) {
         Reassignment::None => bound,
         Reassignment::FromDistinctRoot => IdentityAnswer::Mismatch(REASON_IDENTITY_REASSIGNED),
         Reassignment::Unknown => IdentityAnswer::Indeterminate(REASON_IDENTITY_REASSIGNED),
@@ -973,9 +974,9 @@ fn reassignment_between(
     db: &AnalysisDb,
     candidate: &ControlCallEvent,
     event: &ControlCallEvent,
-    guard_argument: PlaceId,
-    event_argument: PlaceId,
+    binding: ArgumentBinding,
     index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
 ) -> Reassignment {
     if candidate.body != event.body {
         return Reassignment::Unreadable;
@@ -993,10 +994,13 @@ fn reassignment_between(
     ) else {
         return Reassignment::Unreadable;
     };
-    let roots = [guard_argument, event_argument]
-        .into_iter()
-        .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
-        .collect::<Vec<_>>();
+    let roots = [
+        candidate.arguments[binding.guard_position],
+        event.arguments[binding.event_position],
+    ]
+    .into_iter()
+    .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
+    .collect::<Vec<_>>();
     // An intervening call can run a closure that rebinds a captured
     // argument. The local operation list does not contain its writes.
     let captured = index.captures.get(&candidate.body).is_some_and(|places| {
@@ -1015,6 +1019,7 @@ fn reassignment_between(
     } else {
         Reassignment::None
     };
+    let ts = index.ts_spans.contains_key(&candidate.body);
     for (position, operation) in operations.iter().enumerate() {
         if position == start || position == end {
             continue;
@@ -1029,6 +1034,21 @@ fn reassignment_between(
                 .contains(&(operation.body, operation.id))
         {
             continue;
+        }
+        // JS evaluates arguments left to right. A write in a later
+        // argument can follow the bound read even though it precedes the
+        // invocation. MIR records the call span, not each argument's end.
+        // Check both calls before excluding writes preceding the guard.
+        let inside = |call: &MirOperation| {
+            call.span.start_byte <= operation.span.start_byte
+                && operation.span.end_byte <= call.span.end_byte
+        };
+        if ts
+            && ((binding.guard_position + 1 < candidate.arguments.len()
+                && inside(operations[start]))
+                || (binding.event_position + 1 < event.arguments.len() && inside(operations[end])))
+        {
+            return Reassignment::Unknown;
         }
         // A switch test or deferred JSX key can put a write between
         // these calls even when the MIR list puts it outside the pair.
@@ -1054,6 +1074,16 @@ fn reassignment_between(
         let Some((written, value)) = assignment else {
             return Reassignment::Unknown;
         };
+        // A conditional write can invalidate a proof, but cannot prove
+        // replacement along every path to the protected operation.
+        if ts
+            && !matches!(
+                (index.blocks.get(&(operation.body, operation.id)), event.block),
+                (Some(&block), Some(to)) if matches!(dominators.answer_for_blocks(block, to), DominanceAnswer::Holds)
+            )
+        {
+            return Reassignment::Unknown;
+        }
         answer = match value {
             Some(MirValue::Place(source)) => match place_by_id(db, *source) {
                 Some(source) if source.root != written.root => Reassignment::FromDistinctRoot,

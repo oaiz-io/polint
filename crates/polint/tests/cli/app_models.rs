@@ -2094,3 +2094,57 @@ export function App(index) {
         "{calls:?}"
     );
 }
+
+#[test]
+fn guard_identity_accounts_for_writes_during_both_argument_lists() {
+    let calls = check_rule(
+        r#"function op(a, b) {}
+function guard(a, b) {}
+export function later(x,y) { guard(x); op(x, x=y); }
+export function conditional(x,y,c) { guard(x); op(x, c ? x=y : 0); }
+export function guardWrite(x,y) { guard(x, x=y); op(x); }
+export function guardConditional(x,y,c) { guard(x, c ? x=y : 0); op(x); }
+export function branch(x,y,c) { guard(x); if (c) x=y; op(x); }
+export function last(x,y) { guard(0, x); op(x=y, x); }
+export function lastGuard(x,y) { guard(x=y, x); op(0, x); }
+export function unchanged(x,y) { guard(x); op(x, y=x); }
+export function before(x,y) { guard(x); x=y; op(x, 0); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check argument evaluation", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for position in 0..=1 {
+        let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+        query.argument_binding = Some(ArgumentBinding::new(position, position));
+        for hit in control.guard_outcomes(query.clone()) {
+            let line = hit.range().start_line;
+            if (line == 8 || line == 9) == (position == 1) {
+                ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+                    format!("{line:02} {:?}", hit.outcome())));
+            }
+        }
+        // The ordering-only query does not request an identity proof.
+        for hit in control.missing_guard(query) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), "missing"));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Unknown",
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Violation",
+            "09 Covered",
+            "10 Covered",
+            "11 Violation",
+        ]
+    );
+}
