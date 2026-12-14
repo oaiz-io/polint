@@ -479,6 +479,35 @@ fn forbidden_reachable_calls(
     results
 }
 
+/// A query spends one result slot per protected site. A direct
+/// refutation stands, while a proof must cover every matching role.
+struct ProtectedSite<'a> {
+    event: &'a ControlCallEvent,
+    scheduled: Option<&'a ControlCallEvent>,
+}
+
+impl<'a> ProtectedSite<'a> {
+    fn matching(site: &[&'a ControlCallEvent], pattern: &EventPattern) -> Option<Self> {
+        let mut matching = site
+            .iter()
+            .copied()
+            .filter(|event| event_matches_pattern(event, pattern));
+        let scheduled = matching.clone().find(|event| event.scheduled);
+        let event = matching.find(|event| !event.scheduled).or(scheduled)?;
+        Some(Self { event, scheduled })
+    }
+
+    fn coverage(self, coverage: RelationCoverage) -> (&'a ControlCallEvent, RelationCoverage) {
+        match (coverage, self.scheduled) {
+            (RelationCoverage::Established, Some(callback)) => (
+                callback,
+                RelationCoverage::NotEstablished(SCHEDULED_CALLBACK),
+            ),
+            _ => (self.event, coverage),
+        }
+    }
+}
+
 fn missing_guard_calls(
     db: &AnalysisDb,
     query: &GuardQuery,
@@ -499,10 +528,11 @@ fn missing_guard_calls(
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for event in function_events {
-            if !event_matches_pattern(event, &query.event) {
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let Some(protected) = ProtectedSite::matching(site, &query.event) else {
                 continue;
-            }
+            };
+            let event = protected.event;
             observe_events(1);
             let coverage = relation_coverage(
                 function_events
@@ -511,6 +541,7 @@ fn missing_guard_calls(
                 event,
                 &dominators,
             );
+            let (event, coverage) = protected.coverage(coverage);
             match coverage {
                 RelationCoverage::Established => continue,
                 RelationCoverage::NotEstablished(_) if !query.report_unknown_coverage => continue,
@@ -630,14 +661,8 @@ fn guard_outcome_results(
         for site in function_events.chunk_by(|a, b| a.site == b.site) {
             let position = offset;
             offset += site.len();
-            let mut matching = site
-                .iter()
-                .copied()
-                .filter(|event| event_matches_pattern(event, &query.event));
-            let Some(event) = matching
-                .clone()
-                .find(|event| !event.scheduled)
-                .or_else(|| matching.next())
+            let Some(ProtectedSite { event, scheduled }) =
+                ProtectedSite::matching(site, &query.event)
             else {
                 continue;
             };
@@ -656,7 +681,7 @@ fn guard_outcome_results(
                 &index,
             );
             let (event, verdict) = if verdict.outcome == PolicyOutcome::Covered
-                && let Some(scheduled) = matching.find(|event| event.scheduled)
+                && let Some(scheduled) = scheduled
             {
                 (
                     scheduled,
@@ -1404,10 +1429,11 @@ fn missing_cleanup_calls(
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for event in function_events {
-            if !event_matches_pattern(event, &query.start) {
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let Some(protected) = ProtectedSite::matching(site, &query.start) else {
                 continue;
-            }
+            };
+            let event = protected.event;
             observe_events(1);
             let coverage = relation_coverage(
                 function_events.iter().filter(|candidate| {
@@ -1420,6 +1446,7 @@ fn missing_cleanup_calls(
                 event,
                 &postdominators,
             );
+            let (event, coverage) = protected.coverage(coverage);
             match coverage {
                 RelationCoverage::Established => continue,
                 RelationCoverage::NotEstablished(_) if !query.report_unknown_coverage => continue,

@@ -268,6 +268,7 @@ import { useQuery } from "@tanstack/react-query";
 export function App() {
     useEffect(load, []);
     useQuery({ queryFn: load });
+    setTimeout(save, 0);
     return <button onClick={save} />;
 }
 "#,
@@ -279,6 +280,7 @@ export function App() {
             "@tanstack/react-query#useQuery Conservative Syntactic",
             "actions#load Conservative Model",
             "actions#load Conservative Model",
+            "actions#save Conservative Model",
             "actions#save Conservative Model",
             "react#useEffect Conservative Syntactic"
         ]
@@ -1617,5 +1619,129 @@ export function App() {
     assert!(
         calls.iter().any(|c| c == "stable Exact PointsTo"),
         "{calls:?}"
+    );
+}
+
+#[test]
+fn replacing_an_array_prototype_can_change_iteration_without_changing_slots() {
+    let calls = edges(
+        r#"function old() {}
+function fresh() {}
+function stable() {}
+function invoke(f) { f(); }
+export function App() {
+    return <button onClick={() => {
+        const a = [old];
+        Object.setPrototypeOf(a, { [Symbol.iterator]: function*() { yield fresh } });
+        invoke(...a);
+        const b = [old];
+        Reflect.setPrototypeOf(b, { *[Symbol.iterator]() { yield fresh } });
+        const [f] = b; f();
+        const c = [stable]; const [keep] = c; keep();
+    }}/>;
+}"#,
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("old Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "stable Exact PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn guard_budgets_count_one_direct_and_scheduled_operation_per_site() {
+    let calls = check_rule(
+        r#"import { useCallback } from "react";
+export function first() { useCallback(useCallback, []); }
+export function second() { useCallback(useCallback, []); }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Compare guard budgets", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for limit in [1, 2, 20] {
+        let mut query = GuardQuery::new(EventPattern::call("react#useCallback"), GuardPattern::call_any(["guard"]));
+        query.report_unknown_coverage = true;
+        query.max_paths = limit;
+        for result in control.guard_outcomes(query.clone()) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+                format!("out {limit} {:?}", result.outcome())));
+        }
+        for hit in control.missing_guard(query) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("missing {limit} {:?}", hit.status())));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "missing 1 BudgetExceeded",
+            "missing 2 Heuristic",
+            "missing 2 Heuristic",
+            "missing 20 Heuristic",
+            "missing 20 Heuristic",
+            "out 1 Violation",
+            "out 2 Violation",
+            "out 2 Violation",
+            "out 20 Violation",
+            "out 20 Violation",
+        ]
+    );
+}
+
+#[test]
+fn timer_registration_is_not_a_direct_callback_or_a_flow_into_its_arguments() {
+    let calls = check_rule(
+        r#"function save(...args) {}
+function guard() {}
+export function App() { return <button onClick={() => {
+    const token = 5;
+    setTimeout(save, token);
+    guard();
+    setInterval(save, token);
+    queueMicrotask(save);
+    Promise.resolve().then(save);
+    save(token);
+}}/>; }
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check callback roles", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let query = GuardQuery::new(EventPattern::call("save"), GuardPattern::call_any(["guard"]));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("guard {:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    for i in [None, Some(0), Some(1)] {
+        let sink = i.map_or_else(|| SinkPattern::call("save"), |p| SinkPattern::call_argument("save",p));
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), sink);
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("flow {i:?}")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "flow None",
+            "flow Some(0)",
+            "guard 05 Unknown",
+            "guard 07 Unknown",
+            "guard 08 Unknown",
+            "guard 09 Unknown",
+            "guard 10 Covered"
+        ]
     );
 }

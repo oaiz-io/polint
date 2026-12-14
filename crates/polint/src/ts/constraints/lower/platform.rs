@@ -364,6 +364,15 @@ impl Lowerer<'_> {
         let this = call.this.as_ref().map_or(FlowVar::Prim, |path| {
             self.model_value(path, receiver, arguments, result, called)
         });
+        // Preserve the model's own argument mapping for points-to analysis.
+        // At the source site, only registration takes place.
+        let scheduled;
+        let model = if call.scheduled {
+            scheduled = format!("callback:{model}");
+            &scheduled
+        } else {
+            model
+        };
         self.model_invoke(site, model, callee, this, args, None)
     }
 
@@ -446,6 +455,11 @@ impl Lowerer<'_> {
                 for source in arguments.iter().skip(1) {
                     self.copy_fields(arg(0), *source);
                 }
+            }
+            Some(Operation::SetPrototype) => {
+                // A new prototype may supply a different Symbol.iterator.
+                // Own numeric slots still answer direct indexed reads.
+                self.open_iteration(arg(0));
             }
             Some(Operation::SetProperty) => {
                 let target = arguments.get(3).copied().unwrap_or(arg(0));

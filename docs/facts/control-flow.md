@@ -22,10 +22,12 @@ operation, `guard_outcomes` reports `Unknown`. Set `report_unknown_coverage`
 for the same evidence in `missing_guard` or `missing_cleanup`.
 
 If a protected target matches both the direct call and a scheduled
-callback at one site, `guard_outcomes` returns one result. A refuted guard
+callback at one site, `guard_outcomes` and `missing_guard` each count the
+site once toward `max_paths`. A refuted guard
 on the direct call still yields `Violation`. A guard covering the direct
 call alone yields `Unknown` with reason `scheduled_callback`. A callback
 that does not match the protected target has no effect on that proof.
+`missing_cleanup` applies the same rule to the start of a lifecycle.
 
 JSX components are scheduled even when a model supplies the component
 target, for example `const Fetch = fetch` used in `<Fetch/>`. A direct

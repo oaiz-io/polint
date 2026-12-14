@@ -37,7 +37,10 @@ pub(crate) fn no_secret_logs(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 ```
 
 A TS/JS callback registration does not bind the callback's parameters or
-return value to the registering call. In call-based barrier checks, a
+return value to the registering call. For instance, the delay in
+`setTimeout(save, delay)` is not an argument to `save`. A bounded
+`forbidden` query for `save` cannot use the timer registration as a sink.
+In call-based barrier checks, a
 sanitizer must match every direct TS/JS target at a site before it can
 suppress flow through the whole site. An open site may have additional
 targets, so its known sanitizers cannot suppress the flow.

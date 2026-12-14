@@ -53,17 +53,17 @@ returns = ["$prim"]
 
 [[methods]]
 names = ["global:setTimeout", "global:setInterval"]
-calls = [{ param = 0, args_from = 2, this = "$open" }]
+calls = [{ scheduled = true, param = 0, args_from = 2, this = "$open" }]
 returns = ["$prim"]
 
 [[methods]]
 names = ["global:setImmediate", "global:process.nextTick"]
-calls = [{ param = 0, args_from = 1, this = "$open" }]
+calls = [{ scheduled = true, param = 0, args_from = 1, this = "$open" }]
 returns = ["$prim"]
 
 [[methods]]
 names = ["global:queueMicrotask"]
-calls = [{ param = 0, args = [] }]
+calls = [{ scheduled = true, param = 0, args = [] }]
 returns = ["$prim"]
 
 [[methods]]
@@ -121,20 +121,20 @@ returns = ["$result"]
 [[methods]]
 names = ["member:then"]
 allocate = "promise"
-calls = [{ param = 0, args = ["$this.$fulfilled"] }, { param = 1, args = ["$this.$rejected"] }]
+calls = [{ scheduled = true, param = 0, args = ["$this.$fulfilled"] }, { scheduled = true, param = 1, args = ["$this.$rejected"] }]
 stores = [{ base = "$result", field = "$fulfilled", value = "$call0" }, { base = "$result", field = "$fulfilled", value = "$call0.$fulfilled" }, { base = "$result", field = "$fulfilled", value = "$call1" }, { base = "$result", field = "$fulfilled", value = "$call1.$fulfilled" }, { base = "$result", field = "$fulfilled", value = "$this.$fulfilled" }, { base = "$result", field = "$rejected", value = "$this.$rejected" }]
 returns = ["$result"]
 
 [[methods]]
 names = ["member:catch"]
 allocate = "promise"
-calls = [{ param = 0, args = ["$this.$rejected"] }]
+calls = [{ scheduled = true, param = 0, args = ["$this.$rejected"] }]
 stores = [{ base = "$result", field = "$fulfilled", value = "$this.$fulfilled" }, { base = "$result", field = "$fulfilled", value = "$call0" }, { base = "$result", field = "$fulfilled", value = "$call0.$fulfilled" }, { base = "$result", field = "$rejected", value = "$this.$rejected" }]
 returns = ["$result"]
 
 [[methods]]
 names = ["member:finally"]
-calls = [{ param = 0, args = [] }]
+calls = [{ scheduled = true, param = 0, args = [] }]
 returns = ["$this"]
 
 [[methods]]
@@ -216,6 +216,7 @@ returns = ["$result"]
 
 [[methods]]
 names = ["global:Object.setPrototypeOf", "global:Reflect.setPrototypeOf"]
+operation = "set_prototype"
 stores = [{ base = "$param0", field = "$proto", value = "$param1" }]
 returns = ["$param0"]
 

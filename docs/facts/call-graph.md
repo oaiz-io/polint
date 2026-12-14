@@ -252,6 +252,7 @@ Both kinds of JSX edges describe possible work by the renderer.
 | React | `useEffect`, `useMemo` and `useCallback` can reach their first argument. `useCallback` also passes the function through to consumers. JSX opening tags can reach components and event props such as `onClick`. |
 | `@tanstack/react-query` | Query hooks, including suspense and infinite variants, can reach `queryFn` on the options object. `useMutation` can reach `mutationFn`. |
 | React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
+| Timers and microtasks | `setTimeout`, `setInterval`, `setImmediate`, `process.nextTick`, `queueMicrotask` and promise handlers can reach scheduled functions. The registering call cannot establish execution order inside a callback. |
 | Web platform | An unshadowed global `fetch` gives `External("platform#fetch")`. A parameter called `fetch` or an arbitrary object's `fetch` method does not select this model. |
 
 Scheduling means the function may run later. React's `useCallback` returns
@@ -331,7 +332,9 @@ mutators can also invalidate an indexed target when destructured, bound
 or invoked with an explicit receiver, including via `Reflect.apply`.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
-destructuring. A literal string or integer key in `Reflect.set` supplies a
+destructuring. Changing an array's prototype through `Object.setPrototypeOf`
+or `Reflect.setPrototypeOf` can replace that iterator without writing any
+numeric slot. A literal string or integer key in `Reflect.set` supplies a
 possible write. An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. Writes through
 arbitrary function calls or nested aliases can still be missed.

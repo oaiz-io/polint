@@ -424,15 +424,19 @@ impl Lowerer<'_> {
         dst
     }
 
+    fn open_iteration(&mut self, base: FlowVar) {
+        self.store(base, "$elements".into(), FlowVar::Open);
+        // Keep this out of the literal index. An iterator override
+        // does not imply that the receiver is an array.
+        self.emit_store(base, "$array".into(), FlowVar::Open, false);
+    }
+
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
         if &*field == SYMBOL_KEY {
             // The runtime reads symbol-keyed members itself (`instanceof`,
             // `for…of`) and calls them with values of its own. A replacement
             // iterator can yield values unrelated to the numeric slots.
-            self.store(base, "$elements".into(), FlowVar::Open);
-            // Also open the array marker in the heap. This must not
-            // classify a non-array with a symbol property as a literal.
-            self.emit_store(base, "$array".into(), FlowVar::Open, false);
+            self.open_iteration(base);
             self.sink(src);
         }
         self.emit_store(base, field, src, true);

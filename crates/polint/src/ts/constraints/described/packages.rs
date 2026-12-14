@@ -144,9 +144,13 @@ impl Solve<'_> {
                 };
                 let (file, index) = call.origin;
                 let flow = &self.files[file].calls[index];
-                // A JSX tag names the component directly. An event prop
-                // reaches its value only through the runtime model.
-                if flow.model.as_deref() == Some(app.jsx_event.as_str()) {
+                // Imported handlers at an event prop or an asynchronous
+                // platform call keep their label and scheduling role.
+                if flow
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model == app.jsx_event || model.starts_with("callback:"))
+                {
                     scheduled.entry(node).or_default().push(call.origin);
                     continue;
                 }

@@ -62,6 +62,8 @@ pub(crate) struct Method {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Invocation {
+    #[serde(default)]
+    pub(crate) scheduled: bool,
     pub(crate) param: usize,
     #[serde(default)]
     pub(crate) args: Vec<String>,
@@ -87,6 +89,7 @@ pub(crate) enum Operation {
     Assign,
     DefineProperty,
     SetProperty,
+    SetPrototype,
     DefineProperties,
     Create,
     EventRegister,
