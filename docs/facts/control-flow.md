@@ -261,6 +261,12 @@ the original value and the operation sees the replacement. When a write
 inside either call cannot be ordered against the bound argument's read,
 the identity check returns `Unknown`. A conditional write that does not
 dominate the operation also leaves identity unknown.
+The result of assigning or updating a property can differ from a later
+read, for example when a setter ignores the value or a typed array converts
+it. A fulfilled promise can also differ from the operand of `await`, and
+the caller supplies the value of a resumed `yield`. The operand alone
+cannot prove the identity of the expression result.
+
 Postfix updates such as `guard(x++)` pass the previous value. A later
 `op(x)` cannot rely on that guard. A write after a protected call can
 also reach its next execution through a loop.

@@ -2843,7 +2843,15 @@ impl<'source> FunctionLowering<'source> {
                     },
                     AssignMode::Overwrite,
                 );
-                Some(previous.unwrap_or(target))
+                // A setter or numeric conversion can change the stored
+                // value without changing the result of a prefix update.
+                Some(previous.unwrap_or_else(|| {
+                    if target.projections.is_empty() {
+                        target
+                    } else {
+                        self.temporary_shape(places, update.span)
+                    }
+                }))
             }
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 // Use the same aggregate representation in expression position
@@ -3160,7 +3168,17 @@ impl<'source> FunctionLowering<'source> {
                     },
                     MirStatus::Partial,
                 );
-                shape
+                // Await can unwrap a promise. Preserve possible value flow
+                // from the operand without identifying it with the result.
+                let result = self.temporary_shape(places, await_expression.span);
+                self.write_choice(
+                    interner,
+                    operations,
+                    await_expression.span,
+                    &result,
+                    shape.as_ref(),
+                );
+                Some(result)
             }
             Expression::ImportExpression(import_expression) => self.lower_dynamic_import(
                 interner,
@@ -3192,7 +3210,8 @@ impl<'source> FunctionLowering<'source> {
                     },
                     MirStatus::Partial,
                 );
-                shape
+                // The caller supplies the value when it resumes the generator.
+                Some(self.temporary_shape(places, yield_expression.span))
             }
             Expression::NewExpression(new_expression) => self
                 .lower_new_expression(interner, new_expression, places, operations, unsupported)
@@ -3641,19 +3660,34 @@ impl<'source> FunctionLowering<'source> {
             {
                 self.implicit_throw(interner, operations, assignment.span);
             }
+            // The result of a property assignment is the value passed to
+            // the write. A subsequent read can see a different receiver,
+            // a setter's result or a converted typed-array element.
+            let (result, destination, stored, mode) = if target.projections.is_empty() {
+                let destination = target.key.clone();
+                (target, destination, value, AssignMode::Overwrite)
+            } else {
+                let result = self.temporary_shape(places, assignment.span);
+                self.push_assign(
+                    interner,
+                    operations,
+                    assignment.span,
+                    result.key.clone(),
+                    value,
+                    AssignMode::Overwrite,
+                );
+                let stored = ValueDraft::PlaceKey(result.key.clone());
+                (result, target.key, stored, AssignMode::ProjectionMutation)
+            };
             self.push_assign(
                 interner,
                 operations,
                 assignment.span,
-                target.key.clone(),
-                value,
-                if target.projections.is_empty() {
-                    AssignMode::Overwrite
-                } else {
-                    AssignMode::ProjectionMutation
-                },
+                destination,
+                stored,
+                mode,
             );
-            Some(target)
+            Some(result)
         } else {
             self.lower_expression(
                 interner,

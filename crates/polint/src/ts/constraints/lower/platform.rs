@@ -607,6 +607,9 @@ impl Lowerer<'_> {
                     } else {
                         format!("exact:{property}").into()
                     };
+                    // A Reflect.set may run after a read, invoke a setter,
+                    // or fail. Its candidate is not a definite own field.
+                    self.rewrite(target);
                     self.write_field(target, field, arg(2));
                 } else {
                     self.rewrite(target);

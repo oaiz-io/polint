@@ -1576,6 +1576,16 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// A possible write does not establish that the receiver had an
+    /// own property at every read. Preserve the inherited alternatives.
+    fn may_inherit(&self, token: Tok, field: usize) -> bool {
+        !self.stored.contains(&(token, field))
+            || (self.rewritten_objects[token as usize]
+                && !self.internal[field]
+                && field != self.proto
+                && self.slots.contains_key(&(token, self.proto)))
+    }
+
     /// Reads lookup `index` from what its object inherits through its
     /// prototype chain.
     ///
@@ -1596,7 +1606,7 @@ impl<'a> Solve<'a> {
         if self.lookup_keys[key].pass != self.pass {
             // An object that stores the field itself and inherits through
             // nothing escaped is read by the load's own row alone.
-            let found = if !self.stored.contains(&(token, load.field))
+            let found = if self.may_inherit(token, load.field)
                 || self.inherits_escaped(token, 0, &mut HashSet::new())
             {
                 Some(self.walk(token, load.field, 0, &mut HashSet::new()))
@@ -1685,7 +1695,9 @@ impl<'a> Solve<'a> {
                 // outside code holds.
                 found.plain |= self.chain_is_irregular(token);
             }
-        } else if let Some(&proto) = self.slots.get(&(token, self.proto))
+        }
+        if self.may_inherit(token, field)
+            && let Some(&proto) = self.slots.get(&(token, self.proto))
             && !self.sets[proto].is_empty()
         {
             let parents: Vec<Tok> = self.sets[proto].iter().collect();
@@ -1697,12 +1709,14 @@ impl<'a> Solve<'a> {
                 found.prim |= inherited.prim;
                 found.escaping.extend(&inherited.escaping);
             }
-        } else if self.internal[field] {
+        } else if found.holders.is_empty() && self.internal[field] {
             found.prim = true;
-        } else if !matches!(
-            self.tokens[token as usize],
-            Token::Object(_, Obj::Namespace)
-        ) {
+        } else if found.holders.is_empty()
+            && !matches!(
+                self.tokens[token as usize],
+                Token::Object(_, Obj::Namespace)
+            )
+        {
             // A field nothing on the chain stores. On an object outside code
             // holds, outside code may have added it; on any other, only the
             // package can have, through a store the rows do not name. Such a
@@ -1935,7 +1949,7 @@ impl<'a> Solve<'a> {
                     continue;
                 }
                 // A field the object holds itself hides a getter further up.
-                if self.stored.contains(&(token, self.fields[field.as_ref()])) {
+                if !self.may_inherit(token, self.fields[field.as_ref()]) {
                     continue;
                 }
                 for link in [self.proto, self.copied] {

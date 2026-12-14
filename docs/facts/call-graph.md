@@ -364,6 +364,9 @@ a nested array to mutation. A method selected by a dynamic key can also
 write through its arguments. The solver follows possible writes separately
 from target selection. For example, binding the target and key of
 `Reflect.set` still allows its caller to supply a different receiver.
+A possible write can occur after a read or fail against a non-writable
+property. A read on a rewritten object can therefore retain both the
+candidate own property and an inherited method.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function

@@ -2560,3 +2560,89 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         ]
     );
 }
+
+#[test]
+fn a_possible_reflect_write_cannot_hide_an_inherited_target() {
+    let source = r#"import { save } from "pkg";
+function localGuard() {}
+function original() {}
+export function later(){ const c=Object.create({run:original}); c.run(); save(); Reflect.set(c,"run",localGuard); }
+export function conditional(flag){ const c=Object.create({run:original}); if(flag) Reflect.set(c,"run",localGuard); c.run(); save(); }
+export function failed(){ const c=Object.create(Object.freeze({run:original})); Reflect.set(c,"run",localGuard); c.run(); save(); }
+export function method(){ class C { run(){} } const c=new C(); c.run(); save(); Reflect.set(c,"run",localGuard); }
+"#;
+    let report = check_report(source, &[], EDGE_RULE);
+    for line in 4..=7 {
+        let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            row.contains(&"localGuard Conservative PointsTo"),
+            "{line} {row:?}"
+        );
+        assert!(
+            !row.iter()
+                .any(|message| message.starts_with("localGuard Exact")),
+            "{line} {row:?}"
+        );
+        if line != 7 {
+            assert!(
+                row.contains(&"original Conservative PointsTo"),
+                "{line} {row:?}"
+            );
+        }
+    }
+    assert_eq!(
+        guard_results(source),
+        ["04 Unknown", "05 Unknown", "06 Unknown", "07 Unknown"]
+    );
+}
+
+#[test]
+fn expression_results_can_differ_from_property_reads_and_suspended_operands() {
+    let calls = check_rule(
+        r#"function op(x) {}
+function guard(x) {}
+export function setter(){const o={set p(v){},get p(){return 1}}; guard(o.p=2); op(o.p);}
+export function rebound(){let o={p:1}; guard(o.p=(o={p:2},3)); op(o.p);}
+export function converted(){const x=new Uint8Array(1); guard(x[0]=256); op(x[0]);}
+export function prefix(){const x=new Uint8Array([255]); guard(++x[0]); op(x[0]);}
+export async function fulfilled(){const x=Promise.resolve(2); guard(x); op(await x);}
+export async function awaited(){const x=Promise.resolve(2); guard(await x); op(x);}
+export function* send(){const x=2; guard(yield x); op(x);}
+export function* resume(){const x=2; guard(x); op(yield x);}
+export function* test(){const x=2; switch(1){default:op(yield x);break; case guard(x):break;}}
+export function local(){let x=1; guard(x=2); op(x);}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Compare expression results", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    query.argument_binding = Some(ArgumentBinding::new(0,0));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Unknown",
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Unknown",
+            "09 Unknown",
+            "10 Unknown",
+            "11 Unknown",
+            "12 Covered"
+        ]
+    );
+}
