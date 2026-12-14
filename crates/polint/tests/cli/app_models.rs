@@ -2022,3 +2022,75 @@ export function App() {
         "{calls:?}"
     );
 }
+
+#[test]
+fn indexed_reads_follow_writers_inserted_without_a_known_position() {
+    let calls = edges(
+        r#"function pushed() {}
+function prepended() {}
+function spliced() {}
+function joined() {}
+function method() {}
+function dynamic() {}
+function later() {}
+function conditional() {}
+function other() {}
+function stable() {}
+function fresh() {}
+function noop() {}
+export function App(index) {
+    return <button onClick={() => {
+        const a = [pushed]; const h = []; const alias = h;
+        alias.push(Reflect.set); h[0](a, 0, fresh); a[0]();
+        const b = [prepended]; const u = [];
+        u.unshift(Object.assign); u[0](b, {0: fresh}); b[0]();
+        const c = [spliced]; const s = [];
+        s.splice(0, 0, Reflect.set); s[0](c, 0, fresh); c[0]();
+        const d = [joined]; const j = [].concat([Reflect.set]);
+        j[0](d, 0, fresh); d[0]();
+        const e = [method]; const m = [];
+        m.push(e.fill); m[0].call(e, fresh); e[0]();
+        const f = [dynamic]; const v = [Reflect.set];
+        v[index](f, 0, fresh); f[0]();
+        const g = [later]; const l = []; l.push(Reflect.set);
+        l[0](g, 0, fresh); g[0](); l[0] = other;
+        const k = [conditional]; const cbs = [];
+        if (index) cbs[0] = other;
+        cbs.push(Reflect.set); cbs[0](k, 0, fresh); k[0]();
+        const keep = [stable]; const known = [noop, Reflect.set];
+        known.push(Reflect.set);
+        known[0](keep, 0, fresh); keep[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    for name in [
+        "pushed",
+        "prepended",
+        "spliced",
+        "joined",
+        "method",
+        "dynamic",
+        "later",
+        "conditional",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        !calls.iter().any(|c| c.starts_with("other Exact")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}

@@ -580,6 +580,12 @@ struct Solve<'a> {
     boundary: Vec<(usize, Boundary)>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
+    numeric: Vec<bool>,
+    /// Numeric stores on the allocating expression itself. A later
+    /// assignment through a binding need not precede the read.
+    initial_indices: HashSet<(Tok, usize)>,
+    /// Reads that may pick a writer from the receiver's element union.
+    indexed_reads: Vec<(Tok, usize, usize)>,
     /// By field: whether a function has it without storing it: a member of
     /// the built-in prototypes, or a field the rows do not name.
     function_builtin: Vec<bool>,
@@ -683,6 +689,9 @@ impl<'a> Solve<'a> {
             boundary: Vec::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
+            numeric: Vec::new(),
+            initial_indices: HashSet::new(),
+            indexed_reads: Vec::new(),
             function_builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
@@ -769,6 +778,11 @@ impl<'a> Solve<'a> {
         }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
+        self.numeric.push(
+            field
+                .strip_prefix("exact:")
+                .is_some_and(|key| key.parse::<usize>().is_ok()),
+        );
         // Internal slots other than the prototype link hold primitives only.
         self.internal
             .push(field.starts_with('$') && field != "$proto");
@@ -1155,11 +1169,18 @@ impl<'a> Solve<'a> {
                     FlowRow::Store { base, field, src } => {
                         read.insert(*base);
                         read.insert(*src);
+                        let direct = matches!(base, FlowVar::Temp(_));
                         let (base, src, field) = (
                             self.var(file, *base),
                             self.var(file, *src),
                             self.field(field),
                         );
+                        // Before propagation the allocating temporary holds
+                        // its own token. Copies into aliases have not run.
+                        if direct && self.numeric[field] {
+                            self.initial_indices
+                                .extend(self.sets[base].iter().map(|token| (token, field)));
+                        }
                         self.stores_by_base[base].push(Store { src, field });
                     }
                 }
@@ -1357,6 +1378,12 @@ impl<'a> Solve<'a> {
     }
 
     fn load(&mut self, load: Load, token: Tok) {
+        if token != UNKNOWN
+            && token != PRIM
+            && (self.numeric[load.field] || load.field == self.callee_elements)
+        {
+            self.indexed_reads.push((token, load.field, load.dst));
+        }
         if load.field == self.callee_elements {
             // Recorded only: the graph reads the elements of the arrays that
             // pass the check in `finish`. The callee here is the unknown
@@ -2203,6 +2230,22 @@ impl<'a> Solve<'a> {
                 pending.push((self.index[&(file, var)], kind));
             }
         }
+        if pending.is_empty() {
+            return;
+        }
+        // Insertions and collection models can store only the element
+        // union, without naming an index. Resolve these links after all
+        // stores, including writes through aliases, have reached the heap.
+        // They carry possible effects only, never positional call targets.
+        let mut indexed = HashMap::<usize, Vec<usize>>::new();
+        for &(token, field, dst) in &self.indexed_reads {
+            if (self.rewritten_objects[token as usize]
+                || !self.initial_indices.contains(&(token, field)))
+                && let Some(&elements) = self.slots.get(&(token, self.elements))
+            {
+                indexed.entry(elements).or_default().push(dst);
+            }
+        }
         let mut seen = HashSet::new();
         let mut targets = BTreeSet::new();
         while let Some((node, kind)) = pending.pop() {
@@ -2210,6 +2253,15 @@ impl<'a> Solve<'a> {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
+            if let Some(reads) = indexed.get(&node) {
+                // A competing named store can be conditional or happen
+                // after this read. It cannot be the sole known target.
+                let open = self.var(0, FlowVar::Open);
+                for &dst in reads {
+                    self.edge(open, dst);
+                    pending.push((dst, kind));
+                }
+            }
             for load in &self.loads_by_base[node] {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;

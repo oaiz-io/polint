@@ -346,7 +346,10 @@ property writers such as `Object.assign` can leave a read open even if the
 graph only knows the original target. A stored property writer follows
 the graph's argument, return and property links, including modeled
 collection values. This can rule out an exact claim without recovering
-the replacement function.
+the replacement function. For example, a replacement iterator can open
+a destructured call while the graph still lists only the original element.
+An indexed read can also pick up a writer inserted by `push`, `unshift`,
+`splice` or `concat` when the model cannot determine the insertion index.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
