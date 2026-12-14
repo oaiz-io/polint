@@ -57,6 +57,7 @@ libc = "0.2"
 # `tree-sitter-go-0.25.0` in parser_identity.rs.
 oxc_allocator = "=0.129.0"
 oxc_ast = "=0.129.0"
+oxc_ast_visit = "=0.129.0"
 oxc_parser = "=0.129.0"
 oxc_resolver = "=11.19.1"
 oxc_semantic = "=0.129.0"

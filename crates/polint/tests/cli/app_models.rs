@@ -1,10 +1,6 @@
 use super::*;
 
-fn edges(source: &str, extra: &[(&str, &str)]) -> Vec<String> {
-    check_rule(
-        source,
-        extra,
-        r#"use polint::sdk::prelude::*;
+const EDGE_RULE: &str = r#"use polint::sdk::prelude::*;
 
 #[polint::rule(id = "local/boundary", description = "Trace app edges", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>, functions: Functions<'_>) -> RuleResult {
@@ -19,8 +15,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, graph: CallGraph<'_>, functions: F
     }
     Ok(())
 }
-"#,
-    )
+"#;
+
+fn edges(source: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    check_rule(source, extra, EDGE_RULE)
 }
 
 fn check_report(source: &str, extra: &[(&str, &str)], rule: &str) -> serde_json::Value {
@@ -1859,7 +1857,7 @@ const route = {loader: load};
 
 #[test]
 fn timer_spreads_can_supply_the_callback_or_its_arguments() {
-    let calls = edges(
+    let report = check_report(
         r#"function run(x) { x() }
 function first() {}
 function other() {}
@@ -1871,23 +1869,34 @@ setTimeout(run, ...args);
 const empty = [];
 const values = [other, last];
 setTimeout(...empty, delayed, 0, ...values);
+function timer(arg) { arg() }
+function delay() {}
+function actual() {}
+setTimeout(timer, delay, actual);
 "#,
         &[],
+        EDGE_RULE,
     );
-    for target in ["first", "other", "last"] {
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    let at = |line: u32| {
+        hits.iter()
+            .filter(|hit| hit["range"]["start_line"] == line)
+            .map(|hit| hit["message"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (line, target) in [(1, "first"), (1, "other"), (4, "last")] {
         assert!(
-            calls.contains(&format!("{target} Heuristic PointsTo")),
-            "{calls:?}"
+            at(line).contains(&format!("{target} Heuristic PointsTo").as_str()),
+            "{hits:?}"
         );
         assert!(
-            !calls.contains(&format!("{target} Exact PointsTo")),
-            "{calls:?}"
+            !at(line).contains(&format!("{target} Exact PointsTo").as_str()),
+            "{hits:?}"
         );
     }
-    assert!(
-        calls.contains(&"delayed Conservative Model".to_owned()),
-        "{calls:?}"
-    );
+    assert!(at(11).contains(&"delayed Conservative Model"), "{hits:?}");
+    assert!(at(12).iter().any(|m| m.starts_with("actual ")), "{hits:?}");
+    assert!(!at(12).iter().any(|m| m.starts_with("delay ")), "{hits:?}");
 }
 
 #[test]
@@ -2122,6 +2131,12 @@ export function getter(x,y) { const o={get m(){ ({x}={x:y}); return 1 }}; guard(
 export function pattern(x,y) { function change(){ ({a:[x=0]}={a:[y]}) } guard(x); change(); op(x); }
 export function rest(x,y) { function change(){ [...x]=y } guard(x); change(); op(x); }
 export function other(x,y) { function change(){ [y]=[x] } guard(x); change(); op(x); }
+export function member() { const x={p:1}; function change(){ x.p++ } guard(x.p); change(); op(x.p); }
+export function fallback() { let x=1,y=0; function change(){ [y=(x=2)]=[] } guard(x); change(); op(x); }
+export function key() { let x=1,y=0; function change(){ ({[x=2]:y}={2:3}) } guard(x); change(); op(x); }
+export function sameObject() { const x={p:1}, b=x; guard(x.p); b.p=2; op(x.p); }
+export function capturedAlias() { const x={p:1}, b=x; function change(){ b.p=2 } guard(x.p); change(); op(x.p); }
+export function readOnly() { const x={p:1}; guard(x.p); op(x.p); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -2172,6 +2187,12 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "22 Unknown",
             "23 Unknown",
             "24 Covered",
+            "25 Unknown",
+            "26 Unknown",
+            "27 Unknown",
+            "28 Unknown",
+            "29 Unknown",
+            "30 Covered",
         ]
     );
 }
@@ -2255,6 +2276,193 @@ export function App() {
     for name in ["save", "fetchItems"] {
         assert!(
             calls.contains(&format!("pkg#{name} Conservative Model")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_calls_preserve_spreads_and_inserted_property_writers() {
+    let calls = edges(
+        r#"function called() {}
+function stored() {}
+function pushed() {}
+function aliased() {}
+function bound() {}
+function leading() {}
+function shifted() {}
+function filled() {}
+function stable() {}
+function fresh() {}
+function noop() {}
+export function App() {
+    return <button onClick={()=>{
+        const a=[called], e=[];
+        Reflect.set.call(null,...e,a,0,fresh); a[0]();
+        const b=[stored], h=[];
+        h.push(Reflect.apply); h[0](Reflect.set,null,[b,0,fresh]); b[0]();
+        const c=[pushed], j=[];
+        Reflect.apply(j.push,j,[Reflect.set]); j[0](c,0,fresh); c[0]();
+        const d=[aliased], k=[], apply=Reflect.apply;
+        apply(k.push,k,[Reflect.set]); k[0](d,0,fresh); d[0]();
+        const f=[bound]; Reflect.set.bind(null,...e,f)(0,fresh); f[0]();
+        const g=[leading]; Reflect.set.call(...e,null,g,0,fresh); g[0]();
+        const l=[shifted], m=[];
+        m.unshift.call(m,Reflect.set); m[0](l,0,fresh); l[0]();
+        const n=[filled], p=[noop];
+        Reflect.apply(p.fill,p,[Reflect.set]); p[0](n,0,fresh); n[0]();
+        const keep=[stable], known=[noop];
+        Reflect.apply(known.push,known,[Reflect.set]); known[0](keep,0,fresh); keep[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    for name in [
+        "called", "stored", "pushed", "aliased", "bound", "leading", "shifted", "filled",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn inherited_descriptor_values_can_replace_an_indexed_function() {
+    let calls = edges(
+        r#"function one() {}
+function many() {}
+function reflected() {}
+function fresh() {}
+export function App() { return <button onClick={()=>{
+    const a=[one]; Object.defineProperty(a,0,{__proto__:{value:fresh},enumerable:true}); a[0]();
+    const b=[many]; Object.defineProperties(b,{0:{__proto__:{get(){return fresh}},configurable:true}}); b[0]();
+    const c=[reflected]; Reflect.defineProperty(c,0,{"__proto__":{value:fresh},configurable:true}); c[0]();
+}}/>; }"#,
+        &[],
+    );
+    for name in ["one", "many", "reflected"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn indirect_array_updates_in_separate_handlers_keep_reads_open() {
+    let calls = edges(
+        r#"function fresh() {}
+function explicit() {}
+function applied() {}
+function bound() {}
+function filled() {}
+function callback() {}
+function spread() {}
+function rest() {}
+function assigned() {}
+function partial() {}
+function heap() {}
+function leading() {}
+function middle() {}
+function trailing() {}
+function nested() {}
+function stable() {}
+export function App() { return <>
+    <button onClick={()=>{const a=[explicit],e=[]; a.fill.call(...e,a,fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[applied],e=[]; Reflect.apply(...e,a.fill,a,[fresh]); a[0]();}}/>
+    <button onClick={()=>{const a=[bound],e=[]; a.fill.bind(...e,a)(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[filled],e=[],w=[null]; w.fill(...e,a); w[0].fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[callback],e=[]; [1].forEach(function(){this.fill(fresh)},...e,a); a[0]();}}/>
+    <button onClick={()=>{const a=[spread],b=[]; b.push({items:a}); const c={...b[0]}; c.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[rest]; const {...c}={items:a}; c.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[assigned]; let c; ({...c}={items:a}); c.items.fill(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[partial],w=[]; w.push(Reflect.set); const o={f:w[0].bind(null,a)}; o.f(0,fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[heap],w=[]; w.push(a.fill); const o={f:w[0].bind(a)}; o.f(fresh); a[0]();}}/>
+    <button onClick={()=>{const a=[leading],e=[]; Reflect.apply(...e,Reflect.set,null,[a,0,fresh]); a[0]();}}/>
+    <button onClick={()=>{const a=[middle],e=[]; Reflect.apply(Reflect.set,...e,null,[a,0,fresh]); a[0]();}}/>
+    <button onClick={()=>{const a=[trailing],e=[]; Reflect.apply(Reflect.set,null,...e,[a,0,fresh]); a[0]();}}/>
+    <button onClick={()=>{const a=[nested],e=[],h=[]; h.push(Reflect.apply); h[0](...e,Reflect.set,null,[a,0,fresh]); a[0]();}}/>
+    <button onClick={()=>{const a=[stable]; a[0]();}}/>
+</>; }"#,
+        &[],
+    );
+    for name in [
+        "explicit", "applied", "bound", "filled", "callback", "spread", "rest", "assigned",
+        "partial", "heap", "leading", "middle", "trailing", "nested",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn shallow_copies_keep_nested_own_values_without_inheriting_the_prototype() {
+    let calls = edges(
+        r#"function inherited() {}
+function inheritedRest() {}
+function own() {}
+function ownRest() {}
+function nested() {}
+function stored() {}
+function fresh() {}
+function spread(o) { const c={...o}; c.items?.fill(fresh); }
+function rest(o) { const {...c}=o; c.items?.fill(fresh); }
+export function App() { return <button onClick={()=>{
+    const a=[inherited]; spread(Object.create({items:a})); a[0]();
+    const b=[inheritedRest]; rest(Object.create({items:b})); b[0]();
+    const d=[own]; spread({items:d}); d[0]();
+    const e=[ownRest]; rest({items:e}); e[0]();
+    const f=[nested], boxes=[]; boxes.push({items:f});
+    const first={...boxes[0]}; const next={...first}; next.items.fill(fresh); f[0]();
+    const g=[stored], methods=[]; methods.push({deep:{write:Reflect.set}});
+    const copy={...methods[0]}; copy.deep.write(g,0,fresh); g[0]();
+}}/>; }"#,
+        &[],
+    );
+    for name in ["inherited", "inheritedRest"] {
+        assert!(
+            calls.contains(&format!("{name} Exact PointsTo")),
+            "{calls:?}"
+        );
+    }
+    for name in ["own", "ownRest", "nested", "stored"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
             "{calls:?}"
         );
     }

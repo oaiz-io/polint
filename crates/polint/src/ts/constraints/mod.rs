@@ -78,7 +78,7 @@ pub(crate) enum FlowVar {
 }
 
 /// Possible built-in effects survive binding copies and destructuring.
-/// These labels only invalidate targets. They cannot establish a callee.
+/// These labels describe possible writes. They cannot establish a callee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Intrinsic {
     Global,
@@ -90,6 +90,7 @@ pub(crate) enum Intrinsic {
     Call,
     Apply,
     ArrayMutation,
+    ArrayInsert(usize),
 }
 
 impl Intrinsic {

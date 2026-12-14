@@ -353,12 +353,18 @@ An indexed read can also pick up a writer inserted by `push`, `unshift`,
 The same applies to objects containing writers and imported callbacks.
 These reads stay open because the element can occupy another position.
 A stored spread before a property writer's destination can be empty, so
-later arguments can also be possible destinations.
+later arguments can also be possible destinations. The same uncertainty
+applies to a callback receiver and to arguments forwarded by `call`,
+`apply`, `bind` and `Reflect.apply`. For example, `a.fill.call(...xs, a, f)`
+can replace the elements of `a` when `xs` is empty. A property descriptor
+with an explicit prototype can inherit its value or getter.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
 can also spread a later `const` object literal with named data properties,
-including through a local alias. Later `let` initializers, getters, nested
+including through a local alias. Object rest and spreads of objects with
+unknown fields can carry nested aliases. The graph leaves their reads open
+and may include keys the copy excluded. Later `let` initializers, getters, nested
 spreads and writes through arbitrary function calls can still be missed.
 An array hole can miss a target inherited from `Array.prototype`.
 

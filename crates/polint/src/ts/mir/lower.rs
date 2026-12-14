@@ -1965,52 +1965,46 @@ fn assignment_identifier<'a>(
     }
 }
 
-/// Visit the binding destinations of a destructuring write. The value
-/// extracted for each destination is unknown, but a nested function may
-/// be writing a name owned by an enclosing function.
-fn assignment_bindings<'a>(
-    target: &'a oxc_ast::ast::AssignmentTarget<'a>,
-    visit: &mut impl FnMut(&'a IdentifierReference<'a>),
+/// Destructuring can write enclosing bindings through the pattern itself,
+/// a computed key, or a conditional initializer. Record possible writes
+/// without treating a default expression as an unconditional call.
+fn assignment_bindings(
+    target: &oxc_ast::ast::AssignmentTarget<'_>,
+    visit: &mut impl FnMut(&IdentifierReference<'_>),
 ) {
-    use oxc_ast::ast::{AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty};
-    let binding = |item: &'a AssignmentTargetMaybeDefault<'a>| match item {
-        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(default) => {
-            Some(&default.binding)
-        }
-        _ => item.as_assignment_target(),
-    };
-    match target {
-        AssignmentTarget::ArrayAssignmentTarget(array) => {
-            for item in array.elements.iter().flatten().filter_map(binding) {
-                assignment_bindings(item, visit);
-            }
-            if let Some(rest) = &array.rest {
-                assignment_bindings(&rest.target, visit);
-            }
-        }
-        AssignmentTarget::ObjectAssignmentTarget(object) => {
-            for property in &object.properties {
-                match property {
-                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(property) => {
-                        visit(&property.binding)
+    use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, SimpleAssignmentTarget};
+    use oxc_ast_visit::{Visit, walk};
+
+    struct Writes<F>(F);
+    impl<'a, F: FnMut(&IdentifierReference<'_>)> Visit<'a> for Writes<F> {
+        fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+            if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                (self.0)(id);
+            } else {
+                let mut base = target
+                    .as_member_expression()
+                    .map(|member| member.object())
+                    .or_else(|| target.get_expression());
+                while let Some(expr) = base {
+                    if let Some(id) = expr.get_identifier_reference() {
+                        (self.0)(id);
                     }
-                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(property) => {
-                        if let Some(item) = binding(&property.binding) {
-                            assignment_bindings(item, visit);
-                        }
-                    }
+                    base = expr.get_member_expr().map(|member| member.object());
                 }
             }
-            if let Some(rest) = &object.rest {
-                assignment_bindings(&rest.target, visit);
-            }
+            walk::walk_simple_assignment_target(self, target);
         }
-        _ => {
-            if let Some(id) = assignment_identifier(target) {
-                visit(id);
-            }
+
+        fn visit_assignment_target_property_identifier(
+            &mut self,
+            property: &AssignmentTargetPropertyIdentifier<'a>,
+        ) {
+            (self.0)(&property.binding);
+            walk::walk_assignment_target_property_identifier(self, property);
         }
     }
+
+    Writes(visit).visit_assignment_target(target);
 }
 
 struct FunctionLowering<'source> {

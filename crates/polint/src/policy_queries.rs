@@ -994,13 +994,23 @@ fn reassignment_between(
     ) else {
         return Reassignment::Unreadable;
     };
-    let roots = [
+    let arguments = [
         candidate.arguments[binding.guard_position],
         event.arguments[binding.event_position],
     ]
-    .into_iter()
-    .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
-    .collect::<Vec<_>>();
+    .map(|id| place_by_id(db, id));
+    let roots = arguments
+        .iter()
+        .flatten()
+        .map(|place| place.root.clone())
+        .collect::<Vec<_>>();
+    // A write through a different binding can change a property read on
+    // either side of the check. Distinct names do not prove disjointness.
+    let projected = index.ts_spans.contains_key(&candidate.body)
+        && arguments
+            .iter()
+            .flatten()
+            .any(|place| !place.projections.is_empty());
     // An intervening call can run a closure that rebinds a captured
     // argument. The local operation list does not contain its writes.
     let captured = index.captures.get(&candidate.body).is_some_and(|places| {
@@ -1014,6 +1024,7 @@ fn reassignment_between(
     let mut answer = if roots
         .iter()
         .any(|root| index.has_nonlocal_write(candidate.body, root))
+        || (projected && index.has_nested_property_write(candidate.body))
     {
         Reassignment::Unknown
     } else {
@@ -1026,7 +1037,9 @@ fn reassignment_between(
         }
         let assignment = assigned_place_and_value(operation)
             .and_then(|(id, value)| Some((place_by_id(db, id)?, value)))
-            .filter(|(written, _)| roots.contains(&written.root));
+            .filter(|(written, _)| {
+                roots.contains(&written.root) || (projected && !written.projections.is_empty())
+            });
         if assignment.is_none()
             && !(captured && matches!(operation.kind, MirOperationKind::Call { .. }))
             && !index
@@ -1317,6 +1330,7 @@ struct GuardOutcomeIndex<'a> {
     /// Assignments to names outside a TS body's own parameters and locals.
     /// Index by file and name so sibling functions don't affect local roots.
     free_writes: BTreeMap<FileId, BTreeMap<&'a str, Vec<u32>>>,
+    property_writes: BTreeMap<FileId, Vec<(MirBodyId, u32)>>,
     ts_spans: BTreeMap<MirBodyId, &'a crate::core::Span>,
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
     /// Unsupported writes such as destructuring with no known set of roots.
@@ -1338,6 +1352,7 @@ impl<'a> GuardOutcomeIndex<'a> {
         }
         let mut captures = BTreeMap::<MirBodyId, BTreeSet<PlaceId>>::new();
         let mut free_writes = BTreeMap::<FileId, BTreeMap<&str, Vec<u32>>>::new();
+        let mut property_writes = BTreeMap::<FileId, Vec<_>>::new();
         let mut ts_spans = BTreeMap::new();
         for body in db.mir_bodies() {
             if let Some(steps) = operations.get_mut(&body.id) {
@@ -1347,18 +1362,28 @@ impl<'a> GuardOutcomeIndex<'a> {
                     steps.sort_by_key(|operation| operation.id);
                     ts_spans.insert(body.id, &body.span);
                     for step in steps {
-                        // Free assignment destinations are lowered as globals,
-                        // even when a lexical ancestor owns the binding.
+                        // A free destination is a global for a binding write.
+                        // A member write reads its base first, so that same
+                        // free name can also appear as an unresolved root.
                         if let Some((id, Some(_))) = assigned_place_and_value(step)
                             && let Some(place) = place_by_id(db, id)
-                            && let PlaceRoot::Global { name, .. } = &place.root
                         {
-                            free_writes
-                                .entry(body.file)
-                                .or_default()
-                                .entry(name)
-                                .or_default()
-                                .push(step.span.start_byte);
+                            if !place.projections.is_empty() {
+                                property_writes
+                                    .entry(body.file)
+                                    .or_default()
+                                    .push((body.id, step.span.start_byte));
+                            }
+                            if let PlaceRoot::Global { name, .. }
+                            | PlaceRoot::Unknown { evidence: name } = &place.root
+                            {
+                                free_writes
+                                    .entry(body.file)
+                                    .or_default()
+                                    .entry(name)
+                                    .or_default()
+                                    .push(step.span.start_byte);
+                            }
                         }
                         if let Some((
                             _,
@@ -1398,6 +1423,7 @@ impl<'a> GuardOutcomeIndex<'a> {
             operations,
             captures,
             free_writes,
+            property_writes,
             ts_spans,
             blocks: cfg_blocks_by_operation(db),
             unknown_writes: db
@@ -1413,6 +1439,17 @@ impl<'a> GuardOutcomeIndex<'a> {
             successors,
             condition_edges,
         }
+    }
+
+    /// A nested function can write a projected argument through an alias
+    /// with a different name. Its assignment is absent from the outer MIR.
+    fn has_nested_property_write(&self, body: MirBodyId) -> bool {
+        let span = self.ts_spans[&body];
+        self.property_writes.get(&span.file).is_some_and(|writes| {
+            writes.iter().any(|&(owner, offset)| {
+                owner != body && (span.start_byte..span.end_byte).contains(&offset)
+            })
+        })
     }
 
     fn has_nonlocal_write(&self, body: MirBodyId, root: &PlaceRoot) -> bool {

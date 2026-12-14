@@ -9,26 +9,47 @@ pub(super) struct BoundValue {
     target: FlowVar,
     receiver: FlowVar,
     prefix: Vec<FlowVar>,
+    spread_from: Option<usize>,
 }
 
 /// The property a symbol key stands for between the call and its operation;
 /// no string key names it.
 const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 
-fn is_array_mutator(field: &str) -> bool {
-    static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+/// Keep the same receiver and element effects when a method is invoked
+/// indirectly. A plain append contributes elements without moving old slots.
+fn array_effects(field: &str) -> Option<(bool, Option<usize>)> {
+    static FIELDS: std::sync::OnceLock<BTreeMap<String, (bool, Option<usize>)>> =
+        std::sync::OnceLock::new();
     FIELDS
         .get_or_init(|| {
-            embedded()
+            let mut fields = BTreeMap::new();
+            for method in embedded()
                 .into_iter()
                 .flat_map(|platform| &platform.methods)
-                .filter(|method| matches!(method.operation, Some(Operation::ArrayMutation)))
-                .flat_map(|method| &method.names)
-                .filter_map(|name| name.strip_prefix("member:"))
-                .map(|name| format!("exact:{name}"))
-                .collect()
+            {
+                let moves = matches!(method.operation, Some(Operation::ArrayMutation));
+                let inserts = method.elements_from.or_else(|| {
+                    (moves
+                        && method.stores.iter().any(|store| {
+                            store.base == "$this"
+                                && store.field == "$elements"
+                                && store.value == "$param0"
+                        }))
+                    .then_some(0)
+                });
+                if moves || inserts.is_some() {
+                    for name in &method.names {
+                        if let Some(name) = name.strip_prefix("member:") {
+                            fields.insert(format!("exact:{name}"), (moves, inserts));
+                        }
+                    }
+                }
+            }
+            fields
         })
-        .contains(field)
+        .get(field)
+        .copied()
 }
 
 impl Lowerer<'_> {
@@ -62,13 +83,23 @@ impl Lowerer<'_> {
             Some(kind) => kind,
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
-            None if is_array_mutator(field) => {
+            None => {
+                let Some((moves, inserts)) = array_effects(field) else {
+                    return;
+                };
+                if let Some(first) = inserts {
+                    self.flows
+                        .intrinsic_roots
+                        .push((dst, Intrinsic::ArrayInsert(first)));
+                }
+                if !moves {
+                    return;
+                }
                 self.flows
                     .intrinsic_roots
                     .push((dst, Intrinsic::ArrayMutation));
                 Intrinsic::ArrayMutation
             }
-            None => return,
         };
         self.intrinsics.insert(dst, kind);
     }
@@ -134,7 +165,8 @@ impl Lowerer<'_> {
         } else {
             (FlowVar::Prim, None)
         };
-        let (arguments, spread) = self.arguments_of(&call.arguments);
+        let (mut arguments, spread) = self.arguments_of(&call.arguments);
+        self.join_spread_positions(&mut arguments, spread);
         // A Reflect alias can match the collection or function method
         // selector. Retain the possible write to the explicit target.
         if matches!(member_name.as_deref(), Some("set" | "apply"))
@@ -284,7 +316,8 @@ impl Lowerer<'_> {
             .methods
             .iter()
             .find(|method| method.names.contains(&name))?;
-        let (arguments, spread) = self.arguments_of(&new.arguments);
+        let (mut arguments, spread) = self.arguments_of(&new.arguments);
+        self.join_spread_positions(&mut arguments, spread);
         Some(self.instantiate(
             method,
             flow_span(normalized_new_expression_span(self.source, new)),
@@ -295,6 +328,23 @@ impl Lowerer<'_> {
             None,
             None,
         ))
+    }
+
+    /// Platform operations read fixed slots, including the callback's
+    /// receiver and the argument array of Reflect.apply. A stored spread
+    /// can be empty or fill every remaining slot. Share a single union
+    /// across all uncertain positions, keeping the prefix positional.
+    fn join_spread_positions(&mut self, arguments: &mut Vec<FlowVar>, spread: Option<usize>) {
+        if let Some(start) = spread {
+            let tail = arguments[start..]
+                .iter()
+                .copied()
+                .fold(FlowVar::Open, |a, b| self.join(a, b));
+            // The first three slots can be read independently by the
+            // model even if all three are supplied by one iterable.
+            arguments.truncate(start);
+            arguments.resize((start + 1).max(3), tail);
+        }
     }
 
     fn model_value(
@@ -382,16 +432,7 @@ impl Lowerer<'_> {
         result: FlowVar,
         called: &[FlowVar],
     ) -> FlowVar {
-        // A stored spread is an element union, not one positional argument.
-        // It can be empty, so a later argument may occupy the callback slot.
-        let callee = if let Some(start) = spread.filter(|&start| start <= call.param) {
-            arguments[start..]
-                .iter()
-                .copied()
-                .fold(FlowVar::Open, |a, b| self.join(a, b))
-        } else {
-            arguments.get(call.param).copied().unwrap_or(FlowVar::Prim)
-        };
+        let callee = arguments.get(call.param).copied().unwrap_or(FlowVar::Prim);
         let mut args: Vec<_> = call
             .args
             .iter()
@@ -482,33 +523,44 @@ impl Lowerer<'_> {
             called.push(value);
         }
         match method.operation {
-            Some(Operation::Bind) => {
-                self.copy(result, receiver);
-                // A stored bound method can be called where the prefix is
-                // no longer syntactically visible. Retain the possible write
-                // even if the eventual invocation is outside the package.
-                self.invalidate_receiver(receiver, arg(0), arguments.get(1..).unwrap_or_default());
-                self.bound_values.insert(
-                    result,
-                    BoundValue {
-                        target: receiver,
-                        receiver: arg(0),
-                        prefix: arguments.iter().skip(1).copied().collect(),
-                    },
-                );
-            }
-            Some(Operation::ForwardCall | Operation::ForwardApply) => {
+            Some(Operation::Bind | Operation::ForwardCall | Operation::ForwardApply) => {
+                // A leading spread can supply both the receiver and later
+                // arguments, or neither. Preserve the uncertainty after
+                // removing the explicit receiver from the argument list.
+                let this = arg(0);
                 let mut values = arguments.iter().skip(1).copied().collect::<Vec<_>>();
-                let mut spread = None;
-                if matches!(method.operation, Some(Operation::ForwardApply)) {
-                    values = self.array_arguments(arg(1)).unwrap_or_else(|| {
-                        spread = Some(0);
-                        vec![self.load(arg(1), "$elements".into())]
-                    });
+                let mut forwarded = spread.map(|start| start.saturating_sub(1));
+                if matches!(method.operation, Some(Operation::Bind)) {
+                    self.copy(result, receiver);
+                    self.invalidate_receiver(receiver, this, &values);
+                    self.bound_values.insert(
+                        result,
+                        BoundValue {
+                            target: receiver,
+                            receiver: this,
+                            prefix: values,
+                            spread_from: forwarded,
+                        },
+                    );
+                } else {
+                    if matches!(method.operation, Some(Operation::ForwardApply)) {
+                        if forwarded == Some(0) {
+                            for value in &mut values {
+                                *value = self.load(*value, "$elements".into());
+                            }
+                        } else {
+                            forwarded = None;
+                            values = self.array_arguments(arg(1)).unwrap_or_else(|| {
+                                forwarded = Some(0);
+                                vec![self.load(arg(1), "$elements".into())]
+                            });
+                        }
+                    }
+                    self.indirect_write(receiver, this, &values);
+                    let returned =
+                        self.model_invoke(site, model, receiver, this, values, forwarded);
+                    self.copy(result, returned);
                 }
-                self.indirect_write(receiver, arg(0), &values);
-                let returned = self.model_invoke(site, model, receiver, arg(0), values, spread);
-                self.copy(result, returned);
             }
             Some(Operation::Reduce) => {
                 let accumulator = called.first().copied().unwrap_or(FlowVar::Open);
@@ -524,6 +576,17 @@ impl Lowerer<'_> {
                     *first = accumulator;
                 }
             }
+            // A leading spread merged the source and destination into
+            // one open value. They are already marked rewritten above.
+            // Applying a concrete field store to that union would also
+            // open unrelated objects with the same field.
+            Some(
+                Operation::Assign
+                | Operation::DefineProperty
+                | Operation::DefineProperties
+                | Operation::SetProperty
+                | Operation::SetPrototype,
+            ) if spread == Some(0) => {}
             Some(Operation::Assign) => {
                 for source in arguments.iter().skip(1) {
                     self.copy_fields(arg(0), *source);
@@ -781,7 +844,10 @@ impl Lowerer<'_> {
         // element union into known positions and leave reads open
         // even when we cannot see the array literal here.
         self.rewrite(receiver);
-        if fields.contains_key("$array") {
+        // An unknown receiver could refer to unrelated arrays. Avoid
+        // synthesizing a numeric store through it. The solver links
+        // indexed reads on the concrete rewritten tokens to their elements.
+        if fields.contains_key("$array") && !self.sources(receiver).contains(&FlowVar::Open) {
             // The solver propagates future inserts through the same load.
             // Link each newly discovered slot once, even across many writes.
             let elements = if let Some(&elements) = self.array_unions.get(&receiver) {
@@ -891,6 +957,12 @@ impl Lowerer<'_> {
         let fields = self.spread_fields(source);
         if fields.is_empty() {
             return false;
+        }
+        if fields.contains_key(SNAPSHOT_SOURCE) {
+            // A second snapshot can still carry fields discovered only
+            // when the first source reaches the heap.
+            self.store(target, SNAPSHOT_SOURCE.into(), source);
+            self.rewrite(target);
         }
         if fields.contains_key("$elements") {
             // Array insertion can create enumerable numeric keys with
@@ -1075,7 +1147,9 @@ impl Lowerer<'_> {
                 binding.target,
                 binding.receiver,
                 args,
-                spread.map(|position| position + count),
+                binding
+                    .spread_from
+                    .or_else(|| spread.map(|position| position + count)),
             );
         }
     }
@@ -1133,7 +1207,13 @@ fn literal_data_object(expression: &Expression<'_>) -> bool {
     let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
         return false;
     };
-    object.properties.iter().all(|property| matches!(property, ObjectPropertyKind::ObjectProperty(property) if property.kind == PropertyKind::Init && !property.computed))
+    // Descriptor lookup includes inherited fields. An object literal
+    // with an explicit prototype need not name its own value or getter.
+    object.properties.iter().all(|property| {
+        matches!(property, ObjectPropertyKind::ObjectProperty(property)
+        if property.kind == PropertyKind::Init && !property.computed
+            && property.key.static_name().as_deref() != Some("__proto__"))
+    })
 }
 
 fn literal_descriptor_map(expression: &Expression<'_>) -> bool {

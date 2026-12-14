@@ -222,6 +222,10 @@ type Tok = u32;
 /// prototype chain do not.
 pub(crate) const COPIED_FROM: &str = "$copied";
 
+/// A spread or object rest copies own enumerable values into a fresh
+/// object. It cannot inherit methods or accessors from the source.
+pub(super) const SNAPSHOT_SOURCE: &str = "$snapshot";
+
 /// The field that marks an object the package writes in a way the rows
 /// cannot name (a computed key, a source of unknown shape, an accessor, a
 /// decorator). An unknown value in a field of such an object is not only
@@ -559,6 +563,16 @@ struct Call {
     copies: Vec<(Tok, Tok)>,
 }
 
+impl Call {
+    /// Any argument after an unknown-length spread can occupy this slot.
+    fn candidates(&self, position: usize) -> &[usize] {
+        match self.spread_from {
+            Some(start) if start <= position => &self.arguments[start..],
+            _ => self.arguments.get(position..=position).unwrap_or_default(),
+        }
+    }
+}
+
 struct Solve<'a> {
     files: &'a [&'a TsValueFlows],
     /// By file; empty when no copies were made.
@@ -621,6 +635,9 @@ struct Solve<'a> {
     proto: usize,
     /// The field [`COPIED_FROM`].
     copied: usize,
+    snapshot: usize,
+    /// Allocated lazily, so programs without opaque copies skip the lookup pass.
+    snapshot_objects: Vec<bool>,
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
     elements: usize,
@@ -713,6 +730,8 @@ impl<'a> Solve<'a> {
             prototype: 0,
             proto: 0,
             copied: 0,
+            snapshot: 0,
+            snapshot_objects: Vec::new(),
             callee_elements: 0,
             elements: 0,
             rewritten: 0,
@@ -738,6 +757,7 @@ impl<'a> Solve<'a> {
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
         solve.copied = solve.field(COPIED_FROM);
+        solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
         solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
@@ -1030,7 +1050,8 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
-        self.chain_link[node] = field == self.proto || field == self.copied;
+        self.chain_link[node] =
+            field == self.proto || field == self.copied || field == self.snapshot;
         if self.escaped[token as usize] {
             self.edge(node, self.sink);
         }
@@ -1448,6 +1469,12 @@ impl<'a> Solve<'a> {
         if token == UNKNOWN || token == PRIM {
             self.edge(store.src, self.sink);
         } else {
+            if store.field == self.snapshot {
+                if self.snapshot_objects.is_empty() {
+                    self.snapshot_objects.resize(self.tokens.len(), false);
+                }
+                self.snapshot_objects[token as usize] = true;
+            }
             let slot = self.slot(token, store.field);
             self.store_field(token, store.field);
             self.edge(store.src, slot);
@@ -2223,18 +2250,17 @@ impl<'a> Solve<'a> {
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
-    fn apply_intrinsic_writes(&mut self) {
+    fn apply_intrinsic_writes(&mut self) -> bool {
         let mut pending = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 pending.push((self.index[&(file, var)], kind));
             }
         }
-        if pending.is_empty() {
-            return;
-        }
         let mut seen = HashSet::new();
         let mut targets = BTreeSet::new();
+        let mut insertions = BTreeSet::new();
+        let mut applied = Vec::new();
         while let Some((node, kind)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
@@ -2244,6 +2270,23 @@ impl<'a> Solve<'a> {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
+                // A stored bound method can escape before invocation.
+                // Keep its possible destinations even when the intrinsic
+                // is discovered only through a heap load.
+                if field.as_ref() == "exact:bind" {
+                    for call in &self.calls_by_callee[load.dst] {
+                        match kind {
+                            Intrinsic::ArrayMutation => targets.extend(call.candidates(0)),
+                            Intrinsic::Set | Intrinsic::PropertyWrite => {
+                                targets.extend(call.candidates(1));
+                                if kind == Intrinsic::Set {
+                                    targets.extend(call.candidates(4));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(member) = Intrinsic::member(field, |base| base == kind) {
                     pending.push((load.dst, member));
                 }
@@ -2251,6 +2294,18 @@ impl<'a> Solve<'a> {
             for call in &self.calls_by_callee[node] {
                 match kind {
                     Intrinsic::ArrayMutation => targets.extend(call.receiver),
+                    Intrinsic::ArrayInsert(first) => {
+                        if let Some(receiver) = call.receiver {
+                            let start = first.min(call.spread_from.unwrap_or(first));
+                            insertions.extend(
+                                call.arguments
+                                    .iter()
+                                    .skip(start)
+                                    .map(|&src| (receiver, src)),
+                            );
+                        }
+                    }
+                    Intrinsic::ReflectApply => applied.push(call),
                     Intrinsic::Set | Intrinsic::PropertyWrite => {
                         // Reflect.set can use an explicit receiver. After
                         // a spread any later argument can fill that slot.
@@ -2269,6 +2324,62 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        // The apply function and the method it invokes can both arrive
+        // through heap reads. Join their effects after following aliases
+        // so discovery order cannot hide a write. The argument array may
+        // have been changed, so any element can supply the destination.
+        if !applied.is_empty() {
+            let mut effects = HashMap::<_, Vec<_>>::new();
+            for &(method, kind) in &seen {
+                effects.entry(method).or_default().push(kind);
+            }
+            for call in applied {
+                let mut writes = false;
+                let mut inserts = false;
+                for method in call.candidates(0) {
+                    for kind in effects.get(method).into_iter().flatten() {
+                        match kind {
+                            Intrinsic::ArrayMutation => targets.extend(call.candidates(1)),
+                            Intrinsic::PropertyWrite | Intrinsic::Set => writes = true,
+                            Intrinsic::ArrayInsert(_) => inserts = true,
+                            _ => {}
+                        }
+                    }
+                }
+                for &arguments in call.candidates(2) {
+                    for token in self.sets[arguments].iter() {
+                        let Some(&elements) = self.slots.get(&(token, self.elements)) else {
+                            continue;
+                        };
+                        if writes {
+                            targets.insert(elements);
+                        }
+                        if inserts {
+                            insertions.extend(call.candidates(1).iter().map(|&r| (r, elements)));
+                        }
+                    }
+                }
+            }
+        }
+        // A new insertion can carry an intrinsic or an import name even
+        // when its unknown token was already present in the element slot.
+        let before = self.edges.len();
+        for (receiver, src) in insertions {
+            let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
+            for token in tokens {
+                if token != UNKNOWN && token != PRIM {
+                    self.store(
+                        Store {
+                            src,
+                            field: self.elements,
+                        },
+                        token,
+                    );
+                }
+            }
+        }
+        self.link_snapshot_writes(&targets, &seen);
+        let changed = self.edges.len() != before;
         for node in targets {
             self.edge(node, self.sink);
             let tokens = self.sets[node].iter().collect::<Vec<_>>();
@@ -2282,6 +2393,84 @@ impl<'a> Solve<'a> {
                 );
             }
         }
+        changed
+    }
+
+    /// One field of an opaque spread can carry a nested object that a
+    /// later operation mutates. Resolve that field only when its value
+    /// reaches a write, including through parameters, returns and aliases.
+    /// Following every field would connect otherwise unrelated snapshots.
+    fn link_snapshot_writes(
+        &mut self,
+        targets: &BTreeSet<usize>,
+        effects: &HashSet<(usize, Intrinsic)>,
+    ) {
+        if self.snapshot_objects.is_empty() {
+            return;
+        }
+        let writers: HashSet<_> = effects.iter().map(|&(node, _)| node).collect();
+        let mut demanded = HashMap::new();
+        let mut sources = HashMap::new();
+        for index in 0..self.lookups.len() {
+            let Lookup { load, token, .. } = self.lookups[index];
+            if !self.snapshot_objects[token as usize] || self.internal[load.field] {
+                continue;
+            }
+            // Object rest and spread copy own data fields. A prototype
+            // method or an inherited getter is not one of those fields.
+            let holders = sources
+                .entry(token)
+                .or_insert_with(|| self.snapshot_sources(token));
+            for &source in holders.iter() {
+                if let Some(&slot) = self.slots.get(&(source, load.field))
+                    && !self.edges.contains(&(slot, load.dst))
+                    && (writers.contains(&slot)
+                        || *demanded
+                            .entry(load.dst)
+                            .or_insert_with(|| self.reaches_write(load.dst, targets)))
+                {
+                    self.edge(slot, load.dst);
+                }
+            }
+        }
+    }
+
+    fn snapshot_sources(&self, token: Tok) -> BTreeSet<Tok> {
+        let mut seen = BTreeSet::from([token]);
+        let mut pending = vec![token];
+        while let Some(copy) = pending.pop() {
+            if let Some(&slot) = self.slots.get(&(copy, self.snapshot)) {
+                for source in self.sets[slot].iter() {
+                    if source != UNKNOWN && source != PRIM && seen.insert(source) {
+                        pending.push(source);
+                    }
+                }
+            }
+        }
+        seen.remove(&token);
+        seen
+    }
+
+    fn reaches_write(&self, dst: usize, targets: &BTreeSet<usize>) -> bool {
+        let mut pending = vec![dst];
+        let mut seen = HashSet::default();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            // The field may itself hold a container of methods. The
+            // callee inside it can acquire a writer tag only after we
+            // pass the container to the load.
+            if targets.contains(&node)
+                || !self.stores_by_base[node].is_empty()
+                || (node != dst && !self.calls_by_callee[node].is_empty())
+            {
+                return true;
+            }
+            pending.extend(&self.successors[node]);
+            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+        }
+        false
     }
 
     /// An insertion may supply an object, an imported callback or a
@@ -2308,8 +2497,8 @@ impl<'a> Solve<'a> {
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             let new_identity = self.package_calls();
-            self.apply_intrinsic_writes();
-            if self.queue.is_empty() && !new_identity && !self.chains_changed {
+            let new_insertion = self.apply_intrinsic_writes();
+            if self.queue.is_empty() && !new_identity && !new_insertion && !self.chains_changed {
                 break;
             }
             self.run();

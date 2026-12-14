@@ -38,6 +38,7 @@ lang-typescript = [
     "engine",
     "dep:oxc_allocator",
     "dep:oxc_ast",
+    "dep:oxc_ast_visit",
     "dep:oxc_parser",
     "dep:oxc_resolver",
     "dep:oxc_semantic",
@@ -55,6 +56,7 @@ ignore = { workspace = true, optional = true }
 json-strip-comments = { workspace = true, optional = true }
 oxc_allocator = { workspace = true, optional = true }
 oxc_ast = { workspace = true, optional = true }
+oxc_ast_visit = { workspace = true, optional = true }
 oxc_parser = { workspace = true, optional = true }
 oxc_resolver = { workspace = true, optional = true }
 oxc_semantic = { workspace = true, optional = true }

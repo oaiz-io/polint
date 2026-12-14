@@ -36,6 +36,7 @@ use oxc_ast::ast::{
 use oxc_semantic::{AstNodes, ScopeId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
+use super::described::SNAPSHOT_SOURCE;
 use super::{
     CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, FunctionExtent,
     GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX,
@@ -1334,8 +1335,8 @@ impl Lowerer<'_> {
                     }
                 }
                 if let Some(rest) = &pattern.rest {
-                    self.sink(value);
-                    self.bind(&rest.argument, FlowVar::Open);
+                    let copy = self.object_rest(rest.span, value);
+                    self.bind(&rest.argument, copy);
                 }
             }
             BindingPattern::ArrayPattern(pattern) => {
@@ -1422,8 +1423,8 @@ impl Lowerer<'_> {
                     }
                 }
                 if let Some(rest) = &pattern.rest {
-                    self.sink(value);
-                    self.assign(&rest.target, FlowVar::Open);
+                    let copy = self.object_rest(rest.span, value);
+                    self.assign(&rest.target, copy);
                 }
             }
         }
@@ -2190,6 +2191,20 @@ impl Lowerer<'_> {
 
     // Literals.
 
+    fn object_rest(&mut self, span: Span, source: FlowVar) -> FlowVar {
+        let copy = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst: copy,
+            object: FlowObject::Site(flow_span(span)),
+        });
+        // The excluded keys need not be statically known. A possible
+        // shallow copy preserves nested aliases but never proves a read.
+        self.store(copy, SNAPSHOT_SOURCE.into(), source);
+        self.sink(source);
+        self.rewrite(copy);
+        copy
+    }
+
     fn object(&mut self, object: &ObjectExpression<'_>) -> FlowVar {
         let instance = self.temp();
         self.flows.rows.push(FlowRow::Alloc {
@@ -2200,9 +2215,9 @@ impl Lowerer<'_> {
             match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     let value = self.expression(&spread.argument);
-                    // A spread snapshots own enumerable fields. Do not link
-                    // later reads to arbitrary (possibly inherited) fields
-                    // of an unknown source. The rewrite leaves them open.
+                    // Snapshot known fields. For an opaque source retain a
+                    // possible copy so writes through nested aliases reach
+                    // their objects. The rewrite keeps those reads open.
                     let start = self.flows.rows.len();
                     if self.copy_known_fields(instance, value, true) {
                         self.spreads
@@ -2212,6 +2227,8 @@ impl Lowerer<'_> {
                                 source: value,
                                 stores: start..self.flows.rows.len(),
                             });
+                    } else if value != FlowVar::Prim {
+                        self.store(instance, SNAPSHOT_SOURCE.into(), value);
                     }
                     self.sink(value);
                     self.rewrite(instance);

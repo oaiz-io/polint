@@ -266,12 +266,18 @@ Postfix updates such as `guard(x++)` pass the previous value. A later
 also reach its next execution through a loop.
 
 An intervening call can change a captured binding. Assignments from nested
-functions, including destructuring writes, can make identity unknown even
-without an explicit intervening call. Getters and coercion can run code
+functions, including writes in destructuring defaults and computed keys,
+can make identity unknown even without an explicit intervening call.
+For a property argument such as `x.p`, a write through another binding
+can invalidate the proof because the two bindings may refer to the same
+object. A write to an unrelated property can therefore cost a proof. Getters and coercion can run code
 implicitly. A possible write in a body that never runs can therefore cost
 a proof. For a nonlocal name the check considers writes in the same file.
-An optional guard call can
-appear skippable even when its binding is always a function. This can
+An imported live binding can change inside another module. In non-strict
+CommonJS, writing to `arguments[0]` can change the first parameter. The
+identity check can miss both changes and report `Covered`.
+
+An optional guard call can appear skippable even when its binding is always a function. This can
 produce a false violation.
 
 Positions index a call's source-order arguments and never its receiver. Variadic
