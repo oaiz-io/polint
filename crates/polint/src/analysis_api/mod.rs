@@ -22,6 +22,8 @@ mod symbol_facts;
 mod syntax_facts;
 
 #[cfg(feature = "engine")]
+pub(crate) use cache_api::portable_parser_diagnostics;
+#[cfg(feature = "engine")]
 pub use cache_api::{
     AnalysisCache, DisabledAnalysisCache, FileCacheBatch, FileCacheKeyParts, FileCacheReadOutcome,
     FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,

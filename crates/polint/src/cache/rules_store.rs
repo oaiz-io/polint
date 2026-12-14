@@ -632,7 +632,7 @@ fn resolve_root(
 /// Each branch is the convention of the platform it names, taken as an idea
 /// rather than through a dependency: a handful of `std::env` readings answer it,
 /// and a directory layout is not a product fact worth another crate in the tree.
-fn platform_cache_dir(
+pub(super) fn platform_cache_dir(
     xdg_cache_home: Option<&str>,
     local_app_data: Option<&str>,
     home: Option<&str>,

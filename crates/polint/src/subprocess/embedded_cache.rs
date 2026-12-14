@@ -314,7 +314,7 @@ fn create_private_dir_all(path: &Path) -> Result<(), String> {
     verify_private_dir(path)
 }
 
-fn verify_private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_private_dir(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         format!(
             "failed to inspect private cache `{}`: {error}",
@@ -322,6 +322,72 @@ fn verify_private_dir(path: &Path) -> Result<(), String> {
         )
     })?;
     verify_private_metadata(path, &metadata, true)
+}
+
+pub(crate) fn verify_private_dir_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), String> {
+    verify_private_metadata(path, metadata, true)
+}
+
+pub(crate) fn verify_private_file_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), String> {
+    verify_private_metadata(path, metadata, false)
+}
+
+/// Verifies a parent cache container directory (`<user_cache>/polint`) that may
+/// legitimately exist with owner-writable `0o755` permissions from earlier runs
+/// while rejecting symlinks, non-directories, foreign owners, and group/world
+/// write bits (`0o022`).
+pub(crate) fn verify_private_container_dir(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "failed to inspect private cache `{}`: {error}",
+            path.display()
+        )
+    })?;
+    verify_owner_only_writable_dir(path, &metadata)
+}
+
+pub(crate) fn verify_private_container_dir_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), String> {
+    verify_owner_only_writable_dir(path, metadata)
+}
+
+#[cfg(unix)]
+fn verify_owner_only_writable_dir(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    #[allow(unsafe_code)]
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != effective_uid
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(format!(
+            "cache container `{}` is not an owner-only writable directory owned by the current user",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_owner_only_writable_dir(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "cache container `{}` is not a regular directory",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

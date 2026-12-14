@@ -4,6 +4,60 @@
 //! Frontends (`polint-go`, `polint-ts`) depend only on this trait.
 
 use crate::analysis_api::digest::Digest;
+use crate::analysis_api::{DigestKind, SourceFile};
+use crate::internal_core::{Diagnostic, Language};
+use rayon::prelude::*;
+use sha2::{Digest as _, Sha256};
+
+impl SourceFile {
+    pub(crate) fn shared_syntax_hash(&self) -> Option<String> {
+        let path = &self.relative_path;
+        if path.contains(['\\', ':', '\0', '\u{fffd}'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !self.path.ends_with(path)
+        {
+            return None;
+        }
+        let language = match self.language {
+            Language::Go => "go",
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::JavaScript => "javascript",
+            Language::Jsx => "jsx",
+            Language::Unknown => "unknown",
+        };
+        let mut hash = Sha256::new();
+        for field in [
+            "syntax-source-v1",
+            path,
+            language,
+            &self.content_hash,
+            &self.source,
+        ] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        Some(format!("{:x}", hash.finalize()))
+    }
+}
+
+pub(crate) fn portable_parser_diagnostics(
+    expected_rule_id: &str,
+    path: &str,
+    diagnostics: &[Diagnostic],
+) -> bool {
+    diagnostics.iter().all(|finding| {
+        finding.rule_id == expected_rule_id
+            && finding.file == path
+            && finding.labels.is_empty()
+            && finding.help.is_none()
+            && finding.evidence.is_empty()
+            && finding.evidence_v1.is_none()
+            && finding.evidence_bundle.is_none()
+            && finding.suggestions.is_empty()
+            && finding.fix.is_none()
+    })
+}
 
 /// File-level JSON cache key parts (mirrors facade `CacheKey::for_file` inputs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +86,53 @@ pub struct LayerCacheKeyParts {
     pub config_digest: Digest,
     pub toolchain_digest: Digest,
     pub input_digests: Vec<Digest>,
+}
+
+impl LayerCacheKeyParts {
+    pub(crate) fn source_inputs(
+        files: &[&SourceFile],
+        shared: bool,
+        parallel: bool,
+    ) -> Vec<Digest> {
+        if !shared {
+            return files
+                .iter()
+                .map(|file| {
+                    Digest::from_parts(
+                        DigestKind::SourceText,
+                        "source_file",
+                        &[&file.relative_path, &file.content_hash],
+                    )
+                })
+                .collect();
+        }
+        let mut paths = std::collections::HashSet::with_capacity(files.len());
+        if files
+            .iter()
+            .any(|file| !paths.insert(file.relative_path.as_str()))
+        {
+            return Vec::new();
+        }
+        let digest = |file: &&SourceFile| {
+            Some(Digest {
+                kind: DigestKind::SourceText,
+                value: file.shared_syntax_hash()?,
+            })
+        };
+        if parallel {
+            files
+                .par_iter()
+                .map(digest)
+                .collect::<Option<_>>()
+                .unwrap_or_default()
+        } else {
+            files
+                .iter()
+                .map(digest)
+                .collect::<Option<_>>()
+                .unwrap_or_default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +173,12 @@ pub struct LayerCacheReadOutcome {
 
 /// Digests a cache recorded for the entry a read validator is inspecting.
 ///
-/// `payload` is the digest of the very bytes handed to the validator: a cache
-/// verifies it against the stored blob before running the validator, so a
-/// validator can derive the expected output digest from it instead of
-/// re-serializing the payload it just parsed.
+/// `payload` is an opaque cache-verified digest covering the very bytes handed
+/// to the validator (different cache backends may use different hash schemes,
+/// so callers should not assume it matches `payload_digest_for_json_bytes`).
+/// Because the cache verifies payload integrity before running the validator, a
+/// validator can trust the embedded output identity instead of re-serializing
+/// the payload it just parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerCacheEntryDigests<'a> {
     pub output: Option<&'a Digest>,
@@ -99,6 +202,10 @@ pub enum LayerCachePrecision {
 /// build. Implementations may verify the cache directory once at batch open and
 /// reuse that verified handle across parallel worker threads.
 pub trait FileCacheBatch: Send + Sync {
+    fn shares_syntax(&self) -> bool {
+        false
+    }
+
     fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome;
     fn write_file(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String>;
 }
@@ -106,6 +213,10 @@ pub trait FileCacheBatch: Send + Sync {
 struct FallbackFileCacheBatch<'a, C: AnalysisCache + ?Sized>(&'a C);
 
 impl<C: AnalysisCache + ?Sized> FileCacheBatch for FallbackFileCacheBatch<'_, C> {
+    fn shares_syntax(&self) -> bool {
+        self.0.shares_syntax()
+    }
+
     fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
         self.0.read_file_json(key)
     }
@@ -117,6 +228,10 @@ impl<C: AnalysisCache + ?Sized> FileCacheBatch for FallbackFileCacheBatch<'_, C>
 
 /// Object-safe analysis cache used by language frontends.
 pub trait AnalysisCache: Send + Sync {
+    fn shares_syntax(&self) -> bool {
+        false
+    }
+
     fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome;
     fn write_file_json(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String>;
 

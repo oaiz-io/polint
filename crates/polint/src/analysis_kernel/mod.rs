@@ -232,6 +232,14 @@ fn skipped_direct_summaries_result(
     }
 }
 
+struct ScheduledProviderResults {
+    capability_support: CapabilitySupportView,
+    scc_closure: Option<crate::analysis::summaries::provider::SccClosureProviderOutput>,
+    provider_tracker: ProviderOutcomeTracker,
+    provider_telemetry: Vec<incremental::ProviderTelemetry>,
+    provider_outputs: Vec<incremental::ProviderOutputMeta>,
+}
+
 /// `syntax_level_rule_check` marks a rule check that requests nothing past
 /// syntax and the metrics derived from it: its only readers are the rules and
 /// the report.
@@ -242,13 +250,9 @@ fn run_scheduled_providers<'a>(
     enabled_providers: &std::collections::BTreeSet<&'static str>,
     syntax_level_rule_check: bool,
     diagnostics: &mut Vec<Diagnostic>,
-    provider_outputs: &mut Vec<incremental::ProviderOutputMeta>,
-) -> anyhow::Result<(
-    CapabilitySupportView,
-    Option<crate::analysis::summaries::provider::SccClosureProviderOutput>,
-    ProviderOutcomeTracker,
-    Vec<incremental::ProviderTelemetry>,
-)> {
+    analysis_cache: crate::cache::analysis_cache_adapter::SharedAnalysisCache,
+) -> anyhow::Result<ScheduledProviderResults> {
+    let mut provider_outputs = Vec::new();
     let mut upstream_digests = std::collections::BTreeMap::new();
     let capability_support = input.plan.support_view().clone();
     let host_scope = crate::analysis_kernel::host::ProviderHostSessionScope::install(
@@ -264,7 +268,7 @@ fn run_scheduled_providers<'a>(
     );
     let mut host_services = crate::analysis_kernel::host::FacadeHostServices {
         plan_digest: input.plan.digest().to_string(),
-        analysis_cache: Some(crate::cache::CacheAnalysisCache::new(input.cache.clone())),
+        analysis_cache: Some(analysis_cache),
     };
     let mut host_attachment = crate::analysis_kernel::host::FacadeHostAttachment::default();
     let mut tracker = ProviderOutcomeTracker::from_manifests(
@@ -503,12 +507,13 @@ fn run_scheduled_providers<'a>(
     }
 
     let session = host_scope.take();
-    Ok((
-        session.capability_support,
-        session.scc_closure,
-        tracker,
+    Ok(ScheduledProviderResults {
+        capability_support: session.capability_support,
+        scc_closure: session.scc_closure,
+        provider_tracker: tracker,
         provider_telemetry,
-    ))
+        provider_outputs,
+    })
 }
 
 /// Where a run stands with the call-resolution cache (see [`call_cache`]).
@@ -851,8 +856,23 @@ impl AnalysisKernel {
             "analysis kernel pipeline gate"
         );
 
-        let (mut db, load_diagnostics) =
-            crate::fs::load_analysis_files_scoped(input.loaded, rule_scope.as_ref())?;
+        let enabled_providers = providers_enabled_by_capability_closure(&requested_capabilities);
+        let share_syntax =
+            input.cache.is_enabled() && enabled_providers.iter().any(|id| is_syntax_provider(id));
+        let load = || crate::fs::load_analysis_files_scoped(input.loaded, rule_scope.as_ref());
+        let open_cache = || {
+            if share_syntax {
+                crate::cache::CacheAnalysisCache::new(input.cache.clone())
+            } else {
+                crate::cache::CacheAnalysisCache::local_only(input.cache.clone())
+            }
+        };
+        let (loaded, analysis_cache) = if input.parallel && share_syntax {
+            rayon::join(load, open_cache)
+        } else {
+            (load(), open_cache())
+        };
+        let (mut db, load_diagnostics) = loaded?;
         // Every capability a provider past syntax does work for is a trigger
         // capability. The metric ones give work only to the metrics provider,
         // which derives its facts from syntax facts without reading their
@@ -893,8 +913,6 @@ impl AnalysisKernel {
         }
         let mut diagnostics = load_diagnostics;
         diagnostics.extend(scope_diagnostics);
-        let mut provider_outputs = Vec::new();
-        let enabled_providers = providers_enabled_by_capability_closure(&requested_capabilities);
         debug_assert_eq!(
             scheduled_order(),
             Self::provider_manifests()
@@ -916,16 +934,21 @@ impl AnalysisKernel {
                 .collect::<Vec<_>>(),
         );
 
-        let (capability_support, scc_closure, provider_tracker, provider_telemetry) =
-            run_scheduled_providers(
-                &mut db,
-                &input,
-                &input_snapshot,
-                &enabled_providers,
-                syntax_level_rule_check,
-                &mut diagnostics,
-                &mut provider_outputs,
-            )?;
+        let ScheduledProviderResults {
+            capability_support,
+            scc_closure,
+            provider_tracker,
+            provider_telemetry,
+            provider_outputs,
+        } = run_scheduled_providers(
+            &mut db,
+            &input,
+            &input_snapshot,
+            &enabled_providers,
+            syntax_level_rule_check,
+            &mut diagnostics,
+            analysis_cache,
+        )?;
         tracing::info!(target: "polint::kernel", "phase: metrics + derived done");
 
         let validation_downgrades = if validate_fact_metadata {

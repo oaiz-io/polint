@@ -71,6 +71,7 @@ fn polint_cmd() -> AssertCommand {
     );
     command.env("POLINT_RULES_PROFILE", "dev");
     command.env("POLINT_CACHE_STORE", "off");
+    command.env("POLINT_FACT_CACHE", "local");
     command
 }
 

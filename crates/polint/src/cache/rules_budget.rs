@@ -304,7 +304,7 @@ pub(crate) fn evict_store(root: &Path, budget: u64) {
 /// eviction is running: publishing is best effort, and a check never waits for
 /// an eviction.
 pub(crate) fn store_publish_guard(root: &Path) -> Option<File> {
-    std::fs::create_dir_all(root).ok()?;
+    super::rules_store::create_dir_all_private(root).ok()?;
     let file = open_lock(&root.join(STORE_EVICTION_LOCK))?;
     file.try_lock_shared().ok()?;
     Some(file)
