@@ -2233,19 +2233,6 @@ impl<'a> Solve<'a> {
         if pending.is_empty() {
             return;
         }
-        // Insertions and collection models can store only the element
-        // union, without naming an index. Resolve these links after all
-        // stores, including writes through aliases, have reached the heap.
-        // They carry possible effects only, never positional call targets.
-        let mut indexed = HashMap::<usize, Vec<usize>>::new();
-        for &(token, field, dst) in &self.indexed_reads {
-            if (self.rewritten_objects[token as usize]
-                || !self.initial_indices.contains(&(token, field)))
-                && let Some(&elements) = self.slots.get(&(token, self.elements))
-            {
-                indexed.entry(elements).or_default().push(dst);
-            }
-        }
         let mut seen = HashSet::new();
         let mut targets = BTreeSet::new();
         while let Some((node, kind)) = pending.pop() {
@@ -2253,15 +2240,6 @@ impl<'a> Solve<'a> {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
-            if let Some(reads) = indexed.get(&node) {
-                // A competing named store can be conditional or happen
-                // after this read. It cannot be the sole known target.
-                let open = self.var(0, FlowVar::Open);
-                for &dst in reads {
-                    self.edge(open, dst);
-                    pending.push((dst, kind));
-                }
-            }
             for load in &self.loads_by_base[node] {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
@@ -2306,10 +2284,29 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// An insertion may supply an object, an imported callback or a
+    /// property writer. Resolve the whole value through the normal heap
+    /// links after stores through aliases have reached the receiver.
+    /// The union cannot establish which element occupies this position.
+    fn link_indexed_reads(&mut self) {
+        for index in 0..self.indexed_reads.len() {
+            let (token, field, dst) = self.indexed_reads[index];
+            if (self.rewritten_objects[token as usize]
+                || !self.initial_indices.contains(&(token, field)))
+                && let Some(&elements) = self.slots.get(&(token, self.elements))
+            {
+                let open = self.var(0, FlowVar::Open);
+                self.edge(open, dst);
+                self.edge(elements, dst);
+            }
+        }
+    }
+
     fn finish(mut self) -> Vec<Described> {
         loop {
             // Imported names share an unknown token. A new identity link can
             // propagate a name even if it did not enqueue an ordinary token.
+            self.link_indexed_reads();
             let new_identity = self.package_calls();
             self.apply_intrinsic_writes();
             if self.queue.is_empty() && !new_identity && !self.chains_changed {

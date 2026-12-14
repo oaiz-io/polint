@@ -1481,7 +1481,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "04 Covered",
             "05 Unknown",
             "06 Covered",
-            "07 Violation",
+            "07 Unknown",
             "08 Unknown",
             "09 Unknown",
             "10 Unknown",
@@ -1491,7 +1491,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "14 Unknown",
             "15 Unknown",
             "16 Unknown",
-            "17 Violation",
+            "17 Unknown",
             "18 Covered",
             "19 Unknown",
             "20 Unknown",
@@ -2109,6 +2109,19 @@ export function last(x,y) { guard(0, x); op(x=y, x); }
 export function lastGuard(x,y) { guard(x=y, x); op(0, x); }
 export function unchanged(x,y) { guard(x); op(x, y=x); }
 export function before(x,y) { guard(x); x=y; op(x, 0); }
+export function post(x) { guard(x++); op(x); }
+export function lastPost(x) { guard(0, x--); op(0, x); }
+export function prefix(x) { guard(++x); op(x); }
+export function alias(x) { const y=x; guard(0,x); op(x=y,x); }
+export function field(x,y) { guard(0,x); op(x.p=y,x); }
+export function sibling(x,y) { guard(0,x.p); op(x.q=y,x.p); }
+export function iter(x) { guard(x); for (x of [x]) { op(x); } }
+export function back(x,y,c) { guard(x); while (c()) { op(x); x=y; } }
+export function nested(x,y) { function change(){ [x]=[y] } switch(1){default:change();op(x);break; case guard(x):break;} }
+export function getter(x,y) { const o={get m(){ ({x}={x:y}); return 1 }}; guard(x); o.m; op(x); }
+export function pattern(x,y) { function change(){ ({a:[x=0]}={a:[y]}) } guard(x); change(); op(x); }
+export function rest(x,y) { function change(){ [...x]=y } guard(x); change(); op(x); }
+export function other(x,y) { function change(){ [y]=[x] } guard(x); change(); op(x); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -2116,10 +2129,11 @@ export function before(x,y) { guard(x); x=y; op(x, 0); }
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
     for position in 0..=1 {
         let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+        query.max_paths = 32;
         query.argument_binding = Some(ArgumentBinding::new(position, position));
         for hit in control.guard_outcomes(query.clone()) {
             let line = hit.range().start_line;
-            if (line == 8 || line == 9) == (position == 1) {
+            if matches!(line, 8 | 9 | 13 | 15..=17) == (position == 1) {
                 ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
                     format!("{line:02} {:?}", hit.outcome())));
             }
@@ -2141,10 +2155,107 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "05 Unknown",
             "06 Unknown",
             "07 Unknown",
-            "08 Violation",
+            "08 Unknown",
             "09 Covered",
             "10 Covered",
-            "11 Violation",
+            "11 Unknown",
+            "12 Unknown",
+            "13 Unknown",
+            "14 Covered",
+            "15 Unknown",
+            "16 Unknown",
+            "17 Unknown",
+            "18 Unknown",
+            "19 Unknown",
+            "20 Unknown",
+            "21 Unknown",
+            "22 Unknown",
+            "23 Unknown",
+            "24 Covered",
         ]
     );
+}
+
+#[test]
+fn stored_spreads_can_be_empty_before_a_property_writer_destination() {
+    let calls = edges(
+        r#"function one() {}
+function many() {}
+function reflect() {}
+function set() {}
+function fresh() {}
+function keep() {}
+export function single() {
+    const a=[one], e=[]; Object.defineProperty(...e,a,0,{value:fresh}); a[0]();
+}
+export function multiple() {
+    const b=[many], e=[]; Object.defineProperties(...e,b,{0:{value:fresh}}); b[0]();
+}
+export function reflected() {
+    const d=[reflect], e=[]; Reflect.defineProperty(...e,d,0,{value:fresh}); d[0]();
+}
+export function written() {
+    const f=[set], e=[]; Reflect.set(...e,f,0,fresh); f[0]();
+}
+export function stable() { const a=[keep]; a[0](); }"#,
+        &[],
+    );
+    for name in ["one", "many", "reflect", "set"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"keep Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn indexed_reads_preserve_inserted_objects_and_callback_labels() {
+    let calls = edges(
+        r#"import {save, fetchItems} from "pkg";
+import {useQuery} from "@tanstack/react-query";
+function nested() {}
+function applied() {}
+function copied() {}
+function receiver() {}
+function fresh() {}
+export function App() {
+    const handlers=[]; handlers.push(save);
+    const opts=[]; opts.push({queryFn:fetchItems}); useQuery(opts[0]);
+    return <><button onClick={handlers[0]}/><button onClick={()=>{
+        const a=[nested], h=[]; h.push({write:Reflect.set}); h[0].write(a,0,fresh); a[0]();
+        const b=[applied], j=[]; j.push(Reflect.set); Reflect.apply(j[0],null,[b,0,fresh]); b[0]();
+        const c=[copied], k=[]; k.push(Reflect.set); const copy={...k}; copy[0](c,0,fresh); c[0]();
+        const d=[receiver], l=[]; l.push(d); l[0].fill(fresh); d[0]();
+    }}/></>;
+}"#,
+        &[],
+    );
+    for name in ["nested", "applied", "copied", "receiver"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    for name in ["save", "fetchItems"] {
+        assert!(
+            calls.contains(&format!("pkg#{name} Conservative Model")),
+            "{calls:?}"
+        );
+    }
 }

@@ -1084,13 +1084,25 @@ fn reassignment_between(
         {
             return Reassignment::Unknown;
         }
-        answer = match value {
-            Some(MirValue::Place(source)) => match place_by_id(db, *source) {
-                Some(source) if source.root != written.root => Reassignment::FromDistinctRoot,
-                _ => Reassignment::Unknown,
-            },
-            _ => Reassignment::Unknown,
+        let Some(MirValue::Place(source)) = value else {
+            return Reassignment::Unknown;
         };
+        let Some(place) = place_by_id(db, *source) else {
+            return Reassignment::Unknown;
+        };
+        // A different TS name can be a copy of the guarded value.
+        // Neither a write to a sibling property nor an iterator's
+        // element establishes a replacement of the bound value.
+        if place.root == written.root
+            || (ts
+                && (!written.projections.is_empty()
+                    || !place.projections.is_empty()
+                    || alias_status(db, candidate.arguments[binding.guard_position], *source)
+                        != Some(AliasStatus::NoAlias)))
+        {
+            return Reassignment::Unknown;
+        }
+        answer = Reassignment::FromDistinctRoot;
     }
     answer
 }

@@ -1965,6 +1965,54 @@ fn assignment_identifier<'a>(
     }
 }
 
+/// Visit the binding destinations of a destructuring write. The value
+/// extracted for each destination is unknown, but a nested function may
+/// be writing a name owned by an enclosing function.
+fn assignment_bindings<'a>(
+    target: &'a oxc_ast::ast::AssignmentTarget<'a>,
+    visit: &mut impl FnMut(&'a IdentifierReference<'a>),
+) {
+    use oxc_ast::ast::{AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty};
+    let binding = |item: &'a AssignmentTargetMaybeDefault<'a>| match item {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(default) => {
+            Some(&default.binding)
+        }
+        _ => item.as_assignment_target(),
+    };
+    match target {
+        AssignmentTarget::ArrayAssignmentTarget(array) => {
+            for item in array.elements.iter().flatten().filter_map(binding) {
+                assignment_bindings(item, visit);
+            }
+            if let Some(rest) = &array.rest {
+                assignment_bindings(&rest.target, visit);
+            }
+        }
+        AssignmentTarget::ObjectAssignmentTarget(object) => {
+            for property in &object.properties {
+                match property {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(property) => {
+                        visit(&property.binding)
+                    }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(property) => {
+                        if let Some(item) = binding(&property.binding) {
+                            assignment_bindings(item, visit);
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = &object.rest {
+                assignment_bindings(&rest.target, visit);
+            }
+        }
+        _ => {
+            if let Some(id) = assignment_identifier(target) {
+                visit(id);
+            }
+        }
+    }
+}
+
 struct FunctionLowering<'source> {
     language: Language,
     file: FileId,
@@ -2777,6 +2825,20 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                 )?;
                 self.implicit_throw(interner, operations, update.span);
+                // Postfix returns the value read before the write. A use
+                // of the destination after the update sees a new value.
+                let previous = (!update.prefix).then(|| {
+                    let previous = self.temporary_shape(places, update.span);
+                    self.push_assign(
+                        interner,
+                        operations,
+                        update.span,
+                        previous.key.clone(),
+                        ValueDraft::PlaceKey(target.key.clone()),
+                        AssignMode::Overwrite,
+                    );
+                    previous
+                });
                 self.push_assign(
                     interner,
                     operations,
@@ -2787,7 +2849,7 @@ impl<'source> FunctionLowering<'source> {
                     },
                     AssignMode::Overwrite,
                 );
-                Some(target)
+                Some(previous.unwrap_or(target))
             }
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 // Use the same aggregate representation in expression position
@@ -4142,6 +4204,20 @@ impl<'source> FunctionLowering<'source> {
             oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(_)
             | oxc_ast::ast::AssignmentTarget::ArrayAssignmentTarget(_) => {
                 self.implicit_throw(interner, operations, target.span());
+                assignment_bindings(target, &mut |id| {
+                    if let Some(place) = self.lower_identifier(id.name.as_str(), places, true) {
+                        self.push_assign(
+                            interner,
+                            operations,
+                            id.span,
+                            place.key,
+                            ValueDraft::Unknown {
+                                evidence: "destructured value".into(),
+                            },
+                            AssignMode::UnknownWrite,
+                        );
+                    }
+                });
                 self.push_unsupported(
                     interner,
                     operations,

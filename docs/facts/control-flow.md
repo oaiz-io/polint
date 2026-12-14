@@ -185,7 +185,7 @@ Every result carries `reason` evidence naming what decided it:
 | `result_never_tested` | Violation: the guard ran but nothing tested its returned error. |
 | `error_path_reaches_operation` | Violation: the error was tested but the error path falls through to the operation. |
 | `identity_mismatch` | Violation: the guard's argument and the operation's argument provably do not alias. |
-| `identity_reassigned` | Violation when the rebinding source is a provably different root, Unknown otherwise. |
+| `identity_reassigned` | Violation for a proven replacement, Unknown when the write might preserve the value. |
 | `ambiguous_error_definition` | Unknown: the tested place carried the guard's error and was then overwritten. |
 | `alias_indeterminate` | Unknown: no decisive alias answer relates the two arguments. |
 | `argument_position_out_of_range` | Unknown: a bound position is past the call's argument list. |
@@ -242,8 +242,11 @@ pointer-target precision the engine does not have.
 
 Alias answers are flow-insensitive, so a bound identity is checked again against
 the operations between the guard and the protected call. A write to either
-bound place's root there answers `identity_reassigned`: a violation when the
-write's source is a place with a provably different root, unknown otherwise.
+bound place's root there answers `identity_reassigned`. In Go, a source with
+a different root refutes the binding. In TypeScript and JavaScript a
+different name can still hold the guarded value. A refutation requires
+evidence that the source cannot alias the guarded value. A write through
+a projection or a read from an iterator can leave the identity unknown.
 Switch tests and JSX keys can run in a different order from their source
 positions. If a write outside the source interval can occur between the calls
 on a control-flow path, the identity check returns `Unknown`. The same
@@ -258,9 +261,12 @@ the original value and the operation sees the replacement. When a write
 inside either call cannot be ordered against the bound argument's read,
 the identity check returns `Unknown`. A conditional write that does not
 dominate the operation also leaves identity unknown.
+Postfix updates such as `guard(x++)` pass the previous value. A later
+`op(x)` cannot rely on that guard. A write after a protected call can
+also reach its next execution through a loop.
 
-An intervening call can change a captured binding. Assignments from nested functions,
-including declarations and methods, can make identity unknown even
+An intervening call can change a captured binding. Assignments from nested
+functions, including destructuring writes, can make identity unknown even
 without an explicit intervening call. Getters and coercion can run code
 implicitly. A possible write in a body that never runs can therefore cost
 a proof. For a nonlocal name the check considers writes in the same file.

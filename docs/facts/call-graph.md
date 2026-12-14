@@ -350,6 +350,10 @@ the replacement function. For example, a replacement iterator can open
 a destructured call while the graph still lists only the original element.
 An indexed read can also pick up a writer inserted by `push`, `unshift`,
 `splice` or `concat` when the model cannot determine the insertion index.
+The same applies to objects containing writers and imported callbacks.
+These reads stay open because the element can occupy another position.
+A stored spread before a property writer's destination can be empty, so
+later arguments can also be possible destinations.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function

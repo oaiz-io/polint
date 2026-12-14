@@ -144,7 +144,26 @@ impl Lowerer<'_> {
                 Some("set") if !matches!(selector.operation, Some(Operation::SetProperty)) => {
                     self.reflect_write(&arguments);
                 }
-                Some("apply") => self.reflect_apply(&arguments),
+                Some("apply") => {
+                    self.reflect_apply(&arguments);
+                    // The invoked method may only become known through a
+                    // heap read. Keep its explicit receiver and arguments
+                    // in the same call relation used by Function.apply.
+                    if let [callee, this, args, ..] = arguments.as_slice() {
+                        let positional = self.array_arguments(*args);
+                        let spread = positional.is_none().then_some(0);
+                        let values = positional
+                            .unwrap_or_else(|| vec![self.load(*args, "$elements".into())]);
+                        self.model_invoke(
+                            flow_span(normalized_call_expression_span(self.source, call)),
+                            "global:Reflect.apply",
+                            *callee,
+                            *this,
+                            values,
+                            spread,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -423,6 +442,30 @@ impl Lowerer<'_> {
             });
         }
         let arg = |position: usize| arguments.get(position).copied().unwrap_or(FlowVar::Prim);
+        // A stored spread can be empty, so its element union and any
+        // following argument can supply the destination. Reflect.set
+        // can also write through its optional fourth argument.
+        if let Some(start) = spread {
+            match method.operation {
+                Some(Operation::SetProperty) if start <= 3 => {
+                    self.rewrite(arg(0));
+                    for &target in &arguments[start..] {
+                        self.rewrite(target);
+                    }
+                }
+                Some(
+                    Operation::Assign
+                    | Operation::DefineProperty
+                    | Operation::DefineProperties
+                    | Operation::SetPrototype,
+                ) if start == 0 => {
+                    for &target in arguments {
+                        self.rewrite(target);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut called = Vec::new();
         if matches!(method.operation, Some(Operation::Reduce)) {
             match (length, arguments.len() >= 2) {
@@ -848,6 +891,12 @@ impl Lowerer<'_> {
         let fields = self.spread_fields(source);
         if fields.is_empty() {
             return false;
+        }
+        if fields.contains_key("$elements") {
+            // Array insertion can create enumerable numeric keys with
+            // unknown positions. A spread can copy those values too.
+            let elements = self.load(source, "$elements".into());
+            self.emit_store(target, "$elements".into(), elements, false);
         }
         for (field, values) in fields {
             if field.starts_with("exact:") {
