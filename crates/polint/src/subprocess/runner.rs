@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const PROCESS_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const TREE_KILL_COMMAND_GRACE: Duration = Duration::from_secs(1);
+const PROCESS_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
@@ -110,6 +111,7 @@ fn run_bounded_with_stdout(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut poll_interval = PROCESS_INITIAL_POLL_INTERVAL;
     loop {
         let poll_result = child.try_wait();
         let now = Instant::now();
@@ -140,7 +142,10 @@ fn run_bounded_with_stdout(
                     timeout.as_millis()
                 )));
             }
-            Ok(None) if now < deadline => sleep_until_next_poll(deadline),
+            Ok(None) if now < deadline => {
+                sleep_until_next_poll_interval(deadline, poll_interval);
+                poll_interval = (poll_interval * 2).min(PROCESS_POLL_INTERVAL);
+            }
             Ok(None) => {
                 cleanup_process(
                     &mut child,
@@ -201,9 +206,13 @@ fn wait_for_exit_until(child: &mut Child, deadline: Instant) -> std::io::Result<
 }
 
 fn sleep_until_next_poll(deadline: Instant) {
+    sleep_until_next_poll_interval(deadline, PROCESS_POLL_INTERVAL);
+}
+
+fn sleep_until_next_poll_interval(deadline: Instant, max_sleep: Duration) {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
-        thread::sleep(remaining.min(PROCESS_POLL_INTERVAL));
+        thread::sleep(remaining.min(max_sleep));
     }
 }
 

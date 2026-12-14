@@ -2,6 +2,10 @@
 
 mod common;
 
+#[cfg(all(unix, feature = "lang-go", feature = "lang-typescript"))]
+#[path = "cli/shared_syntax.rs"]
+mod shared_syntax;
+
 use assert_cmd::assert::Assert;
 use common::*;
 use predicates::prelude::*;

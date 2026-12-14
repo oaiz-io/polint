@@ -4,6 +4,9 @@ Date: 2026-05-16
 
 ## Research And Implementation TODO
 
+- [x] Cross-worktree cache study (2026-12-14): [measured legacy payloads, current binary codecs and concurrent reuse](worktree-cache/MEASUREMENTS.md); [audited all cache roles](worktree-cache/RESEARCH-ANALYSIS.md).
+- [x] Implement [repository-scoped syntax sharing with soft retention](../docs/CACHE.md) and exercise [linked worktrees, contention and interrupted publication](worktree-cache/VALIDATION.md#implementation-checks).
+- [ ] Compare full-project warm latency and disk use across platforms and address [independent checkout-local publication races](worktree-cache/RECOMMENDED_IMPLEMENTATION.md).
 - [x] Semantic index baseline implemented: `Symbols<'_>` and `References<'_>` are available through the SDK.
 - [x] Call graph research completed: see `research/call-graphs/`.
 - [x] Data-flow research completed: see `research/data-flow/`.

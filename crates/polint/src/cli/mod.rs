@@ -3483,6 +3483,13 @@ fn render_cache_status_human(status: &CacheStatus) -> String {
             category.path
         ));
     }
+    if let Some(shared) = &status.shared_syntax {
+        out.push_str(&format!(
+            "Shared syntax (all repositories): {} charged, {} soft target\n  {}\nThis project: {} across {} files\n  {}\n",
+            human_bytes(shared.charged_bytes), human_bytes(shared.budget_bytes), shared.root,
+            human_bytes(shared.family_bytes), shared.family_files, shared.family_path,
+        ));
+    }
     out
 }
 
@@ -4803,12 +4810,14 @@ fn local_rule_host_arguments(
 }
 
 /// The environment every repo-local rule host process runs with, however it was
-/// obtained: polint's cache root, the cargo target directory polint pins for
-/// repo-local Rust, and the toolchain override when one is set.
+/// obtained: any explicit `POLINT_CACHE_DIR` override (left unset otherwise so
+/// the host keeps default shared-syntax resolution), the cargo target directory
+/// polint pins for repo-local Rust, and the toolchain override when one is set.
 fn apply_local_rule_host_env(command: &mut ProcessCommand, cache_layout: &CacheLayout) {
-    command
-        .env(POLINT_CACHE_DIR_ENV, cache_layout.root())
-        .env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
+    if std::env::var_os(POLINT_CACHE_DIR_ENV).is_some_and(|value| !value.is_empty()) {
+        command.env(POLINT_CACHE_DIR_ENV, cache_layout.root());
+    }
+    command.env("CARGO_TARGET_DIR", cache_layout.rules_target_dir());
     crate::jobs::apply_to_command(command);
     crate::snapshot_protocol::point_host_at_this_engine(command);
     if let Ok(toolchain) = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)

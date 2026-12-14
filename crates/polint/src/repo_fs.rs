@@ -1206,6 +1206,7 @@ pub(crate) fn write_file_atomic_no_symlink(
 /// and atomic writes. On Unix, every operation uses `openat`/`renameat`/`unlinkat`
 /// relative to the opened directory file descriptor with `O_NOFOLLOW`, avoiding
 /// repeated ancestor `stat`/`readlink`/`canonicalize` traversal per file.
+#[derive(Debug)]
 pub(crate) struct VerifiedDir {
     #[cfg(unix)]
     dir: fs::File,
@@ -1280,11 +1281,153 @@ impl VerifiedDir {
         Ok(Self { path: canonical })
     }
 
+    pub(crate) fn metadata(&self) -> std::io::Result<fs::Metadata> {
+        #[cfg(unix)]
+        {
+            self.dir.metadata()
+        }
+        #[cfg(not(unix))]
+        {
+            fs::symlink_metadata(&self.path)
+        }
+    }
+
+    pub(crate) fn open_child_dir(&self, dir_name: &str) -> Result<Option<Self>, RepoFileReadError> {
+        validate_direct_child_name(dir_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+
+            match rustix::fs::openat(
+                &self.dir,
+                dir_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => Ok(Some(Self {
+                    dir: fs::File::from(fd),
+                })),
+                Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
+                Err(error) if error == rustix::io::Errno::LOOP => {
+                    Err(RepoFileReadError::EscapesRepo)
+                }
+                Err(error) if error == rustix::io::Errno::NOTDIR => {
+                    Err(RepoFileReadError::NotDirectory)
+                }
+                Err(_) => Err(RepoFileReadError::Metadata),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(dir_name);
+            let metadata = match fs::symlink_metadata(&child) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(RepoFileReadError::Metadata),
+            };
+            if metadata.file_type().is_symlink() {
+                return Err(RepoFileReadError::EscapesRepo);
+            }
+            if !metadata.is_dir() {
+                return Err(RepoFileReadError::NotDirectory);
+            }
+            Ok(Some(Self { path: child }))
+        }
+    }
+
+    pub(crate) fn create_private_child_dir(
+        &self,
+        dir_name: &str,
+    ) -> Result<Self, RepoFileReadError> {
+        validate_direct_child_name(dir_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::Mode;
+
+            match rustix::fs::mkdirat(&self.dir, dir_name, Mode::RWXU) {
+                Ok(()) => {}
+                Err(error) if error == rustix::io::Errno::EXIST => {}
+                Err(_) => return Err(RepoFileReadError::CreateDir),
+            }
+            self.open_child_dir(dir_name)?
+                .ok_or(RepoFileReadError::CreateDir)
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(dir_name);
+            if let Err(error) = fs::create_dir(&child)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(RepoFileReadError::CreateDir);
+            }
+            self.open_child_dir(dir_name)?
+                .ok_or(RepoFileReadError::CreateDir)
+        }
+    }
+
+    pub(crate) fn open_private_append_file(
+        &self,
+        file_name: &str,
+    ) -> Result<fs::File, RepoFileReadError> {
+        validate_direct_child_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+
+            let fd = rustix::fs::openat(
+                &self.dir,
+                file_name,
+                OFlags::RDWR
+                    | OFlags::APPEND
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|error| {
+                if error == rustix::io::Errno::LOOP {
+                    RepoFileReadError::EscapesRepo
+                } else {
+                    RepoFileReadError::Write
+                }
+            })?;
+            Ok(fs::File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            // Shared syntax is Unix-only today; enabling it on Windows will
+            // also require `FILE_WRITE_DATA` for `File::set_len(0)` resets.
+            let target = self.path.join(file_name);
+            if let Ok(metadata) = fs::symlink_metadata(&target)
+                && metadata.file_type().is_symlink()
+            {
+                return Err(RepoFileReadError::EscapesRepo);
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(&target)
+                .map_err(|_| RepoFileReadError::Write)
+        }
+    }
+
     pub(crate) fn read_file_with_limit(
         &self,
         file_name: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, RepoFileReadError> {
+        self.read_recent_file_if(file_name, max_bytes, None, Some)
+    }
+
+    pub(crate) fn read_recent_file_if<T>(
+        &self,
+        file_name: &str,
+        max_bytes: u64,
+        touch_after: Option<std::time::Duration>,
+        parse: impl FnOnce(Vec<u8>) -> Option<T>,
+    ) -> Result<Option<T>, RepoFileReadError> {
         validate_direct_child_name(file_name)?;
         #[cfg(unix)]
         {
@@ -1293,7 +1436,7 @@ impl VerifiedDir {
             let fd = match rustix::fs::openat(
                 &self.dir,
                 file_name,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
                 Mode::empty(),
             ) {
                 Ok(fd) => fd,
@@ -1320,10 +1463,23 @@ impl VerifiedDir {
             if bytes.len() as u64 > max_bytes {
                 return Err(RepoFileReadError::TooLarge { max_bytes });
             }
-            Ok(Some(bytes))
+            let Some(parsed) = parse(bytes) else {
+                return Ok(None);
+            };
+            if let Some(interval) = touch_after
+                && let Ok(modified) = metadata.modified()
+                && modified.elapsed().is_ok_and(|age| age >= interval)
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() == 1 {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+            }
+            Ok(Some(parsed))
         }
         #[cfg(not(unix))]
         {
+            let _ = touch_after;
             let target = self.path.join(file_name);
             let metadata = match fs::symlink_metadata(&target) {
                 Ok(metadata) => metadata,
@@ -1336,7 +1492,7 @@ impl VerifiedDir {
             if !metadata.is_file() {
                 return Err(RepoFileReadError::NotFile);
             }
-            read_file_with_limit(&target, max_bytes).map(Some)
+            Ok(parse(read_file_with_limit(&target, max_bytes)?))
         }
     }
 
@@ -1344,6 +1500,14 @@ impl VerifiedDir {
         &self,
         file_name: &str,
         contents: &[u8],
+    ) -> Result<(), RepoFileReadError> {
+        self.write_parts_atomic(file_name, &[contents])
+    }
+
+    pub(crate) fn write_parts_atomic(
+        &self,
+        file_name: &str,
+        parts: &[&[u8]],
     ) -> Result<(), RepoFileReadError> {
         validate_direct_child_name(file_name)?;
         #[cfg(unix)]
@@ -1376,9 +1540,11 @@ impl VerifiedDir {
                 .unwrap_or(Err(RepoFileReadError::Write))?;
             let mut temp_file = fs::File::from(temp_fd);
             let write_result = (|| {
-                temp_file
-                    .write_all(contents)
-                    .map_err(|_| RepoFileReadError::Write)?;
+                for part in parts {
+                    temp_file
+                        .write_all(part)
+                        .map_err(|_| RepoFileReadError::Write)?;
+                }
                 rustix::fs::renameat(&self.dir, temp_name.as_str(), &self.dir, file_name)
                     .map_err(|_| RepoFileReadError::Persist)
             })();
@@ -1390,23 +1556,42 @@ impl VerifiedDir {
         #[cfg(not(unix))]
         {
             let target = self.path.join(file_name);
-            write_file_atomic_in_existing_dir(&self.path, &target, contents, false, None)
+            write_file_atomic_in_existing_dir(&self.path, &target, &parts.concat(), false, None)
                 .map(|_| ())
         }
     }
 
     pub(crate) fn remove_file(&self, file_name: &str) {
+        let _ = self.remove_file_checked(file_name);
+    }
+
+    pub(crate) fn remove_file_checked(&self, file_name: &str) -> bool {
         if validate_direct_child_name(file_name).is_err() {
-            return;
+            return false;
         }
         #[cfg(unix)]
         {
             use rustix::fs::AtFlags;
-            let _ = rustix::fs::unlinkat(&self.dir, file_name, AtFlags::empty());
+            rustix::fs::unlinkat(&self.dir, file_name, AtFlags::empty()).is_ok()
         }
         #[cfg(not(unix))]
         {
-            let _ = fs::remove_file(self.path.join(file_name));
+            fs::remove_file(self.path.join(file_name)).is_ok()
+        }
+    }
+
+    pub(crate) fn remove_empty_dir(&self, dir_name: &str) -> bool {
+        if validate_direct_child_name(dir_name).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::AtFlags;
+            rustix::fs::unlinkat(&self.dir, dir_name, AtFlags::REMOVEDIR).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            fs::remove_dir(self.path.join(dir_name)).is_ok()
         }
     }
 }

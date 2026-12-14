@@ -78,6 +78,12 @@ tree-sitter = { workspace = true, optional = true }
 [build-dependencies]
 cc.workspace = true
 
+# macOS arm64: `sha2` gates its ARMv8 hardware SHA-256 backend behind `asm`
+# (which pulls in Unix-only `sha2-asm`), accelerating shared-syntax source and
+# record hashing without affecting thin-SDK or Windows builds.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+sha2 = { workspace = true, optional = true, features = ["asm"] }
+
 # Unix-only: src/measure.rs reads getrusage(RUSAGE_SELF).ru_maxrss for
 # peak RSS. Windows uses K32GetProcessMemoryInfo (kernel32) with no crate dependency.
 # Direct promotion of an already-vetted transitive dep (present in Cargo.lock).

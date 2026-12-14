@@ -39,6 +39,7 @@ fn polint_cmd() -> Command {
     );
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
+    command.env("POLINT_FACT_CACHE", "local");
     command
 }
 

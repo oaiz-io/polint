@@ -13,6 +13,19 @@
     "root": {
       "type": "string"
     },
+    "shared_syntax": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "family_path", "budget_bytes", "charged_bytes", "family_bytes", "family_files"],
+      "properties": {
+        "root": { "type": "string" },
+        "family_path": { "type": "string" },
+        "budget_bytes": { "type": "integer", "minimum": 1 },
+        "charged_bytes": { "type": "integer", "minimum": 0 },
+        "family_bytes": { "type": "integer", "minimum": 0 },
+        "family_files": { "type": "integer", "minimum": 0 }
+      }
+    },
     "categories": {
       "type": "array",
       "items": {
