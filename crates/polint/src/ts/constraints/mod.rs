@@ -77,6 +77,41 @@ pub(crate) enum FlowVar {
     Prim,
 }
 
+/// Possible built-in effects survive binding copies and destructuring.
+/// These labels only invalidate targets. They cannot establish a callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Intrinsic {
+    Global,
+    Object,
+    PropertyWrite,
+    Reflect,
+    Set,
+    ReflectApply,
+    Call,
+    Apply,
+    ArrayMutation,
+}
+
+impl Intrinsic {
+    fn member(field: &str, has: impl Fn(Self) -> bool) -> Option<Self> {
+        Some(match field {
+            "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
+            "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
+            "exact:assign" | "exact:defineProperties" if has(Intrinsic::Object) => {
+                Intrinsic::PropertyWrite
+            }
+            "exact:defineProperty" | "exact:setPrototypeOf"
+                if has(Intrinsic::Object) || has(Intrinsic::Reflect) =>
+            {
+                Intrinsic::PropertyWrite
+            }
+            "exact:set" if has(Intrinsic::Reflect) => Intrinsic::Set,
+            "exact:apply" if has(Intrinsic::Reflect) => Intrinsic::ReflectApply,
+            _ => return None,
+        })
+    }
+}
+
 /// An object allocated by a file's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum FlowObject {
@@ -173,6 +208,8 @@ pub(crate) struct TsValueFlows {
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
     pub(crate) rewritten: Vec<FlowVar>,
+    /// Builtins whose possible writes follow value-flow links.
+    pub(crate) intrinsic_roots: Vec<(FlowVar, Intrinsic)>,
     /// The binding of a parameter, with the methods its function calls on
     /// it unconditionally. An outside instance without each of them is not
     /// read through it.
@@ -203,6 +240,7 @@ pub(crate) struct FunctionExtent {
     pub(crate) rests: Range<usize>,
     pub(crate) required: Range<usize>,
     pub(crate) rewritten: Range<usize>,
+    pub(crate) intrinsic_roots: Range<usize>,
     pub(crate) temps: Range<u32>,
     /// The bindings declared in the function, by symbol, ascending. Nothing
     /// outside the extent reads or writes them.

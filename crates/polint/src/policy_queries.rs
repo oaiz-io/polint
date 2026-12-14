@@ -1004,7 +1004,17 @@ fn reassignment_between(
             .iter()
             .any(|id| place_by_id(db, *id).is_some_and(|p| roots.contains(&p.root)))
     });
-    let mut answer = Reassignment::None;
+    // A nested body can run implicitly, for instance through a getter
+    // or a coercion. Its write need not have an explicit call operation
+    // between the guard and event in this body's MIR.
+    let mut answer = if roots
+        .iter()
+        .any(|root| index.has_nonlocal_write(candidate.body, root))
+    {
+        Reassignment::Unknown
+    } else {
+        Reassignment::None
+    };
     for (position, operation) in operations.iter().enumerate() {
         if position == start || position == end {
             continue;
@@ -1262,6 +1272,10 @@ struct GuardOutcomeIndex<'a> {
     /// MIR operations per body, in evaluation order.
     operations: BTreeMap<MirBodyId, Vec<&'a MirOperation>>,
     captures: BTreeMap<MirBodyId, BTreeSet<PlaceId>>,
+    /// Assignments to names outside a TS body's own parameters and locals.
+    /// Index by file and name so sibling functions don't affect local roots.
+    free_writes: BTreeMap<FileId, BTreeMap<&'a str, Vec<u32>>>,
+    ts_spans: BTreeMap<MirBodyId, &'a crate::core::Span>,
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
     /// Unsupported writes such as destructuring with no known set of roots.
     unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
@@ -1281,13 +1295,29 @@ impl<'a> GuardOutcomeIndex<'a> {
                 .push(operation);
         }
         let mut captures = BTreeMap::<MirBodyId, BTreeSet<PlaceId>>::new();
+        let mut free_writes = BTreeMap::<FileId, BTreeMap<&str, Vec<u32>>>::new();
+        let mut ts_spans = BTreeMap::new();
         for body in db.mir_bodies() {
             if let Some(steps) = operations.get_mut(&body.id) {
                 if body.language.is_ts_family() {
                     // TS ordinals are source offsets. The lowering stream
                     // evaluates argument writes before invoking the call.
                     steps.sort_by_key(|operation| operation.id);
+                    ts_spans.insert(body.id, &body.span);
                     for step in steps {
+                        // Free assignment destinations are lowered as globals,
+                        // even when a lexical ancestor owns the binding.
+                        if let Some((id, Some(_))) = assigned_place_and_value(step)
+                            && let Some(place) = place_by_id(db, id)
+                            && let PlaceRoot::Global { name, .. } = &place.root
+                        {
+                            free_writes
+                                .entry(body.file)
+                                .or_default()
+                                .entry(name)
+                                .or_default()
+                                .push(step.span.start_byte);
+                        }
                         if let Some((
                             _,
                             Some(MirValue::Closure {
@@ -1325,6 +1355,8 @@ impl<'a> GuardOutcomeIndex<'a> {
         Self {
             operations,
             captures,
+            free_writes,
+            ts_spans,
             blocks: cfg_blocks_by_operation(db),
             unknown_writes: db
                 .unsupported_semantics()
@@ -1338,6 +1370,29 @@ impl<'a> GuardOutcomeIndex<'a> {
                 .collect(),
             successors,
             condition_edges,
+        }
+    }
+
+    fn has_nonlocal_write(&self, body: MirBodyId, root: &PlaceRoot) -> bool {
+        let Some(span) = self.ts_spans.get(&body) else {
+            return false;
+        };
+        let Some(writes) = self.free_writes.get(&span.file) else {
+            return false;
+        };
+        match root {
+            PlaceRoot::Local { name, .. }
+            | PlaceRoot::Parameter {
+                name: Some(name), ..
+            } => writes.get(name.as_str()).is_some_and(|offsets| {
+                offsets
+                    .iter()
+                    .any(|offset| (span.start_byte..span.end_byte).contains(offset))
+            }),
+            PlaceRoot::Global { name, .. } | PlaceRoot::Unknown { evidence: name } => {
+                writes.contains_key(name.as_str())
+            }
+            _ => false,
         }
     }
 

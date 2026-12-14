@@ -1449,12 +1449,22 @@ export function update(x) { switch(0){default:op(++x);break; case guard(x):break
 export function direct(x,y) { guard(x); op(x=y); }
 export function after(x,y) { guard(x); op(x); x=y; }
 export function captured(x,y) { switch(0){default:op(x);break; case guard(x):case (()=>{x=y})():break;} }
+export function declared(x,y) { function rebind(){x=y} guard(x); rebind(); op(x); }
+export function method(x,y) { const o={m(){x=y}}; guard(x); o.m(); op(x); }
+export function instance(x,y) { class K {m(){x=y}} guard(x); new K().m(); op(x); }
+export function argument(x,y) { function rebind(){x=y} guard(x); op(x,rebind()); }
+export function shadow(x,y) { function rebind(x){x=y} guard(x); rebind(y); op(x); }
+export function getter(x,y) { const o={get z(){x=y;return 1}}; guard(x); o.z; op(x); }
+export function implicit(x,y) { guard(x); `${{toString(){x=y;return ""}}}`; op(x); }
+let shared=1; function change(){shared=2}
+export function outer() { guard(shared); change(); op(shared); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
 #[polint::rule(id = "local/boundary", description = "Check identity", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
     let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    query.max_paths = 32;
     query.argument_binding = Some(ArgumentBinding::new(0,0));
     for hit in control.guard_outcomes(query) {
         ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
@@ -1483,7 +1493,15 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "16 Unknown",
             "17 Violation",
             "18 Covered",
-            "19 Unknown"
+            "19 Unknown",
+            "20 Unknown",
+            "21 Unknown",
+            "22 Unknown",
+            "23 Unknown",
+            "24 Covered",
+            "25 Unknown",
+            "26 Unknown",
+            "28 Unknown"
         ]
     );
 }
@@ -1940,5 +1958,67 @@ export function covered() { localGuard(); try {} finally {cleanup()} save(); }
     assert_eq!(
         outcomes,
         ["03 Unknown", "04 Unknown", "05 Violation", "06 Covered"]
+    );
+}
+
+#[test]
+fn stored_property_writers_follow_heap_slots_and_function_arguments() {
+    let calls = edges(
+        r#"function spread() {}
+function collection() {}
+function parameter() {}
+function returned() {}
+function receiver() {}
+function bound() {}
+function reflect() {}
+function array() {}
+function stable() {}
+function fresh() {}
+function identity(x) { return x; }
+export function App() {
+    return <button onClick={() => {
+        const a = [spread]; const o = {w: Reflect.set}; const p = {...o};
+        p.w(a, 0, fresh); a[0]();
+        const b = [collection]; const m = new Map([["w", Reflect.set]]);
+        m.get("w")(b, 0, fresh); b[0]();
+        const c = [parameter]; function invoke(x) { x.w(c, 0, fresh); }
+        invoke(o); c[0]();
+        const d = [returned]; identity(Object.assign)(d, {0: fresh}); d[0]();
+        const e = [receiver]; identity(Reflect.set)({}, 0, fresh, e); e[0]();
+        const h = [bound]; const z = {w: Reflect.set.bind(null, h)};
+        const copy = {...z}; copy.w(0, fresh); h[0]();
+        const i = [reflect]; function assign(x) { x.set(i, 0, fresh); }
+        assign(Reflect); i[0]();
+        const j = [array]; function fill(x) { x.w.call(j, fresh); }
+        fill({w:j.fill}); j[0]();
+        const keep = [stable]; identity(keep); keep[0]();
+    }}/>;
+}"#,
+        &[],
+    );
+    for name in [
+        "spread",
+        "collection",
+        "parameter",
+        "returned",
+        "receiver",
+        "bound",
+        "reflect",
+        "array",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
     );
 }

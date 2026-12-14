@@ -15,21 +15,6 @@ pub(super) struct BoundValue {
 /// no string key names it.
 const SYMBOL_PROPERTY: &str = "\u{0}symbol";
 
-/// Possible built-in effects survive binding copies and destructuring.
-/// These labels only invalidate targets. They cannot establish a callee.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Intrinsic {
-    Global,
-    Object,
-    PropertyWrite,
-    Reflect,
-    Set,
-    ReflectApply,
-    Call,
-    Apply,
-    ArrayMutation,
-}
-
 fn is_array_mutator(field: &str) -> bool {
     static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
     FIELDS
@@ -50,6 +35,7 @@ impl Lowerer<'_> {
     pub(super) fn intrinsic_value(&mut self, kind: Intrinsic) -> FlowVar {
         let value = self.temp();
         self.copy(value, FlowVar::Open);
+        self.flows.intrinsic_roots.push((value, kind));
         self.intrinsics.insert(value, kind);
         value
     }
@@ -72,28 +58,17 @@ impl Lowerer<'_> {
                 }
             }
         }
-        let kind = match field {
-            "exact:Reflect" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Reflect,
-            "exact:Object" if self.has_intrinsic(base, Intrinsic::Global) => Intrinsic::Object,
-            "exact:assign" | "exact:defineProperties"
-                if self.has_intrinsic(base, Intrinsic::Object) =>
-            {
-                Intrinsic::PropertyWrite
+        let kind = match Intrinsic::member(field, |kind| self.has_intrinsic(base, kind)) {
+            Some(kind) => kind,
+            None if field == "exact:apply" => Intrinsic::Apply,
+            None if field == "exact:call" => Intrinsic::Call,
+            None if is_array_mutator(field) => {
+                self.flows
+                    .intrinsic_roots
+                    .push((dst, Intrinsic::ArrayMutation));
+                Intrinsic::ArrayMutation
             }
-            "exact:defineProperty" | "exact:setPrototypeOf"
-                if self.has_intrinsic(base, Intrinsic::Object)
-                    || self.has_intrinsic(base, Intrinsic::Reflect) =>
-            {
-                Intrinsic::PropertyWrite
-            }
-            "exact:set" if self.has_intrinsic(base, Intrinsic::Reflect) => Intrinsic::Set,
-            "exact:apply" if self.has_intrinsic(base, Intrinsic::Reflect) => {
-                Intrinsic::ReflectApply
-            }
-            "exact:apply" => Intrinsic::Apply,
-            "exact:call" => Intrinsic::Call,
-            _ if is_array_mutator(field) => Intrinsic::ArrayMutation,
-            _ => return,
+            None => return,
         };
         self.intrinsics.insert(dst, kind);
     }
@@ -466,6 +441,10 @@ impl Lowerer<'_> {
         match method.operation {
             Some(Operation::Bind) => {
                 self.copy(result, receiver);
+                // A stored bound method can be called where the prefix is
+                // no longer syntactically visible. Retain the possible write
+                // even if the eventual invocation is outside the package.
+                self.invalidate_receiver(receiver, arg(0), arguments.get(1..).unwrap_or_default());
                 self.bound_values.insert(
                     result,
                     BoundValue {

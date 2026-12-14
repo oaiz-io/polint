@@ -16,7 +16,7 @@ mod packages;
 use packages::Boundary;
 
 use super::copies::{Reaching, Substitutions};
-use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
+use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, Intrinsic, TsValueFlows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Obj {
@@ -2193,12 +2193,74 @@ impl<'a> Solve<'a> {
         true
     }
 
+    /// Follow the same heap, parameter and return links as the writer
+    /// value. A syntactic alias walk alone misses calls through collections
+    /// and helpers. An effect opens reads, never establishes a call target.
+    fn apply_intrinsic_writes(&mut self) {
+        let mut pending = Vec::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            for &(var, kind) in &flows.intrinsic_roots {
+                pending.push((self.index[&(file, var)], kind));
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut targets = BTreeSet::new();
+        while let Some((node, kind)) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert((node, kind)) {
+                continue;
+            }
+            pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
+            for load in &self.loads_by_base[node] {
+                let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
+                    continue;
+                };
+                if let Some(member) = Intrinsic::member(field, |base| base == kind) {
+                    pending.push((load.dst, member));
+                }
+            }
+            for call in &self.calls_by_callee[node] {
+                match kind {
+                    Intrinsic::ArrayMutation => targets.extend(call.receiver),
+                    Intrinsic::Set | Intrinsic::PropertyWrite => {
+                        // Reflect.set can use an explicit receiver. After
+                        // a spread any later argument can fill that slot.
+                        let args = &call.arguments;
+                        let spread = call.spread_from.unwrap_or(args.len()).min(args.len());
+                        if kind == Intrinsic::Set && spread > 3 {
+                            targets.insert(args[3]);
+                        } else {
+                            targets.extend(args.first());
+                            if spread == 0 || (kind == Intrinsic::Set && spread <= 3) {
+                                targets.extend(&args[spread..]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for node in targets {
+            self.edge(node, self.sink);
+            let tokens = self.sets[node].iter().collect::<Vec<_>>();
+            for token in tokens {
+                self.store(
+                    Store {
+                        src: node,
+                        field: self.rewritten,
+                    },
+                    token,
+                );
+            }
+        }
+    }
+
     fn finish(mut self) -> Vec<Described> {
         loop {
             // Imported names share an unknown token. A new identity link can
             // propagate a name even if it did not enqueue an ordinary token.
             let new_identity = self.package_calls();
-            if self.queue.is_empty() && !new_identity {
+            self.apply_intrinsic_writes();
+            if self.queue.is_empty() && !new_identity && !self.chains_changed {
                 break;
             }
             self.run();

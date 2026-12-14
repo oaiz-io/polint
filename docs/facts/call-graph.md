@@ -343,7 +343,10 @@ or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a
 possible write. Conditional overrides of array mutators and aliases of
 property writers such as `Object.assign` can leave a read open even if the
-graph only knows the original target.
+graph only knows the original target. A stored property writer follows
+the graph's argument, return and property links, including modeled
+collection values. This can rule out an exact claim without recovering
+the replacement function.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function

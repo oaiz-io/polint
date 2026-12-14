@@ -38,7 +38,8 @@ use oxc_span::{GetSpan, Span};
 
 use super::{
     CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, FunctionExtent,
-    GETTER_PREFIX, Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX, TsValueFlows,
+    GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX,
+    TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -216,7 +217,7 @@ struct Lowerer<'s> {
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
-    intrinsics: BTreeMap<FlowVar, platform::Intrinsic>,
+    intrinsics: BTreeMap<FlowVar, Intrinsic>,
     intrinsic_fields: BTreeSet<Box<str>>,
     array_unions: BTreeMap<FlowVar, FlowVar>,
     classes: Vec<ClassFrame>,
@@ -322,6 +323,7 @@ impl Lowerer<'_> {
             rests: flows.rests.len()..flows.rests.len(),
             required: flows.required.len()..flows.required.len(),
             rewritten: flows.rewritten.len()..flows.rewritten.len(),
+            intrinsic_roots: flows.intrinsic_roots.len()..flows.intrinsic_roots.len(),
             temps: self.next_temp..self.next_temp,
             locals: Vec::new(),
         }
@@ -342,6 +344,7 @@ impl Lowerer<'_> {
                 rests: start.rests.start..end.rests.end,
                 required: start.required.start..end.required.end,
                 rewritten: start.rewritten.start..end.rewritten.end,
+                intrinsic_roots: start.intrinsic_roots.start..end.intrinsic_roots.end,
                 temps: start.temps.start..end.temps.end,
                 locals: Vec::new(),
             },
@@ -1714,11 +1717,9 @@ impl Lowerer<'_> {
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
-                    "Object" => self.intrinsic_value(platform::Intrinsic::Object),
-                    "Reflect" => self.intrinsic_value(platform::Intrinsic::Reflect),
-                    "globalThis" | "window" | "self" => {
-                        self.intrinsic_value(platform::Intrinsic::Global)
-                    }
+                    "Object" => self.intrinsic_value(Intrinsic::Object),
+                    "Reflect" => self.intrinsic_value(Intrinsic::Reflect),
+                    "globalThis" | "window" | "self" => self.intrinsic_value(Intrinsic::Global),
                     "arguments" => self.arguments(Some(flow_span(reference.span))),
                     "module" => FlowVar::Module,
                     "exports" => FlowVar::Exports,

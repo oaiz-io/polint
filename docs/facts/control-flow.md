@@ -253,7 +253,12 @@ short-circuit expression can select either operand. For example, a guard
 on `flag ? y : x` does not prove that the argument was `x`.
 Even two identical arms can lose the identity proof. Writes during
 argument evaluation precede invocation, and an intervening call can
-change a binding captured by a closure. An optional guard call can
+change a binding captured by a closure. Assignments from nested functions,
+including declarations and methods, can make identity unknown even
+without an explicit intervening call. Getters and coercion can run code
+implicitly. A possible write in a body that never runs can therefore cost
+a proof. For a nonlocal name the check considers writes in the same file.
+An optional guard call can
 appear skippable even when its binding is always a function. This can
 produce a false violation.
 

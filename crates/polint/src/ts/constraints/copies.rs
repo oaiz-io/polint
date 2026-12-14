@@ -290,6 +290,10 @@ fn copy_function(
         .iter()
         .map(|&var| renaming.var(var))
         .collect::<Vec<_>>();
+    let intrinsic_roots = flows.intrinsic_roots[extent.intrinsic_roots.clone()]
+        .iter()
+        .map(|&(var, kind)| (renaming.var(var), kind))
+        .collect::<Vec<_>>();
     let copy = renaming.span(extent.span);
     let spans = renaming.spans;
     flows.temps = temps;
@@ -308,6 +312,7 @@ fn copy_function(
     flows.rests.extend(rests);
     flows.required.extend(required);
     flows.rewritten.extend(rewritten);
+    flows.intrinsic_roots.extend(intrinsic_roots);
     copy
 }
 
@@ -429,6 +434,7 @@ mod tests {
                 rests: 0..0,
                 required: 0..0,
                 rewritten: 0..0,
+                intrinsic_roots: 0..0,
             }],
             ..Default::default()
         }
