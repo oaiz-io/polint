@@ -1224,6 +1224,11 @@ impl<'a> Solve<'a> {
                         );
                         if field == self.enumerated_value {
                             self.enumerated.insert(dst);
+                        } else if field == self.callee_elements {
+                            // A direct a[k]() can select a mutator. Keep
+                            // the known functions as candidates of this
+                            // call while opening reads of fixed positions.
+                            self.array_mutations.insert(base);
                         }
                         self.loads_by_base[base].push(Load {
                             file,
@@ -2798,7 +2803,7 @@ impl<'a> Solve<'a> {
             if node == self.sink || node == self.export || !seen.insert(node) {
                 continue;
             }
-            if targets.contains(&node) {
+            if targets.contains(&node) || self.array_mutations.contains(&node) {
                 return None;
             }
             for store in &self.stores_by_base[node] {
@@ -2850,9 +2855,15 @@ impl<'a> Solve<'a> {
     /// links after stores through aliases have reached the receiver.
     /// The union cannot establish which element occupies this position.
     fn link_indexed_reads(&mut self) {
+        let computed_receivers = self
+            .indexed_reads
+            .iter()
+            .filter_map(|&(token, field, _)| (field == self.callee_elements).then_some(token))
+            .collect::<HashSet<_>>();
         for index in 0..self.indexed_reads.len() {
             let (token, field, dst) = self.indexed_reads[index];
             if (self.rewritten_objects[token as usize]
+                || computed_receivers.contains(&token)
                 || !self.initial_indices.contains(&(token, field)))
                 && let Some(&elements) = self.slots.get(&(token, self.elements))
             {

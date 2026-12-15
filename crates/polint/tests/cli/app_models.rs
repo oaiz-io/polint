@@ -3358,6 +3358,7 @@ fn computed_aliases_and_mutators_cannot_prove_a_stale_handler_guard() {
         r#"let k="x";const o={};Reflect.set(o,k,a);o.x.reverse();a[0]()"#,
         r#"let k="x";const o={};Object.defineProperty(o,k,{value:a});o.x.reverse();a[0]()"#,
         r#"let k="x";const b={m:localGuard};const o={[k]:b};o.x.m=fresh;b.m()"#,
+        r#"let k="reverse";a[k]();a[0]()"#,
         r#"let k="reverse";a[k].call(a);a[0]()"#,
         r#"let k="reverse";Reflect.apply(a[k],a,[]);a[0]()"#,
         r#"let k="reverse";Array.prototype[k].call(a);a[0]()"#,

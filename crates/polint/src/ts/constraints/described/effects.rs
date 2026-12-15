@@ -15,6 +15,47 @@ struct Aliases {
 }
 
 impl Aliases {
+    /// Replay aliases when a new projection is discovered. A dense
+    /// source can be shared by thousands of reads. Compare entire words
+    /// before recording any new bits in the destination's delta.
+    fn extend(&mut self, source: &TokenSet, universe: usize) -> bool {
+        let empty = self.delta.is_empty();
+        // The first word also holds the unknown and primitive tokens.
+        let objects = |word, bits: u64| {
+            if word == 0 {
+                bits & (u64::MAX << (PRIM + 1))
+            } else {
+                bits
+            }
+        };
+        match source {
+            TokenSet::Bits { words, .. } => {
+                for (word, &bits) in words.iter().enumerate() {
+                    let bits = objects(word, bits);
+                    if bits != 0
+                        && !matches!(&self.values, TokenSet::Bits { words, .. } if bits & !words[word] == 0)
+                    {
+                        self.add(word, bits, universe);
+                    }
+                }
+            }
+            TokenSet::Sparse { chunks, .. } => {
+                for &(word, bits) in chunks {
+                    let word = word as usize;
+                    self.add(word, objects(word, bits), universe);
+                }
+            }
+            TokenSet::Few(tokens) => {
+                for &token in tokens {
+                    if token > PRIM {
+                        self.add(token as usize / 64, 1 << (token % 64), universe);
+                    }
+                }
+            }
+        }
+        empty && !self.delta.is_empty()
+    }
+
     fn add(&mut self, word: usize, bits: u64, universe: usize) -> bool {
         let fresh = if let TokenSet::Bits { words, len } = &mut self.values {
             let fresh = bits & !words[word];
@@ -188,19 +229,22 @@ impl Solve<'_> {
                         links.follow(self, receiver, &read, &mut reads);
                     }
                 }
-                let mut values = aliases.remove(&read.dst).unwrap_or_default();
+                if slots.is_empty() {
+                    continue;
+                }
+                let mut values = std::mem::take(aliases.entry(read.dst).or_default());
                 for slot in slots.drain(..) {
                     dynamic[slot].push(read.dst);
                     // A computed result can itself be stored and read
                     // through another computed key. Replay prior aliases
                     // on a new link and forward later deltas below.
-                    let prior = aliases.get(&slot).into_iter().flat_map(|a| a.values.iter());
-                    for token in self.sets[slot].iter().chain(prior) {
-                        if token > PRIM
-                            && values.add(token as usize / 64, 1 << (token % 64), self.tokens.len())
-                        {
-                            pending.push_back(read.dst);
-                        }
+                    if values.extend(&self.sets[slot], self.tokens.len()) {
+                        pending.push_back(read.dst);
+                    }
+                    if let Some(prior) = aliases.get(&slot)
+                        && values.extend(&prior.values, self.tokens.len())
+                    {
+                        pending.push_back(read.dst);
                     }
                 }
                 aliases.insert(read.dst, values);
@@ -290,6 +334,27 @@ impl Solve<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_excludes_non_objects_and_records_only_new_values() {
+        for universe in [128, 8192] {
+            let mut source = TokenSet::default();
+            let mut aliases = Aliases::default();
+            for token in 0..=65 {
+                source.insert(token, universe);
+                if token == 2 {
+                    assert!(aliases.extend(&source, universe));
+                    assert_eq!(aliases.delta, [(0, 4)]);
+                    aliases.delta.clear();
+                }
+            }
+            assert!(aliases.extend(&source, universe));
+            assert_eq!(aliases.delta, [(0, u64::MAX << 3), (1, 3)]);
+            aliases.delta.clear();
+            assert!(!aliases.extend(&source, universe));
+            assert!(aliases.values.iter().eq(2..=65));
+        }
+    }
 
     #[test]
     fn only_new_aliases_enqueue_a_read_across_sparse_and_dense_sets() {

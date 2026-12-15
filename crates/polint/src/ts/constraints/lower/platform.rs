@@ -87,7 +87,7 @@ impl Lowerer<'_> {
                 // A computed method can select a mutator even when it
                 // is extracted and invoked later with a different this.
                 let effects = match field {
-                    DYNAMIC_VALUE | CALLEE_ELEMENTS => Some((true, None)),
+                    DYNAMIC_VALUE => Some((true, None)),
                     _ => array_effects(field),
                 };
                 let Some((moves, inserts)) = effects else {
