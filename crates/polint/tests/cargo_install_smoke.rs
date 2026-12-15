@@ -35,22 +35,21 @@ fn cargo_install_to_custom_prefix_runs_version() {
     let install_root = temp.path();
     let ws = workspace_root();
 
-    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(&ws).args([
-        "install",
-        "--locked",
-        "--path",
-        "crates/polint",
-        "--root",
-        install_root
-            .to_str()
-            .expect("install root path should be valid UTF-8 for cargo"),
-        "--force",
-    ]);
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
-        cmd.arg("--target-dir").arg(target_dir);
-    }
-    let status = cmd.status().expect("spawn cargo install");
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(&ws)
+        .args([
+            "install",
+            "--locked",
+            "--path",
+            "crates/polint",
+            "--root",
+            install_root
+                .to_str()
+                .expect("install root path should be valid UTF-8 for cargo"),
+            "--force",
+        ])
+        .status()
+        .expect("spawn cargo install");
     assert!(
         status.success(),
         "cargo install failed (run from workspace root with same layout as CI)",

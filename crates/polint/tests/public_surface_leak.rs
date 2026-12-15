@@ -229,16 +229,7 @@ fn probe_manifest_path() -> PathBuf {
 /// `tests/fixtures/public-surface-leak-probe/target/` and lets Cargo build caches preserve the
 /// probe's compiled dependencies across runs without contending on the workspace target lock.
 fn probe_target_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
-        let base = PathBuf::from(dir);
-        let base = if base.is_absolute() {
-            base
-        } else {
-            repo_root().join(base)
-        };
-        return base.join("public-surface-leak-probe");
-    }
-    repo_root().join("target").join("public-surface-leak-probe")
+    repo_root().join("target/public-surface-leak-probe")
 }
 
 fn sdk_mod_source() -> String {

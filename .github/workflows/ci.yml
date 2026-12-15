@@ -94,7 +94,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cache-key }}-${{ runner.arch }}
+          key: ${{ matrix.cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo clippy
         run: cargo clippy -p polint --all-targets ${{ matrix.args }} --locked -- -D warnings
       - name: cargo test (feature-aware library suite)
@@ -157,8 +158,8 @@ jobs:
       - name: Free hosted runner disk space
         run: |
           set -euo pipefail
-          avail_gb="$(df -BG --output=avail / | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 }')"
-          echo "Available root disk space: ${avail_gb} GiB"
+          avail_gb="$(df -BG --output=avail / | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 }' || true)"
+          echo "Available root disk space: ${avail_gb:-unknown} GiB"
           if [[ -z "${avail_gb}" || "${avail_gb}" -lt 30 ]]; then
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/share/boost /opt/ghc
           else
@@ -187,7 +188,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cache-key }}-${{ runner.arch }}
+          key: ${{ matrix.cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo test
         env:
@@ -257,8 +259,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ runner.arch }}
 
       - name: polyglot Go+TS canary
         run: >-
@@ -313,7 +313,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-install-${{ runner.arch }}
+          key: install-smoke-release-profile
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo install smoke (release install + --version)
         run: |
           set -euo pipefail

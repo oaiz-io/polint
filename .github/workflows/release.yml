@@ -170,10 +170,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Keep release artifact build caches isolated from dry-run caches.
-          key: release-${{ matrix.target }}-${{ runner.arch }}
+      # rust-toolchain.toml pins the active toolchain channel, so dtolnay/rust-toolchain@stable's
+      # `targets:` installs std on `stable` rather than the pinned toolchain used by cargo below.
+      - name: Ensure cross target std is installed
+        run: rustup target add ${{ matrix.target }}
 
       - name: Build polint
         run: cargo build --locked --release -p polint --target ${{ matrix.target }}
