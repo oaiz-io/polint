@@ -444,18 +444,20 @@ fn a_dev_rule_host_is_built_without_full_debug_info_unless_the_user_asks() {
     for setting in [
         r#"--config profile.dev.debug="line-tables-only""#,
         r#"--config profile.dev.package."*".debug=0"#,
-        "--config profile.dev.incremental=false",
         r#"--config profile.dev.package."*".incremental=false"#,
     ] {
         assert!(run.contains(setting), "missing `{setting}` in: {run}");
     }
+    assert!(
+        !run.contains("--config profile.dev.incremental="),
+        "dev rule host keeps incremental compilation for the edited rule package: {run}"
+    );
 
     let chosen = dev_rule_host_run_arguments(&[("CARGO_PROFILE_DEV_DEBUG", "2")]);
     assert!(
         !chosen.contains("debug="),
         "a debug level the user chose is never overridden: {chosen}"
     );
-    assert!(chosen.contains("--config profile.dev.incremental=false"));
     assert!(chosen.contains(r#"--config profile.dev.package."*".incremental=false"#));
 
     let incremental = dev_rule_host_run_arguments(&[("CARGO_PROFILE_DEV_INCREMENTAL", "true")]);

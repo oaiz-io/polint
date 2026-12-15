@@ -1398,16 +1398,15 @@ fn cargo_config_files(
 /// build, each paired with the profile key it sets.
 ///
 /// Cargo's stock `dev` profile compiles polint and every dependency with full
-/// debug info and writes per-package incremental compilation caches, which
-/// together make one host and its target directory several times larger than the
-/// code they hold. The local package keeps line tables, so a panic backtrace
-/// still names the file and line; dependencies keep their symbol names without
-/// debug info, and both the local package and its dependencies compile without
-/// incremental state unless the user overrides those settings.
-const DEV_PROFILE_DEFAULTS: [(&str, &str); 4] = [
+/// debug info and keeps incremental state for dependencies, which together make
+/// one host and its target directory several times larger than the code they
+/// hold. The local package keeps line tables, so a panic backtrace still names
+/// the file and line; dependencies keep their symbol names without debug info
+/// and compile without incremental state, which only pays off for code that is
+/// edited between builds.
+const DEV_PROFILE_DEFAULTS: [(&str, &str); 3] = [
     ("debug", r#"profile.dev.debug="line-tables-only""#),
     ("debug", r#"profile.dev.package."*".debug=0"#),
-    ("incremental", "profile.dev.incremental=false"),
     (
         "incremental",
         r#"profile.dev.package."*".incremental=false"#,
@@ -1419,35 +1418,76 @@ const DEV_PROFILE_DEFAULTS: [(&str, &str); 4] = [
 ///
 /// A default is left out whenever its key is already chosen by the user: in a
 /// `CARGO_PROFILE_DEV_*` variable, in any cargo config file cargo would merge, or
-/// in a manifest that could be the workspace root. A file that exists but cannot
-/// be read or parsed leaves every default out, because its choices are unknown.
+/// in a manifest that governs this package's workspace. A file that exists but
+/// cannot be read or parsed leaves every default out, because its choices are
+/// unknown.
 pub(crate) fn dev_profile_settings(rule_pkg_dir: &Path, repo_root: &Path) -> Vec<&'static str> {
     dev_profile_settings_with(rule_pkg_dir, repo_root, cargo_home(), |name| {
         std::env::var_os(name).is_some()
     })
 }
 
-pub(crate) fn dev_profile_settings_with(
+#[cfg(test)]
+pub(crate) fn dev_profile_settings_with_env(
     rule_pkg_dir: &Path,
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
     env_is_set: impl Fn(&str) -> bool,
 ) -> Vec<&'static str> {
-    let mut files = cargo_config_files(rule_pkg_dir, repo_root, cargo_home);
-    files.extend(rule_pkg_dir.ancestors().map(|dir| dir.join("Cargo.toml")));
+    dev_profile_settings_with(rule_pkg_dir, repo_root, cargo_home, env_is_set)
+}
+
+fn dev_profile_settings_with(
+    rule_pkg_dir: &Path,
+    repo_root: &Path,
+    cargo_home: Option<PathBuf>,
+    env_is_set: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
     let mut documents = Vec::new();
-    for file in files {
-        match std::fs::read_to_string(&file) {
-            Ok(text) => match text.parse::<toml::Table>() {
-                Ok(document) => documents.push(document),
-                Err(_) => return Vec::new(),
-            },
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(_) => return Vec::new(),
+    for file in cargo_config_files(rule_pkg_dir, repo_root, cargo_home) {
+        let Some(document) = read_optional_toml_table(&file) else {
+            return Vec::new();
+        };
+        if let Some(document) = document {
+            documents.push(document);
+        }
+    }
+    // Cargo resolves a package's workspace upward only until it reaches the
+    // nearest `[workspace]` (or an explicit `package.workspace` root). Stopping
+    // there ensures a standalone rule/extension package does not inherit
+    // `[profile.dev]` settings from an unrelated outer workspace manifest.
+    for dir in rule_pkg_dir.ancestors() {
+        let manifest = dir.join("Cargo.toml");
+        let Some(document) = read_optional_toml_table(&manifest) else {
+            return Vec::new();
+        };
+        let Some(document) = document else {
+            continue;
+        };
+        let is_workspace = document.contains_key("workspace");
+        let explicit_workspace = (dir == rule_pkg_dir)
+            .then(|| {
+                document
+                    .get("package")
+                    .and_then(|package| package.get("workspace"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
+        documents.push(document);
+        if let Some(workspace_rel) = explicit_workspace {
+            let workspace_manifest =
+                resolved_lexically(dir, Path::new(&workspace_rel)).join("Cargo.toml");
+            let Some(workspace_doc) = read_optional_toml_table(&workspace_manifest) else {
+                return Vec::new();
+            };
+            if let Some(workspace_doc) = workspace_doc {
+                documents.push(workspace_doc);
+            }
+            break;
+        }
+        if is_workspace {
+            break;
         }
     }
     DEV_PROFILE_DEFAULTS
@@ -1460,6 +1500,25 @@ pub(crate) fn dev_profile_settings_with(
         })
         .map(|(_, setting)| *setting)
         .collect()
+}
+
+/// Read and parse a TOML file that may legitimately be absent.
+///
+/// Returns `Some(Some(table))` on success, `Some(None)` when the path does not
+/// exist, and `None` when an existing file cannot be read or parsed.
+fn read_optional_toml_table(path: &Path) -> Option<Option<toml::Table>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.parse::<toml::Table>().ok().map(Some),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Some(None)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Whether one manifest or cargo config chooses `key` for the `dev` profile, for
@@ -1857,18 +1916,6 @@ mod tests {
             "the profile settings polint adds change the built artifact"
         );
 
-        let mut without_root_incremental = environment.clone();
-        without_root_incremental.profile_settings = vec![
-            r#"profile.dev.debug="line-tables-only""#,
-            r#"profile.dev.package."*".debug=0"#,
-            r#"profile.dev.package."*".incremental=false"#,
-        ];
-        assert_ne!(
-            build_fingerprint(root, &package, &with_profile_settings),
-            build_fingerprint(root, &package, &without_root_incremental),
-            "profile.dev.incremental=false participates in the build fingerprint"
-        );
-
         assert_ne!(
             build_fingerprint(root, &package, &environment_with("cargo_incremental", "0")),
             build_fingerprint(root, &package, &environment),
@@ -1890,7 +1937,6 @@ mod tests {
             vec![
                 r#"profile.dev.debug="line-tables-only""#,
                 r#"profile.dev.package."*".debug=0"#,
-                "profile.dev.incremental=false",
                 r#"profile.dev.package."*".incremental=false"#,
             ]
         );
@@ -1901,10 +1947,7 @@ mod tests {
         let temp = temp_dir("profile-user");
         let root = temp.path();
         let package = rule_package(root);
-        let incremental_only = vec![
-            "profile.dev.incremental=false",
-            r#"profile.dev.package."*".incremental=false"#,
-        ];
+        let incremental_only = vec![r#"profile.dev.package."*".incremental=false"#];
         let debug_only = vec![
             r#"profile.dev.debug="line-tables-only""#,
             r#"profile.dev.package."*".debug=0"#,
@@ -1936,7 +1979,7 @@ mod tests {
         assert_eq!(
             settings_in(&package, root, &[]),
             debug_only,
-            "a cargo config incremental choice suppresses both incremental defaults"
+            "a cargo config incremental choice suppresses the incremental default"
         );
         std::fs::remove_file(root.join(".cargo/config.toml")).expect("remove the config");
 
@@ -1948,7 +1991,7 @@ mod tests {
         assert_eq!(
             settings_in(&package, root, &[]),
             debug_only,
-            "a manifest's [profile.dev] incremental setting suppresses both incremental defaults"
+            "a manifest's [profile.dev] incremental setting suppresses the incremental default"
         );
         write(
             &package.join("Cargo.toml"),
@@ -1964,6 +2007,37 @@ mod tests {
         assert!(
             settings_in(&package, root, &[]).is_empty(),
             "a config whose choices cannot be read leaves every default out"
+        );
+    }
+
+    #[test]
+    fn a_standalone_workspace_package_ignores_parent_manifest_profiles() {
+        let temp = temp_dir("standalone-workspace");
+        let root = temp.path();
+        write(
+            &root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[profile.dev]\ndebug = 2\nincremental = true\n",
+        );
+        let standalone = rule_package(root);
+        assert_eq!(
+            settings_in(&standalone, root, &[]),
+            vec![
+                r#"profile.dev.debug="line-tables-only""#,
+                r#"profile.dev.package."*".debug=0"#,
+                r#"profile.dev.package."*".incremental=false"#,
+            ],
+            "a standalone [workspace] package does not inherit an outer workspace's [profile.dev]"
+        );
+
+        let member = root.join("member/.polint/rules");
+        write(
+            &member.join("Cargo.toml"),
+            "[package]\nname = \"member-rules\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&member.join("src/main.rs"), "fn main() {}\n");
+        assert!(
+            settings_in(&member, root, &[]).is_empty(),
+            "a package without its own [workspace] inherits the parent workspace's [profile.dev]"
         );
     }
 
