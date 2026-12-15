@@ -2507,6 +2507,9 @@ export function App() { return <>
         "accessor",
         "inherited",
         "dynamic",
+        // An unknown implementation of entries may return an escaped
+        // array from another handler. Check the spread alone below.
+        "stable",
     ] {
         assert!(
             calls.contains(&format!("{name} Conservative PointsTo")),
@@ -2519,6 +2522,14 @@ export function App() { return <>
             "{calls:?}"
         );
     }
+    let calls = edges(
+        r#"function stable() {} function fresh() {}
+export function App() { return <button onClick={()=>{
+    const a=[stable], box={__proto__:{items:a}};
+    const copy={...box}; copy.items?.fill(fresh); a[0]();
+}}/>; }"#,
+        &[],
+    );
     assert!(
         calls.contains(&"stable Exact PointsTo".to_owned()),
         "{calls:?}"
@@ -3071,7 +3082,7 @@ export function App(){return <>
 </>}
 "#;
     assert_uncertain_handler_guards(source, 4..=14);
-    for effect in ["t.a.tag=1", "t.a.slice().reverse()"] {
+    for effect in ["t.a.tag=1", "const b=[...t.a];b.reverse()"] {
         let control = format!(
             r#"function localGuard(){{}} function fresh(){{}}
 export function App(){{return <button onClick={{()=>{{const a=[localGuard,fresh],o={{sub:{{a}}}};let k="sub";const t=o[k];{effect};a[0]()}}}}/>}}"#
@@ -3167,4 +3178,56 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "16 Covered",
         ]
     );
+}
+
+#[test]
+fn mutations_on_unknown_receivers_can_move_escaped_array_elements() {
+    // Separate scans keep one unknown receiver from masking a missed effect
+    // of another method in the same package.
+    let handler = |statement: &str| {
+        format!(
+            r#"import {{mystery, save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
+}}}}/>}}"#
+        )
+    };
+    for statement in [
+        "mystery(a).unshift(fresh)",
+        "const b=mystery(a);b.fill(fresh)",
+        "Array.prototype.reverse.call(mystery(a))",
+        "Reflect.apply(Array.prototype.reverse,mystery(a),[])",
+        r#"Object.getOwnPropertyDescriptor(o,"a").value.reverse()"#,
+        r#"Object.fromEntries([["a",a]]).a.reverse()"#,
+        r#"Object.groupBy([a],()=>"x").x[0].reverse()"#,
+        r#"Map.groupBy([a],()=>"x").get("x")[0].reverse()"#,
+        "[a].with(0,a)[0].reverse()",
+        // A method called slice can also return its receiver.
+        "a.slice=()=>a;mystery(a).slice().reverse()",
+    ] {
+        let row = edges(&handler(statement), &[]);
+        assert!(
+            row.iter().any(|e| e == "localGuard Conservative PointsTo")
+                && !row.iter().any(|e| e.starts_with("localGuard Exact")),
+            "{statement} {row:?}"
+        );
+    }
+    assert_eq!(
+        guard_results(&handler("mystery(a).reverse()")),
+        ["04 Unknown"]
+    );
+    for statement in [
+        "mystery(a)",
+        "mystery([]).reverse()",
+        "mystery(a);const b=[];b.reverse()",
+        "mystery(a).push(fresh)",
+        "mystery(a);const b=[...a];b.reverse()",
+    ] {
+        let row = edges(&handler(statement), &[]);
+        assert!(
+            row.iter().any(|e| e == "localGuard Exact PointsTo"),
+            "{statement} {row:?}"
+        );
+    }
 }

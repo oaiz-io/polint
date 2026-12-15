@@ -184,7 +184,7 @@ Every result carries `reason` evidence naming what decided it:
 | `guard_missing` | Violation: no matching guard call in this function. |
 | `guard_not_ordered_before` | Violation: the only matching guard runs after the operation. |
 | `guard_does_not_dominate` | Violation: the guard runs on only some paths to the operation. |
-| `result_never_tested` | Violation: the guard ran but nothing tested its returned error. |
+| `result_never_tested` | Violation: the analysis found no branch testing the guard's returned error. |
 | `error_path_reaches_operation` | Violation: the error was tested but the error path falls through to the operation. |
 | `identity_mismatch` | Violation: the guard's argument and the operation's argument provably do not alias. |
 | `identity_reassigned` | Violation for a proven replacement, Unknown when the write might preserve the value. |
@@ -340,10 +340,12 @@ These are real limits of the model, not gaps in a particular run:
   that ends in one of them still "reaches" the operation and is reported as
   `error_path_reaches_operation`. This is a known false positive and the reason
   `require_checked_error` is opt-in.
-- **The nil test is syntactic.** Only a comparison against a literal nil is
-  recognised. `errors.Is(err, target)`, `err != nil || other`, and
-  `switch { case err != nil: }` are not, and answer
-  `unrecognized_error_test`.
+- **The nil test is syntactic.** A branch that tests the result directly
+  without a recognized nil comparison answers `unrecognized_error_test`.
+  More complex tests can hide the link to the result and cause a false
+  `result_never_tested` violation. In TypeScript this includes `if (!e)`
+  and `if (e === undefined || e === null)`. A direct `if (e == null)`
+  checks both null and undefined.
 - **Go block scope is not modelled.** Two `err` variables in nested scopes are
   the same place, so a shadowed rebinding answers `ambiguous_error_definition`
   rather than being called a different value.

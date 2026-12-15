@@ -663,6 +663,10 @@ struct Solve<'a> {
     rewritten: usize,
     /// By token: whether a store marked the object as [`REWRITTEN`].
     rewritten_objects: Vec<bool>,
+    /// Receivers of methods that can move existing array elements.
+    array_mutations: BTreeSet<usize>,
+    /// Values supplied by an outside caller, import or unknown call.
+    outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
     /// Functions with a node that have a rest parameter.
@@ -763,6 +767,8 @@ impl<'a> Solve<'a> {
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
+            array_mutations: BTreeSet::new(),
+            outside_inputs: Vec::new(),
             constructible: HashSet::new(),
             rests: HashSet::new(),
             constructors: Vec::new(),
@@ -1254,9 +1260,12 @@ impl<'a> Solve<'a> {
                     }
                 }
             }
-            for var in &flows.rewritten {
-                read.insert(*var);
-                let node = self.var(file, *var);
+            for &(var, kind) in &flows.rewritten {
+                read.insert(var);
+                let node = self.var(file, var);
+                if kind == super::Rewrite::ArraySlots {
+                    self.array_mutations.insert(node);
+                }
                 // The store holds nothing: it marks the objects it reaches.
                 self.stores_by_base[node].push(Store {
                     possible: false,
@@ -1347,6 +1356,7 @@ impl<'a> Solve<'a> {
                             {
                                 self.boundary.push((node, boundary));
                             }
+                            self.outside_inputs.push(node);
                             self.add_unknown(node);
                         }
                     }
@@ -1367,12 +1377,15 @@ impl<'a> Solve<'a> {
     fn open_signature(&mut self, file: u32, span: FlowSpan, params: u8, boundary: usize) {
         for position in 0..params {
             let param = self.var(file as usize, FlowVar::Param(span, position));
+            self.outside_inputs.push(param);
             self.add_unknown(param);
         }
         let this = self.var(file as usize, FlowVar::This(span));
+        self.outside_inputs.push(this);
         self.add_unknown(this);
         if self.rests.contains(&(file, span)) {
             let rest = self.var(file as usize, FlowVar::Rest(span));
+            self.outside_inputs.push(rest);
             self.add_unknown(rest);
         }
         let ret = self.var(file as usize, FlowVar::Return(span));
@@ -1550,6 +1563,7 @@ impl<'a> Solve<'a> {
                 for &src in call.receiver.iter().chain(&call.arguments) {
                     self.edge(src, self.sink);
                 }
+                self.outside_inputs.push(call.result);
                 self.add_unknown(call.result);
             }
             return;
@@ -2256,12 +2270,51 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// An open model signature alone is not evidence that an array
+    /// came back from outside. Follow actual inputs through value flow
+    /// and through properties of unknown objects, including descriptor
+    /// and collection reads. Only receivers with an unknown alternative
+    /// need this check. Concrete aliases already carry the write.
+    fn mutates_outside_array(&self) -> bool {
+        if !self
+            .array_mutations
+            .iter()
+            .any(|&node| self.sets[node].contains(UNKNOWN))
+        {
+            return false;
+        }
+        let mut visited = vec![false; self.sets.len()];
+        let mut pending = self.outside_inputs.clone();
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut visited[node], true) || !self.sets[node].contains(UNKNOWN) {
+                continue;
+            }
+            if self.array_mutations.contains(&node) {
+                return true;
+            }
+            pending.extend(&self.successors[node]);
+            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+        }
+        false
+    }
+
     /// By node: whether an unknown value reaches it that outside code
     /// writing a field of an object it holds does not explain. Every value
     /// follows the edges, so such a value reaches what its node reaches.
     fn plain_unknown_nodes(&self) -> Vec<bool> {
         let mut plain = vec![false; self.sets.len()];
         let mut work = self.plain_unknown.clone();
+        // An unknown receiver may be an array that escaped and came
+        // back. Moving its elements is a write by this package, so an
+        // indexed read cannot rely on outside code leaving it intact.
+        // Named properties and arrays kept local are unaffected.
+        if self.mutates_outside_array() {
+            work.extend(
+                self.indexed_reads
+                    .iter()
+                    .filter_map(|&(token, _, dst)| self.outside_writes(token).then_some(dst)),
+            );
+        }
         // A read from an object the package may have rewritten, or from one
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
@@ -2359,6 +2412,7 @@ impl<'a> Solve<'a> {
         }
         let mut seen = HashSet::new();
         let mut targets = BTreeSet::new();
+        let mut array_targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
         let mut reflective_reads = BTreeSet::new();
@@ -2382,7 +2436,7 @@ impl<'a> Solve<'a> {
                 if field.as_ref() == "exact:bind" {
                     for call in &self.calls_by_callee[load.dst] {
                         match kind {
-                            Intrinsic::ArrayMutation => targets.extend(call.candidates(0)),
+                            Intrinsic::ArrayMutation => array_targets.extend(call.candidates(0)),
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
                             Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                                 // A stored bound read can outlive the local
@@ -2430,7 +2484,7 @@ impl<'a> Solve<'a> {
             }
             for call in &self.calls_by_callee[node] {
                 match kind {
-                    Intrinsic::ArrayMutation => targets.extend(call.receiver),
+                    Intrinsic::ArrayMutation => array_targets.extend(call.receiver),
                     Intrinsic::ArrayInsert(first) => {
                         if let Some(receiver) = call.receiver {
                             let start = first.min(call.spread_from.unwrap_or(first));
@@ -2491,7 +2545,7 @@ impl<'a> Solve<'a> {
                 for method in call.candidates(0) {
                     for kind in effects.get(method).into_iter().flatten() {
                         match kind {
-                            Intrinsic::ArrayMutation => targets.extend(call.candidates(1)),
+                            Intrinsic::ArrayMutation => array_targets.extend(call.candidates(1)),
                             Intrinsic::PropertyWrite
                             | Intrinsic::Set
                             | Intrinsic::SetReceiver(_) => writes = true,
@@ -2557,6 +2611,8 @@ impl<'a> Solve<'a> {
         // A possible mutation of a computed value invalidates the
         // source objects. Joining their values into the result instead
         // would also propagate them to unrelated calls and heap slots.
+        self.array_mutations.extend(&array_targets);
+        targets.extend(array_targets);
         let (aliases, fields) = self.computed_mutations(dynamic, &targets);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.

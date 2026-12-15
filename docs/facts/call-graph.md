@@ -388,6 +388,14 @@ can also expose mutable objects through a shallow copy or an own getter.
 This includes nested reads such as `Reflect.get(o, k).items.reverse()`.
 The analysis follows the possible mutation through the `items` field
 without treating every property of `o` as a target of the call.
+An array passed to unknown code can come back as the receiver of
+`reverse`, `fill` or another method that changes existing positions.
+Such a call can weaken indexed reads of any escaped array in the package,
+even when the receiver at runtime is a different array. Appending with
+`push` alone does not move existing elements. Reversing a fresh spread
+copy keeps the original positions intact. A call to `slice()` can also
+reach an unknown method that returns its receiver, so reversing its
+result can weaken an indexed read of the original.
 The writer itself can come from an inherited getter, an object rest
 copy or a method extracted into a local variable. Following a possible
 write can weaken an edge even when the new target remains unknown.

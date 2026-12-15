@@ -211,6 +211,13 @@ pub(crate) struct FlowRequest {
     pub(crate) syntax: ImportSyntax,
 }
 
+/// Scope of a write whose individual destinations are not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rewrite {
+    Object,
+    ArraySlots,
+}
+
 /// The lowered value flow of one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TsValueFlows {
@@ -226,7 +233,7 @@ pub(crate) struct TsValueFlows {
     pub(crate) rests: Vec<FlowSpan>,
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
-    pub(crate) rewritten: Vec<FlowVar>,
+    pub(super) rewritten: Vec<(FlowVar, Rewrite)>,
     /// Builtins whose possible writes follow value-flow links.
     pub(crate) intrinsic_roots: Vec<(FlowVar, Intrinsic)>,
     /// The binding of a parameter, with the methods its function calls on

@@ -62,7 +62,7 @@ pub(super) fn factories(
     for (index, (var, _)) in flows.required.iter().enumerate() {
         note(*var, At::Required(index));
     }
-    for (index, var) in flows.rewritten.iter().enumerate() {
+    for (index, (var, _)) in flows.rewritten.iter().enumerate() {
         note(*var, At::Rewritten(index));
     }
 

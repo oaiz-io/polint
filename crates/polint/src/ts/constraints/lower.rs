@@ -39,7 +39,7 @@ use oxc_span::{GetSpan, Span};
 use super::described::SNAPSHOT_SOURCE;
 use super::{
     CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar,
-    FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction,
+    FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction, Rewrite,
     SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
@@ -417,7 +417,7 @@ impl Lowerer<'_> {
     /// taken for something only outside code could have put there.
     fn rewrite(&mut self, object: FlowVar) {
         if !matches!(object, FlowVar::Prim | FlowVar::Open | FlowVar::Sink) {
-            self.flows.rewritten.push(object);
+            self.flows.rewritten.push((object, Rewrite::Object));
         }
         self.sink(object);
     }

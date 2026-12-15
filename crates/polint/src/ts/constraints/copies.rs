@@ -288,7 +288,7 @@ fn copy_function(
         .collect::<Vec<_>>();
     let rewritten = flows.rewritten[extent.rewritten.clone()]
         .iter()
-        .map(|&var| renaming.var(var))
+        .map(|&(var, kind)| (renaming.var(var), kind))
         .collect::<Vec<_>>();
     let intrinsic_roots = flows.intrinsic_roots[extent.intrinsic_roots.clone()]
         .iter()

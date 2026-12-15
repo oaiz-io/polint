@@ -936,7 +936,8 @@ impl Lowerer<'_> {
         // A stored alias can change any numeric slot. Feed the
         // element union into known positions and leave reads open
         // even when we cannot see the array literal here.
-        self.rewrite(receiver);
+        self.flows.rewritten.push((receiver, Rewrite::ArraySlots));
+        self.sink(receiver);
         // An unknown receiver could refer to unrelated arrays. Avoid
         // synthesizing a numeric store through it. The solver links
         // indexed reads on the concrete rewritten tokens to their elements.
