@@ -334,6 +334,231 @@ fn go_syntax_layer_cache_payload_excludes_source_and_temp_paths() {
 }
 
 #[test]
+fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_changes() {
+    use crate::analysis_api::{
+        AnalysisCache, Digest, DisabledAnalysisCache, FileCacheKeyParts, FileCacheReadOutcome,
+        FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCachePrecision,
+        LayerCacheReadOutcome, LayerCacheWriteStatus,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingCache {
+        inner: crate::go::test_cache::FsAnalysisCache,
+        file_hits: AtomicUsize,
+        file_misses: AtomicUsize,
+        file_writes: AtomicUsize,
+    }
+
+    impl CountingCache {
+        fn new(inner: crate::go::test_cache::FsAnalysisCache) -> Self {
+            Self {
+                inner,
+                file_hits: AtomicUsize::new(0),
+                file_misses: AtomicUsize::new(0),
+                file_writes: AtomicUsize::new(0),
+            }
+        }
+
+        fn take_counts(&self) -> (usize, usize, usize) {
+            (
+                self.file_hits.swap(0, Ordering::SeqCst),
+                self.file_misses.swap(0, Ordering::SeqCst),
+                self.file_writes.swap(0, Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl AnalysisCache for CountingCache {
+        fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+            let outcome = self.inner.read_file_json(key);
+            match outcome.status {
+                FileCacheReadStatus::Hit => {
+                    self.file_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                FileCacheReadStatus::Miss | FileCacheReadStatus::InvalidEvicted => {
+                    self.file_misses.fetch_add(1, Ordering::SeqCst);
+                }
+                FileCacheReadStatus::Disabled => {}
+            }
+            outcome
+        }
+
+        fn write_file_json(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String> {
+            self.file_writes.fetch_add(1, Ordering::SeqCst);
+            self.inner.write_file_json(key, bytes)
+        }
+
+        fn read_layer_json(
+            &self,
+            key: &LayerCacheKeyParts,
+            validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+        ) -> LayerCacheReadOutcome {
+            self.inner.read_layer_json(key, validate)
+        }
+
+        fn write_layer_json(
+            &self,
+            key: &LayerCacheKeyParts,
+            output_digest: &Digest,
+            payload_digest: &Digest,
+            precision: LayerCachePrecision,
+            validation: &str,
+            payload: &[u8],
+        ) -> Result<LayerCacheWriteStatus, String> {
+            self.inner.write_layer_json(
+                key,
+                output_digest,
+                payload_digest,
+                precision,
+                validation,
+                payload,
+            )
+        }
+
+        fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
+            self.inner.payload_digest_for_json_bytes(payload)
+        }
+    }
+
+    let db_for = |source_b: &str| {
+        let mut db = LocalFactDb::new();
+        db.add_file(
+            PathBuf::from("src/a.go"),
+            "src/a.go".to_string(),
+            "package svc\nimport \"fmt\"\nfunc Alpha() { fmt.Println(\"ok\") }\n".to_string(),
+        );
+        db.add_file(
+            PathBuf::from("src/b.go"),
+            "src/b.go".to_string(),
+            source_b.to_string(),
+        );
+        db
+    };
+    let snapshot = |db: &LocalFactDb| {
+        serde_json::json!({
+            "packages": db.packages(),
+            "functions": db.functions(),
+            "imports": db.imports(),
+            "string_literals": db.string_literals(),
+            "go_types": db.go_types(),
+            "branches": db.branches(),
+            "tests": db.tests(),
+        })
+    };
+
+    let source_b_v1 =
+        "package svc\ntype Order struct{ ID string }\nfunc Beta() string { return \"beta-v1\" }\n";
+    let source_b_v2 = "package svc\ntype Order struct{ ID string }\nfunc BetaEdited() string { return \"beta-v2\" }\n";
+
+    let mut disabled_v1 = db_for(source_b_v1);
+    let baseline_v1 = analyze_with_plan_options_and_cache_stats(
+        &mut disabled_v1,
+        &DisabledAnalysisCache,
+        "cfg-disabled",
+        "rule-disabled",
+        "plan-disabled",
+        false,
+    );
+    let baseline_v1_facts = snapshot(&disabled_v1);
+
+    let cache_root = unique_cache_root();
+    let cache = CountingCache::new(crate::go::test_cache::FsAnalysisCache::new(
+        cache_root.join("analysis"),
+        true,
+    ));
+
+    // Cold run populates both the syntax layer and both per-file records.
+    let mut cold_db = db_for(source_b_v1);
+    let cold = analyze_with_plan_options_and_cache_stats(
+        &mut cold_db,
+        &cache,
+        "config-v1",
+        "rule-v1",
+        "plan-v1",
+        false,
+    );
+    assert_eq!(cold.diagnostics, baseline_v1.diagnostics);
+    assert_eq!(cold.output_digest, baseline_v1.output_digest);
+    assert_eq!(snapshot(&cold_db), baseline_v1_facts);
+    assert_eq!(cold.cache_stats.misses, 1);
+    assert_eq!(cold.cache_stats.writes, 1);
+    assert_eq!(cache.take_counts(), (0, 2, 2));
+    let initial_file_records = collect_files(&cache_root.join("analysis"));
+    assert_eq!(initial_file_records.len(), 2);
+
+    // Changing config, rule, and plan hits the syntax layer directly.
+    let mut warm_db = db_for(source_b_v1);
+    let warm = analyze_with_plan_options_and_cache_stats(
+        &mut warm_db,
+        &cache,
+        "config-v2",
+        "rule-v2",
+        "plan-v2",
+        false,
+    );
+    assert_eq!(warm.diagnostics, baseline_v1.diagnostics);
+    assert_eq!(warm.output_digest, baseline_v1.output_digest);
+    assert_eq!(snapshot(&warm_db), baseline_v1_facts);
+    assert_eq!(warm.cache_stats.hits, 1);
+    assert_eq!(warm.cache_stats.writes, 0);
+    assert_eq!(cache.take_counts(), (0, 0, 0));
+
+    // Forced layer miss with changed config, rule, and plan reuses both per-file records.
+    fs::remove_dir_all(cache_root.join("layers")).expect("remove layer cache");
+    let mut forced_miss_db = db_for(source_b_v1);
+    let forced_miss = analyze_with_plan_options_and_cache_stats(
+        &mut forced_miss_db,
+        &cache,
+        "config-v3",
+        "rule-v3",
+        "plan-v3",
+        false,
+    );
+    assert_eq!(forced_miss.diagnostics, baseline_v1.diagnostics);
+    assert_eq!(forced_miss.output_digest, baseline_v1.output_digest);
+    assert_eq!(snapshot(&forced_miss_db), baseline_v1_facts);
+    assert_eq!(forced_miss.cache_stats.misses, 1);
+    assert_eq!(forced_miss.cache_stats.writes, 1);
+    assert_eq!(cache.take_counts(), (2, 0, 0));
+    assert_eq!(
+        collect_files(&cache_root.join("analysis")),
+        initial_file_records
+    );
+
+    // Editing one source file invalidates the layer and only the edited file's record.
+    let mut disabled_v2 = db_for(source_b_v2);
+    let baseline_v2 = analyze_with_plan_options_and_cache_stats(
+        &mut disabled_v2,
+        &DisabledAnalysisCache,
+        "cfg-disabled",
+        "rule-disabled",
+        "plan-disabled",
+        false,
+    );
+    let baseline_v2_facts = snapshot(&disabled_v2);
+    assert_ne!(baseline_v2_facts, baseline_v1_facts);
+
+    let mut edited_db = db_for(source_b_v2);
+    let edited = analyze_with_plan_options_and_cache_stats(
+        &mut edited_db,
+        &cache,
+        "config-v4",
+        "rule-v4",
+        "plan-v4",
+        false,
+    );
+    assert_eq!(edited.diagnostics, baseline_v2.diagnostics);
+    assert_eq!(edited.output_digest, baseline_v2.output_digest);
+    assert_eq!(snapshot(&edited_db), baseline_v2_facts);
+    assert_eq!(edited.cache_stats.misses, 1);
+    assert_eq!(edited.cache_stats.writes, 1);
+    assert_eq!(cache.take_counts(), (1, 1, 1));
+    assert_eq!(collect_files(&cache_root.join("analysis")).len(), 3);
+
+    fs::remove_dir_all(cache_root).ok();
+}
+
+#[test]
 fn go_parallel_analysis_matches_sequential() {
     let source = r#"
 package payment

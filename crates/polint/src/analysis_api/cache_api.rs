@@ -133,6 +133,25 @@ impl LayerCacheKeyParts {
                 .unwrap_or_default()
         }
     }
+
+    /// Returns the ordered shared-syntax source digests produced by
+    /// [`Self::source_inputs`] when `shared` is enabled and every file in
+    /// `files` was portable with a unique relative path.
+    ///
+    /// Callers must check this instead of indexing `input_digests` directly:
+    /// local keys store non-shared `source_file` digests, and shared keys leave
+    /// `input_digests` empty whenever any path is duplicate or nonportable.
+    pub(crate) fn shared_source_digests(
+        &self,
+        shared: bool,
+        file_count: usize,
+    ) -> Option<&[Digest]> {
+        if shared && self.input_digests.len() == file_count {
+            Some(&self.input_digests)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,5 +324,85 @@ impl AnalysisCache for DisabledAnalysisCache {
             kind: DigestKind::LayerOutput,
             value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal_core::FileId;
+    use std::path::PathBuf;
+
+    fn sample_file(id: u32, path: &str, relative_path: &str, source: &str) -> SourceFile {
+        SourceFile::new(
+            FileId::from_raw(id),
+            PathBuf::from(path),
+            relative_path.to_string(),
+            Language::Go,
+            source.into(),
+            format!("short-digest-{id}"),
+        )
+    }
+
+    fn key_with_inputs(input_digests: Vec<Digest>) -> LayerCacheKeyParts {
+        LayerCacheKeyParts {
+            layer_kind: LayerCacheKind::GoSyntax,
+            provider_id: "polint.go.syntax".to_string(),
+            provider_version: "0.0.0".to_string(),
+            schema_version: "go-facts-test".to_string(),
+            parameter_digest: Digest::absent(DigestKind::ProviderParameters, "params"),
+            lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "lifecycle"),
+            config_digest: Digest::absent(DigestKind::Config, "config"),
+            toolchain_digest: Digest::absent(DigestKind::ToolInvocation, "toolchain"),
+            input_digests,
+        }
+    }
+
+    #[test]
+    fn shared_source_digests_preserve_file_order_for_unique_portable_inputs() {
+        let first = sample_file(0, "/repo/src/b.go", "src/b.go", "package b\n");
+        let second = sample_file(1, "/repo/src/a.go", "src/a.go", "package a\n");
+        let files = [&first, &second];
+
+        for parallel in [false, true] {
+            let shared_key =
+                key_with_inputs(LayerCacheKeyParts::source_inputs(&files, true, parallel));
+            let digests = shared_key
+                .shared_source_digests(true, files.len())
+                .expect("unique portable shared files expose precomputed digests");
+            assert_eq!(digests.len(), 2);
+            assert_eq!(digests[0].kind, DigestKind::SourceText);
+            assert_eq!(digests[0].value, first.shared_syntax_hash().unwrap());
+            assert_eq!(digests[1].value, second.shared_syntax_hash().unwrap());
+            assert!(
+                shared_key
+                    .shared_source_digests(false, files.len())
+                    .is_none()
+            );
+        }
+
+        let local_key = key_with_inputs(LayerCacheKeyParts::source_inputs(&files, false, false));
+        assert_eq!(local_key.input_digests.len(), 2);
+        assert!(
+            local_key
+                .shared_source_digests(false, files.len())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_source_digests_return_none_on_duplicate_or_nonportable_paths() {
+        let first = sample_file(0, "/repo/src/a.go", "src/a.go", "package first\n");
+        let duplicate = sample_file(1, "/repo/src/a.go", "src/a.go", "package second\n");
+        let nonportable = sample_file(2, "/outside/bad.go", "../bad.go", "package bad\n");
+
+        for files in [[&first, &duplicate], [&first, &nonportable]] {
+            for parallel in [false, true] {
+                let key =
+                    key_with_inputs(LayerCacheKeyParts::source_inputs(&files, true, parallel));
+                assert!(key.input_digests.is_empty());
+                assert!(key.shared_source_digests(true, files.len()).is_none());
+            }
+        }
     }
 }
