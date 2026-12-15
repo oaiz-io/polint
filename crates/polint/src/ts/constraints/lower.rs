@@ -1004,11 +1004,22 @@ impl Lowerer<'_> {
                 && let Some(local) = self.binding_local(id.symbol_id.get())
                 && let [init @ .., FlowRow::Copy { dst, src }] = &self.flows.rows[start..]
                 && *dst == local
-                && init
-                    .iter()
-                    .any(|row| matches!(row, FlowRow::Alloc {dst,..} if dst == src))
+                && matches!(src, FlowVar::Temp(_))
             {
-                fresh = Some(local);
+                // A platform allocation such as Object.create passes
+                // through a separate result temporary. A join with any
+                // other value cannot establish a fresh receiver.
+                let allocation = match self.copy_sources.get(src).map(Vec::as_slice) {
+                    None => src,
+                    Some([only]) => only,
+                    Some(_) => continue,
+                };
+                if init
+                    .iter()
+                    .any(|row| matches!(row, FlowRow::Alloc {dst,..} if dst == allocation))
+                {
+                    fresh = Some(local);
+                }
             }
         }
     }
