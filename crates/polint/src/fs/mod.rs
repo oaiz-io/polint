@@ -5,8 +5,11 @@ use crate::path_context::PathContextIndex;
 use crate::repo_fs::{self, RepoFileReadError};
 use anyhow::{Result, anyhow};
 use globset::GlobSet;
-use ignore::{WalkBuilder, WalkState};
+use ignore::{
+    DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState,
+};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +43,14 @@ pub(crate) fn discover_files_scoped(
     config: &LoadedConfig,
     scope: Option<&GlobSet>,
 ) -> Result<Vec<DiscoveredFile>> {
+    discover_files_scoped_with_jobs(config, scope, crate::jobs::resolved_job_count())
+}
+
+fn discover_files_scoped_with_jobs(
+    config: &LoadedConfig,
+    scope: Option<&GlobSet>,
+    jobs: usize,
+) -> Result<Vec<DiscoveredFile>> {
     let include = config.include_set()?;
     let exclude = config.exclude_set()?;
 
@@ -49,7 +60,9 @@ pub(crate) fn discover_files_scoped(
     // it gives up is already discarded by the sort below, so the discovered
     // set — and everything downstream of it — is unchanged. The thread count
     // is the resolved job budget, so the walk stays inside the same CPU cap
-    // as every other parallel stage.
+    // as every other parallel stage. Each worker accumulates surviving files
+    // in its own buffer and hands the buffer off once on exit, avoiding
+    // per-file lock contention across workers.
     let walker = WalkBuilder::new(&config.root)
         .hidden(false)
         .ignore(config.respect_gitignore)
@@ -57,82 +70,178 @@ pub(crate) fn discover_files_scoped(
         .git_exclude(config.respect_gitignore)
         .require_git(false)
         .parents(config.respect_gitignore)
-        .threads(crate::jobs::resolved_job_count())
+        .threads(jobs.max(1))
         .build_parallel();
 
-    let files = Mutex::new(Vec::new());
+    let buckets = Mutex::new(Vec::<Vec<DiscoveredFile>>::new());
     let failure = Mutex::new(None::<String>);
 
-    walker.run(|| {
-        let include = &include;
-        let exclude = &exclude;
-        let files = &files;
-        let failure = &failure;
-        let root = config.root.as_path();
+    let mut builder = DiscoveryVisitorBuilder {
+        root: config.root.as_path(),
+        include: &include,
+        exclude: &exclude,
+        scope,
+        buckets: &buckets,
+        failure: &failure,
+    };
+    walker.visit(&mut builder);
 
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    record_walk_failure(failure, error.to_string());
-                    return WalkState::Quit;
-                }
-            };
-            if !entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_file())
-            {
-                return WalkState::Continue;
-            }
-            let path = entry.path();
-            if Language::from_path(path) == Language::Unknown {
-                return WalkState::Continue;
-            }
-            let relative = match relative_path(root, path) {
-                Ok(relative) => relative,
-                Err(error) => {
-                    record_walk_failure(failure, error.to_string());
-                    return WalkState::Quit;
-                }
-            };
-            if !should_include_relative_path(include, exclude, &relative) {
-                return WalkState::Continue;
-            }
-            if let Some(scope) = scope
-                && !matches_any(scope, &relative)
-            {
-                return WalkState::Continue;
-            }
-            // Only entries that survive every filter reach the lock, so the
-            // shared vector is touched once per discovered source file rather
-            // than once per directory entry.
-            files.lock().expect(POISONED).push(DiscoveredFile {
-                path: path.to_path_buf(),
-                relative_path: relative,
-            });
-            WalkState::Continue
-        })
-    });
-
-    if let Some(message) = failure.into_inner().expect(POISONED) {
+    let failure = failure
+        .into_inner()
+        .map_err(|_| anyhow!(DISCOVERY_WORKER_PANICKED))?;
+    if let Some(message) = failure {
         return Err(anyhow!(message));
     }
 
-    let mut files = files.into_inner().expect(POISONED);
-    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    let buckets = buckets
+        .into_inner()
+        .map_err(|_| anyhow!(DISCOVERY_WORKER_PANICKED))?;
+    let mut files = merge_worker_buckets(buckets);
+    files.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     Ok(files)
 }
 
-const POISONED: &str = "file discovery worker panicked";
+const DISCOVERY_WORKER_PANICKED: &str = "file discovery worker panicked";
+
+struct DiscoveryVisitorBuilder<'a> {
+    root: &'a Path,
+    include: &'a GlobSet,
+    exclude: &'a GlobSet,
+    scope: Option<&'a GlobSet>,
+    buckets: &'a Mutex<Vec<Vec<DiscoveredFile>>>,
+    failure: &'a Mutex<Option<String>>,
+}
+
+impl<'s> ParallelVisitorBuilder<'s> for DiscoveryVisitorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(DiscoveryVisitor {
+            root: self.root,
+            include: self.include,
+            exclude: self.exclude,
+            scope: self.scope,
+            buckets: self.buckets,
+            failure: self.failure,
+            local_files: Vec::new(),
+            local_failure: None,
+            dot_slash_scratch: String::new(),
+        })
+    }
+}
+
+struct DiscoveryVisitor<'a> {
+    root: &'a Path,
+    include: &'a GlobSet,
+    exclude: &'a GlobSet,
+    scope: Option<&'a GlobSet>,
+    buckets: &'a Mutex<Vec<Vec<DiscoveredFile>>>,
+    failure: &'a Mutex<Option<String>>,
+    local_files: Vec<DiscoveredFile>,
+    local_failure: Option<String>,
+    dot_slash_scratch: String,
+}
+
+impl ParallelVisitor for DiscoveryVisitor<'_> {
+    fn visit(&mut self, entry: std::result::Result<DirEntry, IgnoreError>) -> WalkState {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                keep_lexicographically_smallest(&mut self.local_failure, error.to_string());
+                return WalkState::Quit;
+            }
+        };
+        if !entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_file())
+        {
+            return WalkState::Continue;
+        }
+        let path = entry.path();
+        if Language::from_path(path) == Language::Unknown {
+            return WalkState::Continue;
+        }
+        let relative = match relative_path_cow(self.root, path) {
+            Ok(relative) => relative,
+            Err(error) => {
+                keep_lexicographically_smallest(&mut self.local_failure, error.to_string());
+                return WalkState::Quit;
+            }
+        };
+        if !should_include_relative_path_with_scratch(
+            self.include,
+            self.exclude,
+            relative.as_ref(),
+            &mut self.dot_slash_scratch,
+        ) {
+            return WalkState::Continue;
+        }
+        if let Some(scope) = self.scope
+            && !matches_any_with_scratch(scope, relative.as_ref(), &mut self.dot_slash_scratch)
+        {
+            return WalkState::Continue;
+        }
+        let relative_path = relative.into_owned();
+        self.local_files.push(DiscoveredFile {
+            path: entry.into_path(),
+            relative_path,
+        });
+        WalkState::Continue
+    }
+}
+
+impl Drop for DiscoveryVisitor<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(message) = self.local_failure.take() {
+            record_walk_failure(self.failure, message);
+            return;
+        }
+        if !self.local_files.is_empty()
+            && let Ok(mut buckets) = self.buckets.lock()
+        {
+            buckets.push(std::mem::take(&mut self.local_files));
+        }
+    }
+}
+
+fn merge_worker_buckets(mut buckets: Vec<Vec<DiscoveredFile>>) -> Vec<DiscoveredFile> {
+    let Some(largest_idx) = buckets
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, bucket)| bucket.len())
+        .map(|(idx, _)| idx)
+    else {
+        return Vec::new();
+    };
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut merged = buckets.swap_remove(largest_idx);
+    if total > merged.len() {
+        merged.reserve(total - merged.len());
+        for bucket in buckets {
+            merged.extend(bucket);
+        }
+    }
+    merged
+}
+
+fn keep_lexicographically_smallest(slot: &mut Option<String>, message: String) {
+    match slot.as_ref() {
+        Some(existing) if *existing <= message => {}
+        _ => *slot = Some(message),
+    }
+}
 
 /// Keeps the lexicographically smallest failure so a parallel walk reports the
 /// same message on every run; the serial walk reported whichever error it
 /// reached first, which parallel traversal no longer defines.
 fn record_walk_failure(slot: &Mutex<Option<String>>, message: String) {
-    let mut slot = slot.lock().expect(POISONED);
-    match slot.as_ref() {
-        Some(existing) if *existing <= message => {}
-        _ => *slot = Some(message),
+    if let Ok(mut slot) = slot.lock() {
+        keep_lexicographically_smallest(&mut slot, message);
     }
 }
 
@@ -314,23 +423,63 @@ pub(crate) struct DiscoveredFile {
     pub(crate) relative_path: String,
 }
 
-fn matches_any(globs: &GlobSet, relative_path: &str) -> bool {
-    globs.is_match(relative_path) || globs.is_match(format!("./{relative_path}"))
+fn fill_dot_slash<'a>(scratch: &'a mut String, relative_path: &str) -> &'a str {
+    if scratch.starts_with("./") {
+        scratch.truncate(2);
+    } else {
+        scratch.clear();
+        scratch.push_str("./");
+    }
+    scratch.push_str(relative_path);
+    scratch.as_str()
 }
 
-pub(crate) fn should_include_relative_path(
+fn matches_any_with_scratch(
+    globs: &GlobSet,
+    relative_path: &str,
+    dot_slash_scratch: &mut String,
+) -> bool {
+    if globs.is_empty() {
+        return false;
+    }
+    if globs.is_match(relative_path) {
+        return true;
+    }
+    let dot_slash = fill_dot_slash(dot_slash_scratch, relative_path);
+    globs.is_match(dot_slash)
+}
+
+fn should_include_relative_path_with_scratch(
     include: &GlobSet,
     exclude: &GlobSet,
     relative_path: &str,
+    dot_slash_scratch: &mut String,
 ) -> bool {
-    matches_any(include, relative_path) && !matches_any(exclude, relative_path)
+    matches_any_with_scratch(include, relative_path, dot_slash_scratch)
+        && !matches_any_with_scratch(exclude, relative_path, dot_slash_scratch)
 }
 
-fn relative_path(root: &Path, path: &Path) -> Result<String> {
+#[cfg(test)]
+fn should_include_relative_path(include: &GlobSet, exclude: &GlobSet, relative_path: &str) -> bool {
+    let mut dot_slash_scratch = String::new();
+    should_include_relative_path_with_scratch(
+        include,
+        exclude,
+        relative_path,
+        &mut dot_slash_scratch,
+    )
+}
+
+fn relative_path_cow<'a>(root: &Path, path: &'a Path) -> Result<Cow<'a, str>> {
     let relative = path.strip_prefix(root).map_err(|_| FsError::StripPrefix {
         path: path.to_path_buf(),
     })?;
-    Ok(relative.to_string_lossy().replace('\\', "/"))
+    match relative.to_string_lossy() {
+        Cow::Borrowed(text) if !text.contains('\\') => Ok(Cow::Borrowed(text)),
+        Cow::Borrowed(text) => Ok(Cow::Owned(text.replace('\\', "/"))),
+        Cow::Owned(text) if !text.contains('\\') => Ok(Cow::Owned(text)),
+        Cow::Owned(text) => Ok(Cow::Owned(text.replace('\\', "/"))),
+    }
 }
 
 #[cfg(test)]
@@ -575,5 +724,301 @@ exclude = ["src/excluded.tsx", "src/vendor/**"]
             .iter()
             .map(|file| file.relative_path.as_str())
             .collect()
+    }
+
+    fn path_pairs(files: &[DiscoveredFile]) -> Vec<(&str, &Path)> {
+        files
+            .iter()
+            .map(|file| (file.relative_path.as_str(), file.path.as_path()))
+            .collect()
+    }
+
+    #[test]
+    fn discovery_parallel_matches_single_job_with_custom_excludes_and_nested_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(".gitignore"),
+            "ignored_dir/\n**/*.ignored.ts\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".polint.toml"),
+            r#"
+[workspace]
+include = ["./src/**", "cmd/**"]
+exclude = ["src/excluded_dir/**", "./cmd/skip_*.go", "**/generated/**"]
+"#,
+        )
+        .unwrap();
+
+        for dir_idx in 0..12 {
+            write_file(
+                temp.path().join(format!("src/pkg_{dir_idx:02}/index.ts")),
+                "export const ok = 1;",
+            );
+            write_file(
+                temp.path().join(format!("src/pkg_{dir_idx:02}/view.tsx")),
+                "export const view = () => null;",
+            );
+            write_file(
+                temp.path()
+                    .join(format!("src/pkg_{dir_idx:02}/skip.ignored.ts")),
+                "export const ignored = 1;",
+            );
+            write_file(
+                temp.path()
+                    .join(format!("src/pkg_{dir_idx:02}/generated/gen.ts")),
+                "export const gen = 1;",
+            );
+            write_file(
+                temp.path().join(format!("src/pkg_{dir_idx:02}/notes.md")),
+                "# docs",
+            );
+            write_file(
+                temp.path().join(format!("cmd/svc_{dir_idx:02}/main.go")),
+                "package main\n",
+            );
+            write_file(
+                temp.path().join(format!("cmd/skip_{dir_idx:02}.go")),
+                "package main\n",
+            );
+        }
+        write_file(
+            temp.path().join("src/excluded_dir/a.ts"),
+            "export const ex = 1;",
+        );
+        write_file(
+            temp.path().join("ignored_dir/secret.ts"),
+            "export const secret = 1;",
+        );
+        write_file(
+            temp.path().join("outside/other.js"),
+            "export const other = 1;",
+        );
+
+        let config = load_config(temp.path()).unwrap();
+        let single_job = discover_files_scoped_with_jobs(&config, None, 1).unwrap();
+        assert_eq!(single_job.len(), 36);
+        assert!(
+            single_job
+                .windows(2)
+                .all(|pair| pair[0].relative_path < pair[1].relative_path)
+        );
+        assert!(
+            single_job
+                .iter()
+                .all(|file| !file.relative_path.contains("ignored")
+                    && !file.relative_path.contains("excluded_dir")
+                    && !file.relative_path.contains("generated")
+                    && !file.relative_path.starts_with("cmd/skip_"))
+        );
+
+        for _ in 0..5 {
+            let parallel = discover_files_scoped_with_jobs(&config, None, 4).unwrap();
+            assert_eq!(path_pairs(&parallel), path_pairs(&single_job));
+        }
+    }
+
+    #[test]
+    fn discovery_parallel_matches_single_job_with_gitignore_toggled() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(".gitignore"), "ignored_pkg/\n").unwrap();
+        for idx in 0..8 {
+            write_file(
+                temp.path().join(format!("src/m_{idx:02}.ts")),
+                "export const a = 1;",
+            );
+            write_file(
+                temp.path().join(format!("ignored_pkg/i_{idx:02}.ts")),
+                "export const b = 1;",
+            );
+        }
+
+        let mut config = load_config(temp.path()).unwrap();
+        let respected_1 = discover_files_scoped_with_jobs(&config, None, 1).unwrap();
+        let respected_4 = discover_files_scoped_with_jobs(&config, None, 4).unwrap();
+        assert_eq!(path_pairs(&respected_4), path_pairs(&respected_1));
+        assert_eq!(respected_1.len(), 8);
+
+        config.respect_gitignore = false;
+        let bypassed_1 = discover_files_scoped_with_jobs(&config, None, 1).unwrap();
+        let bypassed_4 = discover_files_scoped_with_jobs(&config, None, 4).unwrap();
+        assert_eq!(path_pairs(&bypassed_4), path_pairs(&bypassed_1));
+        assert_eq!(bypassed_1.len(), 16);
+    }
+
+    #[test]
+    fn discovery_parallel_matches_single_job_with_narrow_scope_and_dot_slash_patterns() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(".polint.toml"),
+            r#"
+[workspace]
+include = ["**/*"]
+exclude = ["./src/api/excluded.ts"]
+"#,
+        )
+        .unwrap();
+
+        write_file(temp.path().join("src/api/keep.ts"), "export const k = 1;");
+        write_file(
+            temp.path().join("src/api/excluded.ts"),
+            "export const e = 1;",
+        );
+        write_file(temp.path().join("src/web/app.tsx"), "export const w = 1;");
+        write_file(temp.path().join("cmd/tool/main.go"), "package main\n");
+        write_file(temp.path().join("pkg/lib/util.go"), "package lib\n");
+
+        let config = load_config(temp.path()).unwrap();
+        let scope = crate::config::build_glob_set(&[
+            "./src/api/**/*.ts".to_string(),
+            "cmd/**/*.go".to_string(),
+        ])
+        .unwrap();
+
+        let single_job = discover_files_scoped_with_jobs(&config, Some(&scope), 1).unwrap();
+        let parallel = discover_files_scoped_with_jobs(&config, Some(&scope), 4).unwrap();
+
+        assert_eq!(path_pairs(&parallel), path_pairs(&single_job));
+        assert_eq!(
+            relative_paths(&single_job),
+            ["cmd/tool/main.go", "src/api/keep.ts"]
+        );
+    }
+
+    #[test]
+    fn matches_any_with_scratch_reuses_buffer_and_matches_reference() {
+        let sets = [
+            crate::config::build_glob_set(&[]).unwrap(),
+            crate::config::build_glob_set(&["src/**/*.ts".to_string()]).unwrap(),
+            crate::config::build_glob_set(&[
+                "./cmd/**/*.go".to_string(),
+                "./a.ts".to_string(),
+                "./src/é/*.ts".to_string(),
+            ])
+            .unwrap(),
+        ];
+        let paths = [
+            "",
+            "a.ts",
+            "./a.ts",
+            "src/a.ts",
+            "src/é/file.ts",
+            "src/deeply/nested/directory/structure/component_file.ts",
+            "cmd/service/main.go",
+            "other/unmatched.js",
+        ];
+
+        let mut scratch = String::new();
+        for globs in &sets {
+            for path in &paths {
+                let expected = globs.is_match(path) || globs.is_match(format!("./{path}"));
+                let actual = matches_any_with_scratch(globs, path, &mut scratch);
+                assert_eq!(actual, expected, "path={path}");
+            }
+        }
+
+        // After filling with the longest candidate, shorter candidates reuse
+        // the existing allocation without growing the scratch capacity.
+        let dot_slash_set = &sets[2];
+        let long_path = "unmatched/very/deep/path/segment/for/capacity/warmup/file.ts";
+        assert!(!matches_any_with_scratch(
+            dot_slash_set,
+            long_path,
+            &mut scratch
+        ));
+        let warmed_capacity = scratch.capacity();
+        assert!(warmed_capacity >= long_path.len() + 2);
+        for short_path in ["a.ts", "cmd/a.go", "src/é/x.ts", "other.js"] {
+            let expected = dot_slash_set.is_match(short_path)
+                || dot_slash_set.is_match(format!("./{short_path}"));
+            assert_eq!(
+                matches_any_with_scratch(dot_slash_set, short_path, &mut scratch),
+                expected
+            );
+            assert_eq!(scratch.capacity(), warmed_capacity);
+        }
+    }
+
+    #[test]
+    fn discovery_reports_walk_errors_deterministically_for_serial_and_parallel() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing_root = temp.path().join("does-not-exist");
+        let mut config = load_config(temp.path()).unwrap();
+        config.root = missing_root;
+
+        let serial_err = discover_files_scoped_with_jobs(&config, None, 1)
+            .unwrap_err()
+            .to_string();
+        let parallel_err = discover_files_scoped_with_jobs(&config, None, 4)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(parallel_err, serial_err);
+        assert!(!serial_err.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePermissions(PathBuf);
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let unreadable_root = tempfile::tempdir().unwrap();
+            let restricted = unreadable_root.path().join("restricted");
+            write_file(restricted.join("hidden.go"), "package hidden\n");
+            write_file(unreadable_root.path().join("ok.go"), "package ok\n");
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+            let _guard = RestorePermissions(restricted.clone());
+
+            if fs::read_dir(&restricted).is_err() {
+                let restricted_config = load_config(unreadable_root.path()).unwrap();
+                let serial_walk_err =
+                    discover_files_scoped_with_jobs(&restricted_config, None, 1).unwrap_err();
+                let parallel_walk_err =
+                    discover_files_scoped_with_jobs(&restricted_config, None, 4).unwrap_err();
+                assert_eq!(parallel_walk_err.to_string(), serial_walk_err.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn merge_worker_buckets_combines_zero_one_and_many_buckets() {
+        assert!(merge_worker_buckets(Vec::new()).is_empty());
+
+        let file = |name: &str| DiscoveredFile {
+            path: PathBuf::from(name),
+            relative_path: name.to_string(),
+        };
+
+        let single = merge_worker_buckets(vec![vec![file("a.go"), file("b.go")]]);
+        assert_eq!(relative_paths(&single), ["a.go", "b.go"]);
+
+        let mut many = merge_worker_buckets(vec![
+            vec![file("c.go")],
+            vec![file("a.go"), file("d.go"), file("e.go")],
+            vec![file("b.go")],
+        ]);
+        many.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        assert_eq!(
+            relative_paths(&many),
+            ["a.go", "b.go", "c.go", "d.go", "e.go"]
+        );
+    }
+
+    #[test]
+    fn discovery_tiny_repo_serial_and_parallel_produce_identical_results() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path().join("b.ts"), "export const b = 1;");
+        write_file(temp.path().join("a.go"), "package main\n");
+        let config = load_config(temp.path()).unwrap();
+
+        let serial = discover_files_scoped_with_jobs(&config, None, 1).unwrap();
+        let parallel = discover_files_scoped_with_jobs(&config, None, 4).unwrap();
+        assert_eq!(path_pairs(&parallel), path_pairs(&serial));
+        assert_eq!(relative_paths(&serial), ["a.go", "b.ts"]);
     }
 }
