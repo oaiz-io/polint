@@ -1,10 +1,13 @@
-//! Lookup indexes behind the call-graph and Go type fact views.
+//! Lookup indexes behind the call-graph, Go type, and related Go test fact views.
 //!
 //! Built once per database on first use and dropped whenever a fact store
 //! changes, like the other fact-view indexes.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use super::fact_index::FilePositions;
 #[cfg(feature = "engine")]
 use crate::analysis::refined_calls::facts::RefinedCallEdgeFact;
 #[cfg(feature = "engine")]
@@ -13,7 +16,7 @@ use crate::analysis_neutral::calls::facts::{
 };
 #[cfg(feature = "engine")]
 use crate::analysis_neutral::ids::CallSiteId;
-use crate::core::{AnalysisDb, FileId, FunctionId, Language, Span, SymbolId};
+use crate::core::{AnalysisDb, FileId, FunctionId, Language, Span, SymbolId, TestFact};
 use crate::sdk::facts::{CallEdgeAlgorithm, CallEdgePrecision};
 #[cfg(feature = "engine")]
 use crate::snapshot_protocol::SnapshotCallEdge;
@@ -392,5 +395,295 @@ impl GoTypesIndex {
                 .push(position);
         }
         index
+    }
+}
+
+/// Returns whether `path` names a Go `*_test.go` file.
+pub(crate) fn is_go_test_file_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("_test.go"))
+}
+
+/// Directory-keyed lookup index behind [`crate::sdk::facts::GoTests::related_for_file`].
+///
+/// Companion tests (`*_test.go` files) are indexed by parent directory, while
+/// any test facts attached directly to non-test Go source files are indexed by
+/// file ID. Both buckets retain ascending database positions so querying a
+/// source file merges them in exact original database order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoRelatedTestsIndex {
+    companion_by_dir: HashMap<PathBuf, FilePositions>,
+    inline_by_file: HashMap<FileId, FilePositions>,
+}
+
+impl GoRelatedTestsIndex {
+    pub(crate) fn build(db: &AnalysisDb) -> Self {
+        let tests = db.tests();
+        if tests.is_empty() {
+            return Self::default();
+        }
+        let mut index = Self::default();
+        for (pos, test) in tests.iter().enumerate() {
+            let Some(test_file) = db.file(test.file) else {
+                continue;
+            };
+            if test_file.language != Language::Go {
+                continue;
+            }
+            let test_path = Path::new(&test_file.relative_path);
+            if is_go_test_file_path(test_path) {
+                let Some(dir) = test_path.parent() else {
+                    continue;
+                };
+                if let Some(positions) = index.companion_by_dir.get_mut(dir) {
+                    positions.push(pos);
+                } else {
+                    let mut positions = FilePositions::default();
+                    positions.push(pos);
+                    index.companion_by_dir.insert(dir.to_path_buf(), positions);
+                }
+            } else {
+                index.inline_by_file.entry(test.file).or_default().push(pos);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn related_for_source_file<'a>(
+        &self,
+        file: FileId,
+        source_dir: Option<&Path>,
+        tests: &'a [TestFact],
+    ) -> Vec<&'a TestFact> {
+        let same_file = if self.inline_by_file.is_empty() {
+            None
+        } else {
+            self.inline_by_file.get(&file)
+        };
+        let companion = source_dir.and_then(|dir| self.companion_by_dir.get(dir));
+
+        match (same_file, companion) {
+            (None, None) => Vec::new(),
+            (Some(positions), None) | (None, Some(positions)) => {
+                let mut result = Vec::with_capacity(positions.len());
+                for pos in positions.iter() {
+                    if let Some(test) = tests.get(pos) {
+                        result.push(test);
+                    }
+                }
+                result
+            }
+            (Some(same_file), Some(companion)) => {
+                let mut result = Vec::with_capacity(same_file.len() + companion.len());
+                let mut left = same_file.iter().peekable();
+                let mut right = companion.iter().peekable();
+                while let (Some(&left_pos), Some(&right_pos)) = (left.peek(), right.peek()) {
+                    let next_pos = match left_pos.cmp(&right_pos) {
+                        Ordering::Less => {
+                            left.next();
+                            left_pos
+                        }
+                        Ordering::Greater => {
+                            right.next();
+                            right_pos
+                        }
+                        Ordering::Equal => {
+                            left.next();
+                            right.next();
+                            left_pos
+                        }
+                    };
+                    if let Some(test) = tests.get(next_pos) {
+                        result.push(test);
+                    }
+                }
+                for pos in left.chain(right) {
+                    if let Some(test) = tests.get(pos) {
+                        result.push(test);
+                    }
+                }
+                result
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn linear_related_go_tests(db: &AnalysisDb, file: FileId) -> Vec<&TestFact> {
+        let Some(source_file) = db.file(file) else {
+            return Vec::new();
+        };
+        if source_file.language != Language::Go {
+            return Vec::new();
+        }
+        let source_path = Path::new(&source_file.relative_path);
+        if is_go_test_file_path(source_path) {
+            return db.tests().iter().filter(|test| test.file == file).collect();
+        }
+        let source_dir = source_path.parent();
+        db.tests()
+            .iter()
+            .filter(|test| {
+                if test.file == file {
+                    return true;
+                }
+                let Some(test_file) = db.file(test.file) else {
+                    return false;
+                };
+                if test_file.language != Language::Go {
+                    return false;
+                }
+                let test_path = Path::new(&test_file.relative_path);
+                is_go_test_file_path(test_path) && test_path.parent() == source_dir
+            })
+            .collect()
+    }
+
+    fn test_fact(file: FileId, name: &str) -> TestFact {
+        TestFact::new(
+            file,
+            None,
+            name.to_string(),
+            Span::point(file, 1, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        )
+    }
+
+    #[test]
+    fn go_related_tests_index_matches_linear_scan_across_interleaved_and_edge_cases() {
+        let mut db = AnalysisDb::new();
+        let payment = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let sibling_prod = db.add_file(
+            PathBuf::from("src/payments/refund.go"),
+            "src/payments/refund.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let payment_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let refund_test = db.add_file(
+            PathBuf::from("src/payments/refund_test.go"),
+            "src/payments/refund_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let subdir_test = db.add_file(
+            PathBuf::from("src/payments/sub/payment_test.go"),
+            "src/payments/sub/payment_test.go".to_string(),
+            "package sub\n".to_string(),
+        );
+        let other_dir_test = db.add_file(
+            PathBuf::from("src/users/payment_test.go"),
+            "src/users/payment_test.go".to_string(),
+            "package users\n".to_string(),
+        );
+        let root_prod = db.add_file(
+            PathBuf::from("root.go"),
+            "root.go".to_string(),
+            "package main\n".to_string(),
+        );
+        let root_test = db.add_file(
+            PathBuf::from("root_test.go"),
+            "root_test.go".to_string(),
+            "package main\n".to_string(),
+        );
+        let ts_file = db.add_file(
+            PathBuf::from("src/payments/helper.ts"),
+            "src/payments/helper.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+
+        // Interleave companion tests before, between, and after inline tests.
+        db.push_test(test_fact(payment_test, "TestPaymentEarly"));
+        db.push_test(test_fact(payment, "TestInlineOne"));
+        db.push_test(test_fact(sibling_prod, "TestSiblingInline"));
+        db.push_test(test_fact(refund_test, "TestRefund"));
+        db.push_test(test_fact(subdir_test, "TestSubdir"));
+        db.push_test(test_fact(payment, "TestInlineTwo"));
+        db.push_test(test_fact(payment_test, "TestPaymentLate"));
+        db.push_test(test_fact(other_dir_test, "TestUsers"));
+        db.push_test(test_fact(root_test, "TestRootCompanion"));
+        db.push_test(test_fact(root_prod, "TestRootInline"));
+        db.push_test(test_fact(ts_file, "TestNonGo"));
+        db.push_test(test_fact(FileId::from_raw(u32::MAX), "TestOutOfDomain"));
+
+        let queried_files = [
+            payment,
+            sibling_prod,
+            payment_test,
+            refund_test,
+            subdir_test,
+            other_dir_test,
+            root_prod,
+            root_test,
+            ts_file,
+            FileId::from_raw(999),
+        ];
+        for (idx, file) in queried_files.into_iter().enumerate() {
+            let expected = linear_related_go_tests(&db, file)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>();
+            let actual = db
+                .related_go_tests_for_file(file)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "mismatch for queried file index {idx}");
+        }
+
+        assert_eq!(
+            db.related_go_tests_for_file(payment)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "TestPaymentEarly",
+                "TestInlineOne",
+                "TestRefund",
+                "TestInlineTwo",
+                "TestPaymentLate",
+            ]
+        );
+        assert_eq!(
+            db.related_go_tests_for_file(sibling_prod)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "TestPaymentEarly",
+                "TestSiblingInline",
+                "TestRefund",
+                "TestPaymentLate",
+            ]
+        );
+        assert_eq!(
+            db.related_go_tests_for_file(payment_test)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestPaymentEarly", "TestPaymentLate"]
+        );
+        assert_eq!(
+            db.related_go_tests_for_file(root_prod)
+                .into_iter()
+                .map(|fact| fact.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestRootCompanion", "TestRootInline"]
+        );
     }
 }
