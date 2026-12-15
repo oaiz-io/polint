@@ -4,20 +4,20 @@
 
 use super::{BTreeSet, Call, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 enum Arguments {
     /// Offset in the original call, including any unknown-length spread.
     Direct(usize),
     /// Keep all sources together. A getter can supply the method while
     /// another element of the same list supplies its receiver.
-    List(Rc<[usize]>),
+    List(usize, Rc<[usize]>),
 }
 
 impl Arguments {
     fn at<'a>(&'a self, call: &'a Call, position: usize) -> &'a [usize] {
         match self {
             Self::Direct(first) => call.candidates(first + position),
-            Self::List(slots) => slots,
+            Self::List(_, slots) => slots,
         }
     }
 
@@ -28,7 +28,7 @@ impl Arguments {
             Self::Direct(first) => {
                 Self::Direct((first + 1).min(call.spread_from.unwrap_or(call.arguments.len())))
             }
-            Self::List(_) => self.clone(),
+            Self::List(..) => self.clone(),
         }
     }
 }
@@ -127,7 +127,7 @@ impl Solve<'_> {
     pub(super) fn forwarded_effects(
         &self,
         seen: &HashSet<(usize, Intrinsic)>,
-        forwarded: &[Invocation<'_>],
+        forwarded: &mut [Invocation<'_>],
         bindings: &mut Vec<(usize, Intrinsic)>,
     ) -> Effects {
         let mut writes = Effects::default();
@@ -149,15 +149,23 @@ impl Solve<'_> {
         let mut lists = HashMap::<_, Rc<[usize]>>::new();
         let mut pending = Vec::new();
         let mut visited = HashSet::new();
+        // Different wrappers at a single site can reach the same nested
+        // invocation. Share its work within that call only. Another call
+        // has different arguments and a different result binding.
+        forwarded.sort_unstable_by_key(|invocation| invocation.call.origin);
+        let mut origin = None;
         for &Invocation {
             method,
             call,
             start,
             apply,
             receiver,
-        } in forwarded
+        } in forwarded.iter()
         {
-            visited.clear();
+            if origin != Some(call.origin) {
+                visited.clear();
+                origin = Some(call.origin);
+            }
             let mut dispatch =
                 |pending: &mut Vec<_>, target, captured: Option<usize>, args: &Arguments, apply| {
                     if !effects.contains_key(&target) {
@@ -177,7 +185,11 @@ impl Solve<'_> {
                                     .entry(list)
                                     .or_insert_with(|| self.list_sources(list).into());
                                 if !slots.is_empty() {
-                                    pending.push((target, this, Arguments::List(Rc::clone(slots))));
+                                    pending.push((
+                                        target,
+                                        this,
+                                        Arguments::List(list, Rc::clone(slots)),
+                                    ));
                                 }
                             }
                         } else {
@@ -193,7 +205,13 @@ impl Solve<'_> {
                 apply,
             );
             while let Some((method, receiver, args)) = pending.pop() {
-                if !visited.insert((method, receiver, args.clone())) {
+                // The list cache is immutable for this pass. Its node
+                // identifies every slot without hashing the whole list.
+                let key = match args {
+                    Arguments::Direct(first) => (false, first),
+                    Arguments::List(list, _) => (true, list),
+                };
+                if !visited.insert((method, receiver, key)) {
                     continue;
                 }
                 for &kind in effects.get(&method).into_iter().flatten() {
@@ -216,7 +234,7 @@ impl Solve<'_> {
                                         .map(|&src| (receiver, src)),
                                 );
                             }
-                            Arguments::List(ref slots) => {
+                            Arguments::List(_, ref slots) => {
                                 writes
                                     .insertions
                                     .extend(slots.iter().map(|&slot| (receiver, slot)));
@@ -255,7 +273,7 @@ impl Solve<'_> {
                                         &mut writes.properties,
                                         bindings,
                                     ),
-                                    Arguments::List(slots) => {
+                                    Arguments::List(_, slots) => {
                                         // Unknown prefix length. Any remaining
                                         // position up to this one can be the target.
                                         writes.properties.extend(slots.iter());
@@ -280,7 +298,7 @@ impl Solve<'_> {
                                         }
                                         // The list might supply just the method or
                                         // both the method and its receiver.
-                                        Arguments::List(ref slots) => {
+                                        Arguments::List(_, ref slots) => {
                                             for receiver in
                                                 slots.iter().copied().map(Some).chain([None])
                                             {

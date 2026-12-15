@@ -640,6 +640,8 @@ struct Solve<'a> {
     /// Computed extraction is a possible call, not evidence that an
     /// accessor function belongs in every field the descriptor reaches.
     accessor_effects: BTreeSet<(usize, usize)>,
+    /// Shared receiver and result nodes for each key on Object.prototype.
+    implicit_properties: BTreeMap<usize, (usize, usize)>,
     enumerated: HashSet<usize>,
     /// Source to destination of a shallow copy. Only subsequent reads
     /// through the copy can affect the original's nested objects.
@@ -778,6 +780,7 @@ impl<'a> Solve<'a> {
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
             accessor_effects: BTreeSet::new(),
+            implicit_properties: BTreeMap::new(),
             enumerated: HashSet::new(),
             snapshot_copies: HashMap::new(),
             function_builtin: Vec::new(),
@@ -2547,6 +2550,7 @@ impl<'a> Solve<'a> {
         let mut descriptor_copies = None;
         let mut accessor_reads = BTreeSet::new();
         let mut installers = BTreeSet::new();
+        let mut prototypes = BTreeSet::new();
         let (dynamic, computed_receivers) = self.dynamic_sources();
         let group = effects::read_groups(&dynamic);
         let mut sent = HashSet::new();
@@ -2558,7 +2562,7 @@ impl<'a> Solve<'a> {
                 if linked_binds == seen.len() {
                     // A nested invocation can itself return a bound method.
                     // Propagate these results before finalizing its effects.
-                    let writes = self.forwarded_effects(&seen, &forwarded, &mut pending);
+                    let writes = self.forwarded_effects(&seen, &mut forwarded, &mut pending);
                     pending.retain(|pair| {
                         pair.0 != self.sink && pair.0 != self.export && !seen.contains(pair)
                     });
@@ -2638,6 +2642,9 @@ impl<'a> Solve<'a> {
             };
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
+            }
+            if kind == Intrinsic::ObjectPrototype {
+                prototypes.insert(node);
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
             if let Some(reads) = dynamic.get(node)
@@ -2995,10 +3002,7 @@ impl<'a> Solve<'a> {
         let open = self.var(0, FlowVar::Open);
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
-        for &(node, kind) in &seen {
-            if kind != Intrinsic::ObjectPrototype {
-                continue;
-            }
+        for node in prototypes {
             intercepts |= installers.contains(&node)
                 || writes.accessors.contains(&node)
                 || self.computed_stores.contains(&node);
@@ -3069,63 +3073,95 @@ impl<'a> Solve<'a> {
         }
     }
 
-    /// The implicit Object.prototype has no allocation token connecting
-    /// it to its descendants. Supply each possible read receiver to the
-    /// getter and propagate property values as mutation aliases only.
+    /// Object.prototype has no allocation token connecting it to its
+    /// descendants. Group all possible receivers and results by property
+    /// key. Only mutation effects flow across these links. Adding every
+    /// receiver to a computed getter's ordinary this binding would also
+    /// connect unrelated calls inside its body.
     fn link_implicit_properties(&mut self, properties: BTreeSet<(usize, usize)>) {
         if properties.is_empty() {
             return;
         }
-        let wildcard = self.accessors.get(&self.keyed).copied();
+        let keys = self
+            .accessors
+            .iter()
+            .map(|(&field, &getter)| (getter, field))
+            .collect::<HashMap<_, _>>();
+        let mut groups = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (field, src) in properties {
+            let key = if self.getter[field] {
+                // A named getter with no literal read can still be
+                // reached through a computed property.
+                keys.get(&field).copied().unwrap_or(field)
+            } else if field == self.descriptor_entries {
+                self.keyed
+            } else {
+                field
+            };
+            self.link_implicit_result(key, src, self.getter[field]);
+            let getters = groups.entry(key).or_default();
+            if self.getter[field] {
+                getters.insert(src);
+            }
+        }
+        for index in 0..self.lookups.len() {
+            let Lookup { load, token, .. } = self.lookups[index];
+            if self.getter[load.field] {
+                // Reflect.get can supply its own receiver.
+                for field in [Some(self.keyed), keys.get(&load.field).copied()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(getters) = groups.get(&field) {
+                        for &getter in getters {
+                            self.edge(getter, load.dst);
+                        }
+                    }
+                }
+            } else if !self.internal[load.field] && load.field != self.proto {
+                for key in [self.keyed, load.field] {
+                    if let Some(&(receivers, result)) = self.implicit_properties.get(&key) {
+                        self.add(receivers, token);
+                        self.accessor_effects.insert((result, load.dst));
+                    }
+                }
+            }
+        }
         let reads = self
             .indirect_reads
             .iter()
             .copied()
             .filter(|(_, dst)| !self.enumerated.contains(dst))
             .collect::<Vec<_>>();
-        for (field, src) in properties {
-            let getter = self.getter[field];
-            let computed =
-                Some(field) == wildcard || field == self.keyed || field == self.descriptor_entries;
-            let mut receivers = Vec::new();
-            for index in 0..self.lookups.len() {
-                let Lookup { load, token, .. } = self.lookups[index];
-                if getter && self.getter[load.field] && (computed || field == load.field) {
-                    // Reflect.get can supply its own receiver.
-                    self.edge(src, load.dst);
-                } else if !self.internal[load.field]
-                    && load.field != self.proto
-                    && (computed
-                        || field == load.field
-                        || self.accessors.get(&load.field) == Some(&field))
-                {
-                    receivers.push((token, load.dst));
-                }
+        for key in groups.keys() {
+            let (receivers, result) = self.implicit_properties[key];
+            for &(token, dst) in &reads {
+                self.add(receivers, token);
+                self.accessor_effects.insert((result, dst));
             }
-            receivers.extend(&reads);
-            if !getter {
-                self.accessor_effects
-                    .extend(receivers.iter().map(|&(_, dst)| (src, dst)));
-                continue;
+        }
+    }
+
+    fn link_implicit_result(&mut self, key: usize, src: usize, getter: bool) {
+        let (receivers, result) = match self.implicit_properties.get(&key) {
+            Some(&nodes) => nodes,
+            None => {
+                let nodes = (self.node(None), self.node(None));
+                self.implicit_properties.insert(key, nodes);
+                nodes
             }
-            let functions = self.sets[src]
-                .iter()
-                .filter_map(|token| {
-                    let Token::Function(file, span) = self.tokens[token as usize] else {
-                        return None;
-                    };
-                    Some((file as usize, span))
-                })
-                .collect::<Vec<_>>();
-            for (file, span) in functions {
-                if let Some(&this) = self.index.get(&(file, FlowVar::This(span))) {
-                    for &(token, _) in &receivers {
-                        self.add(this, token);
-                    }
+        };
+        if !getter {
+            self.accessor_effects.insert((src, result));
+            return;
+        }
+        for token in self.sets[src].iter() {
+            if let Token::Function(file, span) = self.tokens[token as usize] {
+                if let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span))) {
+                    self.accessor_effects.insert((receivers, this));
                 }
-                if let Some(&result) = self.index.get(&(file, FlowVar::Return(span))) {
-                    self.accessor_effects
-                        .extend(receivers.iter().map(|&(_, dst)| (result, dst)));
+                if let Some(&ret) = self.index.get(&(file as usize, FlowVar::Return(span))) {
+                    self.accessor_effects.insert((ret, result));
                 }
             }
         }
