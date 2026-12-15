@@ -33,7 +33,7 @@ engine = [
     "toml/parse",
 ]
 all-languages = ["engine", "lang-go", "lang-typescript"]
-lang-go = ["engine", "dep:tree-sitter"]
+lang-go = ["engine", "dep:cc", "dep:tree-sitter"]
 lang-typescript = [
     "engine",
     "dep:oxc_allocator",
@@ -76,7 +76,7 @@ tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
 
 [build-dependencies]
-cc.workspace = true
+cc = { workspace = true, optional = true }
 
 # macOS arm64: `sha2` gates its ARMv8 hardware SHA-256 backend behind `asm`
 # (which pulls in Unix-only `sha2-asm`), accelerating shared-syntax source and

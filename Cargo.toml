@@ -98,3 +98,12 @@ unimplemented = "warn"
 redundant_clone = "warn"
 needless_collect = "warn"
 large_enum_variant = "warn"
+
+# Keep workspace dev builds small and fast: line tables preserve file/line
+# backtraces for workspace crates while stripping full debug info from
+# dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

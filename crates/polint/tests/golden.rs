@@ -70,6 +70,7 @@ fn polint_cmd() -> AssertCommand {
         repo_root().join("target/polint-cli-test-rules"),
     );
     command.env("POLINT_RULES_PROFILE", "dev");
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("POLINT_CACHE_STORE", "off");
     command.env("POLINT_FACT_CACHE", "local");
     command
