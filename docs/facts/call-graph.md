@@ -151,7 +151,8 @@ edge sits at an open site by design. In TypeScript and JavaScript, when a call
 reads its callee from a field of an object that code outside the package also
 holds, and the package stores one function in that field, the edge to that
 function is `Exact` under the assumption that outside code does not write the
-field. The site stays open with the reason `Inflow(EscapedObject)`. The claim
+field. This includes passing the object to an unresolved global function.
+The site stays open with the reason `Inflow(EscapedObject)`. The claim
 is made per package and checked again when package graphs are stitched: a
 package in the program that writes the field makes the edge `Conservative`.
 It is not made when the package itself may write the field in a way the
@@ -357,7 +358,13 @@ This includes methods extracted from the `value` of an
 For `Object.getOwnPropertyDescriptors`, the analysis groups the map's
 entries together. A method taken from one entry can therefore have the
 mutation effects of another, even after copying or enumerating the map.
-This includes a possible explicit receiver of an extracted `Reflect.set`.
+Reading `get` or `set` on a descriptor can retrieve an accessor. Calling it
+can return a writer such as `Reflect.set` or an array mutator. The analysis
+considers the source object's possible accessors together, so even a
+different key can weaken a call. The legacy `__lookupGetter__` and
+`__lookupSetter__` methods can also retrieve inherited accessors.
+For an extracted `Reflect.set`, the fourth argument can supply the receiver.
+A local alias of `Reflect.apply` can forward an accessor call and its result.
 When `call` or `apply` forwards a writer through a stored argument list,
 the solver considers possible destinations among the elements of the
 list and its nested argument list.

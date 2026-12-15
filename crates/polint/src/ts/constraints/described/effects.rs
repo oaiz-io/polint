@@ -9,8 +9,8 @@ use super::{
 /// Keep sparse aliases cheap even for a token numbered near the end of
 /// a large package. Once the set becomes dense, forward a word at a time.
 #[derive(Default)]
-struct Aliases {
-    values: TokenSet,
+pub(super) struct Aliases {
+    pub(super) values: TokenSet,
     delta: Vec<(usize, u64)>,
 }
 
@@ -161,19 +161,23 @@ impl Solve<'_> {
             }
         } else {
             slots.extend(self.slots.get(&(receiver, field)));
-            if field == self.keyed || (!self.internal[field] && field != self.proto) {
+            if self.numeric[field] {
+                slots.extend(self.slots.get(&(receiver, self.elements)));
+            }
+            if !self.dynamic_members[receiver as usize] {
+                return;
+            }
+            let named = !self.internal[field] && field != self.proto;
+            if field == self.keyed || named {
                 slots.extend(self.slots.get(&(receiver, self.descriptor_entries)));
             }
-            if !self.internal[field] && field != self.proto {
+            if named {
                 slots.extend(self.slots.get(&(receiver, self.keyed)));
                 if let Some(&getter) = self.accessors.get(&self.keyed)
                     && let Some(&slot) = self.slots.get(&(receiver, getter))
                 {
                     slots.extend(self.getter_results(slot));
                 }
-            }
-            if self.numeric[field] {
-                slots.extend(self.slots.get(&(receiver, self.elements)));
             }
             if let Some(&getter) = self.accessors.get(&field)
                 && let Some(&slot) = self.slots.get(&(receiver, getter))
@@ -226,7 +230,7 @@ impl Solve<'_> {
         visible
     }
 
-    pub(super) fn dynamic_sources(&self) -> Vec<Vec<usize>> {
+    pub(super) fn dynamic_sources(&self) -> (Vec<Vec<usize>>, HashMap<usize, Aliases>) {
         let mut initial = BTreeMap::<usize, Vec<Tok>>::new();
         let callees = self
             .indexed_reads
@@ -263,7 +267,7 @@ impl Solve<'_> {
             }
         }
         if reads.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
         let mut dynamic = vec![Vec::new(); self.sets.len()];
         let mut visited = HashMap::<(usize, usize, bool), TokenSet>::new();
@@ -347,7 +351,7 @@ impl Solve<'_> {
                 });
             }
         }
-        dynamic
+        (dynamic, aliases)
     }
 
     pub(super) fn computed_mutations(

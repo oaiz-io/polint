@@ -80,6 +80,8 @@ impl Lowerer<'_> {
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
             None if field == "exact:bind" => Intrinsic::Bind,
+            None if field == "exact:__lookupGetter__" => Intrinsic::LookupGetter,
+            None if field == "exact:__lookupSetter__" => Intrinsic::LookupSetter,
             None => {
                 // A computed method can select a mutator even when it
                 // is extracted and invoked later with a different this.
@@ -104,7 +106,14 @@ impl Lowerer<'_> {
                 Intrinsic::ArrayMutation
             }
         };
-        if matches!(kind, Intrinsic::Call | Intrinsic::Apply | Intrinsic::Bind) {
+        if matches!(
+            kind,
+            Intrinsic::Call
+                | Intrinsic::Apply
+                | Intrinsic::Bind
+                | Intrinsic::LookupGetter
+                | Intrinsic::LookupSetter
+        ) {
             self.flows.intrinsic_roots.push((dst, kind));
         }
         self.intrinsics.insert(dst, kind);
@@ -177,6 +186,7 @@ impl Lowerer<'_> {
         };
         let (mut arguments, spread) = self.arguments_of(&call.arguments);
         self.join_spread_positions(&mut arguments, spread);
+        let site = flow_span(normalized_call_expression_span(self.source, call));
         let mut applied_result = None;
         // A Reflect alias can match the collection or function method
         // selector. Retain the possible write to the explicit target.
@@ -188,24 +198,7 @@ impl Lowerer<'_> {
                     self.reflect_write(&arguments);
                 }
                 Some("apply") => {
-                    self.reflect_apply(&arguments);
-                    // The invoked method may only become known through a
-                    // heap read. Keep its explicit receiver and arguments
-                    // in the same call relation used by Function.apply.
-                    if let [callee, this, args, ..] = arguments.as_slice() {
-                        let positional = self.array_arguments(*args);
-                        let spread = positional.is_none().then_some(0);
-                        let values = positional
-                            .unwrap_or_else(|| vec![self.load(*args, "$elements".into())]);
-                        applied_result = Some(self.model_invoke(
-                            flow_span(normalized_call_expression_span(self.source, call)),
-                            "global:Reflect.apply",
-                            *callee,
-                            *this,
-                            values,
-                            spread,
-                        ));
-                    }
+                    applied_result = self.reflect_apply(site, &arguments);
                 }
                 _ => {}
             }
@@ -239,7 +232,6 @@ impl Lowerer<'_> {
                 }?;
                 Some(format!("exact:{key}"))
             });
-        let site = flow_span(normalized_call_expression_span(self.source, call));
         let value = self.instantiate(
             selector,
             site,
@@ -583,7 +575,7 @@ impl Lowerer<'_> {
                             });
                         }
                     }
-                    self.indirect_write(receiver, this, &values);
+                    self.indirect_write(site, receiver, this, &values, result);
                     let returned =
                         self.model_invoke(site, model, receiver, this, values, forwarded);
                     self.copy(result, returned);
@@ -629,27 +621,24 @@ impl Lowerer<'_> {
                 // without invoking an accessor. Preserve its effects when
                 // the caller later supplies a receiver via call or apply.
                 let target = arg(0);
-                let (descriptor, property) =
-                    if matches!(method.operation, Some(Operation::OwnDescriptors)) {
-                        // The map includes non-enumerable properties such as
-                        // built-in methods. Any key can select a descriptor.
-                        // Keep the map and its contents as distinct objects.
-                        let entry = self.temp();
-                        self.flows.rows.push(FlowRow::Alloc {
-                            dst: entry,
-                            object: FlowObject::Site((site.0, site.0)),
-                        });
-                        self.flows
-                            .intrinsic_roots
-                            .push((result, Intrinsic::DescriptorMap));
-                        self.keyed_member(result, entry);
-                        (entry, None)
-                    } else {
-                        self.flows
-                            .intrinsic_roots
-                            .push((result, Intrinsic::Descriptor));
-                        (result, property)
-                    };
+                let plural = matches!(method.operation, Some(Operation::OwnDescriptors));
+                self.flows
+                    .intrinsic_roots
+                    .push((result, Intrinsic::DescriptorSource { target, plural }));
+                let (descriptor, property) = if plural {
+                    // The map includes non-enumerable properties such as
+                    // built-in methods. Any key can select a descriptor.
+                    // Keep the map and its contents as distinct objects.
+                    let entry = self.temp();
+                    self.flows.rows.push(FlowRow::Alloc {
+                        dst: entry,
+                        object: FlowObject::Site((site.0, site.0)),
+                    });
+                    self.keyed_member(result, entry);
+                    (entry, None)
+                } else {
+                    (result, property)
+                };
                 let data = match property {
                     Some(field) => {
                         for (getter, key) in [(true, "exact:get"), (false, "exact:set")] {
@@ -1232,11 +1221,25 @@ impl Lowerer<'_> {
         }
     }
 
-    fn reflect_apply(&mut self, arguments: &[FlowVar]) {
-        if let [callee, receiver, args, ..] = arguments {
-            let values = self.applied_arguments(*args);
-            self.forward_write(*callee, *receiver, &values);
-        }
+    // The invoked method may only become known through a heap read.
+    // Keep the receiver, arguments and return flow for aliases as well
+    // as calls spelled Reflect.apply.
+    fn reflect_apply(&mut self, site: FlowSpan, arguments: &[FlowVar]) -> Option<FlowVar> {
+        let [callee, receiver, args, ..] = arguments else {
+            return None;
+        };
+        let positional = self.array_arguments(*args);
+        let spread = positional.is_none().then_some(0);
+        let values = positional.unwrap_or_else(|| vec![self.load(*args, "$elements".into())]);
+        self.forward_write(*callee, *receiver, &values);
+        Some(self.model_invoke(
+            site,
+            "global:Reflect.apply",
+            *callee,
+            *receiver,
+            values,
+            spread,
+        ))
     }
 
     fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {
@@ -1282,10 +1285,19 @@ impl Lowerer<'_> {
         }
     }
 
-    fn indirect_write(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
+    fn indirect_write(
+        &mut self,
+        site: FlowSpan,
+        callee: FlowVar,
+        receiver: FlowVar,
+        arguments: &[FlowVar],
+        result: FlowVar,
+    ) {
         self.forward_write(callee, receiver, arguments);
-        if self.has_intrinsic(callee, Intrinsic::ReflectApply) {
-            self.reflect_apply(arguments);
+        if self.has_intrinsic(callee, Intrinsic::ReflectApply)
+            && let Some(returned) = self.reflect_apply(site, arguments)
+        {
+            self.copy(result, returned);
         }
     }
 
@@ -1317,13 +1329,17 @@ impl Lowerer<'_> {
         result: FlowVar,
     ) {
         let sources = self.sources(callee);
+        let mut applies = false;
         for source in &sources {
             match self.intrinsics.get(source) {
                 Some(Intrinsic::PropertyWrite) => self.indirect_property_write(arguments),
                 Some(Intrinsic::Set) => self.reflect_write(arguments),
-                Some(Intrinsic::ReflectApply) => self.reflect_apply(arguments),
+                Some(Intrinsic::ReflectApply) => applies = true,
                 _ => {}
             }
+        }
+        if applies && let Some(returned) = self.reflect_apply(site, arguments) {
+            self.copy(result, returned);
         }
         let bound = sources
             .iter()
@@ -1333,7 +1349,7 @@ impl Lowerer<'_> {
             let count = binding.prefix.len();
             let mut args = binding.prefix;
             args.extend_from_slice(arguments);
-            self.indirect_write(binding.target, binding.receiver, &args);
+            self.indirect_write(site, binding.target, binding.receiver, &args, result);
             let returned = self.model_invoke(
                 site,
                 "member:bind",

@@ -38,9 +38,9 @@ use oxc_span::{GetSpan, Span};
 
 use super::described::SNAPSHOT_SOURCE;
 use super::{
-    CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar,
-    FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction, Rewrite,
-    SETTER_PREFIX, TsValueFlows,
+    ANY_GETTER, ANY_SETTER, CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowObject, FlowRequest,
+    FlowRow, FlowSpan, FlowVar, FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER,
+    LoweredFunction, Rewrite, SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -244,9 +244,6 @@ const UNNAMED_MEMBER: &str = "$member";
 /// The field that holds the members of an object under symbol keys. A read
 /// by a string key never finds one.
 const SYMBOL_KEY: &str = "$symbol";
-
-/// Accessors a reflective read with an unknown key may invoke.
-const ANY_GETTER: &str = "$any_getter";
 
 /// The field that holds the getter (or the setter) of `field`: a read of
 /// `field` from an object that has one runs it.
@@ -499,6 +496,8 @@ impl Lowerer<'_> {
         }
         if field.starts_with(GETTER_PREFIX) {
             self.emit_store(base, ANY_GETTER.into(), src, StoreKind::Unindexed);
+        } else if field.starts_with(SETTER_PREFIX) {
+            self.emit_store(base, ANY_SETTER.into(), src, StoreKind::Unindexed);
         }
         self.emit_store(base, field, src, kind);
     }

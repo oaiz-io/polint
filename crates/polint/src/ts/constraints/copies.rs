@@ -26,7 +26,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, TsValueFlows};
+use super::{
+    FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, Intrinsic, TsValueFlows,
+};
 
 /// One call site's copy of one function: when the call reaches the function
 /// of `file` at `function`, it runs the copy at `copy` instead.
@@ -292,7 +294,16 @@ fn copy_function(
         .collect::<Vec<_>>();
     let intrinsic_roots = flows.intrinsic_roots[extent.intrinsic_roots.clone()]
         .iter()
-        .map(|&(var, kind)| (renaming.var(var), kind))
+        .map(|&(var, kind)| {
+            let kind = match kind {
+                Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {
+                    target: renaming.var(target),
+                    plural,
+                },
+                _ => kind,
+            };
+            (renaming.var(var), kind)
+        })
         .collect::<Vec<_>>();
     let copy = renaming.span(extent.span);
     let spans = renaming.spans;

@@ -45,6 +45,8 @@ pub(crate) const KEYED_MEMBER: &str = "$keyed";
 /// field: `$get:exact:size` holds the getter of `size`.
 pub(crate) const GETTER_PREFIX: &str = "$get:";
 pub(crate) const SETTER_PREFIX: &str = "$set:";
+pub(super) const ANY_GETTER: &str = "$any_getter";
+pub(super) const ANY_SETTER: &str = "$any_setter";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;
@@ -106,8 +108,16 @@ pub(crate) enum Intrinsic {
     ReflectGet,
     GetDescriptor,
     GetDescriptors,
-    DescriptorMap,
-    Descriptor,
+    /// The lowering records the source binding. The solver follows the
+    /// corresponding node so an extracted accessor retains its own body.
+    DescriptorSource {
+        target: FlowVar,
+        plural: bool,
+    },
+    DescriptorMap(usize),
+    Descriptor(usize),
+    LookupGetter,
+    LookupSetter,
     /// Node supplying the target or receiver captured by Reflect.get.bind.
     BoundGet(usize),
     Call,

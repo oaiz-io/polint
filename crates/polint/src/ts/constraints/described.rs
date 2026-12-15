@@ -600,6 +600,8 @@ struct Solve<'a> {
     numeric: Vec<bool>,
     getter: Vec<bool>,
     getter_slots: HashMap<Tok, Vec<usize>>,
+    /// Skip optional alias and accessor lookups for plain receivers.
+    dynamic_members: Vec<bool>,
     /// Getter slot key by the key a property read uses.
     accessors: HashMap<usize, usize>,
     /// Numeric stores on the allocating expression itself. A later
@@ -738,6 +740,7 @@ impl<'a> Solve<'a> {
             numeric: Vec::new(),
             getter: Vec::new(),
             getter_slots: HashMap::new(),
+            dynamic_members: Vec::new(),
             accessors: HashMap::new(),
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
@@ -901,6 +904,7 @@ impl<'a> Solve<'a> {
         self.exported = vec![false; tokens.len()];
         self.held = vec![false; tokens.len()];
         self.rewritten_objects = vec![false; tokens.len()];
+        self.dynamic_members = vec![false; tokens.len()];
         self.tokens = tokens;
         // Outside code reaches a file's module objects by importing the file.
         for token in 0..self.tokens.len() {
@@ -1101,6 +1105,9 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
+        if field == self.keyed || field == self.descriptor_entries || self.getter[field] {
+            self.dynamic_members[token as usize] = true;
+        }
         if self.getter[field] {
             self.getter_slots.entry(token).or_default().push(node);
         }
@@ -2468,6 +2475,17 @@ impl<'a> Solve<'a> {
         let mut pending = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
+                let kind = match kind {
+                    Intrinsic::DescriptorSource { target, plural } => {
+                        let source = self.var(file, target);
+                        if plural {
+                            Intrinsic::DescriptorMap(source)
+                        } else {
+                            Intrinsic::Descriptor(source)
+                        }
+                    }
+                    _ => kind,
+                };
                 pending.push((self.index[&(file, var)], kind));
             }
         }
@@ -2479,7 +2497,8 @@ impl<'a> Solve<'a> {
         let mut forwarded = Vec::new();
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
-        let dynamic = self.dynamic_sources();
+        let mut accessor_reads = BTreeSet::new();
+        let (dynamic, computed_receivers) = self.dynamic_sources();
         let reads_before = self.indirect_reads.len();
         while let Some((node, kind)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
@@ -2489,7 +2508,7 @@ impl<'a> Solve<'a> {
             if let Some(reads) = dynamic.get(node) {
                 pending.extend(reads.iter().map(|&dst| (dst, kind)));
             }
-            if matches!(kind, Intrinsic::DescriptorMap | Intrinsic::Descriptor) {
+            if matches!(kind, Intrinsic::DescriptorMap(_) | Intrinsic::Descriptor(_)) {
                 // A descriptor's fields can be read through a shallow copy
                 // or an inheriting object. Copy these field effects only:
                 // spreading a function does not copy its call behavior.
@@ -2516,9 +2535,22 @@ impl<'a> Solve<'a> {
                 // model. Their results can expose a mutator even when its
                 // source is a built-in prototype with no local heap slots.
                 let computed = matches!(field.as_ref(), DYNAMIC_VALUE | super::ENUMERATED_VALUE);
-                if kind == Intrinsic::DescriptorMap && (computed || !self.internal[load.field]) {
-                    pending.push((load.dst, Intrinsic::Descriptor));
-                } else if kind == Intrinsic::Descriptor
+                if let Intrinsic::DescriptorMap(source) = kind
+                    && (computed || !self.internal[load.field])
+                {
+                    pending.push((load.dst, Intrinsic::Descriptor(source)));
+                }
+                if let Intrinsic::Descriptor(source) = kind {
+                    for (key, slot) in [
+                        ("exact:get", super::ANY_GETTER),
+                        ("exact:set", super::ANY_SETTER),
+                    ] {
+                        if computed || field.as_ref() == key {
+                            accessor_reads.insert((source, load.dst, slot, false));
+                        }
+                    }
+                }
+                if matches!(kind, Intrinsic::Descriptor(_))
                     && (computed || field.as_ref() == "exact:value")
                 {
                     pending.push((load.dst, Intrinsic::ArrayMutation));
@@ -2615,9 +2647,25 @@ impl<'a> Solve<'a> {
                     Intrinsic::BoundForward(method) => {
                         forwarded.push((method, call, 0));
                     }
-                    Intrinsic::GetDescriptor => pending.push((call.result, Intrinsic::Descriptor)),
-                    Intrinsic::GetDescriptors => {
-                        pending.push((call.result, Intrinsic::DescriptorMap))
+                    Intrinsic::GetDescriptor | Intrinsic::GetDescriptors => {
+                        for &source in call.candidates(0) {
+                            let descriptor = if kind == Intrinsic::GetDescriptors {
+                                Intrinsic::DescriptorMap(source)
+                            } else {
+                                Intrinsic::Descriptor(source)
+                            };
+                            pending.push((call.result, descriptor));
+                        }
+                    }
+                    Intrinsic::LookupGetter | Intrinsic::LookupSetter => {
+                        if let Some(receiver) = call.receiver {
+                            let slot = if kind == Intrinsic::LookupGetter {
+                                super::ANY_GETTER
+                            } else {
+                                super::ANY_SETTER
+                            };
+                            accessor_reads.insert((receiver, call.result, slot, true));
+                        }
                     }
                     Intrinsic::ReflectGet => {
                         for &src in call.candidates(0).iter().chain(call.candidates(2)) {
@@ -2785,6 +2833,18 @@ impl<'a> Solve<'a> {
         // A new insertion can carry an intrinsic or an import name even
         // when its unknown token was already present in the element slot.
         let before = self.edges.len();
+        for (source, dst, slot, inherited) in accessor_reads {
+            if let Some(&field) = self.fields.get(slot) {
+                // A computed object may have only mutation aliases. Reuse
+                // those receivers without adding them to ordinary reads.
+                let mut receivers = self.sets[source].iter().collect::<Vec<_>>();
+                if let Some(aliases) = computed_receivers.get(&source) {
+                    receivers.extend(aliases.values.iter());
+                }
+                self.link_extracted_accessors(receivers, dst, field, inherited);
+            }
+        }
+        drop(computed_receivers);
         for (receiver, src) in insertions {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
             for token in tokens {
@@ -2833,6 +2893,33 @@ impl<'a> Solve<'a> {
             }
         }
         (changed, dynamic)
+    }
+
+    /// Reading a descriptor returns the accessor itself. Only a later
+    /// invocation produces the getter's result. The key can be lost when
+    /// descriptors are copied or enumerated, so each candidate stays open.
+    /// Legacy accessor lookups can also find a prototype's accessor.
+    fn link_extracted_accessors(
+        &mut self,
+        mut pending: Vec<Tok>,
+        dst: usize,
+        field: usize,
+        inherited: bool,
+    ) {
+        let mut seen = HashSet::new();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !seen.insert(token) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&(token, field)) {
+                let open = self.var(0, FlowVar::Open);
+                self.edge(open, dst);
+                self.edge(slot, dst);
+            }
+            if inherited && let Some(&parents) = self.slots.get(&(token, self.proto)) {
+                pending.extend(self.sets[parents].iter());
+            }
+        }
     }
 
     /// An inherited getter runs on the object being read, not the

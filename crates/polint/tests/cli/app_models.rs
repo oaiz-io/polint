@@ -3515,3 +3515,51 @@ const inherited=Object.create(p);({...inherited}).a?.reverse();a[0]()
 }}/>}"#;
     assert!(edges(source, &[]).contains(&"stable Exact PointsTo".to_owned()));
 }
+
+#[test]
+fn extracted_accessors_retain_the_effects_of_returned_methods() {
+    let handler = |statement: &str| {
+        format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a=[localGuard,fresh];{statement};a[0]();save()
+}}}}/>}}"#
+        )
+    };
+    let direct = "const d=Object.getOwnPropertyDescriptors({get w(){return Reflect.set}});d.w.get()({},0,fresh,a)";
+    assert_uncertain_handler_guards(&handler(direct), 4..=4);
+    for statement in [
+        "const d=Object.getOwnPropertyDescriptors({get w(){return Object.assign}});const g=d.w.get;g()(a,[fresh])",
+        "const d=Object.getOwnPropertyDescriptors({get w(){return Object.defineProperty}});d.w.get()(a,0,{value:fresh})",
+        "const read=Object.getOwnPropertyDescriptors;const d=read({get w(){return Array.prototype.reverse}});d.w.get().call(a)",
+        "function h(d){d.w.get()({},0,fresh,a)}h(Object.getOwnPropertyDescriptors({get w(){return Reflect.set}}))",
+        "for(const [,v] of Object.entries(Object.getOwnPropertyDescriptors({get w(){return Reflect.set}})))v.get()({},0,fresh,a)",
+        "class K{static get w(){return Reflect.set}}Object.getOwnPropertyDescriptors(K).w.get()({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};const d={...Object.getOwnPropertyDescriptors(o)};d.w.get.call(o)({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};let k='w';Object.getOwnPropertyDescriptor(o,k).get()({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};Object.create(o).__lookupGetter__('w')()({},0,fresh,a)",
+        "const o={set w(v){return Reflect.set}};Object.getOwnPropertyDescriptors(o).w.set()({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};const f=Reflect.apply;f(Object.getOwnPropertyDescriptors,Object,[o]).w.get()({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};const d=Object.getOwnPropertyDescriptors(o);const f=Reflect.apply;f(d.w.get,o,[])({},0,fresh,a)",
+        "const o={get w(){return Reflect.set}};let k='x';const v=({x:o})[k];Object.getOwnPropertyDescriptors(v).w.get()({},0,fresh,a)",
+        "const o={set w(v){return Reflect.set}};o.__lookupSetter__('w')()({},0,fresh,a)",
+    ] {
+        let row = edges(&handler(statement), &[]);
+        assert!(
+            row.iter().any(|e| e == "localGuard Conservative PointsTo")
+                && !row.iter().any(|e| e.starts_with("localGuard Exact")),
+            "{statement} {row:?}"
+        );
+    }
+    for statement in [
+        "const o={get w(){return Reflect.set}};Object.getOwnPropertyDescriptors(o).w.get()",
+        "const o={get w(){return Reflect.set}};Object.getOwnPropertyDescriptors(o).w.get()({},0,fresh,[])",
+    ] {
+        let row = edges(&handler(statement), &[]);
+        assert!(
+            row.iter().any(|e| e == "localGuard Exact PointsTo"),
+            "{statement} {row:?}"
+        );
+    }
+}

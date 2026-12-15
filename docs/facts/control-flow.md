@@ -225,6 +225,9 @@ possible test and answers `Unknown`. A property read can differ from the
 assigned value because of a setter, conversion or write through an alias.
 This also applies to a local object initialized with `{}` because the
 analysis does not prove that the write creates an own data property.
+The query can miss a test of a result carried through an object
+initializer, destructuring or a chain of assignments. In those cases
+`result_never_tested` can be a false positive.
 
 A shared `finally` block can make a return
 appear to fall through. For example, in
