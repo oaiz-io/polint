@@ -321,9 +321,11 @@ as missing even when the particular property read cannot throw. A
 An unhandled exception from a TS or JS call can exit the function. For a
 start call with no local handler, the cleanup obligation begins when the
 call returns normally. In `begin(); work(); release()`, an exception from
-`work` can skip `release`. This is a same-function check, so a call to a
-helper that always returns can still produce a finding. If a local handler
-can resume after the start throws, the check also follows that path.
+`work` can skip `release`. A same-function check cannot establish whether
+the helper throws. If that is the only possible bypass, the result is
+Unknown and appears with `report_unknown_coverage`. An early return
+skipping cleanup still yields a violation. If a local handler can resume
+after the start throws, the check also follows that path.
 
 Comparisons with `null` other than equality or inequality can throw during
 conversion, so an enclosing handler can bypass a later guard.
@@ -466,6 +468,7 @@ Emitted results always carry `dominance_evidence`:
 | `missing_block_ids` | A call had no CFG node (unknown result only). |
 | `scheduled_callback` | The runtime controls when the protected operation runs. |
 | `alternative_call_target` | The guard or cleanup site is open, has a target outside the policy, or could throw before invocation. |
+| `possible_call_exception` | An intervening call could throw out of the function before cleanup. |
 | `empty_relation` | The relation had no rows (unknown result only). |
 
 Returned diagnostics include the common policy evidence header documented in

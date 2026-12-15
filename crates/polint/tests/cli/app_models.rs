@@ -1168,6 +1168,52 @@ export function nullable(flag){const done=flag?release:null;begin();done()}
 }
 
 #[test]
+fn a_possible_helper_exception_does_not_hide_an_explicit_cleanup_bypass() {
+    let report = check_report(
+        r#"function begin(){} function release(){} function helper(){}
+export function possible(){begin();helper();release()}
+export function bypass(flag){begin();helper();if(flag)return;release()}
+export function protectedCall(){begin();try{helper()}finally{release()}}
+export function indirect(flag){const done=flag?release:null;begin();done()}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check cleanup", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for unknown in [false, true] {
+        let mut query = LifecycleQuery::new(EventPattern::call("begin"), EventPattern::call("release"));
+        query.report_unknown_coverage = unknown;
+        for result in control.missing_cleanup(query) {
+            ctx.report(result.diagnostic(ctx.rule_id(), format!("{unknown} {:?}", result.status())));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let mut calls = diagnostics_for_rule(&report, "local/boundary")
+        .into_iter()
+        .map(|hit| {
+            (
+                hit["range"]["start_line"].as_u64().unwrap(),
+                hit["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            (2, "true Unknown"),
+            (3, "false Heuristic"),
+            (3, "true Heuristic"),
+            (5, "true Unknown")
+        ]
+    );
+}
+
+#[test]
 fn jsx_cleanup_must_run_in_both_evaluation_orders() {
     let lines = cleanup_lines(
         r#"function begin() {}

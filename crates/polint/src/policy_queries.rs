@@ -1969,7 +1969,15 @@ fn missing_cleanup_calls(
         ControlProof::Cleanup(&query.cleanup),
     );
     let by_function = control_events_by_function(&events);
-    let postdominators = BlockRelation::postdominators(db);
+    let starts = events
+        .iter()
+        .filter(|event| event_matches_pattern(event, &query.start))
+        .map(|event| event.body)
+        .collect::<BTreeSet<_>>();
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let postdominators = BlockRelation::postdominators(db, &starts);
     let mut results = Vec::new();
     let mut truncated = false;
 
@@ -2140,21 +2148,32 @@ enum DominanceAnswer {
 
 /// A transform chooses one evaluation order throughout a function. The
 /// union CFG is conservative, but can switch orders midway through a tag.
-/// Only index functions with a choice, and only refine negative answers.
+/// Only index functions with a choice or a queried cleanup obligation.
 #[derive(Default)]
 struct EvaluationOrders {
     paths: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
     boundaries: BTreeSet<BasicBlockId>,
+    normal_returns: BTreeMap<BasicBlockId, BasicBlockId>,
 }
 
 impl EvaluationOrders {
-    fn new(db: &AnalysisDb, reverse: bool) -> Self {
-        let functions = db
-            .cfg_edges()
-            .iter()
-            .filter(|edge| matches!(edge.kind, CfgEdgeKind::DeferredOrder | CfgEdgeKind::Finally))
-            .map(|edge| edge.cfg_function)
-            .collect::<BTreeSet<_>>();
+    fn new(db: &AnalysisDb, starts: Option<&BTreeSet<MirBodyId>>) -> Self {
+        let reverse = starts.is_some();
+        let functions = if let Some(starts) = starts {
+            db.cfg_functions()
+                .iter()
+                .filter(|cfg| cfg.language.is_ts_family() && starts.contains(&cfg.body))
+                .map(|cfg| cfg.id)
+                .collect::<BTreeSet<_>>()
+        } else {
+            db.cfg_edges()
+                .iter()
+                .filter(|edge| {
+                    matches!(edge.kind, CfgEdgeKind::DeferredOrder | CfgEdgeKind::Finally)
+                })
+                .map(|edge| edge.cfg_function)
+                .collect()
+        };
         let mut orders = Self::default();
         if functions.is_empty() {
             return orders;
@@ -2190,6 +2209,22 @@ impl EvaluationOrders {
                 orders.boundaries.insert(block.id);
             }
         }
+        if reverse {
+            // A start that throws out of its function never returns a resource.
+            // Check from its normal continuation. An intervening call can
+            // still exit exceptionally, and local handlers remain observable.
+            let exits = exceptional_exits(db);
+            for (&block, paths) in &orders.paths {
+                if paths
+                    .iter()
+                    .any(|(to, kind)| *kind == CfgEdgeKind::ImplicitThrow && exits.contains(to))
+                    && let Some(&(normal, _)) =
+                        paths.iter().find(|(_, kind)| *kind == CfgEdgeKind::Normal)
+                {
+                    orders.normal_returns.insert(block, normal);
+                }
+            }
+        }
         orders
     }
 
@@ -2219,32 +2254,40 @@ impl EvaluationOrders {
             })
     }
 
-    /// A shared finally block can resume a return or exception at the
-    /// normal continuation. If every bypass depends on a cleanup edge,
-    /// the graph alone cannot establish that the bypass is feasible.
-    fn needs_completion_state(&self, candidate: BasicBlockId, event: BasicBlockId) -> bool {
+    /// A shared finalizer can resume the wrong completion, and an
+    /// intervening call may always return. If every bypass depends on
+    /// one of those possibilities, the graph cannot prove a violation.
+    fn uncertain_bypass(
+        &self,
+        candidate: BasicBlockId,
+        event: BasicBlockId,
+    ) -> Option<&'static str> {
         if !self.paths.contains_key(&event) {
-            return false;
+            return None;
         }
         let mut pending = vec![event];
         let mut seen = BTreeSet::new();
-        let mut cleanup = false;
+        let mut reason = None;
         while let Some(block) = pending.pop() {
             if block == candidate || !seen.insert(block) {
                 continue;
             }
             if self.boundaries.contains(&block) {
-                return false;
+                return None;
             }
             for &(next, kind) in self.paths.get(&block).into_iter().flatten() {
                 if kind == CfgEdgeKind::Cleanup {
-                    cleanup = true;
+                    reason = Some("shared_finally_completion");
+                } else if kind == CfgEdgeKind::ImplicitThrow
+                    && self.normal_returns.contains_key(&block)
+                {
+                    reason = Some("possible_call_exception");
                 } else {
                     pending.push(next);
                 }
             }
         }
-        cleanup
+        reason
     }
 }
 
@@ -2252,7 +2295,6 @@ impl EvaluationOrders {
 struct BlockRelation {
     by_source: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
     orders: EvaluationOrders,
-    normal_returns: BTreeMap<BasicBlockId, BasicBlockId>,
 }
 
 impl BlockRelation {
@@ -2264,11 +2306,7 @@ impl BlockRelation {
         for (source, destination) in edges {
             by_source.entry(source).or_default().push(destination);
         }
-        Self {
-            by_source,
-            orders,
-            normal_returns: BTreeMap::new(),
-        }
+        Self { by_source, orders }
     }
 
     fn dominators(db: &AnalysisDb) -> Self {
@@ -2276,41 +2314,17 @@ impl BlockRelation {
             db.cfg_dominators()
                 .iter()
                 .map(|fact| (fact.dominated, fact.dominator)),
-            EvaluationOrders::new(db, false),
+            EvaluationOrders::new(db, None),
         )
     }
 
-    fn postdominators(db: &AnalysisDb) -> Self {
-        let mut relation = Self::new(
+    fn postdominators(db: &AnalysisDb, starts: &BTreeSet<MirBodyId>) -> Self {
+        Self::new(
             db.cfg_postdominators()
                 .iter()
                 .map(|fact| (fact.postdominated, fact.postdominator)),
-            EvaluationOrders::new(db, true),
-        );
-        // A start that throws out of its function never returns a resource.
-        // Begin the obligation at its normal continuation. An intervening call
-        // can still exit exceptionally, and local handlers remain observable.
-        let exits = exceptional_exits(db);
-        let uncaught = db
-            .cfg_edges()
-            .iter()
-            .filter(|edge| {
-                edge.kind == CfgEdgeKind::ImplicitThrow && exits.contains(&edge.to_block)
-            })
-            .map(|edge| edge.from_block)
-            .collect::<BTreeSet<_>>();
-        for edge in db.cfg_edges() {
-            if edge.view == CfgView::NormalControl
-                && edge.kind == CfgEdgeKind::Normal
-                && edge.from_block != edge.to_block
-                && uncaught.contains(&edge.from_block)
-            {
-                relation
-                    .normal_returns
-                    .insert(edge.from_block, edge.to_block);
-            }
-        }
-        relation
+            EvaluationOrders::new(db, Some(starts)),
+        )
     }
 
     /// Switch tests and transformed decorators can execute in a different
@@ -2336,7 +2350,12 @@ impl BlockRelation {
     }
 
     fn answer_for_blocks(&self, candidate: BasicBlockId, event: BasicBlockId) -> DominanceAnswer {
-        let event = self.normal_returns.get(&event).copied().unwrap_or(event);
+        let event = self
+            .orders
+            .normal_returns
+            .get(&event)
+            .copied()
+            .unwrap_or(event);
         if candidate == event {
             return DominanceAnswer::Holds;
         }
@@ -2345,8 +2364,8 @@ impl BlockRelation {
         }
         if self.reaches(event, candidate) || self.orders.requires(candidate, event) {
             DominanceAnswer::Holds
-        } else if self.orders.needs_completion_state(candidate, event) {
-            DominanceAnswer::Unknown("shared_finally_completion")
+        } else if let Some(reason) = self.orders.uncertain_bypass(candidate, event) {
+            DominanceAnswer::Unknown(reason)
         } else {
             DominanceAnswer::DoesNotHold
         }
