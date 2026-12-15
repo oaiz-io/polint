@@ -3156,6 +3156,12 @@ export function loop(){let x=1;guard(x);try{throw 0}catch{const o={};for(o[(()=>
 export function assigned(){let e=guard(1);try{throw 0}catch{const o={};o[(()=>e=null)()]=0}if(e!=null)return;checked()}
 export function swallowed(){let e;switch(0){case 0:try{e=guard(1)}catch{}break;default:return}if(e!=null)return;checked()}
 export function exits(){let e;try{e=guard(1)}catch{return}if(e!=null)return;checked()}
+export function testWrite(n){let e=guard(1);switch(n){default:if(e!=null)return;checked();break;case (e=null,1):break}}
+export function testEval(n){let e=guard(1);switch(n){default:if(e!=null)return;checked();break;case (eval("e=null"),1):break}}
+export function sibling(){let x=1;function mutate(){eval("x=2")}function f(){guard(x);mutate();op(x)}f()}
+export function siblingGetter(){let x=1;const o={get y(){eval("x=2")}};function f(){guard(x);o.y;op(x)}f()}
+export function separateLocal(){let x=1;function mutate(){eval("x=2")}function f(){let x=0;guard(x);mutate();op(x)}f()}
+export function separateCase(n){let e=guard(1);switch(n){default:if(e!=null)return;checked();break;case 1:e=null;break}}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3210,6 +3216,12 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "31 Unknown",
             "32 Unknown",
             "33 Covered",
+            "34 Unknown",
+            "35 Unknown",
+            "36 Unknown",
+            "37 Unknown",
+            "38 Covered",
+            "39 Covered",
         ]
     );
 }
@@ -3331,4 +3343,61 @@ const a=[localGuard,fresh];{statement};a[0]();save()
         );
         assert_uncertain_handler_guards(&source, 4..=4);
     }
+}
+
+#[test]
+fn computed_aliases_and_mutators_cannot_prove_a_stale_handler_guard() {
+    // Each scan must independently discover its own possible mutation.
+    for body in [
+        "const p={m:fresh};const b=Object.create({m:localGuard});b.__proto__=p;b.m()",
+        r#"let k="x";const v=Object.getOwnPropertyDescriptor({a},"a").value;({x:v})[k].reverse();a[0]()"#,
+        r#"let k="x",i=0;try{throw a}catch(e){({x:e})[k][i]=fresh}a[0]()"#,
+        r#"let k="x",j="a";const b={a};({x:b[j]})[k].reverse();a[0]()"#,
+        r#"let k="x";const o={[k]:a};o.x.reverse();a[0]()"#,
+        r#"let k="x";const o={};o[k]=a;o.x.reverse();a[0]()"#,
+        r#"let k="x";const o={};Reflect.set(o,k,a);o.x.reverse();a[0]()"#,
+        r#"let k="x";const o={};Object.defineProperty(o,k,{value:a});o.x.reverse();a[0]()"#,
+        r#"let k="x";const b={m:localGuard};const o={[k]:b};o.x.m=fresh;b.m()"#,
+        r#"let k="reverse";a[k].call(a);a[0]()"#,
+        r#"let k="reverse";Reflect.apply(a[k],a,[]);a[0]()"#,
+        r#"let k="reverse";Array.prototype[k].call(a);a[0]()"#,
+        r#"let k="reverse";Reflect.get(a,k).call(a);a[0]()"#,
+        "a[Symbol.length]=fresh;a[0]()",
+        "Object.defineProperty(a,Symbol.length,{value:fresh});a[0]()",
+        r#"a[Symbol((a.reverse(),"x"))]=1;a[0]()"#,
+        r#"a[Symbol.for((a.reverse(),"x"))]=1;a[0]()"#,
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a=[localGuard,fresh];{body};save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+}
+
+#[test]
+fn jsx_factory_lookup_and_fragment_creation_can_bypass_guards() {
+    let calls = guard_results(
+        r#"import {save} from "pkg";
+function localGuard(){}
+export function fragment(){const React={Fragment:Symbol(),createElement(){throw 1}};try{<></>;localGuard()}catch{}save()}
+export function tag(){try{const React=undefined;<div p={localGuard()}/>}catch{}save()}
+export function child(){try{<div><></>{localGuard()}</div>}catch{}save()}
+export function attribute(){try{<div p=<></> q={localGuard()}/>}catch{}save()}
+export function before(){localGuard();try{<></>}catch{}save()}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Violation",
+            "04 Violation",
+            "05 Violation",
+            "06 Violation",
+            "07 Covered"
+        ]
+    );
 }

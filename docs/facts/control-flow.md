@@ -40,7 +40,9 @@ on normal completion. Guard and cleanup checks keep each order consistent
 across the element, including nested tags. A key after a spread uses
 source order because TypeScript falls back to `createElement`. Even an
 intrinsic tag can throw in the JSX factory, for example when it coerces
-a key. A handler can then bypass calls following the element.
+a key. A handler can then bypass calls following the element. A fragment
+also invokes the factory after its children. Looking up the classic factory
+or fragment type can throw before any prop or child runs.
 
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.
@@ -216,7 +218,8 @@ Every result carries `reason` evidence naming what decided it:
 In TypeScript and JavaScript the assignment of the guard result must
 dominate the test. If a catch resumes after a throwing guard, the test
 may read an old value. The query can also return `Unknown` when a closure
-or direct `eval` can replace the result before the test.
+or direct `eval` can replace the result before the test. This includes
+writes in case tests that appear after a default arm but run before it.
 
 A shared `finally` block can make a return
 appear to fall through. For example, in
@@ -262,7 +265,9 @@ different name can still hold the guarded value. A refutation requires
 evidence that the source cannot alias the guarded value. A write through
 a projection or a read from an iterator can leave the identity unknown.
 Switch tests and JSX keys can run in a different order from their source
-positions. If a write outside the source interval can occur between the calls
+positions. A direct `eval` in another closure in the same file can also
+invalidate the identity of a free variable shared by both closures.
+If a write outside the source interval can occur between the calls
 on a control-flow path, the identity check returns `Unknown`. The same
 applies when a TypeScript or JavaScript operation such as destructuring
 can overwrite bindings and the affected places are unknown. A ternary or

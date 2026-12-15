@@ -1217,21 +1217,10 @@ fn reassignment_between(
         // The union of transform orders can show a possible write, but
         // cannot prove that every order consumes the replacement.
         if position < start || position > end {
-            let (Some(from), Some(to), Some(&block)) = (
-                candidate.block,
-                event.block,
-                index.blocks.get(&(operation.body, operation.id)),
-            ) else {
+            if index.may_intervene(operations, start, position, end) {
                 return Reassignment::Unknown;
-            };
-            if (block == from && position < start)
-                || (block == to && position > end)
-                || matches!(index.reaches(from, block), BlockReach::DoesNotReach)
-                || matches!(index.reaches(block, to), BlockReach::DoesNotReach)
-            {
-                continue;
             }
-            return Reassignment::Unknown;
+            continue;
         }
         let Some((written, value)) = assignment else {
             return Reassignment::Unknown;
@@ -1331,11 +1320,21 @@ fn checked_error_verdict(
         // A nested body, including a getter, can replace the result
         // without an assignment in the operation stream of this body.
         // Direct eval can also replace a binding without a named write.
-        if operations[guard_position + 1..branch_position]
-            .iter()
-            .any(|op| index.unknown_writes.contains(&(op.body, op.id)))
-            || place_by_id(db, predicate)
-                .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
+        if operations.iter().enumerate().any(|(position, op)| {
+            if position == guard_position || position == branch_position {
+                return false;
+            }
+            let unknown = index.unknown_writes.contains(&(op.body, op.id));
+            if (guard_position..branch_position).contains(&position) {
+                return unknown;
+            }
+            // Later case tests can execute before a default arm. Check
+            // writes outside the textual window in execution order.
+            index.ts_spans.contains_key(&candidate.body)
+                && (unknown || writes_place(op, predicate))
+                && index.may_intervene(operations, guard_position, position, branch_position)
+        }) || place_by_id(db, predicate)
+            .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
         {
             ambiguous = true;
             continue;
@@ -1703,7 +1702,11 @@ impl<'a> GuardOutcomeIndex<'a> {
         };
         if self.eval_sites.get(&span.file).is_some_and(|sites| {
             sites.iter().any(|&(owner, offset)| {
-                owner != body && (span.start_byte..span.end_byte).contains(&offset)
+                // A sibling closure can evaluate code in the same
+                // enclosing environment as a free reference.
+                owner != body
+                    && (matches!(root, PlaceRoot::Global { .. } | PlaceRoot::Unknown { .. })
+                        || (span.start_byte..span.end_byte).contains(&offset))
             })
         }) {
             return true;
@@ -1752,6 +1755,28 @@ impl<'a> GuardOutcomeIndex<'a> {
             .iter()
             .find(|(kind, _)| *kind == error_kind)
             .map(|(_, target)| *target)
+    }
+
+    fn may_intervene(
+        &self,
+        operations: &[&MirOperation],
+        start: usize,
+        position: usize,
+        end: usize,
+    ) -> bool {
+        let block_at = |i: usize| {
+            let op = operations[i];
+            self.blocks.get(&(op.body, op.id)).copied()
+        };
+        let (Some(from), Some(block), Some(to)) =
+            (block_at(start), block_at(position), block_at(end))
+        else {
+            return true;
+        };
+        !(block == from && position < start
+            || block == to && position > end
+            || matches!(self.reaches(from, block), BlockReach::DoesNotReach)
+            || matches!(self.reaches(block, to), BlockReach::DoesNotReach))
     }
 
     fn reaches(&self, start: BasicBlockId, target: BasicBlockId) -> BlockReach {

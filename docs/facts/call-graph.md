@@ -139,6 +139,11 @@ rests on code outside the package not adding to the built-in prototypes, as
 the `PrototypeClosed` assumption states. A function outside code can write,
 or one the package writes under a key it cannot name, is read as before.
 
+The JavaScript analysis treats top-level declarations as file-scoped,
+as in CommonJS and ES modules. A classic browser script can instead
+share bindings with other scripts through the global object. Overwriting
+a global function that way can leave an incorrect exact edge.
+
 An exact edge says which callee the call reaches. It does not say the answer
 is complete: whether the call may also reach something else is the call
 site's own state (`polint unknowns` lists the open sites). One kind of exact
@@ -382,7 +387,8 @@ keys supplied to `Object.defineProperty` and `Reflect.defineProperty`.
 An ordinary assignment in a branch, in a helper or after a read can
 also leave the inherited method visible. A direct method assignment
 immediately after a local allocation can establish an own method.
-Other assignments may retain extra inherited candidates.
+An assignment to `__proto__` can change the prototype even immediately
+after allocation. Other assignments may retain extra inherited candidates.
 
 A computed read, including a destructuring read, or `Reflect.get` can
 expose an array to a later mutation. A getter can read from the explicit
@@ -399,6 +405,9 @@ calls such as `globalThis.Object.entries(o)` and `window.Object.values(o)`
 enumerate the argument when the global name is unshadowed.
 The analysis follows the possible mutation through the `items` field
 without treating every property of `o` as a target of the call.
+This includes aliases stored under unknown keys or passed through several
+computed reads. A computed method such as `a[k].call(a)` can also select
+an array mutator, even when the runtime key names a read-only method.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
 This includes receivers read through globals, caught exceptions, generator
@@ -450,7 +459,9 @@ symbol from `Symbol(...)` / `Symbol.for(...)`) is no field a string key
 names: installing one, directly or with `Object.defineProperty`, leaves the
 object's named fields as they were, and a call through one of them keeps its
 answer. A function under a symbol key escapes, since the runtime calls it
-with values of its own.
+with values of its own. Evaluating a symbol's arguments can still mutate
+the object. Ordinary properties such as `Symbol.length` need not hold a
+symbol and may select an array index.
 
 A function installed on an object under a key the analysis cannot fold
 (`methods.forEach(m => { app[m] = function () { ... } })`) is a method of

@@ -918,6 +918,7 @@ impl Lowerer<'_> {
                             if let Some(field) = field {
                                 lowerer.store(this, field, init);
                             } else {
+                                lowerer.keyed_member(this, init);
                                 lowerer.rewrite(this);
                                 lowerer.sink(init);
                             }
@@ -1006,6 +1007,7 @@ impl Lowerer<'_> {
                         | Expression::Identifier(_)
                 )
                 && let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                && member.property.name != "__proto__"
                 && let Expression::Identifier(object) = member.object.get_inner_expression()
                 && self.reference_local(object) == Some(local)
             {
@@ -1706,6 +1708,14 @@ impl Lowerer<'_> {
         self.store_value(base, field, value, kind);
     }
 
+    // A later read can select this value and mutate it. Keep the
+    // alias out of the named fields and the literal shape index.
+    fn keyed_member(&mut self, base: FlowVar, value: FlowVar) {
+        if value != FlowVar::Prim {
+            self.emit_store(base, KEYED_MEMBER.into(), value, StoreKind::Unindexed);
+        }
+    }
+
     fn write(&mut self, place: &Place, value: FlowVar) {
         match place {
             Place::Var(var) => self.copy(*var, value),
@@ -1713,19 +1723,8 @@ impl Lowerer<'_> {
                 self.write_field(*base, field.clone(), value, StoreKind::Possible)
             }
             Place::UnknownField { base, computed } => {
-                // A function installed under a key the rows cannot name is
-                // still a method of the object: kept under a field no read
-                // names, it receives the object's receivers as `this`. Other
-                // values under such keys are data the rows let go. The row is
-                // written directly: the field is no shape the platform models
-                // may copy or close.
-                if *computed && matches!(value, FlowVar::Function(_)) {
-                    self.flows.rows.push(FlowRow::Store {
-                        possible: true,
-                        base: *base,
-                        field: KEYED_MEMBER.into(),
-                        src: value,
-                    });
+                if *computed {
+                    self.keyed_member(*base, value);
                 }
                 self.computed_write(*base);
                 self.sink(value);
@@ -1764,6 +1763,14 @@ impl Lowerer<'_> {
     /// The field a computed key names when it is a literal.
     fn expression_field(&mut self, expression: &Expression<'_>) -> Option<Box<str>> {
         if self.is_symbol_key(expression) {
+            // Creating a symbol still evaluates its arguments.
+            if matches!(
+                expression.get_inner_expression(),
+                Expression::CallExpression(_)
+            ) {
+                let key = self.expression(expression);
+                self.sink(key);
+            }
             return Some(SYMBOL_KEY.into());
         }
         let folded = self.constant_string(expression, 0).or_else(|| {
@@ -1795,7 +1802,26 @@ impl Lowerer<'_> {
                 if reference.name == "Symbol" && lowerer.reference_local(reference).is_none())
         };
         match expression.get_inner_expression() {
-            Expression::StaticMemberExpression(member) => symbol(self, &member.object),
+            Expression::StaticMemberExpression(member) => {
+                matches!(
+                    member.property.name.as_str(),
+                    "asyncDispose"
+                        | "asyncIterator"
+                        | "dispose"
+                        | "hasInstance"
+                        | "isConcatSpreadable"
+                        | "iterator"
+                        | "match"
+                        | "matchAll"
+                        | "replace"
+                        | "search"
+                        | "species"
+                        | "split"
+                        | "toPrimitive"
+                        | "toStringTag"
+                        | "unscopables"
+                ) && symbol(self, &member.object)
+            }
             Expression::CallExpression(call) => match call.callee.get_inner_expression() {
                 Expression::StaticMemberExpression(member) => {
                     member.property.name == "for" && symbol(self, &member.object)
@@ -2423,6 +2449,7 @@ impl Lowerer<'_> {
                 self.sink(value);
             }
             None => {
+                self.keyed_member(instance, value);
                 self.rewrite(instance);
                 self.sink(value);
             }

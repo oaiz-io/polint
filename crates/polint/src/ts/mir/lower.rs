@@ -3332,13 +3332,7 @@ impl<'source> FunctionLowering<'source> {
                 Some(self.temporary_shape(places, element.span))
             }
             Expression::JSXFragment(fragment) => {
-                self.lower_jsx_children(
-                    interner,
-                    &fragment.children,
-                    places,
-                    operations,
-                    unsupported,
-                );
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
                 Some(self.temporary_shape(places, fragment.span))
             }
             Expression::V8IntrinsicExpression(intrinsic) => {
@@ -3939,6 +3933,27 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    fn lower_jsx_fragment(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        fragment: &oxc_ast::ast::JSXFragment<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        // Looking up the factory and Fragment precedes the children.
+        // Invoking the factory can then fail after the children ran.
+        self.implicit_throw(interner, operations, fragment.opening_fragment.span);
+        self.lower_jsx_children(
+            interner,
+            &fragment.children,
+            places,
+            operations,
+            unsupported,
+        );
+        self.implicit_throw(interner, operations, fragment.span);
+    }
+
     fn lower_jsx_element(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -3947,24 +3962,9 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
-        // The JSX runtime evaluates the component before its props.
-        if self.control.handler.is_some() {
-            use oxc_ast::ast::JSXElementName;
-            let name = &element.opening_element.name;
-            let may_throw = match name {
-                JSXElementName::IdentifierReference(id) => {
-                    (self.access_may_throw)(BindingAccess::Read(id))
-                }
-                JSXElementName::ThisExpression(this) => {
-                    (self.access_may_throw)(BindingAccess::Receiver(&this.node_id))
-                }
-                JSXElementName::MemberExpression(_) => true,
-                _ => false,
-            };
-            if may_throw {
-                self.implicit_throw(interner, operations, name.span());
-            }
-        }
+        // A classic factory lookup or the component expression can
+        // throw before any prop, even on a tag spelled as an identifier.
+        self.implicit_throw(interner, operations, element.opening_element.name.span());
         // Classic JSX evaluates key in source order. The automatic runtime
         // can pass it after the props object, including its children.
         use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName};
@@ -4078,13 +4078,7 @@ impl<'source> FunctionLowering<'source> {
                 self.lower_jsx_element(interner, element, places, operations, unsupported);
             }
             oxc_ast::ast::JSXAttributeValue::Fragment(fragment) => {
-                self.lower_jsx_children(
-                    interner,
-                    &fragment.children,
-                    places,
-                    operations,
-                    unsupported,
-                );
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
             }
             oxc_ast::ast::JSXAttributeValue::StringLiteral(_) => {}
         }
@@ -4104,13 +4098,7 @@ impl<'source> FunctionLowering<'source> {
                     self.lower_jsx_element(interner, element, places, operations, unsupported);
                 }
                 oxc_ast::ast::JSXChild::Fragment(fragment) => {
-                    self.lower_jsx_children(
-                        interner,
-                        &fragment.children,
-                        places,
-                        operations,
-                        unsupported,
-                    );
+                    self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
                 }
                 oxc_ast::ast::JSXChild::ExpressionContainer(container) => {
                     self.lower_jsx_expression(

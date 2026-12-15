@@ -657,6 +657,7 @@ struct Solve<'a> {
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
     dynamic_value: usize,
+    keyed: usize,
     enumerated_value: usize,
     elements: usize,
     /// The field [`REWRITTEN`].
@@ -764,6 +765,7 @@ impl<'a> Solve<'a> {
             snapshot_objects: Vec::new(),
             callee_elements: 0,
             dynamic_value: 0,
+            keyed: 0,
             enumerated_value: 0,
             elements: 0,
             rewritten: 0,
@@ -795,6 +797,7 @@ impl<'a> Solve<'a> {
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
         solve.dynamic_value = solve.field(DYNAMIC_VALUE);
+        solve.keyed = solve.field(super::KEYED_MEMBER);
         solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
         solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
@@ -2289,22 +2292,26 @@ impl<'a> Solve<'a> {
     /// An open model signature alone is not evidence that an array
     /// came back from outside. Follow actual inputs through value flow
     /// and through properties of unknown objects, including descriptor
-    /// and collection reads. Only receivers with an unknown alternative
-    /// need this check. Concrete aliases already carry the write.
-    fn mutates_outside(&self, writes: &BTreeSet<usize>) -> bool {
-        if !writes.iter().any(|&node| self.sets[node].contains(UNKNOWN)) {
+    /// and collection reads. Effect-only projections can carry the
+    /// alias without copying the unknown token into a callee set.
+    fn mutates_outside(&self, writes: &BTreeSet<usize>, dynamic: &[Vec<usize>]) -> bool {
+        if writes.is_empty() {
             return false;
         }
         let mut visited = vec![false; self.sets.len()];
         let mut pending = self.outside_inputs.clone();
         while let Some(node) = pending.pop() {
-            if std::mem::replace(&mut visited[node], true) || !self.sets[node].contains(UNKNOWN) {
+            if node == self.sink
+                || node == self.export
+                || std::mem::replace(&mut visited[node], true)
+            {
                 continue;
             }
             if writes.contains(&node) {
                 return true;
             }
             pending.extend(&self.successors[node]);
+            pending.extend(dynamic.get(node).into_iter().flatten());
             pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
         }
         false
@@ -2313,15 +2320,15 @@ impl<'a> Solve<'a> {
     /// By node: whether an unknown value reaches it that outside code
     /// writing a field of an object it holds does not explain. Every value
     /// follows the edges, so such a value reaches what its node reaches.
-    fn plain_unknown_nodes(&self) -> Vec<bool> {
+    fn plain_unknown_nodes(&self, dynamic: &[Vec<usize>]) -> Vec<bool> {
         let mut plain = vec![false; self.sets.len()];
         let mut work = self.plain_unknown.clone();
         // An unknown receiver may be an array that escaped and came
         // back. Moving its elements is a write by this package, so an
         // indexed read cannot rely on outside code leaving it intact.
         // Named properties and arrays kept local are unaffected.
-        let computed = self.mutates_outside(&self.computed_stores);
-        if !computed && self.mutates_outside(&self.array_mutations) {
+        let computed = self.mutates_outside(&self.computed_stores, dynamic);
+        if !computed && self.mutates_outside(&self.array_mutations, dynamic) {
             work.extend(
                 self.indexed_reads
                     .iter()
@@ -2419,7 +2426,7 @@ impl<'a> Solve<'a> {
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
-    fn apply_intrinsic_writes(&mut self) -> bool {
+    fn apply_intrinsic_writes(&mut self) -> (bool, Vec<Vec<usize>>) {
         let mut pending = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
@@ -2602,7 +2609,7 @@ impl<'a> Solve<'a> {
                     self.indirect_reads.insert((token, dst));
                 }
             }
-            if self.computed_writes(dst, &targets).is_none() {
+            if self.computed_writes(dst, &targets, &dynamic).is_none() {
                 targets.insert(src);
             }
         }
@@ -2630,7 +2637,7 @@ impl<'a> Solve<'a> {
         self.computed_stores.extend(&targets);
         self.array_mutations.extend(&array_targets);
         targets.extend(array_targets);
-        let (aliases, fields) = self.computed_mutations(dynamic, &targets);
+        let (aliases, fields) = self.computed_mutations(&dynamic, &targets);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
@@ -2655,7 +2662,7 @@ impl<'a> Solve<'a> {
                 );
             }
         }
-        changed
+        (changed, dynamic)
     }
 
     /// An accessor can return a mutable object. The getter call is already
@@ -2778,7 +2785,12 @@ impl<'a> Solve<'a> {
     /// Follow a computed value through local copies and arguments.
     /// A named assignment affects only that key. A mutating method can
     /// replace arbitrary fields, represented here by None.
-    fn computed_writes(&self, dst: usize, targets: &BTreeSet<usize>) -> Option<BTreeSet<usize>> {
+    fn computed_writes(
+        &self,
+        dst: usize,
+        targets: &BTreeSet<usize>,
+        dynamic: &[Vec<usize>],
+    ) -> Option<BTreeSet<usize>> {
         let mut pending = vec![dst];
         let mut seen = HashSet::new();
         let mut keys = BTreeSet::new();
@@ -2806,6 +2818,7 @@ impl<'a> Solve<'a> {
             // A shallow copy is a different object, so only the projection walk
             // follows the extra links to copies.
             pending.extend(&self.successors[node]);
+            pending.extend(dynamic.get(node).into_iter().flatten());
         }
         Some(keys)
     }
@@ -2861,18 +2874,20 @@ impl<'a> Solve<'a> {
                 ))
             })
             .collect();
-        loop {
+        let dynamic = loop {
             // Imported names share an unknown token. A new identity link can
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             let new_identity = self.package_calls();
-            let new_insertion = self.apply_intrinsic_writes();
+            let (new_insertion, dynamic) = self.apply_intrinsic_writes();
             if self.queue.is_empty() && !new_identity && !new_insertion && !self.chains_changed {
-                break;
+                break dynamic;
             }
+            drop(dynamic);
             self.run();
-        }
-        let plain = self.plain_unknown_nodes();
+        };
+        let plain = self.plain_unknown_nodes(&dynamic);
+        drop(dynamic);
         // The elements are candidates of the callee when the package put
         // only values the rows know into the array, by name. An array that
         // holds an unknown value, or that the package writes under a key the

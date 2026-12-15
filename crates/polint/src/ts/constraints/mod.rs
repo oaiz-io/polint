@@ -33,9 +33,8 @@ pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
 /// Like a computed read, it carries effects without naming a target.
 pub(crate) const ENUMERATED_VALUE: &str = "$enumerated_value";
 
-/// The field of an object that holds the functions installed on it under a
-/// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
-/// makes them methods of the object, which receive its receivers as `this`.
+/// Values installed under keys the rows cannot fold. These supply
+/// possible mutation aliases and method receivers, never exact targets.
 pub(crate) const KEYED_MEMBER: &str = "$keyed";
 
 /// The prefixes of the fields that hold the getter and the setter of a

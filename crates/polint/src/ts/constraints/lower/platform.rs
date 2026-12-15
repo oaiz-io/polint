@@ -84,7 +84,13 @@ impl Lowerer<'_> {
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
             None => {
-                let Some((moves, inserts)) = array_effects(field) else {
+                // A computed method can select a mutator even when it
+                // is extracted and invoked later with a different this.
+                let effects = match field {
+                    DYNAMIC_VALUE | CALLEE_ELEMENTS => Some((true, None)),
+                    _ => array_effects(field),
+                };
+                let Some((moves, inserts)) = effects else {
                     return;
                 };
                 if let Some(first) = inserts {
@@ -639,6 +645,7 @@ impl Lowerer<'_> {
                     self.write_field(target, field, arg(2), StoreKind::Possible);
                 } else {
                     self.computed_write(target);
+                    self.keyed_member(target, arg(2));
                     self.sink(arg(2));
                 }
             }
@@ -659,6 +666,8 @@ impl Lowerer<'_> {
                     );
                 } else {
                     self.computed_write(arg(0));
+                    let value = self.load(arg(2), "exact:value".into());
+                    self.keyed_member(arg(0), value);
                     self.sink(arg(2));
                 }
             }
@@ -1159,6 +1168,9 @@ impl Lowerer<'_> {
         // An indirect call has lost its literal property name.
         if let Some(&target) = arguments.get(3).or_else(|| arguments.first()) {
             self.computed_write(target);
+            if let Some(&value) = arguments.get(2) {
+                self.keyed_member(target, value);
+            }
         }
         if let Some(&value) = arguments.get(2) {
             self.sink(value);

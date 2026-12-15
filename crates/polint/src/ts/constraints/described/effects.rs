@@ -120,6 +120,9 @@ impl Solve<'_> {
             }
         } else {
             slots.extend(self.slots.get(&(receiver, field)));
+            if !self.internal[field] && field != self.proto {
+                slots.extend(self.slots.get(&(receiver, self.keyed)));
+            }
             if self.numeric[field] {
                 slots.extend(self.slots.get(&(receiver, self.elements)));
             }
@@ -142,9 +145,6 @@ impl Solve<'_> {
         for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
             initial.entry(dst).or_default().push(token);
         }
-        if initial.is_empty() {
-            return Vec::new();
-        }
         let mut reads = initial
             .into_iter()
             .map(|(dst, receivers)| Read {
@@ -154,6 +154,22 @@ impl Solve<'_> {
                 receivers,
             })
             .collect::<Vec<_>>();
+        // A named load can select a value stored under an unknown
+        // key. Reuse the same effect relation as for unknown reads.
+        for (receiver, loads) in self.loads_of.iter().enumerate() {
+            let token = receiver as Tok;
+            if !loads.is_empty() && self.slots.contains_key(&(token, self.keyed)) {
+                reads.extend(loads.iter().map(|&dst| Read {
+                    field: self.keyed,
+                    dst,
+                    inherit: false,
+                    receivers: vec![token],
+                }));
+            }
+        }
+        if reads.is_empty() {
+            return Vec::new();
+        }
         let mut dynamic = vec![Vec::new(); self.sets.len()];
         let mut visited = HashMap::<(usize, usize, bool), TokenSet>::new();
         let mut links = Links::default();
@@ -172,10 +188,14 @@ impl Solve<'_> {
                         links.follow(self, receiver, &read, &mut reads);
                     }
                 }
-                let values = aliases.entry(read.dst).or_default();
+                let mut values = aliases.remove(&read.dst).unwrap_or_default();
                 for slot in slots.drain(..) {
                     dynamic[slot].push(read.dst);
-                    for token in self.sets[slot].iter() {
+                    // A computed result can itself be stored and read
+                    // through another computed key. Replay prior aliases
+                    // on a new link and forward later deltas below.
+                    let prior = aliases.get(&slot).into_iter().flat_map(|a| a.values.iter());
+                    for token in self.sets[slot].iter().chain(prior) {
                         if token > PRIM
                             && values.add(token as usize / 64, 1 << (token % 64), self.tokens.len())
                         {
@@ -183,6 +203,7 @@ impl Solve<'_> {
                         }
                     }
                 }
+                aliases.insert(read.dst, values);
             }
             let Some(node) = pending.pop_front() else {
                 break;
@@ -193,6 +214,7 @@ impl Solve<'_> {
             std::mem::swap(&mut aliases.entry(node).or_default().delta, &mut delta);
             for &next in self.successors[node]
                 .iter()
+                .chain(&dynamic[node])
                 .chain(self.snapshot_copies.get(&node).into_iter().flatten())
             {
                 if next == self.sink || next == self.export {
@@ -232,16 +254,16 @@ impl Solve<'_> {
 
     pub(super) fn computed_mutations(
         &self,
-        dynamic: Vec<Vec<usize>>,
+        dynamic: &[Vec<usize>],
         targets: &BTreeSet<usize>,
     ) -> (Vec<usize>, BTreeSet<usize>) {
         let mut aliases = Vec::new();
         let mut fields = BTreeSet::new();
         let mut demanded = HashMap::new();
-        for (src, reads) in dynamic.into_iter().enumerate() {
-            for dst in reads {
+        for (src, reads) in dynamic.iter().enumerate() {
+            for &dst in reads {
                 let Some((keys, seen)) = demanded.entry(dst).or_insert_with(|| {
-                    self.computed_writes(dst, targets)
+                    self.computed_writes(dst, targets, dynamic)
                         .map(|keys| (keys, TokenSet::default()))
                 }) else {
                     aliases.push(src);
