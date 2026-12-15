@@ -4219,11 +4219,11 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
         );
     }
 
-    // Build the diff and serialize it to a cache-dir file (a file, not an env
-    // var, so large diffs are not bound by env-size limits). The host reads it
-    // via `--changed-files` and injects it before rules run.
+    // Build the diff before running rule hosts (serialized to an ephemeral temp
+    // file rather than an env var so large diffs are not bound by env-size
+    // limits). The host reads it via `--changed-files` and injects it before
+    // rules run, and the file is removed automatically once the loop exits.
     let changeset = crate::git::changeset_for_ref(&root, &args.reff)?;
-    let changeset_file = write_review_changeset(&root, &changeset)?;
 
     // Map the review args onto the shared `CheckArgs` shape so the rendering,
     // baseline, and report-filter helpers are reused verbatim. Review has no
@@ -4248,23 +4248,17 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     let config = load_config_for_check(&root, &check_args.paths)?;
     let enabled = selected_rule_patterns(&config, check_args.profile.as_deref())?;
     let child_applies_ignores = check_args.ignore_comments && manifests.len() == 1;
-    let mut diagnostics = Vec::new();
-    let mut run_summary = crate::diagnostics::RunSummary::default();
-    for manifest in &manifests {
-        let (host_diagnostics, host_summary) = run_local_rule_host_kind(
-            &root,
-            manifest,
-            &check_args,
-            child_applies_ignores,
-            "review",
-            Some(changeset_file.as_path()),
-        )?;
-        diagnostics.extend(host_diagnostics);
-        run_summary.rules.extend(host_summary.rules);
-        run_summary.providers.extend(host_summary.providers);
-        run_summary.budgets.extend(host_summary.budgets);
-    }
-    merge_run_summary(&mut run_summary);
+    let (mut diagnostics, run_summary) =
+        run_review_manifests_with(&root, &manifests, &changeset, |manifest, changeset_path| {
+            run_local_rule_host_kind(
+                &root,
+                manifest,
+                &check_args,
+                child_applies_ignores,
+                "review",
+                Some(changeset_path),
+            )
+        })?;
 
     if check_args.ignore_comments && !child_applies_ignores {
         let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
@@ -4335,28 +4329,145 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     ))
 }
 
-/// Serialize a review changeset to a stable-named JSON file under the cache dir.
+/// Executes every repo-local rule host for a `polint review` run while keeping
+/// the serialized changeset file alive across the entire manifest loop.
 ///
-/// The file name hashes the JSON so re-runs with the same diff reuse the name.
-/// Returns the absolute path passed to the host as `--changed-files`.
+/// The temporary changeset file is unlinked automatically when the guard drops,
+/// whether all hosts finish or an earlier host returns an error.
+fn run_review_manifests_with<F>(
+    root: &Path,
+    manifests: &[PathBuf],
+    changeset: &crate::core::ReviewChangeset,
+    mut run_host: F,
+) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>
+where
+    F: FnMut(&Path, &Path) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>,
+{
+    let changeset_file = write_review_changeset(root, changeset)?;
+    let mut diagnostics = Vec::new();
+    let mut run_summary = crate::diagnostics::RunSummary::default();
+    for manifest in manifests {
+        let (host_diagnostics, host_summary) = run_host(manifest, changeset_file.as_ref())?;
+        diagnostics.extend(host_diagnostics);
+        run_summary.rules.extend(host_summary.rules);
+        run_summary.providers.extend(host_summary.providers);
+        run_summary.budgets.extend(host_summary.budgets);
+    }
+    merge_run_summary(&mut run_summary);
+    Ok((diagnostics, run_summary))
+}
+
+fn ensure_review_changeset_dir(review_dir: &Path) -> Result<PathBuf> {
+    let cache_root = review_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review cache dir {} has no parent directory",
+            review_dir.display()
+        )
+    })?;
+    let review_name = review_dir.file_name().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review cache dir {} has no directory name",
+            review_dir.display()
+        )
+    })?;
+    std::fs::create_dir_all(cache_root).with_context(|| {
+        format!(
+            "failed to create review cache parent dir {}",
+            cache_root.display()
+        )
+    })?;
+    let canonical_cache_root = cache_root.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve review cache parent dir {}",
+            cache_root.display()
+        )
+    })?;
+    let verified_review_dir = canonical_cache_root.join(review_name);
+    match std::fs::symlink_metadata(&verified_review_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to write review changeset into symlinked directory {}",
+                review_dir.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            anyhow::bail!(
+                "review cache path {} exists and is not a directory",
+                review_dir.display()
+            );
+        }
+        Ok(_) => return Ok(verified_review_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect review cache dir {}",
+                    review_dir.display()
+                )
+            });
+        }
+    }
+
+    if let Err(error) = std::fs::create_dir(&verified_review_dir)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error).with_context(|| {
+            format!("failed to create review cache dir {}", review_dir.display())
+        });
+    }
+
+    let metadata = std::fs::symlink_metadata(&verified_review_dir).with_context(|| {
+        format!(
+            "failed to inspect review cache dir {}",
+            review_dir.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "refusing to write review changeset into symlinked directory {}",
+            review_dir.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!(
+            "review cache path {} exists and is not a directory",
+            review_dir.display()
+        );
+    }
+    Ok(verified_review_dir)
+}
+
+/// Serialize a review changeset to a unique temporary JSON file under the
+/// review cache directory.
+///
+/// The write handle is closed before returning the [`tempfile::TempPath`] guard
+/// so every spawned rule host can read `--changed-files` cleanly across
+/// platforms, and the file is automatically unlinked when the guard drops.
 fn write_review_changeset(
     root: &Path,
     changeset: &crate::core::ReviewChangeset,
-) -> Result<PathBuf> {
+) -> Result<tempfile::TempPath> {
+    use std::io::Write;
+
     let json =
         serde_json::to_string(changeset).context("failed to serialize review changeset to JSON")?;
     let cache_layout = CacheLayout::for_repo(root);
-    let review_dir = cache_layout.review_dir();
-    std::fs::create_dir_all(&review_dir)
-        .with_context(|| format!("failed to create review cache dir {}", review_dir.display()))?;
-    let name = format!(
-        "changeset-{}.json",
-        &crate::cache::stable_hash(&[&json])[..16]
-    );
-    let path = review_dir.join(name);
-    std::fs::write(&path, json)
-        .with_context(|| format!("failed to write review changeset {}", path.display()))?;
-    Ok(path)
+    let review_dir = ensure_review_changeset_dir(&cache_layout.review_dir())?;
+    let mut file = tempfile::Builder::new()
+        .prefix("changeset-")
+        .suffix(".json")
+        .tempfile_in(&review_dir)
+        .with_context(|| {
+            format!(
+                "failed to create review changeset temp file in {}",
+                review_dir.display()
+            )
+        })?;
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("failed to write review changeset {}", file.path().display()))?;
+    file.flush()
+        .with_context(|| format!("failed to flush review changeset {}", file.path().display()))?;
+    Ok(file.into_temp_path())
 }
 
 /// Retain only diagnostics whose file (and, unless `whole_file`, line span)
@@ -5353,7 +5464,10 @@ fn sanitize_name(name: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
-    use super::{built_rule_host_binary, manifest_declares_several_binaries};
+    use super::{
+        CacheLayout, built_rule_host_binary, manifest_declares_several_binaries,
+        run_review_manifests_with, write_review_changeset,
+    };
     use std::path::{Path, PathBuf};
 
     fn artifact(executable: &str) -> String {
@@ -5889,5 +6003,197 @@ mod tests {
                 "public help leaked internal implementation marker `{marker}`"
             );
         }
+    }
+
+    fn sample_review_changeset() -> crate::core::ReviewChangeset {
+        crate::core::ReviewChangeset {
+            files: vec![crate::core::ChangedFile {
+                path: "src/app.ts".to_string(),
+                status: crate::core::ChangeStatus::Modified,
+                new_line_ranges: vec![(10, 14)],
+            }],
+        }
+    }
+
+    fn review_dir_entries(root: &Path) -> Vec<PathBuf> {
+        let review_dir = CacheLayout::for_repo(root).review_dir();
+        std::fs::read_dir(review_dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn review_changeset_stays_readable_across_multiple_hosts_and_cleans_up_on_success() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let changeset = sample_review_changeset();
+        let manifests = vec![
+            repo.path().join("rules-a/Cargo.toml"),
+            repo.path().join("rules-b/Cargo.toml"),
+            repo.path().join("rules-c/Cargo.toml"),
+        ];
+        let mut observed_paths = Vec::new();
+
+        let (diagnostics, _) =
+            run_review_manifests_with(repo.path(), &manifests, &changeset, |_, changeset_path| {
+                assert!(
+                    changeset_path.is_file(),
+                    "changeset file must exist for every host in the loop"
+                );
+                let raw = std::fs::read_to_string(changeset_path).expect("read changeset");
+                let decoded: crate::core::ReviewChangeset =
+                    serde_json::from_str(&raw).expect("decode changeset");
+                assert_eq!(decoded, changeset);
+                observed_paths.push(changeset_path.to_path_buf());
+                Ok((Vec::new(), crate::diagnostics::RunSummary::default()))
+            })
+            .expect("multi-host review succeeds");
+
+        assert!(diagnostics.is_empty());
+        assert_eq!(observed_paths.len(), manifests.len());
+        assert!(
+            observed_paths.iter().all(|path| path == &observed_paths[0]),
+            "every host in one review run should share the same changeset file"
+        );
+        assert!(
+            !observed_paths[0].exists(),
+            "temporary review changeset must be unlinked after success"
+        );
+        assert!(
+            review_dir_entries(repo.path()).is_empty(),
+            "review cache dir should retain no leftover changeset files"
+        );
+    }
+
+    #[test]
+    fn review_changeset_cleans_up_when_a_host_fails_mid_loop() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let changeset = sample_review_changeset();
+        let manifests = vec![
+            repo.path().join("rules-a/Cargo.toml"),
+            repo.path().join("rules-b/Cargo.toml"),
+            repo.path().join("rules-c/Cargo.toml"),
+        ];
+        let mut observed_path = None;
+        let mut calls = 0usize;
+
+        let err =
+            run_review_manifests_with(repo.path(), &manifests, &changeset, |_, changeset_path| {
+                calls += 1;
+                observed_path = Some(changeset_path.to_path_buf());
+                assert!(changeset_path.is_file());
+                if calls == 2 {
+                    anyhow::bail!("simulated second host failure");
+                }
+                Ok((Vec::new(), crate::diagnostics::RunSummary::default()))
+            })
+            .expect_err("second host error must propagate");
+
+        assert!(err.to_string().contains("simulated second host failure"));
+        assert_eq!(calls, 2);
+        let observed_path = observed_path.expect("observed path before failure");
+        assert!(
+            !observed_path.exists(),
+            "temporary review changeset must be unlinked on handled error"
+        );
+        assert!(
+            review_dir_entries(repo.path()).is_empty(),
+            "review cache dir should retain no leftover changeset files after failure"
+        );
+    }
+
+    #[test]
+    fn concurrent_review_changesets_use_distinct_paths_and_clean_up_independently() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let changeset = sample_review_changeset();
+
+        let first = write_review_changeset(repo.path(), &changeset).expect("first changeset");
+        let second = write_review_changeset(repo.path(), &changeset).expect("second changeset");
+        let first_path = first.to_path_buf();
+        let second_path = second.to_path_buf();
+
+        assert_ne!(
+            first_path, second_path,
+            "identical concurrent diffs must use unique temp paths"
+        );
+        assert!(first_path.is_file());
+        assert!(second_path.is_file());
+
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(
+            second_path.is_file(),
+            "dropping one review run must not unlink another concurrent run's changeset"
+        );
+
+        drop(second);
+        assert!(!second_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_changeset_allows_symlinked_cache_root_and_cleans_up() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let target_cache = temp.path().join("external-cache");
+        std::fs::create_dir_all(repo.join(".polint")).expect("create .polint");
+        std::fs::create_dir_all(&target_cache).expect("create external cache");
+        symlink(&target_cache, repo.join(".polint/cache")).expect("symlink cache root");
+
+        let changeset = sample_review_changeset();
+        let manifests = vec![
+            repo.join("rules-a/Cargo.toml"),
+            repo.join("rules-b/Cargo.toml"),
+        ];
+        let mut observed_path = None;
+
+        run_review_manifests_with(&repo, &manifests, &changeset, |_, changeset_path| {
+            assert!(changeset_path.is_file());
+            let decoded: crate::core::ReviewChangeset =
+                serde_json::from_str(&std::fs::read_to_string(changeset_path).expect("read"))
+                    .expect("decode");
+            assert_eq!(decoded, changeset);
+            observed_path = Some(changeset_path.to_path_buf());
+            Ok((Vec::new(), crate::diagnostics::RunSummary::default()))
+        })
+        .expect("symlinked .polint/cache must succeed");
+
+        let observed_path = observed_path.expect("observed changeset path");
+        assert!(!observed_path.exists());
+        assert!(
+            std::fs::read_dir(target_cache.join("review"))
+                .expect("review dir created under target cache")
+                .next()
+                .is_none(),
+            "temporary review changeset must be removed after run"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_changeset_refuses_symlinked_review_dir() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(repo.join(".polint/cache")).expect("create cache dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        symlink(&outside, repo.join(".polint/cache/review")).expect("symlink review dir");
+
+        let err = write_review_changeset(&repo, &sample_review_changeset())
+            .expect_err("symlinked review dir must be refused");
+        assert!(
+            err.to_string().contains("symlinked directory"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "symlink target must remain untouched"
+        );
     }
 }

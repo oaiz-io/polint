@@ -9,9 +9,13 @@
 
 pub(crate) mod embedded_cache;
 mod runner;
+mod sidecar_cache;
 
 pub(crate) use embedded_cache::{
     SidecarCacheFamily, materialize_embedded_sources, read_verified_private_file,
     verify_private_file, write_private_file,
 };
 pub(crate) use runner::{SubprocessError, SubprocessOutput, run_bounded, run_bounded_to_file};
+pub(crate) use sidecar_cache::{
+    SidecarOutputFamily, prepare_staged_output, publish_bytes, publish_staged_output, read_cached,
+};
