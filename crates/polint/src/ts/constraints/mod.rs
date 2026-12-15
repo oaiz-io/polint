@@ -125,6 +125,8 @@ pub(crate) enum Intrinsic {
     ComputedAccessor(usize),
     LookupGetter,
     LookupSetter,
+    DefineGetter,
+    DefineSetter,
     /// Node supplying the target or receiver captured by Reflect.get.bind.
     BoundGet(usize),
     Call,
@@ -132,7 +134,7 @@ pub(crate) enum Intrinsic {
     Bind,
     /// Binding bind to a forwarding method creates a function that can
     /// bind the method supplied to its next call.
-    BoundBind,
+    BoundBind(usize),
     /// A bound call or apply with the captured method's node.
     BoundForward(usize),
     ArrayMutation,

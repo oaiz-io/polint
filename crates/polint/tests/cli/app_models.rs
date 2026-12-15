@@ -64,6 +64,46 @@ fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {
 }
 
 #[test]
+fn jsx_handler_imports_resolve_local_modules_before_package_models() {
+    for specifier in ["react", "./local"] {
+        for (load, expected) in [
+            (
+                format!("require('{specifier}')"),
+                "useEffect Exact PointsTo",
+            ),
+            (
+                format!("(await import('{specifier}'))"),
+                "useEffect Conservative PointsTo",
+            ),
+        ] {
+            let source = format!(
+                "function cb() {{}} export function App() {{return <><button onClick={{async()=>{load}.useEffect(cb)}}/></>}}"
+            );
+            let calls = edges(
+                &source,
+                &[
+                    (
+                        "../tsconfig.json",
+                        r#"{"compilerOptions":{"baseUrl":".","paths":{"react":["./src/local.ts"]}}}"#,
+                    ),
+                    ("local.ts", "export function useEffect(cb) { return 1 }"),
+                ],
+            );
+            assert!(
+                calls.iter().any(|edge| edge == expected),
+                "{source} {calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|edge| edge.starts_with("react#") || edge.starts_with("cb ")),
+                "{source} {calls:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn package_edges_use_the_export_name_and_respect_lexical_shadowing() {
     let calls = edges(
         r#"import foo, { "default.run" as quoted } from "a";
@@ -788,6 +828,41 @@ export function earlier() { let x; try { ({x,[localGuard(1)]:x}={get x(){throw 1
 }
 
 #[test]
+fn nested_assignment_destinations_run_in_order_and_defaults_are_conditional() {
+    let source = r#"import { save } from "pkg";
+function localGuard() {}
+export function key() { let x,y; ({a:{[localGuard()]:x},[save()]:y}={a:{}}); }
+export function outer() { let x,y; ({[localGuard()]:y,a:{[save()]:x}}={a:{}}); }
+export function array() { let x,y; ([{[localGuard()]:x},{[save()]:y}]=[{},{}]); }
+export function fallback() { let x,y; ({a:x=localGuard(),[save()]:y}={}); }
+export function skipped() { let x,y; ({x=localGuard(),[save()]:y}={x:1}); }
+export function nested() { let x,y; ({a:{[save()]:x}=localGuard()}={a:{}}); }
+export function member() { let x={},y; ({a:x[localGuard()],[save()]:y}={}); }
+"#;
+    assert_eq!(
+        guard_results(source),
+        [
+            "03 Covered",
+            "04 Covered",
+            "05 Covered",
+            "06 Violation",
+            "07 Violation",
+            "08 Violation",
+            "09 Covered"
+        ]
+    );
+    let calls = edges(source, &[]);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|edge| edge.as_str() == "localGuard Exact PointsTo")
+            .count(),
+        7,
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn argument_evaluation_can_throw_before_a_guard_starts() {
     let calls = guard_results(
         r#"import { save } from "pkg";
@@ -968,8 +1043,23 @@ export function Spread(x) { return <div {...x} key={localGuard()} title={save()}
 }
 
 #[test]
+fn abrupt_iteration_can_throw_while_closing_before_cleanup() {
+    let lines = cleanup_lines(
+        r#"function begin() {} function release() {}
+function* it(){try{yield 1}finally{throw 0}}
+export function leave(){try{for(const x of it()){try{begin()}catch{} break}release()}catch{}}
+export async function asyncLeave(){try{for await(const x of it()){try{begin()}catch{} break}release()}catch{}}
+export function outer(){try{outer:do{for(const x of it()){try{begin()}catch{} continue outer}}while(false);release()}catch{}}
+export function closed(){try{for(const x of it()){try{begin();break}finally{release()}}}catch{}}
+export function nested(){try{for(const x of it()){try{begin()}catch{} do{break}while(false);release()}}catch{}}
+"#,
+    );
+    assert_eq!(lines, [3, 4, 5]);
+}
+
+#[test]
 fn jsx_cleanup_must_run_in_both_evaluation_orders() {
-    let report = check_report(
+    let lines = cleanup_lines(
         r#"function begin() {}
 function release() { return "key"; }
 export function Before() { begin(); return <div key={release()} title="t"/>; }
@@ -984,10 +1074,17 @@ export function Inherited() { return <button onClick={()=>{const a=[release,fres
 export function Copied() { return <button onClick={()=>{const a=[release,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();begin();a[0]()}}/> }
 export function Readonly() { return <button onClick={()=>{const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=release;begin();o.f()}}/> }
 "#,
+    );
+    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13]);
+}
+
+fn cleanup_lines(source: &str) -> Vec<u64> {
+    let report = check_report(
+        source,
         &[],
         r#"use polint::sdk::prelude::*;
 
-#[polint::rule(id = "local/boundary", description = "Check cleanup in JSX", severity = "info")]
+#[polint::rule(id = "local/boundary", description = "Check cleanup", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
     let mut query = LifecycleQuery::new(EventPattern::call("begin"), EventPattern::call("release"));
     query.report_unknown_coverage = true;
@@ -998,11 +1095,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 }
 "#,
     );
-    let lines: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+    diagnostics_for_rule(&report, "local/boundary")
         .into_iter()
         .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
-        .collect();
-    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13]);
+        .collect()
 }
 
 #[test]
@@ -3521,6 +3617,21 @@ fn copied_computed_properties_and_forwarded_mutators_keep_aliases() {
         "const q=Object.create(null,{link:{get get(){return function(){return this.x}}}});q.x=a;q.link.reverse()",
         "Object.defineProperty({},'x',{get get(){return ()=>a}}).x.reverse()",
         "Object.defineProperties({},{x:{get get(){return ()=>a}}}).x.reverse()",
+        "Object.create(a).__proto__.reverse()",
+        "let key='__proto__';Object.create(a)[key].reverse()",
+        "Reflect.get({},'__proto__',Object.create(a)).reverse()",
+        "const b=Function.prototype.bind;b.apply.bind(b)(Reflect.set,[null,a,0,fresh])()",
+        "const b=Function.prototype.bind;b.apply.bind(b)(Reflect.set,[null,{},0,fresh,a])()",
+        "Object.create(a)['__proto__'].reverse()",
+        "Reflect.get(Object.create(a),'__proto__').reverse()",
+        "const {__proto__:p}=Object.create(a);p.reverse()",
+        "const b=Function.prototype.bind;b.apply.bind(b)(a.reverse,[a])()",
+        "const b=Function.prototype.bind;const args=[a];b.apply.bind(b)(a.reverse,args)()",
+        "const b=Function.prototype.bind;b.call(b,Reflect.set)(null)(a,0,fresh)",
+        "a.__defineGetter__(0,()=>fresh)",
+        "Object.prototype.__defineGetter__.call(a,0,()=>fresh)",
+        "Reflect.apply(Object.prototype.__defineGetter__,a,[0,()=>fresh])",
+        "const p={};p.__defineGetter__('f',()=>a);p.f.reverse()",
         "Function.prototype.bind.call(a.reverse,a)()",
         "Function.prototype.bind.apply(a.reverse,[a])()",
         "Reflect.apply(Function.prototype.bind,a.reverse,[a])()",

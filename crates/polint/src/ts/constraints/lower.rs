@@ -94,6 +94,7 @@ pub(crate) fn lower_ts_program_value_flows(
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
         intrinsic_fields: BTreeSet::new(),
+        legacy_accessors: false,
         array_unions: BTreeMap::new(),
         classes: Vec::new(),
         dynamic: dynamic_scope(program, scoping, nodes),
@@ -220,6 +221,7 @@ struct Lowerer<'s> {
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
     intrinsic_fields: BTreeSet<Box<str>>,
+    legacy_accessors: bool,
     array_unions: BTreeMap<FlowVar, FlowVar>,
     classes: Vec<ClassFrame>,
     frames: Vec<Frame>,
@@ -452,6 +454,13 @@ impl Lowerer<'_> {
     fn load(&mut self, base: FlowVar, field: Box<str>) -> FlowVar {
         let dst = self.temp();
         self.track_intrinsic_read(dst, base, &field);
+        if &*field == "exact:__proto__" {
+            // The inherited accessor returns the receiver's prototype.
+            // An own data property can shadow it, so keep both paths open.
+            let prototype = self.load(base, "$proto".into());
+            self.copy(dst, prototype);
+            self.copy(dst, FlowVar::Open);
+        }
         self.flows.rows.push(FlowRow::Load { dst, base, field });
         dst
     }
@@ -2263,6 +2272,9 @@ impl Lowerer<'_> {
         let (arguments, spread_from) = self.arguments_of(&call.arguments);
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let result = self.temp();
+        if let Some(receiver) = receiver {
+            self.install_accessor(callee, receiver, &arguments);
+        }
         self.forward_bound_calls(callee, site, &arguments, spread_from, result);
         let wrapped = if spread_from.is_none() {
             self.wrapper_result(&call.callee, &arguments, site)

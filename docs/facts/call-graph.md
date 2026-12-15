@@ -259,6 +259,9 @@ a `Syntactic` edge to `react#useEffect` and a `Model` edge to `actions#load`.
 A JSX tag naming an imported component identifies the package binding
 directly (`Syntactic`). A local component or an event handler uses `Model`.
 Both kinds of JSX edges describe possible work by the renderer.
+Literal `require` and dynamic imports inside JSX handlers use the same
+module resolution as other calls. A local file selected by a path mapping
+takes precedence over a package model with the same name.
 
 | Model | What a rule can see |
 |---|---|
@@ -417,7 +420,10 @@ literal containing only named data properties. A frozen prototype or a
 non-writable inherited property can cause assignment to fail silently
 in non-strict code. In those cases the graph keeps inherited candidates.
 An assignment to `__proto__` can change the prototype even immediately
-after allocation. Other assignments may retain extra inherited candidates.
+after allocation. Reading `__proto__` can expose the prototype to mutation,
+even when a data property of that name could shadow the inherited getter.
+The legacy `__defineGetter__` and `__defineSetter__` methods can replace
+an indexed property. Other assignments may retain extra inherited candidates.
 
 A computed read, including a destructuring read, or `Reflect.get` can
 expose an array to a later mutation. A getter can read from the explicit

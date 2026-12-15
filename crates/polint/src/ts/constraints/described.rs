@@ -2531,7 +2531,12 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
         let mut forwarded: Vec<(usize, &Call, usize)> = Vec::new();
-        let mut linked_binds = false;
+        let elements_of = |node: usize| {
+            self.sets[node]
+                .iter()
+                .filter_map(|token| self.slots.get(&(token, self.elements)).copied())
+        };
+        let mut linked_binds = 0;
         let mut bindings = Vec::new();
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
@@ -2544,12 +2549,13 @@ impl<'a> Solve<'a> {
         let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
         loop {
             let Some((node, kind)) = pending.pop() else {
-                if linked_binds {
+                if linked_binds == seen.len() {
                     break;
                 }
                 // A bound call can itself forward bind. Wait until both
                 // the forwarder and its method have reached the call.
-                linked_binds = true;
+                linked_binds = seen.len();
+                let direct = bindings.len();
                 for &(forwarder, call, start) in &forwarded {
                     if seen.contains(&(forwarder, Intrinsic::Bind)) {
                         for &method in call.candidates(start) {
@@ -2560,9 +2566,24 @@ impl<'a> Solve<'a> {
                 // An indirect bind receives the method as this. It can
                 // capture a mutator receiver or part of a writer's prefix.
                 // Propagate only the remaining destination positions.
-                for (method, call, start) in bindings.drain(..) {
+                for &(method, call, start) in &bindings {
+                    // Binding bind itself captures the method to bind on
+                    // the next call. Process newly discovered bindings
+                    // until no new intrinsic reaches a call.
+                    if seen.contains(&(method, Intrinsic::Bind)) {
+                        for &captured in call.candidates(start) {
+                            pending.push((call.result, Intrinsic::BoundBind(captured)));
+                        }
+                    }
                     if seen.contains(&(method, Intrinsic::ArrayMutation)) {
-                        array_targets.extend(call.candidates(start));
+                        for &receiver in call.candidates(start) {
+                            array_targets.insert(receiver);
+                            // A bound apply supplies the receiver inside
+                            // its argument list, which may be stored.
+                            if start > 0 {
+                                array_targets.extend(elements_of(receiver));
+                            }
+                        }
                     }
                     let set = seen.contains(&(method, Intrinsic::Set));
                     let writer = seen.contains(&(method, Intrinsic::PropertyWrite));
@@ -2571,10 +2592,18 @@ impl<'a> Solve<'a> {
                             || position == 3 && set
                             || seen.contains(&(method, Intrinsic::SetReceiver(position)))
                         {
+                            if start > 0 {
+                                // The same list can supply a writer's target
+                                // or explicit receiver in the bound prefix.
+                                for &list in call.candidates(start) {
+                                    targets.extend(elements_of(list));
+                                }
+                            }
                             call.bind_destination(start, position, &mut targets, &mut pending);
                         }
                     }
                 }
+                bindings.truncate(direct);
                 continue;
             };
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
@@ -2670,7 +2699,11 @@ impl<'a> Solve<'a> {
                     for call in &self.calls_by_callee[load.dst] {
                         match kind {
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(0)),
-                            Intrinsic::Bind => pending.push((call.result, Intrinsic::BoundBind)),
+                            Intrinsic::Bind => {
+                                for &method in call.candidates(0) {
+                                    pending.push((call.result, Intrinsic::BoundBind(method)));
+                                }
+                            }
                             Intrinsic::Call | Intrinsic::Apply => {
                                 for &method in call.candidates(0) {
                                     pending.push((call.result, Intrinsic::BoundForward(method)));
@@ -2726,10 +2759,12 @@ impl<'a> Solve<'a> {
                     }
                     // bind can itself be invoked through call or Reflect.apply.
                     // Its first argument can become the method of a forwarder.
-                    Intrinsic::Bind | Intrinsic::BoundBind => {
-                        if kind == Intrinsic::Bind
-                            && let Some(method) = call.receiver
-                        {
+                    Intrinsic::Bind | Intrinsic::BoundBind(_) => {
+                        let method = match kind {
+                            Intrinsic::BoundBind(captured) => Some(captured),
+                            _ => call.receiver,
+                        };
+                        if let Some(method) = method {
                             bindings.push((method, call, 0));
                         }
                         for &method in call.candidates(0) {
@@ -2801,11 +2836,6 @@ impl<'a> Solve<'a> {
             seen.contains(&(method, Intrinsic::PropertyWrite))
                 || seen.contains(&(method, Intrinsic::Set))
                 || (0..=3).any(|p| seen.contains(&(method, Intrinsic::SetReceiver(p))))
-        };
-        let elements_of = |node: usize| {
-            self.sets[node]
-                .iter()
-                .filter_map(|token| self.slots.get(&(token, self.elements)).copied())
         };
         for (method, call, start) in forwarded {
             if writes_property(method) {

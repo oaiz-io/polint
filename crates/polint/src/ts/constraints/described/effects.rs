@@ -312,6 +312,11 @@ impl Solve<'_> {
                 for &receiver in &read.receivers {
                     if seen.insert(receiver, self.tokens.len()) {
                         self.effect_slots(receiver, read.field, &mut slots);
+                        // An unknown key can select the inherited __proto__
+                        // getter. Own-field enumeration skips that accessor.
+                        if read.inherit && read.field == self.dynamic_value {
+                            slots.extend(self.slots.get(&(receiver, self.proto)));
+                        }
                         links.follow(self, receiver, &read, &mut reads);
                     }
                 }

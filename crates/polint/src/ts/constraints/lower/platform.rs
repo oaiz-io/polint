@@ -80,6 +80,19 @@ impl Lowerer<'_> {
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
             None if field == "exact:bind" => Intrinsic::Bind,
+            None if matches!(field, "exact:__defineGetter__" | "exact:__defineSetter__") => {
+                self.legacy_accessors = true;
+                // Both legacy installers replace a property on this, even
+                // when called through an alias with an explicit receiver.
+                self.flows
+                    .intrinsic_roots
+                    .push((dst, Intrinsic::ArrayMutation));
+                if field == "exact:__defineGetter__" {
+                    Intrinsic::DefineGetter
+                } else {
+                    Intrinsic::DefineSetter
+                }
+            }
             None if field == "exact:__lookupGetter__" => Intrinsic::LookupGetter,
             None if field == "exact:__lookupSetter__" => Intrinsic::LookupSetter,
             None => {
@@ -911,6 +924,10 @@ impl Lowerer<'_> {
         // the supplied receiver as this, even for an inherited getter.
         let getter = self.load(target, accessor_field(true, &field));
         let receiver = arguments.get(2).copied().unwrap_or(target);
+        if &*field == "exact:__proto__" && receiver != target {
+            let prototype = self.load(receiver, "$proto".into());
+            self.copy(read, prototype);
+        }
         let returned = self.model_invoke(
             site,
             "global:Reflect.get",
@@ -1247,7 +1264,30 @@ impl Lowerer<'_> {
             .unwrap_or_else(|| vec![self.load(array, "$elements".into())])
     }
 
+    pub(super) fn install_accessor(
+        &mut self,
+        callee: FlowVar,
+        receiver: FlowVar,
+        arguments: &[FlowVar],
+    ) {
+        if self.legacy_accessors
+            && let Some(&accessor) = arguments.get(1)
+        {
+            for (method, getter) in [
+                (Intrinsic::DefineGetter, true),
+                (Intrinsic::DefineSetter, false),
+            ] {
+                if self.has_intrinsic(callee, method) {
+                    self.store(receiver, accessor_field(getter, KEYED_MEMBER), accessor);
+                    self.rewrite(receiver);
+                    self.sink(accessor);
+                }
+            }
+        }
+    }
+
     fn invalidate_receiver(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
+        self.install_accessor(callee, receiver, arguments);
         if self.has_intrinsic(callee, Intrinsic::ArrayMutation) {
             self.rewrite_array_slots(receiver, self.known_fields(receiver));
             // An outer call/apply cannot replace the receiver of a
