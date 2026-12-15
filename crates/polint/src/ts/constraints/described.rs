@@ -600,6 +600,8 @@ struct Solve<'a> {
     numeric: Vec<bool>,
     getter: Vec<bool>,
     getter_slots: HashMap<Tok, Vec<usize>>,
+    /// Getter slot key by the key a property read uses.
+    accessors: HashMap<usize, usize>,
     /// Numeric stores on the allocating expression itself. A later
     /// assignment through a binding need not precede the read.
     initial_indices: HashSet<(Tok, usize)>,
@@ -607,6 +609,9 @@ struct Solve<'a> {
     indexed_reads: Vec<(Tok, usize, usize)>,
     indirect_reads: BTreeSet<(Tok, usize)>,
     enumerated: HashSet<usize>,
+    /// Source to destination of a shallow copy. Only subsequent reads
+    /// through the copy can affect the original's nested objects.
+    snapshot_copies: HashMap<usize, Vec<usize>>,
     /// By field: whether a function has it without storing it: a member of
     /// the built-in prototypes, or a field the rows do not name.
     function_builtin: Vec<bool>,
@@ -721,10 +726,12 @@ impl<'a> Solve<'a> {
             numeric: Vec::new(),
             getter: Vec::new(),
             getter_slots: HashMap::new(),
+            accessors: HashMap::new(),
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
             enumerated: HashSet::new(),
+            snapshot_copies: HashMap::new(),
             function_builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
@@ -1203,6 +1210,9 @@ impl<'a> Solve<'a> {
                             self.var(file, *base),
                             self.field(field),
                         );
+                        if field == self.enumerated_value {
+                            self.enumerated.insert(dst);
+                        }
                         self.loads_by_base[base].push(Load {
                             file,
                             row,
@@ -1231,6 +1241,9 @@ impl<'a> Solve<'a> {
                         if direct && !possible && self.numeric[field] {
                             self.initial_indices
                                 .extend(self.sets[base].iter().map(|token| (token, field)));
+                        }
+                        if field == self.snapshot {
+                            self.snapshot_copies.entry(src).or_default().push(base);
                         }
                         self.stores_by_base[base].push(Store {
                             src,
@@ -1436,9 +1449,6 @@ impl<'a> Solve<'a> {
     fn load(&mut self, load: Load, token: Tok) {
         if load.field == self.dynamic_value || load.field == self.enumerated_value {
             if token != UNKNOWN && token != PRIM {
-                if load.field == self.enumerated_value {
-                    self.enumerated.insert(load.dst);
-                }
                 self.indirect_reads.insert((token, load.dst));
             }
             return;
@@ -2335,51 +2345,108 @@ impl<'a> Solve<'a> {
             .filter_map(|&(token, field, dst)| {
                 (field == self.callee_elements).then_some((token, dst))
             });
-        // A computed read can see many objects sharing the same
-        // prototype and snapshot sources. Visit each source once per
-        // destination, including when several aliases lead to it.
-        let mut receivers = HashMap::<usize, Vec<_>>::new();
-        for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
-            receivers
-                .entry(dst)
-                .or_default()
-                .push((token, !self.enumerated.contains(&dst)));
-        }
+        let mut pending = callees
+            .chain(self.indirect_reads.iter().copied())
+            .map(|(token, dst)| {
+                (
+                    token,
+                    self.dynamic_value,
+                    dst,
+                    !self.enumerated.contains(&dst),
+                )
+            })
+            .collect::<Vec<_>>();
         let mut visited = HashSet::new();
-        for (dst, mut pending) in receivers {
-            visited.clear();
-            while let Some((receiver, inherit)) = pending.pop() {
-                if !visited.insert((receiver, inherit)) {
+        let mut projections = HashMap::new();
+        let mut slots = Vec::new();
+        while let Some((receiver, field, dst, inherit)) = pending.pop() {
+            if !visited.insert((receiver, field, dst, inherit)) {
+                continue;
+            }
+            // Only the first read of o[k].a has an unknown key. Follow
+            // subsequent loads on the possible objects without merging
+            // those objects into the ordinary points-to set of o[k].
+            if field == self.dynamic_value {
+                slots.extend(
+                    self.slots_of[receiver as usize]
+                        .iter()
+                        .copied()
+                        .filter(|&slot| !self.chain_link[slot]),
+                );
+                for &getter in self.getter_slots.get(&receiver).into_iter().flatten() {
+                    slots.extend(self.getter_results(getter));
+                }
+            } else {
+                slots.extend(self.slots.get(&(receiver, field)));
+                if self.numeric[field] {
+                    slots.extend(self.slots.get(&(receiver, self.elements)));
+                }
+                if let Some(&getter) = self.accessors.get(&field)
+                    && let Some(&slot) = self.slots.get(&(receiver, getter))
+                {
+                    slots.extend(self.getter_results(slot));
+                }
+            }
+            let loads = projections
+                .entry(dst)
+                .or_insert_with(|| self.projected_reads(dst));
+            for slot in slots.drain(..) {
+                dynamic.entry(slot).or_default().push(dst);
+                if loads.is_empty() {
                     continue;
                 }
-                for &slot in &self.slots_of[receiver as usize] {
-                    if !self.chain_link[slot] {
-                        dynamic.entry(slot).or_default().push(dst);
-                    }
-                }
-                if let Some(slots) = self.getter_slots.get(&receiver) {
-                    for &slot in slots {
-                        for result in self.getter_results(slot) {
-                            dynamic.entry(result).or_default().push(dst);
-                        }
-                    }
-                }
-                for field in [self.proto, self.copied, self.snapshot] {
-                    if field == self.proto && !inherit {
-                        continue;
-                    }
-                    if let Some(&slot) = self.slots.get(&(receiver, field)) {
+                for token in self.sets[slot].iter() {
+                    if token != UNKNOWN && token != PRIM {
                         pending.extend(
-                            self.sets[slot]
+                            loads
                                 .iter()
-                                .filter(|&t| t != UNKNOWN && t != PRIM)
-                                .map(|t| (t, field == self.proto)),
+                                .map(|&(key, next, inherited)| (token, key, next, inherited)),
                         );
                     }
                 }
             }
+            for link in [self.proto, self.copied, self.snapshot] {
+                if link == self.proto && !inherit {
+                    continue;
+                }
+                if let Some(&slot) = self.slots.get(&(receiver, link)) {
+                    pending.extend(
+                        self.sets[slot]
+                            .iter()
+                            .filter(|&t| t != UNKNOWN && t != PRIM)
+                            .map(|t| (t, field, dst, link == self.proto)),
+                    );
+                }
+            }
         }
         dynamic
+    }
+
+    /// The next property reads through aliases of a computed result.
+    /// Enumeration first stores the value in an array or entry pair.
+    fn projected_reads(&self, dst: usize) -> Vec<(usize, usize, bool)> {
+        let mut loads = Vec::new();
+        let mut pending = vec![dst];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            for load in &self.loads_by_base[node] {
+                let key =
+                    if load.field == self.callee_elements || load.field == self.enumerated_value {
+                        self.dynamic_value
+                    } else {
+                        load.field
+                    };
+                loads.push((key, load.dst, load.field != self.enumerated_value));
+            }
+            pending.extend(&self.successors[node]);
+            if let Some(copies) = self.snapshot_copies.get(&node) {
+                pending.extend(copies);
+            }
+        }
+        loads
     }
 
     // A getter with no return node has no value to propagate.
@@ -2657,23 +2724,14 @@ impl<'a> Solve<'a> {
     /// recorded separately, but its result must also reach writes through
     /// the property, even if the getter was inherited.
     fn link_getter_writes(&mut self, targets: &BTreeSet<usize>) {
-        let fields: HashSet<_> = self
-            .fields
-            .keys()
-            .filter_map(|name| {
-                self.fields
-                    .get(name.strip_prefix(super::GETTER_PREFIX)?)
-                    .copied()
-            })
-            .collect();
-        if fields.is_empty() {
+        if self.accessors.is_empty() {
             return;
         }
         let mut checked = HashSet::new();
         for index in 0..self.lookups.len() {
             let load = self.lookups[index].load;
             if load.file == OUTSIDE_FIELD
-                || !fields.contains(&load.field)
+                || !self.accessors.contains_key(&load.field)
                 || !checked.insert((load.file, load.row))
                 || (self.calls_by_callee[load.dst].is_empty()
                     && !self.reaches_write(load.dst, targets))
@@ -2719,16 +2777,6 @@ impl<'a> Solve<'a> {
                 groups[group].1.push(token);
             }
         }
-        let getters: HashMap<_, _> = self
-            .fields
-            .iter()
-            .filter_map(|(name, &accessor)| {
-                Some((
-                    *self.fields.get(name.strip_prefix(super::GETTER_PREFIX)?)?,
-                    accessor,
-                ))
-            })
-            .collect();
         let mut demanded = HashMap::new();
         let mut sources = HashMap::new();
         let mut visited = vec![usize::MAX; self.tokens.len()];
@@ -2751,7 +2799,7 @@ impl<'a> Solve<'a> {
                     visited[source as usize] = group;
                     // A shallow copy reads an enumerable own getter once
                     // and stores its result, not the accessor itself.
-                    if let Some(&getter) = getters.get(&load.field)
+                    if let Some(&getter) = self.accessors.get(&load.field)
                         && let Some(&slot) = self.slots.get(&(source, getter))
                     {
                         results.extend(self.getter_results(slot));
@@ -2811,14 +2859,10 @@ impl<'a> Solve<'a> {
                     }
                 }
             }
-            pending.extend(
-                self.successors[node]
-                    .iter()
-                    .copied()
-                    // Enumeration puts the read into an array, and
-                    // possibly an entry pair, before any use of it.
-                    .filter(|&next| self.vars[next].is_some() || self.enumerated.contains(&dst)),
-            );
+            // The value can pass through an object field or array entry.
+            // A shallow copy is a different object, so only projected_reads
+            // follows the extra links to copies.
+            pending.extend(&self.successors[node]);
         }
         Some(keys)
     }
@@ -2864,6 +2908,16 @@ impl<'a> Solve<'a> {
     }
 
     fn finish(mut self) -> Vec<Described> {
+        self.accessors = self
+            .fields
+            .iter()
+            .filter_map(|(name, &accessor)| {
+                Some((
+                    *self.fields.get(name.strip_prefix(super::GETTER_PREFIX)?)?,
+                    accessor,
+                ))
+            })
+            .collect();
         loop {
             // Imported names share an unknown token. A new identity link can
             // propagate a name even if it did not enqueue an ordinary token.

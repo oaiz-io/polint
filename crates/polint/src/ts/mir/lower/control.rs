@@ -303,7 +303,8 @@ impl FunctionLowering<'_> {
                             let key = self.insert_local(
                                 places,
                                 &name,
-                                (!variable.kind.is_var()).then_some(declarator.span),
+                                declarator.span,
+                                !variable.kind.is_var(),
                                 None,
                             );
                             self.push_assign(
@@ -479,7 +480,7 @@ impl FunctionLowering<'_> {
             self.step(interner, operations, span, Step::Label(label));
             if let Some(param) = &handler.param {
                 if let Some(name) = binding_identifier_name(&param.pattern) {
-                    let key = self.insert_local(places, &name, Some(param.span), None);
+                    let key = self.insert_local(places, &name, param.span, true, None);
                     self.push_assign(
                         interner,
                         operations,
@@ -492,7 +493,7 @@ impl FunctionLowering<'_> {
                     );
                 } else {
                     for id in param.pattern.get_binding_identifiers() {
-                        self.insert_local(places, &id.name, Some(id.span), None);
+                        self.insert_local(places, &id.name, id.span, true, None);
                     }
                     self.lower_binding_pattern_expressions(
                         interner,

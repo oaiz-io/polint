@@ -1005,8 +1005,9 @@ fn known_data_property(
         return false;
     };
     for step in before.iter().rev() {
-        // A call can install an accessor on a previously plain object.
-        if matches!(step.kind, MirOperationKind::Call { .. }) {
+        // A call can install an accessor. Deletion can expose an
+        // inherited one, even when the optional chain ends in a temporary.
+        if may_change_property(step) {
             return false;
         }
         let Some((id, value)) = assigned_place_and_value(step) else {
@@ -1050,6 +1051,17 @@ fn known_data_property(
             });
     }
     false
+}
+
+fn may_change_property(step: &MirOperation) -> bool {
+    matches!(
+        step.kind,
+        MirOperationKind::Call { .. }
+            | MirOperationKind::Assign {
+                mode: AssignMode::UnknownWrite,
+                ..
+            }
+    )
 }
 
 /// A copy can make the local aggregate available to a guard or to
@@ -1324,13 +1336,28 @@ fn checked_error_verdict(
         let Some(branch_block) = index.blocks.get(&(candidate.body, branch.id)).copied() else {
             return GuardVerdict::unknown(REASON_MISSING_BRANCH_BLOCK, DOMINANCE_FROM_RELATION);
         };
-        if dominators.answer_for_blocks(branch_block, event_block) != DominanceAnswer::Holds {
-            continue;
+        match dominators.answer_for_blocks(branch_block, event_block) {
+            DominanceAnswer::Holds => {}
+            DominanceAnswer::DoesNotHold => continue,
+            DominanceAnswer::Unknown(reason) => return GuardVerdict::unknown(reason, reason),
         }
         let Some(error_block) = index.error_edge_target(branch_block, nil_test) else {
             return GuardVerdict::unknown(REASON_MISSING_ERROR_EDGE, DOMINANCE_FROM_RELATION);
         };
         return match index.reaches(error_block, event_block) {
+            // Entering a finalizer does not choose which incoming
+            // completion it resumes. A path through its synthetic exit
+            // alone cannot refute a checked return or throw.
+            BlockReach::Reaches
+                if index.ts_spans.contains_key(&candidate.body)
+                    && dominators.orders.paths.contains_key(&event_block)
+                    && !matches!(
+                        index.search(error_block, event_block, false),
+                        BlockReach::Reaches
+                    ) =>
+            {
+                GuardVerdict::unknown("shared_finally_completion", DOMINANCE_FROM_RELATION)
+            }
             BlockReach::Reaches => GuardVerdict::violation(
                 REASON_ERROR_PATH_REACHES_OPERATION,
                 DOMINANCE_FROM_RELATION,
@@ -1475,7 +1502,7 @@ struct GuardOutcomeIndex<'a> {
     unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
     suspensions: BTreeMap<MirBodyId, Vec<(BasicBlockId, BasicBlockId)>>,
     /// Normal-control successors, used for the error-path search.
-    successors: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
+    successors: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
     /// Normal-control condition edges, used to name the error edge.
     condition_edges: BTreeMap<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>,
 }
@@ -1504,7 +1531,7 @@ impl<'a> GuardOutcomeIndex<'a> {
                         // An implicit getter or coercion can run a nested
                         // call that mutates a captured object without a
                         // property assignment in either body.
-                        if matches!(step.kind, MirOperationKind::Call { .. }) {
+                        if may_change_property(step) {
                             property_writes
                                 .entry(body.file)
                                 .or_default()
@@ -1552,7 +1579,7 @@ impl<'a> GuardOutcomeIndex<'a> {
         for writes in property_writes.values_mut() {
             writes.sort_unstable_by_key(|&(_, offset)| offset);
         }
-        let mut successors = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
+        let mut successors = BTreeMap::<BasicBlockId, Vec<_>>::new();
         let mut condition_edges = BTreeMap::<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>::new();
         let mut suspensions = BTreeMap::<_, Vec<_>>::new();
         for edge in db.cfg_edges() {
@@ -1571,7 +1598,7 @@ impl<'a> GuardOutcomeIndex<'a> {
             successors
                 .entry(edge.from_block)
                 .or_default()
-                .push(edge.to_block);
+                .push((edge.to_block, edge.kind));
             if matches!(edge.kind, CfgEdgeKind::True | CfgEdgeKind::False) {
                 condition_edges
                     .entry(edge.from_block)
@@ -1671,13 +1698,25 @@ impl<'a> GuardOutcomeIndex<'a> {
     }
 
     fn reaches(&self, start: BasicBlockId, target: BasicBlockId) -> BlockReach {
+        self.search(start, target, true)
+    }
+
+    fn search(
+        &self,
+        start: BasicBlockId,
+        target: BasicBlockId,
+        include_cleanup: bool,
+    ) -> BlockReach {
         if start == target {
             return BlockReach::Reaches;
         }
         let mut seen = BTreeSet::from([start]);
         let mut queue = VecDeque::from([start]);
         while let Some(current) = queue.pop_front() {
-            for destination in self.successors.get(&current).into_iter().flatten().copied() {
+            for &(destination, kind) in self.successors.get(&current).into_iter().flatten() {
+                if !include_cleanup && kind == CfgEdgeKind::Cleanup {
+                    continue;
+                }
                 if destination == target {
                     return BlockReach::Reaches;
                 }

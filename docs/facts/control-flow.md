@@ -198,7 +198,7 @@ Every result carries `reason` evidence naming what decided it:
 | `missing_error_edge` | Unknown: the branch block has no `True`/`False` successor. |
 | `missing_guard_operation` | Unknown: the guard call has no MIR operation. |
 | `missing_block_ids`, `empty_relation` | Unknown: see [Unestablished dominance](#unestablished-dominance). |
-| `shared_finally_completion` | Unknown when every apparent bypass crosses a shared `finally` continuation that merges normal and abrupt exits. |
+| `shared_finally_completion` | Unknown when every apparent bypass or every path from a checked error to the operation crosses a shared `finally` continuation that merges normal and abrupt exits. |
 | `guard_outcome_error_path_budget` | Unknown, `policy_status = budget_exceeded`: the error-path search hit its block cap. |
 
 ### What Covered Means
@@ -212,6 +212,13 @@ Every result carries `reason` evidence naming what decided it:
 3. the branch's nil test proves non-nil on its other edge; and
 4. the block the error edge enters cannot reach the operation's block in the
    normal-control view.
+
+In TypeScript and JavaScript a shared `finally` block can make a return
+appear to fall through. For example, in
+`try { if (e != null) return } finally {} op()`, the error edge enters
+the finalizer but never resumes at `op`. The query returns `Unknown`
+when the only apparent path depends on that choice of continuation.
+An operation inside the finalizer itself can still give a `Violation`.
 
 It does **not**, on its own, mean the guard authorized the value the operation
 consumed. Every covered result carries `identity_binding` evidence saying which
@@ -292,7 +299,9 @@ places share the same unknown index. For a projected argument, the
 analysis looks for a single known data property on a local object or array
 literal, such as `items[0]`. Its initialization must dominate the guard.
 A conditional assignment can leave a getter in place. A call since
-initialization can install an accessor. Repeated getter reads can return
+initialization can install an accessor. Deleting a property before the
+guard can expose an inherited getter. Even an optional deletion such as
+`delete x?.p` in a getter can invalidate the proof. Repeated getter reads can return
 different values. A guard can also mutate the object through its receiver,
 another argument or a saved alias. For a property comparison, the check
 requires a direct, single-argument guard and can give up on seeing a copy
@@ -302,7 +311,11 @@ object can change during suspension. Getters and coercion can run code
 implicitly. Even a nested call such as `items.reverse()` in an unused
 getter can therefore cost a proof. A catch parameter remains distinct
 from an outer variable of the same name when a `var` initializer writes
-to it. Block functions and classes also hide outer bindings. For a nonlocal name the check considers writes in the same file.
+to it. Reusing the name in a later block or declaration creates a
+distinct binding even without an initializer. This distinction also
+applies when checking which guard result a branch tests. Block functions
+and classes also hide outer bindings. For a nonlocal name the check
+considers writes in the same file.
 An imported live binding can change inside another module. In non-strict
 CommonJS, writing to `arguments[0]` can change the first parameter. The
 identity check can miss both changes and report `Covered`.

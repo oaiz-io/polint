@@ -3049,8 +3049,48 @@ export function App(){return <>
 <button onClick={()=>{const a=[localGuard,fresh],o={get a(){return this}};let k="a";Reflect.get(o,k,a).reverse();a[0]();save()}}/>
 </>}
 "#;
+    assert_uncertain_handler_guards(source, 4..=16);
+}
+
+#[test]
+fn nested_reads_keep_mutations_of_computed_and_enumerated_values() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function fresh(){}
+export function App(){return <>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";Reflect.get(o,k).a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={get key(){return this.sub}};let k="key";Reflect.get(o,k,{sub:{a}}).a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}},f=Reflect.get.bind(null,o,"sub");const box={f};box.f().a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={get arr(){return {a}}};Object.entries(o)[0][1].a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={nested:{a}};const {...r}=o;Object.values(r)[0].a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";const {[k]:{a:b}}=o;b.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};Reflect.get(o,"sub").a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";const t=Reflect.get(o,k),box={t};box.t.a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";const box=[Reflect.get(o,k)];box[0].a.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";Object.entries(o[k])[0][1].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={sub:{a}};let k="sub";const t={...o[k]};t.a.reverse();a[0]();save()}}/>
+</>}
+"#;
+    assert_uncertain_handler_guards(source, 4..=14);
+    for effect in ["t.a.tag=1", "t.a.slice().reverse()"] {
+        let control = format!(
+            r#"function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{const a=[localGuard,fresh],o={{sub:{{a}}}};let k="sub";const t=o[k];{effect};a[0]()}}}}/>}}"#
+        );
+        let row = edges(&control, &[]);
+        assert!(
+            row.iter().any(|edge| edge == "localGuard Exact PointsTo"),
+            "{effect} {row:?}"
+        );
+    }
+}
+
+fn assert_uncertain_handler_guards(source: &str, lines: std::ops::RangeInclusive<u16>) {
+    let expected = lines
+        .clone()
+        .map(|line| format!("{line:02} Unknown"))
+        .collect::<Vec<_>>();
     let report = check_report(source, &[], EDGE_RULE);
-    for line in 4..=16 {
+    for line in lines {
         let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
             .into_iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -3066,10 +3106,65 @@ export function App(){return <>
             "{line} {row:?}"
         );
     }
-    let answers = guard_results(source);
-    assert_eq!(answers.len(), 13);
-    assert!(
-        answers.iter().all(|answer| answer.ends_with("Unknown")),
-        "{answers:?}"
+    assert_eq!(guard_results(source), expected);
+}
+
+#[test]
+fn guard_proofs_respect_disjoint_bindings_deletion_and_finally_continuations() {
+    let calls = check_rule(
+        r#"function guard(x){return x} function op(x){} function checked(){}
+export function later(){try{throw 1}catch(x){guard(x)}let x;op(x)}
+export function laterVar(){try{throw 1}catch(x){guard(x)}var x;op(x)}
+export function siblings(){{let x=1;guard(x)}{let x;op(x)}}
+export function discarded(){try{throw 0}catch{let e=guard(1)}let e;if(e!=null)return;checked()}
+export function inherited(){let n=0;const proto={get p(){return ++n}},x={__proto__:proto,p:1};delete x.p;try{throw 0}catch{guard(x.p)}op(x.p)}
+export function optional(){let n=0;const proto={get p(){return ++n}},x={__proto__:proto,p:1};delete x?.p;try{throw 0}catch{guard(x.p)}op(x.p)}
+export function getter(){const x={p:1},y={get q(){delete x?.p}};try{throw 0}catch{guard(x.p)}y.q;op(x.p)}
+export function coerce(){const x={p:1},y={valueOf(){delete x?.p;return 0}};try{throw 0}catch{guard(x.p)}+y;op(x.p)}
+export function stable(){const x={p:1};try{throw 0}catch{guard(x.p)}op(x.p)}
+export function empty(){const e=guard(1);try{if(e!=null)return}finally{}checked()}
+export function logging(){const e=guard(1);try{if(e!=null)return}finally{console.log("done")}checked()}
+export function early(){const e=guard(1);if(e!=null)return;checked()}
+export function always(){const e=guard(1);try{if(e!=null)return}finally{checked()}}
+export function failure(){const e=guard(1);if(e!=null){checked();return}}
+export function wrapped(){const e=guard(1);if(e!=null)return;try{checked()}finally{}}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check identity and error paths", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut bound = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    bound.argument_binding = Some(ArgumentBinding::new(0,0));
+    let mut checked = GuardQuery::new(EventPattern::call("checked"), GuardPattern::call_any(["guard"]));
+    checked.require_checked_error = true;
+    for query in [bound, checked] {
+        for hit in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+                format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "02 Unknown",
+            "03 Unknown",
+            "04 Unknown",
+            "05 Violation",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Unknown",
+            "09 Unknown",
+            "10 Covered",
+            "11 Unknown",
+            "12 Unknown",
+            "13 Covered",
+            "14 Violation",
+            "15 Violation",
+            "16 Covered",
+        ]
     );
 }

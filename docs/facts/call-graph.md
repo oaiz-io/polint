@@ -385,6 +385,9 @@ so that read may consider several fields. Array rest keeps possible
 element aliases without assuming a fixed position. This can include
 elements skipped by the pattern. `Object.values` and `Object.entries`
 can also expose mutable objects through a shallow copy or an own getter.
+This includes nested reads such as `Reflect.get(o, k).items.reverse()`.
+The analysis follows the possible mutation through the `items` field
+without treating every property of `o` as a target of the call.
 The writer itself can come from an inherited getter, an object rest
 copy or a method extracted into a local variable. Following a possible
 write can weaken an edge even when the new target remains unknown.
