@@ -10,9 +10,10 @@ analysis state and build directories in the checkout. The checkout layout is:
   layers/             local layer manifests and blobs        [source-validated]
   derived/            reserved for project-level derived facts [source-validated]
   semantic-store/     durable semantic store, when enabled   [source-validated]
+  sidecar/            bounded Go/TS sidecar wire outputs     [source-validated]
   rules-target/       Cargo target dir for repo-local rule hosts [compiler-output]
   extensions-target/  Cargo target dir for repo-local extensions [compiler-output]
-  review/             serialized `polint review` changesets  [scratch]
+  review/             ephemeral `polint review` changesets   [scratch]
 ```
 
 Source-validated data is re-validated against current sources on every read;
@@ -50,19 +51,25 @@ Language sidecar wire outputs are stored under `.polint/cache/sidecar/` (or
 `$POLINT_CACHE_DIR/sidecar/`) in separate per-language family subdirectories:
 `sidecar/go/<digest>.ndjson` for the Go semantic sidecar and
 `sidecar/ts/<digest>.ndjson` for the TypeScript type sidecar. Each response is
-decoded and validated before it is published atomically via a temporary file in
-its family directory, so failed, timed-out, corrupt, or truncated sidecar runs
-never publish an entry or evict valid ones. After a successful publication,
-each family independently retains at most **2** finalized entries, evicting the
-oldest recognized entries beyond 2 while leaving temporary, unrecognized, and
-other-family files untouched. Concurrent reads, writes, and evictions are
-coordinated per family, and concurrent races or unreadable entries degrade to
-safe cache misses. `--no-cache` disables sidecar cache reads and writes.
+decoded and validated before it is published atomically via a temporary `.part`
+file in its family directory, so failed, timed-out, corrupt, or truncated
+sidecar runs never publish an entry or evict valid ones. After a successful
+publication, each family independently retains at most **2** finalized entries
+shared across all scan scopes and profiles using the same cache root, evicting
+the oldest recognized entries beyond 2 while leaving temporary, unrecognized,
+and other-family files untouched. Concurrent reads, writes, and evictions are
+coordinated per family, and concurrent races, unreadable entries, or read-only,
+unwritable, or symlinked sidecar cache roots degrade softly to uncached
+execution. `--no-cache` disables sidecar cache reads and writes. `sidecar/` is
+self-bounded rather than a `polint cache clean --category` target; any legacy
+root `sidecar/<key>.ndjson` files from older versions or abandoned `.part`
+files left by forcefully killed runs are not automatically reclaimed and may be
+removed manually while no `polint` process is active.
 
 `polint review` serializes the diff changeset into a unique temporary file
 under `review/` that remains readable across every configured local rule host
-in the run and is automatically unlinked when the run finishes or exits with an
-error.
+in the run and is automatically unlinked on success and handled error (a
+forcefully killed process can leave a temporary file behind in `review/`).
 
 ### Shared syntax in Git worktrees
 

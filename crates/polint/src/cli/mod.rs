@@ -4357,6 +4357,86 @@ where
     Ok((diagnostics, run_summary))
 }
 
+fn ensure_review_changeset_dir(review_dir: &Path) -> Result<PathBuf> {
+    let cache_root = review_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review cache dir {} has no parent directory",
+            review_dir.display()
+        )
+    })?;
+    let review_name = review_dir.file_name().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review cache dir {} has no directory name",
+            review_dir.display()
+        )
+    })?;
+    std::fs::create_dir_all(cache_root).with_context(|| {
+        format!(
+            "failed to create review cache parent dir {}",
+            cache_root.display()
+        )
+    })?;
+    let canonical_cache_root = cache_root.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve review cache parent dir {}",
+            cache_root.display()
+        )
+    })?;
+    let verified_review_dir = canonical_cache_root.join(review_name);
+    match std::fs::symlink_metadata(&verified_review_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to write review changeset into symlinked directory {}",
+                review_dir.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            anyhow::bail!(
+                "review cache path {} exists and is not a directory",
+                review_dir.display()
+            );
+        }
+        Ok(_) => return Ok(verified_review_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect review cache dir {}",
+                    review_dir.display()
+                )
+            });
+        }
+    }
+
+    if let Err(error) = std::fs::create_dir(&verified_review_dir)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error).with_context(|| {
+            format!("failed to create review cache dir {}", review_dir.display())
+        });
+    }
+
+    let metadata = std::fs::symlink_metadata(&verified_review_dir).with_context(|| {
+        format!(
+            "failed to inspect review cache dir {}",
+            review_dir.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "refusing to write review changeset into symlinked directory {}",
+            review_dir.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!(
+            "review cache path {} exists and is not a directory",
+            review_dir.display()
+        );
+    }
+    Ok(verified_review_dir)
+}
+
 /// Serialize a review changeset to a unique temporary JSON file under the
 /// review cache directory.
 ///
@@ -4372,9 +4452,7 @@ fn write_review_changeset(
     let json =
         serde_json::to_string(changeset).context("failed to serialize review changeset to JSON")?;
     let cache_layout = CacheLayout::for_repo(root);
-    let review_dir = cache_layout.review_dir();
-    crate::repo_fs::create_dir_all_no_symlink(&review_dir)
-        .with_context(|| format!("failed to create review cache dir {}", review_dir.display()))?;
+    let review_dir = ensure_review_changeset_dir(&cache_layout.review_dir())?;
     let mut file = tempfile::Builder::new()
         .prefix("changeset-")
         .suffix(".json")
@@ -6049,5 +6127,73 @@ mod tests {
 
         drop(second);
         assert!(!second_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_changeset_allows_symlinked_cache_root_and_cleans_up() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let target_cache = temp.path().join("external-cache");
+        std::fs::create_dir_all(repo.join(".polint")).expect("create .polint");
+        std::fs::create_dir_all(&target_cache).expect("create external cache");
+        symlink(&target_cache, repo.join(".polint/cache")).expect("symlink cache root");
+
+        let changeset = sample_review_changeset();
+        let manifests = vec![
+            repo.join("rules-a/Cargo.toml"),
+            repo.join("rules-b/Cargo.toml"),
+        ];
+        let mut observed_path = None;
+
+        run_review_manifests_with(&repo, &manifests, &changeset, |_, changeset_path| {
+            assert!(changeset_path.is_file());
+            let decoded: crate::core::ReviewChangeset =
+                serde_json::from_str(&std::fs::read_to_string(changeset_path).expect("read"))
+                    .expect("decode");
+            assert_eq!(decoded, changeset);
+            observed_path = Some(changeset_path.to_path_buf());
+            Ok((Vec::new(), crate::diagnostics::RunSummary::default()))
+        })
+        .expect("symlinked .polint/cache must succeed");
+
+        let observed_path = observed_path.expect("observed changeset path");
+        assert!(!observed_path.exists());
+        assert!(
+            std::fs::read_dir(target_cache.join("review"))
+                .expect("review dir created under target cache")
+                .next()
+                .is_none(),
+            "temporary review changeset must be removed after run"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_changeset_refuses_symlinked_review_dir() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(repo.join(".polint/cache")).expect("create cache dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        symlink(&outside, repo.join(".polint/cache/review")).expect("symlink review dir");
+
+        let err = write_review_changeset(&repo, &sample_review_changeset())
+            .expect_err("symlinked review dir must be refused");
+        assert!(
+            err.to_string().contains("symlinked directory"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "symlink target must remain untouched"
+        );
     }
 }

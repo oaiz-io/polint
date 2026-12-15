@@ -765,7 +765,70 @@ mod tests {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| name.ends_with(".part"))
             .collect::<Vec<_>>();
-        assert!(leftovers.is_empty(), "leftover staged files: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "expected no leftover staged files, found {}",
+            leftovers.len()
+        );
+    }
+
+    #[test]
+    fn run_cached_falls_back_to_system_temp_file_when_cache_dir_is_unwritable_or_untrusted() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let blocked_cache = temp.path().join("blocked");
+        std::fs::create_dir_all(&blocked_cache).expect("create blocked cache root");
+        // A regular file at `go` prevents creating the Go family directory on
+        // every platform; the client must still succeed via system temp fallback.
+        std::fs::write(blocked_cache.join("go"), b"not a directory").expect("block go dir");
+
+        let payload = valid_go_ndjson("pkg-fallback");
+        let run = run_cached_with_invoker(
+            &blocked_cache,
+            "4444444444444444",
+            "digest".to_string(),
+            |mut out| {
+                out.write_all(payload.as_bytes()).expect("write payload");
+                Ok(())
+            },
+        )
+        .expect("fallback run succeeds");
+        assert_eq!(run.output.rows.len(), 1);
+        assert_eq!(
+            std::fs::read(blocked_cache.join("go")).expect("blocker untouched"),
+            b"not a directory"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = temp.path().join("outside-go");
+            std::fs::create_dir_all(&outside).expect("create outside dir");
+            let symlinked_cache = temp.path().join("symlinked");
+            std::fs::create_dir_all(&symlinked_cache).expect("create symlinked cache root");
+            symlink(&outside, symlinked_cache.join("go")).expect("symlink go family dir");
+
+            let run = run_cached_with_invoker(
+                &symlinked_cache,
+                "5555555555555555",
+                "digest".to_string(),
+                |mut out| {
+                    out.write_all(payload.as_bytes()).expect("write payload");
+                    Ok(())
+                },
+            )
+            .expect("symlinked cache falls back cleanly");
+            assert_eq!(run.output.rows.len(), 1);
+            assert!(
+                std::fs::read_dir(&outside)
+                    .expect("read outside")
+                    .next()
+                    .is_none(),
+                "fallback must never publish into a symlinked family directory"
+            );
+        }
     }
 
     #[test]

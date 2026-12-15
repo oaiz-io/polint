@@ -616,12 +616,12 @@ impl CacheLayout {
         self.root.join("semantic-store")
     }
 
-    /// Serialized `polint review` changesets.
+    /// Ephemeral `polint review` changesets.
     ///
-    /// Per-run scratch: each file is named after a hash of the changeset it
-    /// holds and is rewritten from the diff being reviewed, so restoring one
-    /// from CI would save no work and only grow the entry. `action.yml`
-    /// deliberately does not cache it.
+    /// Per-run scratch: each run writes a unique temporary changeset file that
+    /// stays readable across every configured local rule host and is removed
+    /// automatically on success and handled error, so restoring it from CI
+    /// would save no work. `action.yml` deliberately does not cache it.
     pub(crate) fn review_dir(&self) -> PathBuf {
         self.root.join("review")
     }

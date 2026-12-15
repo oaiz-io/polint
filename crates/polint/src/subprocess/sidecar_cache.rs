@@ -20,8 +20,15 @@
 //! - Unknown files, dotfiles, temporary `.part` files, symlinks, and
 //!   subdirectories are never counted toward the retention limit and never
 //!   evicted.
-//! - All directory traversal and file operations verify against symlink escapes
-//!   via [`crate::repo_fs::VerifiedDir`].
+//! - All directory traversal and file operations guard against symlink escapes
+//!   via [`crate::repo_fs::VerifiedDir`]. On Unix, cache reads, lock opens,
+//!   finalized `statat`/`renameat` publication, recency touches, and `unlinkat`
+//!   eviction operate relative to pinned directory file descriptors, while
+//!   staged `.part` creation and directory enumeration run on the verified
+//!   family directory path after re-checking its `(dev, ino)` identity against
+//!   the pinned descriptor. On non-Unix platforms, operations verify symlink
+//!   metadata on the family directory and target paths and publish via
+//!   `NamedTempFile::persist`.
 
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -38,9 +45,11 @@ use std::os::windows::fs::MetadataExt;
 use crate::repo_fs::{self, VerifiedDir};
 
 /// Maximum number of finalized sidecar cache entries retained per language family.
-pub(crate) const MAX_ENTRIES_PER_FAMILY: usize = 2;
+const MAX_ENTRIES_PER_FAMILY: usize = 2;
 
-/// Maximum size of a single cached sidecar NDJSON file read back from disk.
+/// Maximum size of a single cached sidecar NDJSON file (enforced on both publish
+/// and read so an unreadable entry never occupies a retention slot or evicts a
+/// valid entry).
 const MAX_SIDECAR_CACHE_BYTES: u64 = 1024 * 1_048_576;
 
 const LOCK_FILE_NAME: &str = ".lock";
@@ -56,7 +65,7 @@ pub(crate) enum SidecarOutputFamily {
 }
 
 impl SidecarOutputFamily {
-    pub(crate) fn dir_name(self) -> &'static str {
+    fn dir_name(self) -> &'static str {
         match self {
             Self::GoSemantic => "go",
             Self::TsTypes => "ts",
@@ -79,6 +88,7 @@ pub(crate) struct StagedSidecarOutput {
 }
 
 struct StagedTarget {
+    family: SidecarOutputFamily,
     family_dir: VerifiedDir,
     family_dir_path: PathBuf,
     #[cfg(unix)]
@@ -120,12 +130,46 @@ pub(crate) fn read_cached<T, E>(
     decode: impl FnOnce(&[u8]) -> Result<T, E>,
 ) -> Option<T> {
     if !is_valid_entry_key(cache_key) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            "sidecar cache read skipped: invalid entry key"
+        );
         return None;
     }
-    let root_dir = VerifiedDir::open_existing(cache_dir, None).ok()??;
-    let family_dir = root_dir.open_child_dir(family.dir_name()).ok()??;
+    let root_dir = match VerifiedDir::open_existing(cache_dir, None) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                reason = error.stable_reason(),
+                "sidecar cache read degraded to miss: root directory unavailable or untrusted"
+            );
+            return None;
+        }
+    };
+    let family_dir = match root_dir.open_child_dir(family.dir_name()) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                reason = error.stable_reason(),
+                "sidecar cache read degraded to miss: family directory unavailable or untrusted"
+            );
+            return None;
+        }
+    };
     let family_dir_path = family.family_dir(cache_dir);
     if !same_verified_dir(&family_dir, &family_dir_path) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            "sidecar cache read degraded to miss: family directory identity changed"
+        );
         return None;
     }
 
@@ -134,18 +178,69 @@ pub(crate) fn read_cached<T, E>(
     // Avoid creating `.lock` in an empty or untouched directory on a plain miss.
     match fs::symlink_metadata(&entry_path) {
         Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {}
-        _ => return None,
+        Ok(_) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                "sidecar cache read degraded to miss: entry is not a regular file"
+            );
+            return None;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                %error,
+                "sidecar cache read degraded to miss: entry metadata failed"
+            );
+            return None;
+        }
     }
 
-    let lock = family_dir.open_private_append_file(LOCK_FILE_NAME).ok()?;
-    lock.lock_shared().ok()?;
+    let lock = match family_dir.open_private_append_file(LOCK_FILE_NAME) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                reason = error.stable_reason(),
+                "sidecar cache read degraded to miss: lock file open failed"
+            );
+            return None;
+        }
+    };
+    if let Err(error) = lock.lock_shared() {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            %error,
+            "sidecar cache read degraded to miss: shared lock failed"
+        );
+        return None;
+    }
     if !same_verified_dir(&family_dir, &family_dir_path) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            "sidecar cache read degraded to miss: family directory changed under lock"
+        );
         return None;
     }
     let entry_identity = read_regular_file_identity(&entry_path)?;
-    let bytes = family_dir
-        .read_file_with_limit(&entry_name, MAX_SIDECAR_CACHE_BYTES)
-        .ok()??;
+    let bytes = match family_dir.read_file_with_limit(&entry_name, MAX_SIDECAR_CACHE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family.dir_name(),
+                reason = error.stable_reason(),
+                "sidecar cache read degraded to miss: entry read failed"
+            );
+            return None;
+        }
+    };
     drop(lock);
 
     match decode(&bytes) {
@@ -174,6 +269,11 @@ pub(crate) fn prepare_staged_output(
     if let Ok(staged) = prepare_staged_output_in_cache(cache_dir, family) {
         return Ok(staged);
     }
+    tracing::debug!(
+        target: "polint::kernel::stage",
+        family = family.dir_name(),
+        "sidecar cache staging degraded to system temp file: cache directory unwritable or untrusted"
+    );
     let file = tempfile::Builder::new()
         .prefix(TEMP_FILE_PREFIX)
         .suffix(TEMP_FILE_SUFFIX)
@@ -185,50 +285,140 @@ pub(crate) fn prepare_staged_output(
 /// `cache_key`, then evicts the oldest recognized entries beyond
 /// [`MAX_ENTRIES_PER_FAMILY`].
 ///
-/// Cache publication is best-effort: filesystem errors or untrusted symlink
-/// targets are ignored so they never fail a valid analysis run.
+/// Cache publication is best-effort: oversized payloads, filesystem errors, or
+/// untrusted symlink targets are skipped so they never fail a valid analysis
+/// run or evict valid entries.
 pub(crate) fn publish_bytes(
     cache_dir: &Path,
     family: SidecarOutputFamily,
     cache_key: &str,
     bytes: &[u8],
 ) {
+    publish_bytes_with_limit(cache_dir, family, cache_key, bytes, MAX_SIDECAR_CACHE_BYTES);
+}
+
+fn publish_bytes_with_limit(
+    cache_dir: &Path,
+    family: SidecarOutputFamily,
+    cache_key: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> bool {
     if !is_valid_entry_key(cache_key) {
-        return;
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            "sidecar cache publish skipped: invalid entry key"
+        );
+        return false;
+    }
+    if bytes.len() as u64 > max_bytes {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            bytes = bytes.len() as u64,
+            max_bytes,
+            "sidecar cache publish skipped: output exceeds cache size limit"
+        );
+        return false;
     }
     let Ok(mut staged) = prepare_staged_output_in_cache(cache_dir, family) else {
-        return;
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            "sidecar cache publish skipped: cache directory unwritable or untrusted"
+        );
+        return false;
     };
-    if staged.write_all(bytes).is_err() {
-        return;
+    if let Err(error) = staged.write_all(bytes) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family.dir_name(),
+            %error,
+            "sidecar cache publish skipped: failed to write staged file"
+        );
+        return false;
     }
-    publish_staged_output(cache_key, staged);
+    publish_staged_output_with_limit(cache_key, staged, max_bytes)
 }
 
 /// Atomically publishes an already-validated [`StagedSidecarOutput`] under
 /// `cache_key` and enforces [`MAX_ENTRIES_PER_FAMILY`] for that family.
 ///
-/// On any failure, the temporary file is automatically unlinked when dropped
-/// and existing cache entries are left untouched.
+/// On any failure (or when the staged output exceeds [`MAX_SIDECAR_CACHE_BYTES`]),
+/// the temporary file is automatically unlinked when dropped and existing cache
+/// entries are left untouched.
 pub(crate) fn publish_staged_output(cache_key: &str, staged: StagedSidecarOutput) {
-    let _ = publish_staged_output_inner(cache_key, staged);
+    let _ = publish_staged_output_with_limit(cache_key, staged, MAX_SIDECAR_CACHE_BYTES);
 }
 
-fn publish_staged_output_inner(cache_key: &str, staged: StagedSidecarOutput) -> bool {
+fn publish_staged_output_with_limit(
+    cache_key: &str,
+    staged: StagedSidecarOutput,
+    max_bytes: u64,
+) -> bool {
     if !is_valid_entry_key(cache_key) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            "sidecar cache publish skipped: invalid entry key"
+        );
         return false;
     }
     let Some(target) = staged.target else {
         return false;
     };
+    let family_name = target.family.dir_name();
 
-    let Ok(lock) = target.family_dir.open_private_append_file(LOCK_FILE_NAME) else {
-        return false;
+    match staged.file.as_file().metadata() {
+        Ok(metadata) if metadata.len() <= max_bytes => {}
+        Ok(metadata) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family_name,
+                bytes = metadata.len(),
+                max_bytes,
+                "sidecar cache publish skipped: staged output exceeds cache size limit"
+            );
+            return false;
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family_name,
+                %error,
+                "sidecar cache publish skipped: staged metadata unavailable"
+            );
+            return false;
+        }
+    }
+
+    let lock = match target.family_dir.open_private_append_file(LOCK_FILE_NAME) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                family = family_name,
+                reason = error.stable_reason(),
+                "sidecar cache publish skipped: lock file open failed"
+            );
+            return false;
+        }
     };
-    if lock.lock().is_err() {
+    if let Err(error) = lock.lock() {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family_name,
+            %error,
+            "sidecar cache publish skipped: exclusive lock failed"
+        );
         return false;
     }
     if !verify_staged_target(&target) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family_name,
+            "sidecar cache publish skipped: family directory changed or became untrusted"
+        );
         return false;
     }
 
@@ -242,6 +432,11 @@ fn publish_staged_output_inner(cache_key: &str, staged: StagedSidecarOutput) -> 
     ensure_file_newer_than(staged.file.as_file(), max_other_mtime);
 
     if !persist_staged_file(&target, &entry_name, staged.file) {
+        tracing::debug!(
+            target: "polint::kernel::stage",
+            family = family_name,
+            "sidecar cache publish skipped: atomic persist failed or destination untrusted"
+        );
         return false;
     }
 
@@ -289,6 +484,7 @@ fn prepare_staged_output_in_cache(
     Ok(StagedSidecarOutput {
         file,
         target: Some(StagedTarget {
+            family,
             family_dir,
             family_dir_path,
             #[cfg(unix)]
@@ -1039,7 +1235,7 @@ mod tests {
                     ) {
                         assert!(
                             decoded.starts_with(&format!("valid:key={key}:")),
-                            "reader observed mismatched or torn payload for {key}: {decoded:?}"
+                            "reader observed mismatched or torn payload for {key}: {decoded}"
                         );
                     }
                 }
@@ -1053,7 +1249,8 @@ mod tests {
         let remaining = finalized_entries(&cache_dir, SidecarOutputFamily::TsTypes);
         assert!(
             remaining.len() <= MAX_ENTRIES_PER_FAMILY,
-            "expected at most {MAX_ENTRIES_PER_FAMILY} finalized entries, found {remaining:?}"
+            "expected at most {MAX_ENTRIES_PER_FAMILY} finalized entries, found {}",
+            remaining.len()
         );
         assert!(
             !remaining.is_empty(),
@@ -1076,5 +1273,80 @@ mod tests {
                 "every remaining entry must decode cleanly: {name}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_output_is_not_published_and_does_not_evict_valid_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = hex_key(1);
+        let second = hex_key(2);
+        let oversized = hex_key(3);
+        let limit = 32;
+
+        assert!(publish_bytes_with_limit(
+            temp.path(),
+            SidecarOutputFamily::TsTypes,
+            &first,
+            b"valid:1\n",
+            limit,
+        ));
+        assert!(publish_bytes_with_limit(
+            temp.path(),
+            SidecarOutputFamily::TsTypes,
+            &second,
+            b"valid:2\n",
+            limit,
+        ));
+
+        let too_large = format!("valid:{}\n", "x".repeat(limit as usize));
+        assert!(!publish_bytes_with_limit(
+            temp.path(),
+            SidecarOutputFamily::TsTypes,
+            &oversized,
+            too_large.as_bytes(),
+            limit,
+        ));
+
+        let mut staged = prepare_staged_output(temp.path(), SidecarOutputFamily::TsTypes)
+            .expect("stage oversized");
+        staged
+            .write_all(too_large.as_bytes())
+            .expect("write oversized staged");
+        assert!(!publish_staged_output_with_limit(&oversized, staged, limit));
+
+        assert_eq!(
+            finalized_entries(temp.path(), SidecarOutputFamily::TsTypes),
+            BTreeSet::from([entry_file_name(&first), entry_file_name(&second)])
+        );
+        assert!(temp_files(temp.path(), SidecarOutputFamily::TsTypes).is_empty());
+    }
+
+    #[test]
+    fn bounded_retention_caps_retained_bytes_across_repeated_edits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let entry_bytes = 64 * 1024;
+        let prefix = "valid:";
+        let payload = format!("{prefix}{}\n", "a".repeat(entry_bytes - prefix.len() - 1));
+        assert_eq!(payload.len(), entry_bytes);
+
+        let edits = 10u64;
+        for index in 1..=edits {
+            publish_bytes(
+                temp.path(),
+                SidecarOutputFamily::GoSemantic,
+                &hex_key(index),
+                payload.as_bytes(),
+            );
+        }
+
+        let go_dir = SidecarOutputFamily::GoSemantic.family_dir(temp.path());
+        let retained_bytes: u64 = finalized_entries(temp.path(), SidecarOutputFamily::GoSemantic)
+            .into_iter()
+            .map(|name| fs::metadata(go_dir.join(name)).expect("entry meta").len())
+            .sum();
+        assert_eq!(
+            retained_bytes,
+            (MAX_ENTRIES_PER_FAMILY * entry_bytes) as u64
+        );
     }
 }
