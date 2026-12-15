@@ -223,6 +223,15 @@ fn probe_manifest_path() -> PathBuf {
     repo_root().join("tests/fixtures/public-surface-leak-probe/Cargo.toml")
 }
 
+/// Target directory for the excluded leak-gate probe crate.
+///
+/// Keeping probe build artifacts under the workspace `target/` tree avoids writing into
+/// `tests/fixtures/public-surface-leak-probe/target/` and lets Cargo build caches preserve the
+/// probe's compiled dependencies across runs without contending on the workspace target lock.
+fn probe_target_dir() -> PathBuf {
+    repo_root().join("target/public-surface-leak-probe")
+}
+
 fn sdk_mod_source() -> String {
     let path = repo_root().join("crates/polint/src/sdk/mod.rs");
     std::fs::read_to_string(&path)
@@ -430,6 +439,7 @@ fn probe_crate_compiles_against_prelude_only() {
     // the gate robust. (The OUTER `cargo test --locked` in CI still validates the
     // workspace lock.)
     let output = Command::new(env!("CARGO"))
+        .env("CARGO_TARGET_DIR", probe_target_dir())
         .args([
             "build",
             "--manifest-path",

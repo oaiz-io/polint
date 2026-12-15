@@ -9,6 +9,7 @@ pub(crate) mod keys;
 pub(crate) mod rule_timings;
 pub(crate) mod rules_budget;
 pub(crate) mod rules_store;
+mod shared_syntax;
 
 pub(crate) use analysis_cache_adapter::CacheAnalysisCache;
 
@@ -143,7 +144,6 @@ impl Cache {
         cache
     }
 
-    #[cfg(test)]
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -548,12 +548,14 @@ impl BinaryFileCacheBatch {
 #[derive(Debug, Clone)]
 pub(crate) struct CacheLayout {
     root: PathBuf,
+    repo: Option<PathBuf>,
 }
 
 impl CacheLayout {
     pub(crate) fn for_repo(repo: impl AsRef<Path>) -> Self {
         Self {
             root: env_path_or_repo_default(repo.as_ref(), POLINT_CACHE_DIR_ENV, ".polint/cache"),
+            repo: Some(repo.as_ref().to_owned()),
         }
     }
 
@@ -561,6 +563,7 @@ impl CacheLayout {
     pub(crate) fn from_root(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
+            repo: None,
         }
     }
 
@@ -613,12 +616,12 @@ impl CacheLayout {
         self.root.join("semantic-store")
     }
 
-    /// Serialized `polint review` changesets.
+    /// Ephemeral `polint review` changesets.
     ///
-    /// Per-run scratch: each file is named after a hash of the changeset it
-    /// holds and is rewritten from the diff being reviewed, so restoring one
-    /// from CI would save no work and only grow the entry. `action.yml`
-    /// deliberately does not cache it.
+    /// Per-run scratch: each run writes a unique temporary changeset file that
+    /// stays readable across every configured local rule host and is removed
+    /// automatically on success and handled error, so restoring it from CI
+    /// would save no work. `action.yml` deliberately does not cache it.
     pub(crate) fn review_dir(&self) -> PathBuf {
         self.root.join("review")
     }
@@ -646,6 +649,7 @@ impl CacheLayout {
         let total_files = categories.iter().map(|category| category.files).sum();
         Ok(CacheStatus {
             root: self.root.display().to_string(),
+            shared_syntax: self.repo.as_deref().and_then(shared_syntax::status),
             categories,
             total_bytes,
             total_files,
@@ -749,9 +753,8 @@ impl CacheLayout {
                 if projected <= max_bytes {
                     break;
                 }
-                if selected.insert(file.path.clone()) {
-                    projected = projected.saturating_sub(file.bytes);
-                }
+                selected.insert(file.path.clone());
+                projected = projected.saturating_sub(file.bytes);
             }
         }
 
@@ -917,9 +920,21 @@ pub(crate) struct CachePruneOptions {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CacheStatus {
     pub(crate) root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_syntax: Option<SharedSyntaxStatus>,
     pub(crate) categories: Vec<CacheCategoryStatus>,
     pub(crate) total_bytes: u64,
     pub(crate) total_files: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SharedSyntaxStatus {
+    pub(crate) root: String,
+    pub(crate) family_path: String,
+    pub(crate) budget_bytes: u64,
+    pub(crate) charged_bytes: u64,
+    pub(crate) family_bytes: u64,
+    pub(crate) family_files: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -997,11 +1012,18 @@ fn directory_stats(path: &Path) -> Result<CacheDirStats> {
 }
 
 fn add_directory_stats(path: &Path, stats: &mut CacheDirStats) -> Result<()> {
-    for entry in fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))? {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
+    let entries = match fs::read_dir(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result.with_context(|| format!("failed to read {}", path.display()))?,
+    };
+    for entry in entries {
+        let (entry, metadata) = match entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)))
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
         if metadata.is_dir() {
-            add_directory_stats(&entry.path(), stats)?;
+            add_directory_stats(&entry, stats)?;
         } else if metadata.is_file() {
             stats.files += 1;
             stats.bytes += metadata.len();
@@ -1653,6 +1675,46 @@ mod tests {
             );
             assert!(!outside.path().join("cache/analysis").exists());
         }
+    }
+
+    #[test]
+    fn status_tolerates_a_directory_removed_after_enumeration() {
+        let temp = tempfile::tempdir().unwrap();
+        let vanished = temp.path().join("vanished");
+        fs::create_dir(&vanished).unwrap();
+        fs::remove_dir(&vanished).unwrap();
+        let mut stats = CacheDirStats::default();
+        add_directory_stats(&vanished, &mut stats).unwrap();
+        assert_eq!(stats.files, 0);
+        fs::write(&vanished, "not a directory").unwrap();
+        assert!(add_directory_stats(&vanished, &mut stats).is_err());
+    }
+
+    #[test]
+    fn prune_does_not_double_count_old_files_against_the_size_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = CacheLayout::from_root(temp.path());
+        fs::create_dir_all(layout.analysis_dir()).unwrap();
+        let old = layout.analysis_dir().join("old");
+        let fresh = layout.analysis_dir().join("fresh");
+        fs::write(&old, "1234").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        fs::write(&fresh, "1234").unwrap();
+        let report = layout
+            .prune(&CachePruneOptions {
+                categories: vec![CacheManagedCategory::Analysis],
+                max_age: Some(Duration::from_secs(60)),
+                max_bytes: Some(4),
+                dry_run: false,
+            })
+            .unwrap();
+        assert_eq!(report.removed_bytes, 4);
+        assert!(!old.exists() && fresh.exists());
     }
 
     #[test]

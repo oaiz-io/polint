@@ -6,15 +6,16 @@
 //! only when a rule invokes them.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use super::fact_index::{DenseFileIndex, DenseIdIndex};
+use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references};
 use super::go_semantic_facts::{
     GoSemanticFieldFact, GoSemanticFunctionFact, GoSemanticImplementsFact,
     GoSemanticInstantiationFact, GoSemanticMethodSetFact, GoSemanticParamFact, GoSemanticRouteFact,
     GoSemanticRouteServeFact,
 };
-use super::view_index::{CallGraphIndex, GoTypesIndex};
+use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
 use super::{
     BranchObligation, ComplexityMetricFact, CoverageFact, DefinitionFact, FileId, FileMetricFact,
     FunctionFact, FunctionId, FunctionMetricFact, GoTypeDeclFact, ImportFact, JsxAttributeFact,
@@ -45,6 +46,7 @@ struct ThinIndexes {
     references_by_file: OnceLock<DenseFileIndex>,
     branches_by_file: OnceLock<DenseFileIndex>,
     tests_by_file: OnceLock<DenseFileIndex>,
+    related_go_tests: OnceLock<GoRelatedTestsIndex>,
     go_types_by_file: OnceLock<DenseFileIndex>,
     ts_components_by_file: OnceLock<DenseFileIndex>,
     ts_classes_by_file: OnceLock<DenseFileIndex>,
@@ -298,13 +300,7 @@ impl AnalysisDb {
         self.indexes
             .function_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
-                    self.functions.len(),
-                    self.function_metrics
-                        .iter()
-                        .map(|metric| metric.function.raw()),
-                );
-                DenseIdIndex::build(count, &self.function_metrics, |metric| {
+                DenseIdIndex::build_sparse(self.functions.len(), &self.function_metrics, |metric| {
                     Some(metric.function.raw())
                 })
             })
@@ -336,15 +332,11 @@ impl AnalysisDb {
         self.indexes
             .complexity_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
+                DenseIdIndex::build_sparse(
                     self.functions.len(),
-                    self.complexity_metrics
-                        .iter()
-                        .map(|metric| metric.function.raw()),
-                );
-                DenseIdIndex::build(count, &self.complexity_metrics, |metric| {
-                    Some(metric.function.raw())
-                })
+                    &self.complexity_metrics,
+                    |metric| Some(metric.function.raw()),
+                )
             })
             .get(function.raw(), &self.complexity_metrics)
     }
@@ -488,26 +480,7 @@ impl AnalysisDb {
                     self.files.len(),
                     &self.references,
                     |reference| reference.file,
-                    |left, right| {
-                        let left_key = interner.resolve(left.stable_key);
-                        let right_key = interner.resolve(right.stable_key);
-                        let left_span = left
-                            .primary_span
-                            .as_ref()
-                            .map(|span| (span.start_byte, span.end_byte))
-                            .unwrap_or((u32::MAX, u32::MAX));
-                        let right_span = right
-                            .primary_span
-                            .as_ref()
-                            .map(|span| (span.start_byte, span.end_byte))
-                            .unwrap_or((u32::MAX, u32::MAX));
-                        (left.id, left.name.as_str(), left_span, left_key.as_ref()).cmp(&(
-                            right.id,
-                            right.name.as_str(),
-                            right_span,
-                            right_key.as_ref(),
-                        ))
-                    },
+                    |left, right| compare_references(interner, left, right),
                 )
             })
             .facts(file, &self.references)
@@ -540,6 +513,23 @@ impl AnalysisDb {
                 DenseFileIndex::build(self.files.len(), &self.tests, |test| Some(test.file))
             })
             .facts(file, &self.tests)
+    }
+
+    pub(crate) fn related_go_tests_for_file(&self, file: FileId) -> Vec<&TestFact> {
+        let Some(source_file) = self.file(file) else {
+            return Vec::new();
+        };
+        if source_file.language != super::Language::Go {
+            return Vec::new();
+        }
+        let source_path = Path::new(&source_file.relative_path);
+        if is_go_test_file_path(source_path) {
+            return self.tests_for_file(file).collect();
+        }
+        self.indexes
+            .related_go_tests
+            .get_or_init(|| GoRelatedTestsIndex::build(self))
+            .related_for_source_file(file, source_path.parent(), &self.tests)
     }
 
     pub(crate) fn go_types(&self) -> &[GoTypeDeclFact] {
@@ -750,18 +740,6 @@ impl AnalysisDb {
     }
 }
 
-fn max_dense_id(base: usize, ids: impl Iterator<Item = u64>) -> usize {
-    let mut max_len = base;
-    for id in ids {
-        if let Ok(index) = usize::try_from(id)
-            && let Some(needed) = index.checked_add(1)
-        {
-            max_len = max_len.max(needed);
-        }
-    }
-    max_len
-}
-
 #[cfg(test)]
 impl AnalysisDb {
     pub(crate) fn add_file(
@@ -910,4 +888,90 @@ impl AnalysisDb {
     }
 
     pub(crate) fn finish_all_fact_meta_insertions(&mut self) {}
+}
+
+#[cfg(test)]
+mod lazy_index_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn related_go_tests_index_builds_lazily_and_resets_on_mutation() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let go_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let ts_file = db.add_file(
+            PathBuf::from("src/web/app.ts"),
+            "src/web/app.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestInitial".to_string(),
+            super::super::Span::point(go_test, 1, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+
+        assert!(db.related_go_tests_for_file(ts_file).is_empty());
+        assert!(
+            db.related_go_tests_for_file(FileId::from_raw(999))
+                .is_empty()
+        );
+        assert!(db.indexes.related_go_tests.get().is_none());
+        assert!(db.indexes.tests_by_file.get().is_none());
+
+        assert_eq!(
+            db.related_go_tests_for_file(go_file)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestInitial"]
+        );
+        assert!(db.indexes.related_go_tests.get().is_some());
+        assert!(db.indexes.tests_by_file.get().is_none());
+        assert!(db.indexes.functions_by_file.get().is_none());
+
+        assert_eq!(
+            db.related_go_tests_for_file(go_test)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestInitial"]
+        );
+        assert!(db.indexes.tests_by_file.get().is_some());
+
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestAdded".to_string(),
+            super::super::Span::point(go_test, 2, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        assert!(db.indexes.related_go_tests.get().is_none());
+        assert!(db.indexes.tests_by_file.get().is_none());
+        assert_eq!(
+            db.related_go_tests_for_file(go_file)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestInitial", "TestAdded"]
+        );
+    }
 }

@@ -166,7 +166,7 @@ polint check --stat                                # human scan summary
 polint check --jobs 50%                            # cap parallel work; default is 80% of CPUs
 polint baseline create                             # adopt in an existing repo
 polint ignores --stat                              # find suppressions to fix
-polint cache status                                # inspect the local cache
+polint cache status                                # inspect checkout and shared syntax caches
 polint inspect rule --format json                  # versioned JSON surfaces
 ```
 

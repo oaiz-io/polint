@@ -341,11 +341,32 @@ fact view can inspect the documented precision/status instead.
 
 ### Cache boundaries
 
-The facade owns the default disposable cache under `.polint/cache` and adapts it
-to the object-safe `AnalysisCache` contract. The main categories are file
-analysis, syntax layers, derived data, and the repo-local rule-host build
-cache. An optional semantic-store maintenance path is host-owned and is not a
-public persistence contract.
+The facade adapts disposable storage to the object-safe `AnalysisCache`
+contract. `CacheAnalysisCache` routes only Go and TS/JS parser batches and
+syntax layers to the private user store for eligible local Git worktrees.
+The store is scoped by canonical Git common directory and project subpath.
+Checkout-local `.polint/cache` remains the fallback and owns the other file
+memos, derived layers, sidecar replies, build directories and scratch. An
+optional semantic-store maintenance path is host-owned and is not a public
+persistence contract. See [cache controls](docs/CACHE.md).
+
+Shared syntax uses SHA-256 over length-delimited source inputs, including the
+source bytes. A generation is a single atomic record, not a local manifest
+plus a separately collectible blob. Its trailer holds optional output identity,
+the metadata length and a checksum covering the key and preceding bytes. The
+same frontend validators check the source set and output identity before
+restoration. A lookup never scans or removes competing generations. An evicted
+generation can be reconstructed from independent per-file entries.
+
+The versioned store's `gate` is a stable lock inode and a bounded size journal.
+Batch access and atomic publication take shared leases. A writer appends a
+single little-endian byte charge at session end. The first two 64-bit words
+are the last sweep time and measured charge; later words conservatively add
+writes, including replacements. Age, size pressure, a full journal or a torn
+header triggers a nonblocking exclusive sweep. Only this sweep unlinks data
+and resets the journal in place. A killed writer releases its lease; missed
+accounting and abandoned temporaries are reconciled on the next sweep. The
+storage target is deliberately soft and does not participate in result keys.
 
 File cache keys include the normalized relative path, source content hash,
 loaded configuration, enabled rule/options digest, requested analysis-plan

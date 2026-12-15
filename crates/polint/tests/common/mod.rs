@@ -2,9 +2,10 @@
 
 use assert_cmd::Command;
 use std::borrow::Cow;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 pub(crate) fn write_file(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
@@ -200,25 +201,212 @@ pub(crate) fn shared_rules_target_dir() -> PathBuf {
     repo_root().join("target/polint-cli-test-rules")
 }
 
+/// Remove only the root-package binaries, build scripts, deps, fingerprints,
+/// and incremental directories for `target_names` inside `target_dir`, leaving
+/// compiled third-party and `polint` dependency crates intact for reuse.
+pub(crate) fn remove_rule_host_root_artifacts(target_dir: &Path, target_names: &[&str]) {
+    let crate_names: Vec<String> = target_names
+        .iter()
+        .map(|name| name.replace('-', "_"))
+        .collect();
+    // Long crate names produce truncated-prefix `.rcgu.o` object files in
+    // `deps/` whose full crate name appears as `.{crate_name}.`.
+    let dotted_crate_names: Vec<String> = crate_names
+        .iter()
+        .map(|crate_name| format!(".{crate_name}."))
+        .collect();
+    // Cargo names `.fingerprint/`, `build/`, and `deps/` units
+    // `<name>-<hex hash>` (with an optional extension), while rustc names
+    // `incremental/` session directories `<crate>-<base-36 id>`. Requiring the
+    // expected suffix alphabet prevents matching a sibling package whose name
+    // merely shares a prefix.
+    let has_unit_suffix = |entry_name: &str, prefix: &str, hex_only: bool| {
+        entry_name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .map(|rest| rest.split('.').next().unwrap_or_default())
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && if hex_only {
+                        id.bytes().all(|b| b.is_ascii_hexdigit())
+                    } else {
+                        id.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    }
+            })
+    };
+    let Ok(profiles) = fs::read_dir(target_dir) else {
+        return;
+    };
+    for profile_entry in profiles.flatten() {
+        let profile_dir = profile_entry.path();
+        if !profile_dir.join(".fingerprint").is_dir() {
+            continue;
+        }
+        for (subdir, use_crate_name, hex_only) in [
+            (".fingerprint", false, true),
+            ("build", false, true),
+            ("deps", true, true),
+            ("incremental", true, false),
+        ] {
+            let dir = profile_dir.join(subdir);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let library = name.strip_prefix("lib").unwrap_or(&name);
+                let matches = if use_crate_name {
+                    crate_names.iter().any(|prefix| {
+                        has_unit_suffix(&name, prefix, hex_only)
+                            || (subdir == "deps" && has_unit_suffix(library, prefix, hex_only))
+                    }) || (subdir == "deps"
+                        && dotted_crate_names
+                            .iter()
+                            .any(|marker| name.contains(marker.as_str())))
+                } else {
+                    target_names
+                        .iter()
+                        .any(|prefix| has_unit_suffix(&name, prefix, hex_only))
+                        || crate_names
+                            .iter()
+                            .any(|prefix| has_unit_suffix(&name, prefix, hex_only))
+                };
+                if matches {
+                    remove_path_best_effort(&entry.path());
+                }
+            }
+        }
+        let Ok(entries) = fs::read_dir(&profile_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let stem = name.split('.').next().unwrap_or_default();
+            if target_names.contains(&stem)
+                || crate_names.iter().any(|crate_name| crate_name == stem)
+            {
+                remove_path_best_effort(&entry.path());
+            }
+        }
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Acquires a shared lease on `target_dir/polint-hosts/{package}.lock` using
+/// the same locking protocol as `rules_budget`, preventing concurrent test
+/// processes from evicting this host while the test still invokes its binary.
+fn acquire_host_lease(target_dir: &Path, package: &str) -> Option<File> {
+    let leases_dir = target_dir.join("polint-hosts");
+    fs::create_dir_all(&leases_dir).ok()?;
+    let path = leases_dir.join(format!("{package}.lock"));
+    for _ in 0..8 {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        file.lock_shared().ok()?;
+        if is_same_lease_file(&file, &path) {
+            let _ = file.set_modified(SystemTime::now());
+            return Some(file);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_same_lease_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same_lease_file(_file: &File, path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Clears a test's root rule-host artifacts from a shared target directory
+/// before building and again when dropped, while holding a shared lease in
+/// `polint-hosts/<package>.lock` so concurrent budget sweeps cannot evict the
+/// host binary mid-test and compiled dependencies stay warm.
+#[must_use]
+pub(crate) struct RuleHostRootArtifactGuard {
+    target_dir: PathBuf,
+    target_names: Vec<String>,
+    lease: Option<File>,
+}
+
+impl RuleHostRootArtifactGuard {
+    pub(crate) fn new(
+        target_dir: PathBuf,
+        package_name: String,
+        extra_targets: Vec<String>,
+    ) -> Self {
+        let lease = acquire_host_lease(&target_dir, &package_name);
+        let mut target_names = Vec::with_capacity(1 + extra_targets.len());
+        target_names.push(package_name);
+        target_names.extend(extra_targets);
+        let refs: Vec<&str> = target_names.iter().map(String::as_str).collect();
+        remove_rule_host_root_artifacts(&target_dir, &refs);
+        Self {
+            target_dir,
+            target_names,
+            lease,
+        }
+    }
+}
+
+impl Drop for RuleHostRootArtifactGuard {
+    fn drop(&mut self) {
+        let refs: Vec<&str> = self.target_names.iter().map(String::as_str).collect();
+        remove_rule_host_root_artifacts(&self.target_dir, &refs);
+        // Release the shared lease after removing our own root outputs so no
+        // concurrent eviction races this cleanup and future sweeps can lock.
+        drop(self.lease.take());
+    }
+}
+
 pub(crate) fn cargo_cmd() -> Command {
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()));
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
     command.env("POLINT_CACHE_STORE", "off");
+    command.env("POLINT_FACT_CACHE", "local");
     command
 }
 
 pub(crate) fn polint_cmd() -> Command {
     let mut command = Command::cargo_bin("polint").unwrap();
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
-    // A test never reaches the developer's machine-global rule-host store: the
-    // suite would fill it with hosts nothing else will ask for, and a run's
+    // A test never reaches the developer's machine-global stores: the suite
+    // would fill them with artifacts nothing else will ask for, and a run's
     // result must not depend on what another checkout left there. The tests
-    // that cover sharing point this at a directory of their own.
+    // that cover sharing point these at isolated directories of their own.
     command.env("POLINT_CACHE_STORE", "off");
+    command.env("POLINT_FACT_CACHE", "local");
     command.env_remove("POLINT_JOBS");
     command
 }
@@ -328,11 +516,13 @@ fn example_rule_cmd(package: &'static str) -> Command {
         .join("debug")
         .join(format!("{package}{}", std::env::consts::EXE_SUFFIX));
     let mut command = Command::new(executable);
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("POLINT_ENGINE_BIN", env!("CARGO_BIN_EXE_polint"));
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
     command.env("POLINT_CACHE_STORE", "off");
+    command.env("POLINT_FACT_CACHE", "local");
     command
 }
 

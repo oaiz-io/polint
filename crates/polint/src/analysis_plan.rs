@@ -7,12 +7,26 @@ use crate::core::{
 };
 use crate::diagnostics::{Diagnostic, Severity, TextRange};
 use crate::sdk::policy::POLICY_QUERY_VERSION;
+use foldhash::{HashMap, HashSet};
+use rayon::prelude::*;
 #[cfg(test)]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(crate) const ANALYSIS_PLAN_SCHEMA: &str = "analysis-plan-v1";
+
+/// Minimum estimated glob-pattern evaluations across scoped rules before
+/// dispatching row computation onto the Rayon pool. Keeps small repositories on
+/// the calling thread without pool synchronization overhead.
+const PARALLEL_RULE_ROWS_WORK_THRESHOLD: usize = 4_096;
+
+/// Minimum glob-pattern evaluations for a single scoped rule before splitting
+/// `file_paths` across Rayon chunks when rule-level parallelism cannot engage.
+const PARALLEL_SINGLE_RULE_FILES_WORK_THRESHOLD: usize = 16_384;
+
+/// Chunk size used when parallelizing `file_paths` within a single scoped rule.
+const PARALLEL_SCOPE_FILE_CHUNK_SIZE: usize = 1_024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnalysisPlan {
@@ -267,10 +281,11 @@ impl AnalysisPlan {
 
     /// Build per-rule execution rows for silent-rule diagnosis.
     ///
-    /// One row per planned rule. `files_in_scope` counts analyzed files that pass
-    /// this rule's `files` / `allow_files` filters (post-discovery). Capability
-    /// skips set `planned = false` and copy the existing `polint/capability`
-    /// diagnostic message into `skipped_reason`.
+    /// One row per planned rule, preserving the plan's rule order.
+    /// `files_in_scope` counts analyzed files that pass this rule's `files` /
+    /// `allow_files` filters (post-discovery). Capability skips set
+    /// `planned = false` and copy the existing `polint/capability` diagnostic
+    /// message into `skipped_reason`.
     pub(crate) fn rule_execution_rows(
         &self,
         options: &BTreeMap<String, RuleOptions>,
@@ -278,55 +293,58 @@ impl AnalysisPlan {
         diagnostics: &[Diagnostic],
         observed_events: &BTreeMap<String, u64>,
     ) -> Vec<crate::diagnostics::RuleExecutionRow> {
-        self.rules
-            .iter()
-            .map(|rule| {
-                let capabilities_ok = !self.support_view.entries().iter().any(|entry| {
-                    entry.rules.iter().any(|id| id == &rule.id)
-                        && entry.status != CapabilitySupportStatus::Supported
-                });
-                let planned = capabilities_ok;
-                let default_options = RuleOptions::default();
-                let rule_options = options.get(&rule.id).unwrap_or(&default_options);
-                let files_in_scope = file_paths
-                    .iter()
-                    .filter(|path| crate::sdk::scope::file_matches_globs(rule_options, path))
-                    .count();
-                let diagnostics_emitted = diagnostics
-                    .iter()
-                    .filter(|diagnostic| diagnostic.rule_id == rule.id)
-                    .count();
-                let skipped_reason = if planned && capabilities_ok {
-                    None
-                } else {
-                    capability_skip_reason_from_diagnostics(&rule.id, diagnostics)
-                };
-                let blocking_providers = blocking_providers_from_diagnostics(&rule.id, diagnostics);
-                // A rule blocked at runtime survives capability *planning*, so
-                // `planned` alone cannot tell a blocked rule from one that ran
-                // and found nothing. The capability diagnostic can.
-                let outcome = if !blocking_providers.is_empty()
-                    || capability_diagnostic_for(&rule.id, diagnostics).is_some()
-                {
-                    crate::diagnostics::RULE_OUTCOME_CAPABILITY_BLOCKED
-                } else if !planned {
-                    crate::diagnostics::RULE_OUTCOME_NOT_PLANNED
-                } else {
-                    crate::diagnostics::RULE_OUTCOME_ANALYZED
-                };
-                crate::diagnostics::RuleExecutionRow {
-                    rule_id: rule.id.clone(),
-                    planned,
-                    capabilities_ok,
-                    files_in_scope,
-                    diagnostics_emitted,
-                    skipped_reason,
-                    outcome: outcome.to_string(),
-                    blocking_providers,
-                    observed_events: observed_events.get(&rule.id).copied().unwrap_or_default(),
-                }
-            })
-            .collect()
+        self.rule_execution_rows_with_jobs(
+            options,
+            file_paths,
+            diagnostics,
+            observed_events,
+            crate::jobs::resolved_job_count(),
+        )
+    }
+
+    fn rule_execution_rows_with_jobs(
+        &self,
+        options: &BTreeMap<String, RuleOptions>,
+        file_paths: &[&str],
+        diagnostics: &[Diagnostic],
+        observed_events: &BTreeMap<String, u64>,
+        jobs: usize,
+    ) -> Vec<crate::diagnostics::RuleExecutionRow> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+
+        let lookup = RowLookup::new(&self.support_view, diagnostics);
+        match select_row_execution_mode(&self.rules, options, file_paths.len(), jobs) {
+            RowExecutionMode::ParallelRules => self
+                .rules
+                .par_iter()
+                .map(|rule| {
+                    build_rule_execution_row(
+                        rule,
+                        options,
+                        file_paths,
+                        observed_events,
+                        &lookup,
+                        false,
+                    )
+                })
+                .collect(),
+            RowExecutionMode::SerialRules { parallelize_files } => self
+                .rules
+                .iter()
+                .map(|rule| {
+                    build_rule_execution_row(
+                        rule,
+                        options,
+                        file_paths,
+                        observed_events,
+                        &lookup,
+                        parallelize_files,
+                    )
+                })
+                .collect(),
+        }
     }
 
     pub(crate) fn diagnostics(&self) -> Vec<Diagnostic> {
@@ -757,52 +775,200 @@ fn capability_diagnostic(capability: &PlannedCapability, rule_id: &str) -> Diagn
     .with_help(help)
 }
 
-fn capability_skip_reason_from_diagnostics(
-    rule_id: &str,
-    diagnostics: &[Diagnostic],
-) -> Option<String> {
-    capability_diagnostic_for(rule_id, diagnostics).map(|diagnostic| diagnostic.message.clone())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowExecutionMode {
+    SerialRules { parallelize_files: bool },
+    ParallelRules,
 }
 
-fn capability_diagnostic_for<'a>(
-    rule_id: &str,
-    diagnostics: &'a [Diagnostic],
-) -> Option<&'a Diagnostic> {
-    diagnostics.iter().find(|diagnostic| {
-        diagnostic.rule_id == "polint/capability"
-            && diagnostic
-                .evidence
+fn select_row_execution_mode(
+    rules: &[PlannedRule],
+    options: &BTreeMap<String, RuleOptions>,
+    file_count: usize,
+    jobs: usize,
+) -> RowExecutionMode {
+    if jobs <= 1 || file_count == 0 {
+        return RowExecutionMode::SerialRules {
+            parallelize_files: false,
+        };
+    }
+
+    let mut scoped_rules = 0usize;
+    let mut scoped_work = 0usize;
+    for rule in rules {
+        if let Some(rule_options) = options.get(&rule.id) {
+            let pattern_count = rule_options.files.len() + rule_options.allow_files.len();
+            if pattern_count > 0 {
+                scoped_rules += 1;
+                scoped_work = scoped_work.saturating_add(file_count.saturating_mul(pattern_count));
+            }
+        }
+    }
+
+    if scoped_rules >= 2 && scoped_work >= PARALLEL_RULE_ROWS_WORK_THRESHOLD {
+        RowExecutionMode::ParallelRules
+    } else if scoped_rules == 1 && scoped_work >= PARALLEL_SINGLE_RULE_FILES_WORK_THRESHOLD {
+        RowExecutionMode::SerialRules {
+            parallelize_files: true,
+        }
+    } else {
+        RowExecutionMode::SerialRules {
+            parallelize_files: false,
+        }
+    }
+}
+
+struct CapabilityDiagnosticSummary<'a> {
+    first_message: &'a str,
+    blocking_providers: Vec<&'a str>,
+}
+
+struct RowLookup<'a> {
+    unsupported_rules: HashSet<&'a str>,
+    diagnostics_emitted: HashMap<&'a str, usize>,
+    capability_diagnostics: HashMap<&'a str, CapabilityDiagnosticSummary<'a>>,
+}
+
+impl<'a> RowLookup<'a> {
+    fn new(support_view: &'a CapabilitySupportView, diagnostics: &'a [Diagnostic]) -> Self {
+        let mut unsupported_rules = HashSet::default();
+        for entry in support_view.entries() {
+            if entry.status != CapabilitySupportStatus::Supported {
+                for rule_id in &entry.rules {
+                    unsupported_rules.insert(rule_id.as_str());
+                }
+            }
+        }
+
+        let mut diagnostics_emitted = HashMap::default();
+        let mut capability_diagnostics =
+            HashMap::<&'a str, CapabilityDiagnosticSummary<'a>>::default();
+        for diagnostic in diagnostics {
+            *diagnostics_emitted
+                .entry(diagnostic.rule_id.as_str())
+                .or_insert(0) += 1;
+
+            if diagnostic.rule_id != "polint/capability" {
+                continue;
+            }
+            for evidence in &diagnostic.evidence {
+                if evidence.label != "rule" {
+                    continue;
+                }
+                let summary = capability_diagnostics
+                    .entry(evidence.value.as_str())
+                    .or_insert_with(|| CapabilityDiagnosticSummary {
+                        first_message: diagnostic.message.as_str(),
+                        blocking_providers: Vec::new(),
+                    });
+                for blocker_evidence in &diagnostic.evidence {
+                    if blocker_evidence.label == "blockers" {
+                        summary.blocking_providers.extend(
+                            blocker_evidence
+                                .value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|provider| !provider.is_empty()),
+                        );
+                    }
+                }
+            }
+        }
+
+        for summary in capability_diagnostics.values_mut() {
+            summary.blocking_providers.sort_unstable();
+            summary.blocking_providers.dedup();
+        }
+
+        Self {
+            unsupported_rules,
+            diagnostics_emitted,
+            capability_diagnostics,
+        }
+    }
+}
+
+fn build_rule_execution_row(
+    rule: &PlannedRule,
+    options: &BTreeMap<String, RuleOptions>,
+    file_paths: &[&str],
+    observed_events: &BTreeMap<String, u64>,
+    lookup: &RowLookup<'_>,
+    parallelize_files: bool,
+) -> crate::diagnostics::RuleExecutionRow {
+    let capabilities_ok = !lookup.unsupported_rules.contains(rule.id.as_str());
+    let planned = capabilities_ok;
+    let files_in_scope = match options.get(&rule.id) {
+        Some(rule_options) => count_files_in_scope(rule_options, file_paths, parallelize_files),
+        None => file_paths.len(),
+    };
+    let diagnostics_emitted = lookup
+        .diagnostics_emitted
+        .get(rule.id.as_str())
+        .copied()
+        .unwrap_or(0);
+    let capability_summary = lookup.capability_diagnostics.get(rule.id.as_str());
+    let skipped_reason = if planned && capabilities_ok {
+        None
+    } else {
+        capability_summary.map(|summary| summary.first_message.to_string())
+    };
+    let blocking_providers = capability_summary
+        .map(|summary| {
+            summary
+                .blocking_providers
                 .iter()
-                .any(|evidence| evidence.label == "rule" && evidence.value == rule_id)
-    })
+                .map(|provider| (*provider).to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // A rule blocked at runtime survives capability *planning*, so `planned`
+    // alone cannot tell a blocked rule from one that ran and found nothing.
+    // The capability diagnostic can.
+    let outcome = if capability_summary.is_some() {
+        crate::diagnostics::RULE_OUTCOME_CAPABILITY_BLOCKED
+    } else if !planned {
+        crate::diagnostics::RULE_OUTCOME_NOT_PLANNED
+    } else {
+        crate::diagnostics::RULE_OUTCOME_ANALYZED
+    };
+    crate::diagnostics::RuleExecutionRow {
+        rule_id: rule.id.clone(),
+        planned,
+        capabilities_ok,
+        files_in_scope,
+        diagnostics_emitted,
+        skipped_reason,
+        outcome: outcome.to_string(),
+        blocking_providers,
+        observed_events: observed_events.get(&rule.id).copied().unwrap_or_default(),
+    }
 }
 
-/// Providers whose failure blocked `rule_id`, read from the capability
-/// diagnostics the kernel already emits.
-fn blocking_providers_from_diagnostics(rule_id: &str, diagnostics: &[Diagnostic]) -> Vec<String> {
-    let mut providers = diagnostics
-        .iter()
-        .filter(|diagnostic| {
-            diagnostic.rule_id == "polint/capability"
-                && diagnostic
-                    .evidence
+fn count_files_in_scope(
+    rule_options: &RuleOptions,
+    file_paths: &[&str],
+    parallelize_files: bool,
+) -> usize {
+    if rule_options.files.is_empty() && rule_options.allow_files.is_empty() {
+        return file_paths.len();
+    }
+    if parallelize_files {
+        file_paths
+            .par_chunks(PARALLEL_SCOPE_FILE_CHUNK_SIZE)
+            .map(|chunk| {
+                chunk
                     .iter()
-                    .any(|evidence| evidence.label == "rule" && evidence.value == rule_id)
-        })
-        .flat_map(|diagnostic| {
-            diagnostic
-                .evidence
-                .iter()
-                .filter(|evidence| evidence.label == "blockers")
-                .flat_map(|evidence| evidence.value.split(','))
-                .map(str::trim)
-                .filter(|provider| !provider.is_empty())
-                .map(str::to_string)
-        })
-        .collect::<Vec<_>>();
-    providers.sort();
-    providers.dedup();
-    providers
+                    .filter(|path| crate::sdk::scope::file_matches_globs(rule_options, path))
+                    .count()
+            })
+            .sum()
+    } else {
+        file_paths
+            .iter()
+            .filter(|path| crate::sdk::scope::file_matches_globs(rule_options, path))
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -2199,5 +2365,375 @@ mod tests {
         assert!(row.planned);
         assert!(row.capabilities_ok);
         assert_eq!(row.diagnostics_emitted, 0);
+    }
+
+    fn planned_rule(id: &str) -> PlannedRule {
+        PlannedRule {
+            id: id.to_string(),
+            description: format!("Rule {id}"),
+            severity: Severity::Warn,
+            requested_capabilities: vec!["imports".to_string()],
+            optional_capabilities: Vec::new(),
+            files: Vec::new(),
+            allow_files: Vec::new(),
+            options_digest: "options".to_string(),
+        }
+    }
+
+    #[test]
+    fn rule_execution_rows_parallel_matches_serial_and_preserves_rule_order() {
+        let mut planned_rules = vec![
+            planned_rule("local/zeta"),
+            planned_rule("local/alpha"),
+            planned_rule("local/runtime-blocked"),
+            planned_rule("local/unsupported-with-diag"),
+            planned_rule("local/unsupported-no-diag"),
+            planned_rule("local/unscoped"),
+            planned_rule("local/dot-slash"),
+            planned_rule("local/invalid-glob"),
+            planned_rule("local/utf8-bytes"),
+            planned_rule("local/allow-ignored"),
+        ];
+        for idx in 0..8 {
+            planned_rules.push(planned_rule(&format!("local/extra-{idx:02}")));
+        }
+
+        let plan = AnalysisPlan::finish(
+            planned_rules,
+            vec![
+                PlannedCapability {
+                    capability: "imports".to_string(),
+                    language: None,
+                    status: CapabilitySupportStatus::Supported,
+                    rules: vec!["local/zeta".to_string(), "local/alpha".to_string()],
+                    reason: None,
+                    hint: None,
+                    docs_path: None,
+                },
+                PlannedCapability {
+                    capability: "cfg".to_string(),
+                    language: None,
+                    status: CapabilitySupportStatus::Unsupported,
+                    rules: vec![
+                        "local/unsupported-with-diag".to_string(),
+                        "local/unsupported-no-diag".to_string(),
+                    ],
+                    reason: Some("Unsupported".to_string()),
+                    hint: None,
+                    docs_path: None,
+                },
+            ],
+            Vec::new(),
+        );
+
+        let mut options = BTreeMap::new();
+        options.insert(
+            "local/zeta".to_string(),
+            RuleOptions {
+                files: vec!["cmd/**/*.go".to_string()],
+                allow_files: vec!["cmd/mod_00*.go".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        options.insert(
+            "local/alpha".to_string(),
+            RuleOptions {
+                files: vec!["src/**/*.ts".to_string()],
+                allow_files: vec!["**/skip.ts".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        options.insert(
+            "local/dot-slash".to_string(),
+            RuleOptions {
+                files: vec!["./src/**/*.ts".to_string()],
+                allow_files: vec!["./src/nested/skip.ts".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        options.insert(
+            "local/invalid-glob".to_string(),
+            RuleOptions {
+                files: vec!["*[unclosed*".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        options.insert(
+            "local/utf8-bytes".to_string(),
+            RuleOptions {
+                // `??` matches two UTF-8 bytes (`é`), not 1-byte `a` or 3-byte `日`.
+                files: vec!["src/??.ts".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        options.insert(
+            "local/allow-ignored".to_string(),
+            RuleOptions {
+                files: vec!["src/*.ts".to_string()],
+                allow: vec!["src/a.ts".to_string()],
+                ..RuleOptions::default()
+            },
+        );
+        for idx in 0..8 {
+            options.insert(
+                format!("local/extra-{idx:02}"),
+                RuleOptions {
+                    files: vec!["cmd/**/*.go".to_string(), "src/**/*.ts".to_string()],
+                    allow_files: vec![format!("cmd/mod_{idx:03}.go")],
+                    ..RuleOptions::default()
+                },
+            );
+        }
+
+        let mut owned_paths = vec![
+            "src/a.ts".to_string(),
+            "src/é.ts".to_string(),
+            "src/日.ts".to_string(),
+            "src/x[unclosedy.ts".to_string(),
+            "src/nested/keep.ts".to_string(),
+            "src/nested/skip.ts".to_string(),
+        ];
+        for idx in 0..300 {
+            owned_paths.push(format!("cmd/mod_{idx:03}.go"));
+        }
+        let file_paths: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
+
+        let diagnostics = vec![
+            Diagnostic::warning("local/zeta", "cmd/mod_010.go", TextRange::point(1, 1), "z1"),
+            Diagnostic::warning("local/zeta", "cmd/mod_011.go", TextRange::point(1, 1), "z2"),
+            Diagnostic::warning("local/alpha", "src/a.ts", TextRange::point(1, 1), "a1"),
+            Diagnostic::error(
+                "polint/capability",
+                "<workspace>",
+                TextRange::point(1, 1),
+                "runtime block 1",
+            )
+            .with_evidence("rule", "local/runtime-blocked")
+            .with_evidence("blockers", "polint.b, polint.a, , polint.a"),
+            Diagnostic::error(
+                "polint/capability",
+                "<workspace>",
+                TextRange::point(1, 1),
+                "runtime block 2",
+            )
+            .with_evidence("rule", "local/runtime-blocked")
+            .with_evidence("blockers", "polint.c, polint.b"),
+            Diagnostic::error(
+                "polint/capability",
+                "<workspace>",
+                TextRange::point(1, 1),
+                "first unsupported reason",
+            )
+            .with_evidence("rule", "local/unsupported-with-diag"),
+            Diagnostic::error(
+                "polint/capability",
+                "<workspace>",
+                TextRange::point(1, 1),
+                "second unsupported reason",
+            )
+            .with_evidence("rule", "local/unsupported-with-diag"),
+        ];
+        let observed = BTreeMap::from([
+            ("local/zeta".to_string(), 42),
+            ("local/alpha".to_string(), 7),
+            ("local/extra-03".to_string(), 99),
+        ]);
+
+        assert_eq!(
+            select_row_execution_mode(&plan.rules, &options, file_paths.len(), 4),
+            RowExecutionMode::ParallelRules
+        );
+        assert_eq!(
+            select_row_execution_mode(&plan.rules, &options, file_paths.len(), 1),
+            RowExecutionMode::SerialRules {
+                parallelize_files: false,
+            }
+        );
+
+        let serial =
+            plan.rule_execution_rows_with_jobs(&options, &file_paths, &diagnostics, &observed, 1);
+        let parallel =
+            plan.rule_execution_rows_with_jobs(&options, &file_paths, &diagnostics, &observed, 4);
+
+        assert_eq!(parallel, serial);
+
+        let order: Vec<&str> = parallel.iter().map(|row| row.rule_id.as_str()).collect();
+        assert_eq!(
+            &order[..10],
+            &[
+                "local/zeta",
+                "local/alpha",
+                "local/runtime-blocked",
+                "local/unsupported-with-diag",
+                "local/unsupported-no-diag",
+                "local/unscoped",
+                "local/dot-slash",
+                "local/invalid-glob",
+                "local/utf8-bytes",
+                "local/allow-ignored",
+            ]
+        );
+
+        let by_id = |id: &str| {
+            parallel
+                .iter()
+                .find(|row| row.rule_id == id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        };
+
+        let zeta = by_id("local/zeta");
+        assert_eq!(zeta.files_in_scope, 290);
+        assert_eq!(zeta.diagnostics_emitted, 2);
+        assert_eq!(zeta.observed_events, 42);
+        assert_eq!(zeta.outcome, crate::diagnostics::RULE_OUTCOME_ANALYZED);
+
+        let dot_slash = by_id("local/dot-slash");
+        assert_eq!(dot_slash.files_in_scope, 5);
+
+        let invalid_glob = by_id("local/invalid-glob");
+        assert_eq!(invalid_glob.files_in_scope, 1);
+
+        let utf8_bytes = by_id("local/utf8-bytes");
+        assert_eq!(utf8_bytes.files_in_scope, 1);
+
+        let allow_ignored = by_id("local/allow-ignored");
+        assert_eq!(allow_ignored.files_in_scope, 6);
+
+        let unscoped = by_id("local/unscoped");
+        assert_eq!(unscoped.files_in_scope, file_paths.len());
+
+        let blocked = by_id("local/runtime-blocked");
+        assert!(blocked.planned);
+        assert!(blocked.capabilities_ok);
+        assert_eq!(blocked.skipped_reason, None);
+        assert_eq!(
+            blocked.outcome,
+            crate::diagnostics::RULE_OUTCOME_CAPABILITY_BLOCKED
+        );
+        assert_eq!(
+            blocked.blocking_providers,
+            vec![
+                "polint.a".to_string(),
+                "polint.b".to_string(),
+                "polint.c".to_string(),
+            ]
+        );
+
+        let unsupported_with_diag = by_id("local/unsupported-with-diag");
+        assert!(!unsupported_with_diag.planned);
+        assert!(!unsupported_with_diag.capabilities_ok);
+        assert_eq!(
+            unsupported_with_diag.skipped_reason.as_deref(),
+            Some("first unsupported reason")
+        );
+        assert_eq!(
+            unsupported_with_diag.outcome,
+            crate::diagnostics::RULE_OUTCOME_CAPABILITY_BLOCKED
+        );
+
+        let unsupported_no_diag = by_id("local/unsupported-no-diag");
+        assert!(!unsupported_no_diag.planned);
+        assert!(!unsupported_no_diag.capabilities_ok);
+        assert_eq!(unsupported_no_diag.skipped_reason, None);
+        assert_eq!(
+            unsupported_no_diag.outcome,
+            crate::diagnostics::RULE_OUTCOME_NOT_PLANNED
+        );
+    }
+
+    #[test]
+    fn rule_execution_rows_single_large_scoped_rule_parallel_matches_serial() {
+        let plan = AnalysisPlan::finish(
+            vec![planned_rule("local/scoped"), planned_rule("local/unscoped")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let options = BTreeMap::from([(
+            "local/scoped".to_string(),
+            RuleOptions {
+                files: vec!["src/**/*.ts".to_string()],
+                allow_files: vec!["**/skip_*.ts".to_string()],
+                ..RuleOptions::default()
+            },
+        )]);
+
+        let owned_paths: Vec<String> = (0..9_000)
+            .map(|idx| {
+                if idx % 10 == 0 {
+                    format!("src/skip_{idx}.ts")
+                } else if idx % 2 == 0 {
+                    format!("src/mod_{idx}.ts")
+                } else {
+                    format!("cmd/mod_{idx}.go")
+                }
+            })
+            .collect();
+        let file_paths: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
+
+        assert_eq!(
+            select_row_execution_mode(&plan.rules, &options, file_paths.len(), 4),
+            RowExecutionMode::SerialRules {
+                parallelize_files: true,
+            }
+        );
+
+        let serial =
+            plan.rule_execution_rows_with_jobs(&options, &file_paths, &[], &BTreeMap::new(), 1);
+        let parallel =
+            plan.rule_execution_rows_with_jobs(&options, &file_paths, &[], &BTreeMap::new(), 4);
+
+        assert_eq!(parallel, serial);
+        // Even indices (4,500) are under `src/*.ts`, minus multiples of 10 (900) skipped.
+        assert_eq!(parallel[0].files_in_scope, 3_600);
+        assert_eq!(parallel[1].files_in_scope, 9_000);
+    }
+
+    #[test]
+    fn rule_execution_rows_tiny_repo_and_unscoped_rules_stay_serial() {
+        let tiny_rules: Vec<PlannedRule> = (0..4)
+            .map(|idx| planned_rule(&format!("local/tiny-{idx}")))
+            .collect();
+        let tiny_options: BTreeMap<String, RuleOptions> = tiny_rules
+            .iter()
+            .map(|rule| {
+                (
+                    rule.id.clone(),
+                    RuleOptions {
+                        files: vec!["src/**/*.ts".to_string()],
+                        allow_files: vec!["**/generated/**".to_string()],
+                        ..RuleOptions::default()
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            select_row_execution_mode(&tiny_rules, &tiny_options, 25, 8),
+            RowExecutionMode::SerialRules {
+                parallelize_files: false,
+            }
+        );
+        assert_eq!(
+            select_row_execution_mode(&tiny_rules, &tiny_options, 0, 8),
+            RowExecutionMode::SerialRules {
+                parallelize_files: false,
+            }
+        );
+
+        let many_unscoped_rules: Vec<PlannedRule> = (0..40)
+            .map(|idx| planned_rule(&format!("local/unscoped-{idx}")))
+            .collect();
+        assert_eq!(
+            select_row_execution_mode(&many_unscoped_rules, &BTreeMap::new(), 10_000, 8),
+            RowExecutionMode::SerialRules {
+                parallelize_files: false,
+            }
+        );
+
+        let empty = AnalysisPlan::empty();
+        assert!(
+            empty
+                .rule_execution_rows(&BTreeMap::new(), &["src/a.ts"], &[], &BTreeMap::new())
+                .is_empty()
+        );
     }
 }

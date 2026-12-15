@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -132,12 +132,39 @@ where
         stdin: Vec<u8>,
     ) -> ExtensionCommandSpec {
         let manifest_path = self.repo_root.join(manifest_path);
+        let profile_settings = manifest_path
+            .parent()
+            .map(|extension_pkg_dir| {
+                crate::cache::rules_store::dev_profile_settings(extension_pkg_dir, &self.repo_root)
+            })
+            .unwrap_or_default();
+        self.command_spec_with_profile_settings(
+            &manifest_path,
+            &profile_settings,
+            extension_args,
+            stdin,
+        )
+    }
+
+    fn command_spec_with_profile_settings(
+        &self,
+        manifest_path: &Path,
+        profile_settings: &[&str],
+        extension_args: Vec<String>,
+        stdin: Vec<u8>,
+    ) -> ExtensionCommandSpec {
         let mut args = vec![
             "run".to_string(),
             "--manifest-path".to_string(),
             manifest_path.to_string_lossy().to_string(),
-            "--".to_string(),
         ];
+        // Pass Cargo `--config` flags before `--` so Cargo applies them to the
+        // build instead of forwarding them to the extension executable.
+        for setting in profile_settings {
+            args.push("--config".to_string());
+            args.push((*setting).to_string());
+        }
+        args.push("--".to_string());
         args.extend(extension_args);
         let mut env = BTreeMap::new();
         // Extension builds are compiler output under the cache root, so they
@@ -153,6 +180,7 @@ where
         ExtensionCommandSpec {
             program: "cargo".to_string(),
             args,
+            working_dir: Some(self.repo_root.clone()),
             env,
             stdin,
             timeout: self.timeout,
@@ -300,6 +328,7 @@ impl ExtensionHostFailureKind {
 pub(crate) struct ExtensionCommandSpec {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
+    pub(crate) working_dir: Option<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) stdin: Vec<u8>,
     pub(crate) timeout: Duration,
@@ -357,6 +386,9 @@ const EXTENSION_ENV_ALLOWLIST: &[&str] = &[
     "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
     "CARGO_HOME",
+    "CARGO_INCREMENTAL",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_DEV_INCREMENTAL",
     "RUSTC",
     "RUSTFLAGS",
     "RUSTDOCFLAGS",
@@ -368,17 +400,29 @@ const EXTENSION_ENV_ALLOWLIST: &[&str] = &[
     "PKG_CONFIG_PATH",
 ];
 
+fn resolved_child_env(
+    spec: &ExtensionCommandSpec,
+    parent_env: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = EXTENSION_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|key| parent_env(key).map(|val| ((*key).to_string(), val)))
+        .collect();
+    for (key, value) in &spec.env {
+        env.insert(key.clone(), value.clone());
+    }
+    env
+}
+
 fn run_std_command(spec: &ExtensionCommandSpec) -> ExtensionCommandOutcome {
     let mut command = Command::new(&spec.program);
+    if let Some(working_dir) = &spec.working_dir {
+        command.current_dir(working_dir);
+    }
     command
         .args(&spec.args)
         .env_clear()
-        .envs(
-            EXTENSION_ENV_ALLOWLIST
-                .iter()
-                .filter_map(|key| std::env::var(key).ok().map(|val| (*key, val))),
-        )
-        .envs(&spec.env)
+        .envs(resolved_child_env(spec, |key| std::env::var(key).ok()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -639,11 +683,232 @@ mod tests {
         );
         let spec = host.runner.specs.borrow();
         assert_eq!(spec[0].program, "cargo");
+        assert_eq!(spec[0].working_dir.as_deref(), Some(temp.path()));
         assert!(spec[0].args.contains(&"run".to_string()));
         assert!(spec[0].args.contains(&"--manifest-path".to_string()));
         assert!(spec[0].args.contains(&"handshake".to_string()));
+        let separator = spec[0]
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("cargo run should include `--` separator");
+        assert_eq!(&spec[0].args[separator + 1..], ["handshake"]);
         assert!(spec[0].env.contains_key("CARGO_TARGET_DIR"));
         assert_eq!(spec[0].timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn extension_command_spec_passes_dev_profile_defaults_before_separator() {
+        let temp = TempDir::new().expect("create temp repo");
+        let manifest_rel = ".polint/extensions/demo/Cargo.toml";
+        let manifest_path = temp.path().join(manifest_rel);
+        std::fs::create_dir_all(manifest_path.parent().expect("extension dir"))
+            .expect("create extension dir");
+        std::fs::write(
+            &manifest_path,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .expect("write extension manifest");
+
+        let host = ExtensionHost::with_runner(temp.path(), FakeRunner::new(Vec::new()));
+        let profile_settings = crate::cache::rules_store::dev_profile_settings_with_env(
+            manifest_path.parent().expect("extension dir"),
+            temp.path(),
+            None,
+            |_| false,
+        );
+        let spec = host.command_spec_with_profile_settings(
+            &manifest_path,
+            &profile_settings,
+            vec!["run-provider".to_string(), "routes".to_string()],
+            Vec::new(),
+        );
+
+        assert_eq!(spec.working_dir.as_deref(), Some(temp.path()));
+        let separator = spec
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("cargo run should include `--` separator");
+        let cargo_args = &spec.args[..separator];
+        let ext_args = &spec.args[separator + 1..];
+
+        assert_eq!(
+            &cargo_args[..3],
+            [
+                "run",
+                "--manifest-path",
+                manifest_path.to_string_lossy().as_ref(),
+            ]
+        );
+        assert_eq!(
+            &cargo_args[3..],
+            [
+                "--config",
+                r#"profile.dev.debug="line-tables-only""#,
+                "--config",
+                r#"profile.dev.package."*".debug=0"#,
+                "--config",
+                r#"profile.dev.package."*".incremental=false"#,
+            ]
+        );
+        assert_eq!(ext_args, ["run-provider", "routes"]);
+    }
+
+    #[test]
+    fn extension_command_spec_respects_user_profile_overrides() {
+        let temp = TempDir::new().expect("create temp repo");
+        let manifest_rel = ".polint/extensions/demo/Cargo.toml";
+        let manifest_path = temp.path().join(manifest_rel);
+        let ext_dir = manifest_path.parent().expect("extension dir");
+        std::fs::create_dir_all(ext_dir).expect("create extension dir");
+        let base_manifest =
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
+        std::fs::write(&manifest_path, base_manifest).expect("write extension manifest");
+
+        let host = ExtensionHost::with_runner(temp.path(), FakeRunner::new(Vec::new()));
+        let spec_for = |env_vars: &[&str]| {
+            let settings = crate::cache::rules_store::dev_profile_settings_with_env(
+                ext_dir,
+                temp.path(),
+                None,
+                |name| env_vars.contains(&name),
+            );
+            host.command_spec_with_profile_settings(
+                &manifest_path,
+                &settings,
+                vec!["handshake".to_string()],
+                Vec::new(),
+            )
+        };
+
+        let env_debug = spec_for(&["CARGO_PROFILE_DEV_DEBUG"]);
+        assert_eq!(env_debug.working_dir.as_deref(), Some(temp.path()));
+        assert!(
+            !env_debug.args.iter().any(|arg| arg.contains("debug=")),
+            "CARGO_PROFILE_DEV_DEBUG override must suppress debug defaults: {}",
+            env_debug.args.join(" ")
+        );
+        assert!(
+            env_debug
+                .args
+                .iter()
+                .any(|arg| arg == r#"profile.dev.package."*".incremental=false"#)
+        );
+
+        let env_inc = spec_for(&["CARGO_PROFILE_DEV_INCREMENTAL"]);
+        assert!(
+            !env_inc.args.iter().any(|arg| arg.contains("incremental=")),
+            "CARGO_PROFILE_DEV_INCREMENTAL override must suppress incremental defaults: {}",
+            env_inc.args.join(" ")
+        );
+        assert!(
+            env_inc
+                .args
+                .iter()
+                .any(|arg| arg == r#"profile.dev.debug="line-tables-only""#)
+        );
+
+        std::fs::create_dir_all(temp.path().join(".cargo")).expect("create .cargo dir");
+        std::fs::write(
+            temp.path().join(".cargo/config.toml"),
+            "[profile.dev]\nincremental = true\n",
+        )
+        .expect("write repo cargo config");
+        let config_inc = spec_for(&[]);
+        assert!(
+            !config_inc
+                .args
+                .iter()
+                .any(|arg| arg.contains("incremental=")),
+            ".cargo/config.toml incremental override must suppress incremental defaults: {}",
+            config_inc.args.join(" ")
+        );
+        std::fs::remove_file(temp.path().join(".cargo/config.toml"))
+            .expect("remove repo cargo config");
+
+        std::fs::write(
+            &manifest_path,
+            format!("{base_manifest}\n[profile.dev]\ndebug = 2\n"),
+        )
+        .expect("write manifest profile override");
+        let manifest_debug = spec_for(&[]);
+        assert!(
+            !manifest_debug.args.iter().any(|arg| arg.contains("debug=")),
+            "manifest [profile.dev] debug override must suppress debug defaults: {}",
+            manifest_debug.args.join(" ")
+        );
+    }
+
+    #[test]
+    fn resolved_child_env_filters_to_allowlist_and_applies_spec_overrides() {
+        let mut spec_env = BTreeMap::new();
+        spec_env.insert("CARGO_TARGET_DIR".to_string(), "/ext-target".to_string());
+        let spec = ExtensionCommandSpec {
+            program: "cargo".to_string(),
+            args: Vec::new(),
+            working_dir: None,
+            env: spec_env,
+            stdin: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+            stdout_limit: DEFAULT_STDOUT_LIMIT,
+            stderr_limit: DEFAULT_STDERR_LIMIT,
+        };
+
+        let env = resolved_child_env(&spec, |key| match key {
+            "CARGO_INCREMENTAL" => Some("0".to_string()),
+            "CARGO_PROFILE_DEV_DEBUG" => Some("2".to_string()),
+            "CARGO_PROFILE_DEV_INCREMENTAL" => Some("true".to_string()),
+            "CARGO_BUILD_INCREMENTAL" => Some("true".to_string()),
+            "CARGO_TARGET_DIR" => Some("/ambient-target".to_string()),
+            "UNRELATED_SECRET" => Some("should-not-leak".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(env.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            env.get("CARGO_PROFILE_DEV_INCREMENTAL").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/ext-target"),
+            "spec env must override ambient values"
+        );
+        assert!(!env.contains_key("CARGO_BUILD_INCREMENTAL"));
+        assert!(!env.contains_key("UNRELATED_SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_std_command_executes_in_configured_working_dir() {
+        let temp = TempDir::new().expect("create temp repo");
+        let nested = temp.path().join("repo-root");
+        std::fs::create_dir_all(&nested).expect("create repo-root dir");
+        let spec = ExtensionCommandSpec {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "pwd -P".to_string()],
+            working_dir: Some(nested.clone()),
+            env: BTreeMap::new(),
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(2),
+            stdout_limit: DEFAULT_STDOUT_LIMIT,
+            stderr_limit: DEFAULT_STDERR_LIMIT,
+        };
+
+        let outcome = run_std_command(&spec);
+
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.status, Some(0));
+        let observed = PathBuf::from(String::from_utf8_lossy(&outcome.stdout).trim());
+        assert_eq!(
+            observed,
+            nested.canonicalize().expect("canonicalize nested dir")
+        );
     }
 
     #[test]
@@ -757,6 +1022,7 @@ mod tests {
                 "-c".to_string(),
                 "sleep 3 & echo $! > \"$PID_FILE\"; wait".to_string(),
             ],
+            working_dir: None,
             env,
             stdin: Vec::new(),
             timeout: Duration::from_millis(50),
@@ -788,6 +1054,7 @@ mod tests {
                 "-c".to_string(),
                 "i=0; while [ $i -lt 5000 ]; do printf 0123456789abcdef0123456789abcdef; i=$((i + 1)); done".to_string(),
             ],
+            working_dir: None,
             env: BTreeMap::new(),
             stdin: Vec::new(),
             timeout: Duration::from_secs(2),

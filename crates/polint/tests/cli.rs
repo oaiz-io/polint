@@ -5,6 +5,10 @@
 mod app_models;
 mod common;
 
+#[cfg(all(unix, feature = "lang-go", feature = "lang-typescript"))]
+#[path = "cli/shared_syntax.rs"]
+mod shared_syntax;
+
 use assert_cmd::assert::Assert;
 use common::*;
 use predicates::prelude::*;
@@ -19,7 +23,9 @@ fn point_generated_rule_pack_at_local_polint(root: &Path) {
         .join("crates/polint")
         .to_string_lossy()
         .replace('\\', "/");
-    let dep_line = format!(r#"polint = {{ path = "{polint_path}" }}"#);
+    let dep_line = format!(
+        r#"polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}"#
+    );
     let rewritten = manifest
         .lines()
         .map(|line| {
@@ -93,6 +99,125 @@ fn a_test_rule_pack_is_named_the_same_on_every_run() {
         name,
         rule_pack_suffix(&second.path().join("other/.polint/rules/Cargo.toml"))
     );
+}
+
+#[test]
+fn root_artifact_guard_clears_root_outputs_and_preserves_dependencies() {
+    let target = tempfile::tempdir().expect("temp target dir");
+    let debug = target.path().join("debug");
+    let pkg = "polint-thin-sdk-test-thin-0123456789abcdef";
+    let pkg_crate = "polint_thin_sdk_test_thin_0123456789abcdef";
+    let helper = "polint-thin-sdk-test-thin-0123456789abcdef-helper";
+    let helper_crate = "polint_thin_sdk_test_thin_0123456789abcdef_helper";
+    let sibling_pkg = "polint-thin-sdk-test-thin-0123456789abcdef-extra";
+    let sibling_crate = "polint_thin_sdk_test_thin_0123456789abcdef_extra";
+
+    let root_files = [
+        debug.join(format!("{pkg}{}", std::env::consts::EXE_SUFFIX)),
+        debug.join(format!("{pkg}.d")),
+        debug.join(format!("{pkg_crate}.pdb")),
+        debug.join(format!("{pkg}.dSYM/Contents/Info.plist")),
+        debug.join(format!("{helper}{}", std::env::consts::EXE_SUFFIX)),
+        debug.join(format!("{helper}.d")),
+        debug.join(format!("{helper_crate}.pdb")),
+        debug.join(format!(
+            ".fingerprint/{pkg}-deadbeef01234567/invoked.timestamp"
+        )),
+        debug.join(format!(
+            ".fingerprint/{helper}-feedface01234567/invoked.timestamp"
+        )),
+        debug.join(format!("deps/{pkg_crate}-deadbeef01234567")),
+        debug.join(format!("deps/{pkg_crate}-deadbeef01234567.d")),
+        debug.join(format!("deps/{helper_crate}-feedface01234567")),
+        debug.join(format!(
+            "deps/f83c33daae02592e-truncated_helper-feedface01234567.{helper_crate}.14d5417b-cgu.0.rcgu.o"
+        )),
+        debug.join(format!(
+            "incremental/{pkg_crate}-2wy5hgqpetk24/s-1/dep-graph.bin"
+        )),
+    ];
+    let kept_files = [
+        debug.join("deps/libpolint-0123456789abcdef.rlib"),
+        debug.join("deps/libserde_json-abcdef0123456789.rlib"),
+        debug.join(".fingerprint/polint-0123456789abcdef/invoked.timestamp"),
+        debug.join(format!("{sibling_pkg}{}", std::env::consts::EXE_SUFFIX)),
+        debug.join(format!("deps/{sibling_crate}-1122334455667788")),
+        debug.join(format!(
+            "deps/a1b2c3d4-truncated_extra-1122334455667788.{sibling_crate}.99887766-cgu.0.rcgu.o"
+        )),
+        debug.join(format!(
+            ".fingerprint/{sibling_pkg}-1122334455667788/invoked.timestamp"
+        )),
+        debug.join(format!(
+            "incremental/{sibling_crate}-3xz9kqm12ab34/s-1/dep-graph.bin"
+        )),
+    ];
+    for path in root_files.iter().chain(kept_files.iter()) {
+        write_file(path, "artifact");
+    }
+
+    let lease_path = target.path().join(format!("polint-hosts/{pkg}.lock"));
+    {
+        let _guard = RuleHostRootArtifactGuard::new(
+            target.path().to_path_buf(),
+            pkg.to_string(),
+            vec![helper.to_string()],
+        );
+        // While the guard is alive, an eviction sweep attempting an exclusive
+        // lock on the lease file must see it held shared and skip this host.
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .expect("guard must create package lease file");
+        assert!(
+            probe.try_lock().is_err(),
+            "exclusive lock on {} must fail while guard holds shared lease",
+            lease_path.display()
+        );
+        for path in &root_files {
+            assert!(
+                !path.exists(),
+                "guard constructor must remove stale root artifact {}",
+                path.display()
+            );
+        }
+        for path in &kept_files {
+            assert!(
+                path.exists(),
+                "guard constructor must preserve shared dependency or sibling {}",
+                path.display()
+            );
+        }
+        for path in &root_files {
+            write_file(path, "fresh");
+        }
+    }
+
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lease_path)
+        .expect("lease file remains openable after guard drop");
+    assert!(
+        probe.try_lock().is_ok(),
+        "exclusive lock on {} must succeed after guard drops",
+        lease_path.display()
+    );
+    for path in &root_files {
+        assert!(
+            !path.exists(),
+            "guard drop must clean root artifact {}",
+            path.display()
+        );
+    }
+    for path in &kept_files {
+        assert!(
+            path.exists(),
+            "guard drop must preserve shared dependency or sibling {}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -2100,7 +2225,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -2338,7 +2463,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -2448,12 +2573,10 @@ fn polint_test_runs_a_thin_sdk_pack_through_the_engine_that_started_it() {
     write_polint_test_rule_repo(temp.path(), "design token");
     let manifest = temp.path().join(".polint/rules/Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
-    let thin = text.replace(
-        "\" }",
-        "\", default-features = false, features = [\"sdk\"] }",
+    assert!(
+        text.contains("default-features = false") && text.contains(r#"features = ["sdk"]"#),
+        "the pack depends on the thin SDK:\n{text}"
     );
-    assert_ne!(thin, text, "the pack depends on the thin SDK");
-    write_file(&manifest, &thin);
 
     // An older `polint` first on `PATH`, which cannot run a thin host.
     let stand_in = tempfile::tempdir().unwrap();
@@ -2532,7 +2655,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -3053,7 +3176,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -3885,7 +4008,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -4111,7 +4234,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -4283,7 +4406,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -4457,7 +4580,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -4786,7 +4909,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -5009,7 +5132,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -5235,7 +5358,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -5999,7 +6122,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6110,7 +6233,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6178,7 +6301,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6241,7 +6364,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6340,7 +6463,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6445,7 +6568,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6827,7 +6950,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6889,7 +7012,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -6956,7 +7079,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -7026,7 +7149,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -7199,7 +7322,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -7271,7 +7394,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -13138,6 +13261,8 @@ exclude = []
 paths = [".polint/rules"]
 "#,
     );
+    // Keep the embedded engine so `RUST_LOG=polint::rules=debug` emits the
+    // engine's `RuleStartOrder` dispatch logs observed by this timing test.
     write_file(
         &root.join(".polint/rules/Cargo.toml"),
         &format!(
@@ -13712,7 +13837,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -13949,7 +14074,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -14010,7 +14135,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -14070,7 +14195,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -14131,7 +14256,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#,
@@ -14673,6 +14798,10 @@ fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
         .join("crates/polint")
         .to_string_lossy()
         .replace('\\', "/");
+    // Reuse compiled dependencies across runs in the shared rules target
+    // directory while isolating and clearing each parity fixture's own root
+    // binaries, helpers, and fingerprints before and after execution.
+    let target_dir = shared_rules_target_dir();
 
     // Each pack also carries what a thin host must handle like an embedded
     // one: a helper binary next to the host named by `default-run`, a rule that
@@ -14683,14 +14812,36 @@ fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
     // features.
     let run_pack = |features_clause: &str,
                     pkg_suffix: &str|
-     -> (String, String, tempfile::TempDir, tempfile::TempDir) {
+     -> (
+        String,
+        String,
+        tempfile::TempDir,
+        PathBuf,
+        RuleHostRootArtifactGuard,
+    ) {
         let extra_dependencies = if pkg_suffix == "thin" {
             "serde_json = { version = \"1\", features = [\"arbitrary_precision\"] }\n"
         } else {
             ""
         };
         let dir = tempfile::tempdir().unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join(".polint/rules/Cargo.toml");
+        let suffix = rule_pack_suffix(&manifest_path);
+        let pkg_name = format!("polint-thin-sdk-test-{pkg_suffix}-{suffix}");
+        let helper_name = format!("{pkg_name}-helper");
+        let root_guard = RuleHostRootArtifactGuard::new(
+            target_dir.clone(),
+            pkg_name.clone(),
+            vec![helper_name.clone()],
+        );
+        let host = target_dir
+            .join("debug")
+            .join(format!("{pkg_name}{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            !host.exists(),
+            "stale parity host binary must be removed before building: {}",
+            host.display()
+        );
         write_file(
             &dir.path().join(".polint.toml"),
             r#"
@@ -14728,14 +14879,14 @@ export function missingGuard() {
 "#,
         );
         write_file(
-            &dir.path().join(".polint/rules/Cargo.toml"),
+            &manifest_path,
             &format!(
                 r#"[package]
-name = "polint-thin-sdk-test-{pkg_suffix}"
+name = "{pkg_name}"
 version = "0.1.0"
 edition = "2024"
 publish = false
-default-run = "polint-thin-sdk-test-{pkg_suffix}"
+default-run = "{pkg_name}"
 
 [dependencies]
 polint = {{ path = "{polint_path}"{features_clause} }}
@@ -14746,7 +14897,9 @@ rayon = "1"
             ),
         );
         write_file(
-            &dir.path().join(".polint/rules/src/bin/helper.rs"),
+            &dir.path()
+                .join(".polint/rules/src/bin")
+                .join(format!("{helper_name}.rs")),
             "fn main() {}\n",
         );
         // Only `cargo run` applies a cargo `[env]` table, so the host must be
@@ -14920,8 +15073,6 @@ fn main() -> ExitCode {
         let check_out = stdout_string(
             polint_cmd()
                 .current_dir(dir.path())
-                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
-                .env("POLINT_CACHE_STORE", "off")
                 .args([
                     "check",
                     "--format",
@@ -14933,21 +15084,24 @@ fn main() -> ExitCode {
                 .assert()
                 .success(),
         );
+        assert!(
+            host.exists(),
+            "parity check must build a fresh host binary at {}",
+            host.display()
+        );
         let inspect_out = stdout_string(
             polint_cmd()
                 .current_dir(dir.path())
-                .env("POLINT_RULES_TARGET_DIR", target_dir.path())
-                .env("POLINT_CACHE_STORE", "off")
                 .args(["inspect", "rule", "--format", "json"])
                 .assert()
                 .success(),
         );
-        (check_out, inspect_out, dir, target_dir)
+        (check_out, inspect_out, dir, host, root_guard)
     };
 
-    let (thin_check, thin_inspect, thin_dir, thin_target) =
+    let (thin_check, thin_inspect, thin_dir, host, _thin_guard) =
         run_pack(r#", default-features = false, features = ["sdk"]"#, "thin");
-    let (embedded_check, embedded_inspect, _embedded_dir, _embedded_target) =
+    let (embedded_check, embedded_inspect, _embedded_dir, _embedded_host, _embedded_guard) =
         run_pack("", "embedded");
 
     assert!(
@@ -15013,19 +15167,16 @@ fn main() -> ExitCode {
 
     // Run directly, a thin host hands `check` to the installed engine, and only
     // to one that speaks its protocol.
-    let host = thin_target.path().join("debug").join(format!(
-        "polint-thin-sdk-test-thin{}",
-        std::env::consts::EXE_SUFFIX
-    ));
     let direct = |engine: &std::path::Path| {
         let mut command = assert_cmd::Command::new(&host);
         command
             .current_dir(thin_dir.path())
+            .env("CARGO_INCREMENTAL", "0")
             .env("POLINT_ENGINE_BIN", engine)
             // Run without cargo, as a user would run the built binary; cargo
             // would otherwise supply the `[env]` table.
             .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
-            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_RULES_TARGET_DIR", &target_dir)
             .env("POLINT_CACHE_STORE", "off")
             .env("POLINT_RULES_PROFILE", "dev")
             .args([
@@ -15048,9 +15199,10 @@ fn main() -> ExitCode {
     let delegated_inspect = stdout_string(
         assert_cmd::Command::new(&host)
             .current_dir(thin_dir.path())
+            .env("CARGO_INCREMENTAL", "0")
             .env("POLINT_ENGINE_BIN", assert_cmd::cargo::cargo_bin("polint"))
             .env("POLINT_TEST_CARGO_ENV", "from-cargo-config")
-            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
+            .env("POLINT_RULES_TARGET_DIR", &target_dir)
             .env("POLINT_CACHE_STORE", "off")
             .env("POLINT_RULES_PROFILE", "dev")
             .args(["inspect", "rule", "--format", "json"])
@@ -15094,7 +15246,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     let after_edit = stdout_string(
         polint_cmd()
             .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
             .args([
                 "check",
                 "--format",
@@ -15116,9 +15267,7 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     std::fs::remove_file(thin_dir.path().join(".cargo/config.toml")).unwrap();
     let registered = |with_variable: bool| {
         let mut command = polint_cmd();
-        command
-            .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", thin_target.path());
+        command.current_dir(thin_dir.path());
         if with_variable {
             command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
         }
@@ -15145,7 +15294,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         stdout_string(
             polint_cmd()
                 .current_dir(thin_dir.path())
-                .env("POLINT_RULES_TARGET_DIR", thin_target.path())
                 .args(["check", "--format", "json", "--fail-on", "none"])
                 .assert()
                 .success(),
@@ -15176,7 +15324,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     ] {
         let failed = polint_cmd()
             .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", thin_target.path())
             .env(variable, "1")
             .args([
                 "check",

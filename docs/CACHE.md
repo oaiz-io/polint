@@ -1,17 +1,19 @@
 # Cache
 
 
-polint keeps local, untracked cache data under `.polint/cache` by default:
+polint shares syntax between trusted local Git worktrees and keeps other
+analysis state and build directories in the checkout. The checkout layout is:
 
 ```text
 .polint/cache/
-  analysis/           compact parser/fact JSON artifacts     [source-validated]
-  layers/             per-layer fact manifests and blobs     [source-validated]
+  analysis/           local parser records and JSON memos    [source-validated]
+  layers/             local layer manifests and blobs        [source-validated]
   derived/            reserved for project-level derived facts [source-validated]
   semantic-store/     durable semantic store, when enabled   [source-validated]
+  sidecar/            bounded Go/TS sidecar wire outputs     [source-validated]
   rules-target/       Cargo target dir for repo-local rule hosts [compiler-output]
   extensions-target/  Cargo target dir for repo-local extensions [compiler-output]
-  review/             serialized `polint review` changesets  [scratch]
+  review/             ephemeral `polint review` changesets   [scratch]
 ```
 
 Source-validated data is re-validated against current sources on every read;
@@ -24,8 +26,7 @@ not disable the `rules-target` Cargo cache, because rebuilding the local rule
 host on every run is usually wasted work.
 Analysis cache keys include the source path and content, rule/options digest,
 loaded config, requested capability plan, cache format, and polint version.
-If a cache artifact cannot be decoded, polint treats it as a miss and removes
-that artifact.
+If a cache artifact cannot be decoded, polint treats it as a miss.
 
 `analysis/` also records how long each rule took on the previous run of the
 same rules, options, and scope, so the next run starts the slowest rules first.
@@ -44,7 +45,90 @@ polint cache clean --category analysis
 polint cache clean
 ```
 
-Set `POLINT_CACHE_DIR` to move the whole cache root, or
+### Sidecar output cache and review scratch
+
+Language sidecar wire outputs are stored under `.polint/cache/sidecar/` (or
+`$POLINT_CACHE_DIR/sidecar/`) in separate per-language family subdirectories:
+`sidecar/go/<digest>.ndjson` for the Go semantic sidecar and
+`sidecar/ts/<digest>.ndjson` for the TypeScript type sidecar. Each response is
+decoded and validated before it is published atomically via a temporary `.part`
+file in its family directory, so failed, timed-out, corrupt, or truncated
+sidecar runs never publish an entry or evict valid ones. After a successful
+publication, each family independently retains at most **2** finalized entries
+shared across all scan scopes and profiles using the same cache root, evicting
+the oldest recognized entries beyond 2 while leaving temporary, unrecognized,
+and other-family files untouched. Concurrent reads, writes, and evictions are
+coordinated per family, and concurrent races, unreadable entries, or read-only,
+unwritable, or symlinked sidecar cache roots degrade softly to uncached
+execution. `--no-cache` disables sidecar cache reads and writes. `sidecar/` is
+self-bounded rather than a `polint cache clean --category` target; any legacy
+root `sidecar/<key>.ndjson` files from older versions or abandoned `.part`
+files left by forcefully killed runs are not automatically reclaimed and may be
+removed manually while no `polint` process is active.
+
+`polint review` serializes the diff changeset into a unique temporary file
+under `review/` that remains readable across every configured local rule host
+in the run and is automatically unlinked on success and handled error (a
+forcefully killed process can leave a temporary file behind in `review/`).
+
+### Shared syntax in Git worktrees
+
+On Unix, the primary checkout and linked worktrees of one Git repository
+automatically reuse Go and TypeScript/JavaScript syntax. The namespace hashes
+the canonical common Git directory and the project's path within the checkout.
+Separate clones and different project subdirectories do not share entries.
+The store lives under `~/Library/Caches/polint/facts/v1` on macOS and
+`${XDG_CACHE_HOME:-$HOME/.cache}/polint/facts/v1` on other Unix systems.
+Nothing is written to Git's metadata. Use a private, local filesystem with
+working file locks. Checksums guard against corruption, not other writers
+running as the same user. Do not share an account across trust boundaries.
+
+`CI`, `GITHUB_ACTIONS`, a nonempty `POLINT_CACHE_DIR`, unrecognized Git
+layouts, unavailable private storage and unsupported platforms keep the
+checkout-local layout. A Git environment overriding the worktree or Git
+directory also disables automatic sharing. The GitHub Action paths are
+unchanged. To opt out or tune the shared store for the current user:
+
+```bash
+POLINT_FACT_CACHE=local polint check
+POLINT_FACT_CACHE_MAX_MB=1024 polint check
+```
+
+`POLINT_FACT_CACHE` defaults to `auto`; other nonempty values select local
+storage. The size setting is a positive integer in MiB; zero or invalid input
+selects local storage. Neither setting moves rule timings, sidecar replies,
+derived layers, semantic state, review files, or Cargo output. `--no-cache`
+bypasses both syntax locations, including shared maintenance.
+
+Shared entries are binary, keyed by source bytes, relative paths, parser and
+engine identity and the applicable analysis inputs. Each complete syntax
+snapshot occupies one file. Different branches can coexist; a miss on one
+branch does not delete another's snapshot. If the snapshot is gone, polint
+can rebuild it from per-file entries and reparse only missing files.
+
+The shared store has a **soft** target of 2,048 MiB across all projects, not
+per worktree. No space is preallocated. Usage is estimated in 4 KiB units
+per data file, not exact filesystem allocation. Runs track new writes and
+check for cleanup on exit. At most hourly per read entry, polint refreshes
+its modification time. A daily sweep on use removes abandoned temporary files
+and entries idle for 14 days plus one hour of grace. Size pressure requests
+an earlier sweep. Above the target, the sweep trims toward 80%, oldest whole
+snapshots first, then oldest individual files. Readers and writers hold shared
+leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
+maintenance or causes cache misses, never a wait for an eviction. Usage can
+temporarily exceed the target. An oversized entry is not stored.
+
+`polint cache status` reports the shared target, total charged bytes and this
+project's share separately (`shared_syntax` in JSON). The usual category totals,
+`cache clean` and `cache prune` still describe **checkout-local** storage only.
+Old local caches are not imported. After upgrading, with no checks running,
+`polint cache clean --category analysis` and `polint cache clean --category layers`
+can reclaim obsolete local copies. Do not point multiple active worktrees at
+one `POLINT_CACHE_DIR`: it also contains mutable checkout-specific state.
+
+### Checkout location and rule builds
+
+Set `POLINT_CACHE_DIR` to select an all-local cache root, or
 `POLINT_RULES_TARGET_DIR` to move only the repo-local rule-host Cargo target
 directory. Repo-local rule hosts run with Cargo's `release` profile by default;
 set `POLINT_RULES_PROFILE=dev` for faster unoptimized local rule development, or

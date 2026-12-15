@@ -8,6 +8,7 @@ use crate::analysis_api::{
     LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
 };
 
+use super::shared_syntax::SharedSyntax;
 use crate::analysis_kernel::incremental::{
     CacheNode, DependencyEdge, DependencyKind, LayerCacheManifest,
     LayerCacheReadStatus as FacadeLayerReadStatus, LayerCacheWriteStatus as FacadeLayerWriteStatus,
@@ -18,18 +19,35 @@ use crate::cache::{BinaryFileCacheBatch, Cache, CacheKey, CacheReadStatus};
 /// Arc-wrapped adapter so [`crate::analysis_kernel::host::FacadeHostServices`] can share it.
 pub(crate) type SharedAnalysisCache = Arc<CacheAnalysisCache>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CacheAnalysisCache {
     cache: Cache,
+    shared: Option<SharedSyntax>,
 }
 
 impl CacheAnalysisCache {
     pub(crate) fn new(cache: Cache) -> SharedAnalysisCache {
-        Arc::new(Self { cache })
+        let shared = cache
+            .repo_root
+            .as_deref()
+            .filter(|_| cache.enabled)
+            .and_then(SharedSyntax::open);
+        Arc::new(Self { cache, shared })
+    }
+
+    pub(crate) fn local_only(cache: Cache) -> SharedAnalysisCache {
+        Arc::new(Self {
+            cache,
+            shared: None,
+        })
     }
 }
 
 impl AnalysisCache for CacheAnalysisCache {
+    fn shares_syntax(&self) -> bool {
+        self.shared.is_some()
+    }
+
     fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
         let facade_key = CacheKey::for_file(
             &key.relative_path,
@@ -70,6 +88,9 @@ impl AnalysisCache for CacheAnalysisCache {
     }
 
     fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
+        if let Some(shared) = &self.shared {
+            return shared.file_batch();
+        }
         Box::new(CacheBinaryFileBatch(self.cache.open_binary_batch()))
     }
 
@@ -79,6 +100,9 @@ impl AnalysisCache for CacheAnalysisCache {
         validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
     ) -> LayerCacheReadOutcome {
         let layer_key = to_layer_key(key);
+        if let Some(shared) = &self.shared {
+            return shared.read_layer(&layer_key, validate);
+        }
         let store = self.cache.layer_cache_store();
         let read = store.read_json_bytes_validated(&layer_key, |bytes, manifest| {
             validate(
@@ -113,6 +137,12 @@ impl AnalysisCache for CacheAnalysisCache {
         payload: &[u8],
     ) -> Result<LayerCacheWriteStatus, String> {
         let layer_key = to_layer_key(key);
+        if let Some(shared) = &self.shared {
+            if precision != LayerCachePrecision::Syntax || validation != "native_trusted" {
+                return Ok(LayerCacheWriteStatus::BypassedDisabled);
+            }
+            return Ok(shared.write_layer(&layer_key, output_digest, payload));
+        }
         let precision = match precision {
             LayerCachePrecision::Syntax => PrecisionTier::Syntax,
             LayerCachePrecision::SetupAware => PrecisionTier::SetupAware,

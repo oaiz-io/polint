@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::subprocess::{SubprocessError, run_bounded};
+use crate::subprocess::{
+    SidecarOutputFamily, SubprocessError, publish_bytes, read_cached, run_bounded,
+};
 use crate::ts::types::cache_key::ts_types_sidecar_cache_key;
 use crate::ts::types::diagnostics::TsTypesDiagnosticCategory;
 use crate::ts::types::lifecycle::TsTypesConfig;
@@ -92,36 +94,11 @@ impl TsTypesClient {
             upstream_digest,
             config,
         );
-        let cache_path = cache_dir.join(format!("{cache_key}.ndjson"));
+        let sidecar_digest = prepared.digest.clone();
+        let typescript = prepared.typescript.clone();
 
-        if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-            match decode_ndjson(&cached_bytes) {
-                Ok(output) => {
-                    tracing::info!(
-                        target: "polint::kernel::stage",
-                        provider = "polint.ts.types",
-                        "sidecar cache hit"
-                    );
-                    return Ok(TsTypesClientRun {
-                        output,
-                        sidecar_digest: prepared.digest,
-                        typescript: prepared.typescript,
-                    });
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&cache_path);
-                }
-            }
-        }
-
-        let stdout = self.invoke(config, &prepared)?;
-        let _ = std::fs::create_dir_all(cache_dir);
-        let _ = std::fs::write(&cache_path, &stdout);
-
-        Ok(TsTypesClientRun {
-            output: decode_ndjson(&stdout).map_err(TsTypesClientError::from)?,
-            sidecar_digest: prepared.digest,
-            typescript: prepared.typescript,
+        run_cached_with_invoker(cache_dir, &cache_key, sidecar_digest, typescript, || {
+            self.invoke(config, &prepared)
         })
     }
 
@@ -215,6 +192,47 @@ struct PreparedRun {
     digest: String,
 }
 
+fn run_cached_with_invoker<F>(
+    cache_dir: &Path,
+    cache_key: &str,
+    sidecar_digest: String,
+    typescript: ResolvedTypeScript,
+    invoke: F,
+) -> Result<TsTypesClientRun, TsTypesClientError>
+where
+    F: FnOnce() -> Result<Vec<u8>, TsTypesProcessError>,
+{
+    if let Some(output) = read_cached(
+        cache_dir,
+        SidecarOutputFamily::TsTypes,
+        cache_key,
+        decode_ndjson,
+    ) {
+        tracing::info!(
+            target: "polint::kernel::stage",
+            provider = "polint.ts.types",
+            "sidecar cache hit"
+        );
+        return Ok(TsTypesClientRun {
+            output,
+            sidecar_digest,
+            typescript,
+        });
+    }
+
+    let stdout = invoke()?;
+    // Decode and validate before atomically publishing so truncated or corrupt
+    // sidecar output never lands in the cache or evicts valid entries.
+    let output = decode_ndjson(&stdout).map_err(TsTypesClientError::from)?;
+    publish_bytes(cache_dir, SidecarOutputFamily::TsTypes, cache_key, &stdout);
+
+    Ok(TsTypesClientRun {
+        output,
+        sidecar_digest,
+        typescript,
+    })
+}
+
 /// Writes the discovered-file list for `--scope-files`.
 ///
 /// The returned handle must outlive the sidecar process: dropping it deletes
@@ -286,5 +304,202 @@ mod tests {
         config.scope_files.clear();
 
         assert!(write_scope_file(&config).is_none());
+    }
+
+    fn test_typescript() -> ResolvedTypeScript {
+        ResolvedTypeScript {
+            directory: PathBuf::from("/fake/node_modules/typescript"),
+            version: "5.9.3".to_string(),
+            source: crate::ts::types::process::TypeScriptSource::Repository,
+        }
+    }
+
+    fn valid_ts_ndjson(project: &str) -> Vec<u8> {
+        format!(
+            "{{\"schema\":\"polint-ts-types-1\",\"kind\":\"session_begin\"}}\n\
+             {{\"schema\":\"polint-ts-types-1\",\"kind\":\"project\",\"project\":\"{project}\"}}\n\
+             {{\"schema\":\"polint-ts-types-1\",\"kind\":\"session_end\"}}\n"
+        )
+        .into_bytes()
+    }
+
+    fn ts_cache_entries(cache_dir: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(SidecarOutputFamily::TsTypes.family_dir(cache_dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.ends_with(".ndjson"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn run_cached_decodes_before_publishing_and_rejects_corrupt_or_truncated_output() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let k1 = "1111111111111111";
+        let k2 = "2222222222222222";
+        let k3 = "3333333333333333";
+
+        for (key, project) in [(k1, "tsconfig.a.json"), (k2, "tsconfig.b.json")] {
+            run_cached_with_invoker(
+                temp.path(),
+                key,
+                "digest".to_string(),
+                test_typescript(),
+                || Ok(valid_ts_ndjson(project)),
+            )
+            .expect("seed valid TS cache entry");
+        }
+
+        // Truncated output (missing session_end) must fail decode without publishing or evicting.
+        let truncated = run_cached_with_invoker(
+            temp.path(),
+            k3,
+            "digest".to_string(),
+            test_typescript(),
+            || Ok(b"{\"schema\":\"polint-ts-types-1\",\"kind\":\"session_begin\"}\n".to_vec()),
+        );
+        assert!(matches!(
+            truncated,
+            Err(TsTypesClientError::Protocol(
+                TsTypesProtocolError::MissingEnd
+            ))
+        ));
+
+        // Corrupt JSON must fail decode without publishing or evicting.
+        let corrupt = run_cached_with_invoker(
+            temp.path(),
+            k3,
+            "digest".to_string(),
+            test_typescript(),
+            || Ok(b"{not valid json".to_vec()),
+        );
+        assert!(matches!(
+            corrupt,
+            Err(TsTypesClientError::Protocol(
+                TsTypesProtocolError::InvalidJson(_)
+            ))
+        ));
+
+        // Failed invocation must not publish or evict.
+        let failed = run_cached_with_invoker(
+            temp.path(),
+            k3,
+            "digest".to_string(),
+            test_typescript(),
+            || {
+                Err(TsTypesProcessError::CommandFailed(
+                    "node failed".to_string(),
+                ))
+            },
+        );
+        assert!(matches!(failed, Err(TsTypesClientError::Process(_))));
+
+        assert_eq!(
+            ts_cache_entries(temp.path()),
+            vec![format!("{k1}.ndjson"), format!("{k2}.ndjson")]
+        );
+        assert!(
+            !SidecarOutputFamily::TsTypes
+                .family_dir(temp.path())
+                .join(format!("{k3}.ndjson"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn run_cached_retains_two_ts_entries_and_replays_cached_hit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let keys = ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"];
+
+        for (index, key) in keys.iter().enumerate() {
+            let run = run_cached_with_invoker(
+                temp.path(),
+                key,
+                "digest".to_string(),
+                test_typescript(),
+                || Ok(valid_ts_ndjson(&format!("tsconfig.{index}.json"))),
+            )
+            .expect("valid TS sidecar run");
+            assert_eq!(run.output.rows.len(), 1);
+        }
+
+        assert_eq!(
+            ts_cache_entries(temp.path()),
+            vec![format!("{}.ndjson", keys[1]), format!("{}.ndjson", keys[2]),]
+        );
+
+        let mut invoked = false;
+        let hit = run_cached_with_invoker(
+            temp.path(),
+            keys[2],
+            "digest".to_string(),
+            test_typescript(),
+            || {
+                invoked = true;
+                Ok(Vec::new())
+            },
+        )
+        .expect("cached hit");
+        assert!(!invoked, "cache hit must not reinvoke the TS sidecar");
+        assert_eq!(hit.output.rows.len(), 1);
+    }
+
+    #[test]
+    fn run_cached_recovers_from_corrupt_cached_ts_entry_and_keeps_go_entries_intact() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let go_key = "aaaaaaaaaaaaaaaa";
+        publish_bytes(
+            temp.path(),
+            SidecarOutputFamily::GoSemantic,
+            go_key,
+            b"{\"schema\":\"polint-go-semantic-4\",\"kind\":\"session_begin\"}\n\
+              {\"schema\":\"polint-go-semantic-4\",\"kind\":\"session_end\"}\n",
+        );
+
+        let ts_key = "aaaaaaaaaaaaaaaa";
+        let ts_dir = SidecarOutputFamily::TsTypes.family_dir(temp.path());
+        std::fs::create_dir_all(&ts_dir).expect("create ts dir");
+        std::fs::write(ts_dir.join(format!("{ts_key}.ndjson")), b"truncated")
+            .expect("seed corrupt ts entry");
+
+        let mut invoked = false;
+        let run = run_cached_with_invoker(
+            temp.path(),
+            ts_key,
+            "digest".to_string(),
+            test_typescript(),
+            || {
+                invoked = true;
+                Ok(valid_ts_ndjson("tsconfig.json"))
+            },
+        )
+        .expect("recover from corrupt entry");
+        assert!(invoked, "corrupt entry must degrade to a cache miss");
+        assert_eq!(run.output.rows.len(), 1);
+
+        // Publish additional TS entries to force TS eviction and verify Go stays intact.
+        for key in ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"] {
+            run_cached_with_invoker(
+                temp.path(),
+                key,
+                "digest".to_string(),
+                test_typescript(),
+                || Ok(valid_ts_ndjson("tsconfig.json")),
+            )
+            .expect("publish ts entry");
+        }
+
+        assert!(
+            SidecarOutputFamily::GoSemantic
+                .family_dir(temp.path())
+                .join(format!("{go_key}.ndjson"))
+                .is_file(),
+            "TS sidecar eviction must leave Go sidecar entries untouched"
+        );
     }
 }

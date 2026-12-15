@@ -36,7 +36,7 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/oaiz-io/polint"
 rust-version = "1.95"
-version = "0.6.0"
+version = "0.6.1"
 description = "polint workspace crate: multi-language repo-local static analysis (Go and TypeScript/JavaScript today)"
 
 [workspace.dependencies]
@@ -86,7 +86,7 @@ windows-sys = "0.61.2"
 
 
 # Rule packs and tooling depend on the unified `polint` crate (path + version for publish).
-polint = { path = "crates/polint", version = "0.6.0", default-features = false }
+polint = { path = "crates/polint", version = "0.6.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -99,3 +99,12 @@ unimplemented = "warn"
 redundant_clone = "warn"
 needless_collect = "warn"
 large_enum_variant = "warn"
+
+# Keep workspace dev builds small and fast: line tables preserve file/line
+# backtraces for workspace crates while stripping full debug info from
+# dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

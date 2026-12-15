@@ -127,20 +127,59 @@
             "src/payments/payment.go".to_string(),
             "package payments\n".to_string(),
         );
+        let sibling_production_file = db.add_file(
+            PathBuf::from("src/payments/refund.go"),
+            "src/payments/refund.go".to_string(),
+            "package payments\n".to_string(),
+        );
         let companion_file = db.add_file(
             PathBuf::from("src/payments/payment_test.go"),
             "src/payments/payment_test.go".to_string(),
             "package payments\n".to_string(),
+        );
+        let second_companion_file = db.add_file(
+            PathBuf::from("src/payments/refund_test.go"),
+            "src/payments/refund_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let nested_subdir_test_file = db.add_file(
+            PathBuf::from("src/payments/sub/payment_test.go"),
+            "src/payments/sub/payment_test.go".to_string(),
+            "package sub\n".to_string(),
         );
         let unrelated_file = db.add_file(
             PathBuf::from("src/users/payment_test.go"),
             "src/users/payment_test.go".to_string(),
             "package users\n".to_string(),
         );
+        let root_production_file = db.add_file(
+            PathBuf::from("main.go"),
+            "main.go".to_string(),
+            "package main\n".to_string(),
+        );
+        let root_test_file = db.add_file(
+            PathBuf::from("main_test.go"),
+            "main_test.go".to_string(),
+            "package main\n".to_string(),
+        );
+        let ts_file = db.add_file(
+            PathBuf::from("src/payments/helper.ts"),
+            "src/payments/helper.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
 
+        // Interleave companion tests before, between, and after inline source-file tests
+        // to ensure exact original database order is preserved.
+        db.push_test(TestFact::new(companion_file, None, "TestPaymentBeforeInline".to_string(), test_span(companion_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
         db.push_test(TestFact::new(production_file, None, "TestInline".to_string(), test_span(production_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
-        db.push_test(TestFact::new(companion_file, None, "TestPayment".to_string(), test_span(companion_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(sibling_production_file, None, "TestSiblingInline".to_string(), test_span(sibling_production_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(second_companion_file, None, "TestRefund".to_string(), test_span(second_companion_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(production_file, None, "TestInlineAfterCompanion".to_string(), test_span(production_file, 2), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(companion_file, None, "TestPayment".to_string(), test_span(companion_file, 2), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(nested_subdir_test_file, None, "TestNestedSubdir".to_string(), test_span(nested_subdir_test_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
         db.push_test(TestFact::new(unrelated_file, None, "TestUserPayment".to_string(), test_span(unrelated_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(root_test_file, None, "TestMain".to_string(), test_span(root_test_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
+        db.push_test(TestFact::new(root_production_file, None, "TestMainInline".to_string(), test_span(root_production_file, 1), Vec::new(), 1, 0, Vec::new(), 0));
 
         let tests = GoTests::build(&db);
 
@@ -150,7 +189,26 @@
                 .iter()
                 .map(|test| test.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["TestInline", "TestPayment"]
+            vec![
+                "TestPaymentBeforeInline",
+                "TestInline",
+                "TestRefund",
+                "TestInlineAfterCompanion",
+                "TestPayment",
+            ]
+        );
+        assert_eq!(
+            tests
+                .related_for_file(sibling_production_file)
+                .iter()
+                .map(|test| test.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "TestPaymentBeforeInline",
+                "TestSiblingInline",
+                "TestRefund",
+                "TestPayment",
+            ]
         );
         assert_eq!(
             tests
@@ -158,8 +216,26 @@
                 .iter()
                 .map(|test| test.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["TestPayment"]
+            vec!["TestPaymentBeforeInline", "TestPayment"]
         );
+        assert_eq!(
+            tests
+                .related_for_file(root_production_file)
+                .iter()
+                .map(|test| test.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestMain", "TestMainInline"]
+        );
+        assert_eq!(
+            tests
+                .related_for_file(root_test_file)
+                .iter()
+                .map(|test| test.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestMain"]
+        );
+        assert!(tests.related_for_file(ts_file).is_empty());
+        assert!(tests.related_for_file(FileId::from_raw(999)).is_empty());
     }
 
     #[test]
