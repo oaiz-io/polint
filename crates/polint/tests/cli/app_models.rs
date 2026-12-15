@@ -3177,7 +3177,8 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
     bound.argument_binding = Some(ArgumentBinding::new(0,0));
     let mut checked = GuardQuery::new(EventPattern::call("checked"), GuardPattern::call_any(["guard"]));
     checked.require_checked_error = true;
-    for query in [bound, checked] {
+    for mut query in [bound, checked] {
+        query.max_paths = 32;
         for hit in control.guard_outcomes(query) {
             ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
                 format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
