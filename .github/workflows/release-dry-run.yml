@@ -81,7 +81,12 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: dry-run-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # rust-toolchain.toml pins the active toolchain channel, so dtolnay/rust-toolchain@stable's
+      # `targets:` installs std on `stable` rather than the pinned toolchain used by cargo below.
       - name: Ensure cross target std is installed
         run: rustup target add ${{ matrix.target }}
 
