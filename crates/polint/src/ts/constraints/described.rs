@@ -2308,10 +2308,9 @@ impl<'a> Solve<'a> {
     /// Unknown keys can select a writer or an object a later call
     /// mutates. A copied getter supplies its result. Only the original
     /// receiver can contribute inherited properties to the read.
-    fn dynamic_sources(&mut self) -> HashMap<usize, Vec<usize>> {
+    fn dynamic_sources(&self) -> HashMap<usize, Vec<usize>> {
         let mut dynamic = HashMap::<usize, Vec<usize>>::new();
-        for index in 0..self.indexed_reads.len() {
-            let (token, field, dst) = self.indexed_reads[index];
+        for &(token, field, dst) in &self.indexed_reads {
             if field != self.callee_elements {
                 continue;
             }
@@ -2327,7 +2326,7 @@ impl<'a> Solve<'a> {
                     }
                 }
                 if let Some(slots) = self.getter_slots.get(&receiver) {
-                    for slot in slots.clone() {
+                    for &slot in slots {
                         for result in self.getter_results(slot) {
                             dynamic.entry(result).or_default().push(dst);
                         }
@@ -2351,21 +2350,16 @@ impl<'a> Solve<'a> {
         dynamic
     }
 
-    fn getter_results(&mut self, slot: usize) -> Vec<usize> {
-        let functions = self.sets[slot]
-            .iter()
-            .filter_map(|v| {
-                if let Token::Function(file, span) = self.tokens[v as usize] {
-                    Some((file, span))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        functions
-            .into_iter()
-            .map(|(file, span)| self.var(file as usize, FlowVar::Return(span)))
-            .collect()
+    // A getter with no return node has no value to propagate.
+    fn getter_results(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
+        self.sets[slot].iter().filter_map(|v| {
+            let Token::Function(file, span) = self.tokens[v as usize] else {
+                return None;
+            };
+            self.index
+                .get(&(file as usize, FlowVar::Return(span)))
+                .copied()
+        })
     }
 
     /// Follow the same heap, parameter and return links as the writer
@@ -2668,6 +2662,7 @@ impl<'a> Solve<'a> {
         let mut demanded = HashMap::new();
         let mut sources = HashMap::new();
         let mut visited = vec![usize::MAX; self.tokens.len()];
+        let mut results = Vec::new();
         for (group, (load, receivers)) in groups.into_iter().enumerate() {
             // Each receiver's own slot was already linked by load().
             for &receiver in &receivers {
@@ -2689,7 +2684,8 @@ impl<'a> Solve<'a> {
                     if let Some(&getter) = getters.get(&load.field)
                         && let Some(&slot) = self.slots.get(&(source, getter))
                     {
-                        for result in self.getter_results(slot) {
+                        results.extend(self.getter_results(slot));
+                        for result in results.drain(..) {
                             self.edge(result, load.dst);
                         }
                     }
