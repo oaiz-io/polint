@@ -2523,6 +2523,8 @@ impl<'a> Solve<'a> {
                 {
                     pending.push((load.dst, Intrinsic::ArrayMutation));
                     pending.push((load.dst, Intrinsic::PropertyWrite));
+                    // Reflect.set can write to its fourth argument instead.
+                    pending.push((load.dst, Intrinsic::Set));
                 }
                 // A stored bound method can escape before invocation.
                 // Keep its possible destinations even when the intrinsic
@@ -2598,6 +2600,11 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::ReflectApply => applied.push(call),
+                    Intrinsic::Call | Intrinsic::Apply => {
+                        if let Some(method) = call.receiver {
+                            forwarded.push((method, call, 0));
+                        }
+                    }
                     // bind can itself be invoked through call or Reflect.apply.
                     // Its first argument can become the method of a forwarder.
                     Intrinsic::Bind | Intrinsic::BoundBind => {
@@ -2647,7 +2654,27 @@ impl<'a> Solve<'a> {
         // A bound call or apply ignores a later explicit this. Each
         // additional call forwarder consumes an argument as its method.
         // After a spread any remaining argument can supply either role.
+        let writes_property = |method| {
+            seen.contains(&(method, Intrinsic::PropertyWrite))
+                || seen.contains(&(method, Intrinsic::Set))
+                || (0..=3).any(|p| seen.contains(&(method, Intrinsic::SetReceiver(p))))
+        };
+        let elements_of = |node: usize| {
+            self.sets[node]
+                .iter()
+                .filter_map(|token| self.slots.get(&(token, self.elements)).copied())
+        };
         for (method, call, start) in forwarded {
+            if writes_property(method) {
+                // call passes the arguments after thisArg directly. apply
+                // passes an argument list. A bound forwarder can be either,
+                // and a stored list may have lost its positional information.
+                for &arg in call.candidates(start + 1) {
+                    targets.insert(arg);
+                    targets.extend(elements_of(arg));
+                }
+                targets.extend(call.candidates(start + 4));
+            }
             let has = |node, kind| seen.contains(&(node, kind));
             let mut mutates = has(method, Intrinsic::ArrayMutation);
             let mut forwards = has(method, Intrinsic::Call) || has(method, Intrinsic::Apply);
@@ -2683,6 +2710,7 @@ impl<'a> Solve<'a> {
             for call in applied {
                 let mut writes = false;
                 let mut forwarded_mutation = false;
+                let mut forwarded_write = false;
                 let mut reads = false;
                 let mut inserts = false;
                 for method in call.candidates(0) {
@@ -2690,6 +2718,7 @@ impl<'a> Solve<'a> {
                         match kind {
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(1)),
                             Intrinsic::BoundForward(method) => {
+                                forwarded_write |= writes_property(*method);
                                 forwarded_mutation |=
                                     seen.contains(&(*method, Intrinsic::ArrayMutation));
                             }
@@ -2697,6 +2726,8 @@ impl<'a> Solve<'a> {
                             // args) uses args[0] as the method receiver. The
                             // same holds for Function.prototype.apply.
                             Intrinsic::Call | Intrinsic::Apply => {
+                                forwarded_write |=
+                                    call.candidates(1).iter().copied().any(writes_property);
                                 forwarded_mutation |= call.candidates(1).iter().any(|receiver| {
                                     seen.contains(&(*receiver, Intrinsic::ArrayMutation))
                                 });
@@ -2725,7 +2756,10 @@ impl<'a> Solve<'a> {
                         if forwarded_mutation {
                             array_targets.insert(elements);
                         }
-                        if writes {
+                        if forwarded_write {
+                            targets.extend(elements_of(elements));
+                        }
+                        if writes || forwarded_write {
                             targets.insert(elements);
                         }
                         if inserts {

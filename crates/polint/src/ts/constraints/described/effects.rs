@@ -161,6 +161,9 @@ impl Solve<'_> {
             }
         } else {
             slots.extend(self.slots.get(&(receiver, field)));
+            if field == self.keyed || (!self.internal[field] && field != self.proto) {
+                slots.extend(self.slots.get(&(receiver, self.descriptor_entries)));
+            }
             if !self.internal[field] && field != self.proto {
                 slots.extend(self.slots.get(&(receiver, self.keyed)));
                 if let Some(&getter) = self.accessors.get(&self.keyed)
@@ -187,7 +190,7 @@ impl Solve<'_> {
         let getter = self.accessors.get(&self.keyed).copied();
         let mut pending = Vec::new();
         for &(token, field) in &self.stored {
-            if field == self.keyed || Some(field) == getter {
+            if field == self.keyed || field == self.descriptor_entries || Some(field) == getter {
                 pending.push(token);
             }
         }

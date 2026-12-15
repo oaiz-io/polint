@@ -639,9 +639,15 @@ impl Lowerer<'_> {
                             dst: entry,
                             object: FlowObject::Site((site.0, site.0)),
                         });
+                        self.flows
+                            .intrinsic_roots
+                            .push((result, Intrinsic::DescriptorMap));
                         self.keyed_member(result, entry);
                         (entry, None)
                     } else {
+                        self.flows
+                            .intrinsic_roots
+                            .push((result, Intrinsic::Descriptor));
                         (result, property)
                     };
                 let data = match property {
@@ -681,7 +687,7 @@ impl Lowerer<'_> {
                     self.define_descriptor(site, model, arg(0), field, arg(2), StoreKind::Possible);
                 } else {
                     self.computed_write(arg(0));
-                    self.keyed_descriptor(arg(0), arg(2));
+                    self.keyed_descriptor(arg(0), arg(2), KEYED_MEMBER);
                     self.sink(arg(2));
                 }
             }
@@ -700,7 +706,11 @@ impl Lowerer<'_> {
                     // entries beyond the literal shape available here.
                     let descriptor =
                         self.load(arg(1), crate::ts::constraints::DESCRIPTOR_ENTRIES.into());
-                    self.keyed_descriptor(target, descriptor);
+                    self.keyed_descriptor(
+                        target,
+                        descriptor,
+                        crate::ts::constraints::DESCRIPTOR_ENTRIES,
+                    );
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -1144,9 +1154,11 @@ impl Lowerer<'_> {
         true
     }
 
-    fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar) {
+    fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) {
         let value = self.load(descriptor, "exact:value".into());
-        self.keyed_member(target, value);
+        // The extra link for a descriptor map carries mutation aliases.
+        // It does not mean a computed store has replaced an array element.
+        self.emit_store(target, slot.into(), value, StoreKind::Unindexed);
         let getter = self.load(descriptor, "exact:get".into());
         self.store(target, accessor_field(true, KEYED_MEMBER), getter);
     }
@@ -1184,7 +1196,11 @@ impl Lowerer<'_> {
         if !fields.contains_key("exact:value") && !fields.contains_key("exact:get") {
             // The descriptor itself can come from a parameter or a rest
             // binding. Keep its effects even without a literal data field.
-            self.keyed_descriptor(target, descriptor);
+            self.keyed_descriptor(
+                target,
+                descriptor,
+                crate::ts::constraints::DESCRIPTOR_ENTRIES,
+            );
         }
         if fields.is_empty() {
             self.rewrite(target);

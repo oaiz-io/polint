@@ -357,7 +357,12 @@ This includes methods extracted from the `value` of an
 For `Object.getOwnPropertyDescriptors`, the analysis groups the map's
 entries together. A method taken from one entry can therefore have the
 mutation effects of another, even after copying or enumerating the map.
-At `handlers[key]()`, reordering the array, setting a symbol property or
+This includes a possible explicit receiver of an extracted `Reflect.set`.
+When `call` or `apply` forwards a writer through a stored argument list,
+the solver considers possible destinations among the elements of the
+list and its nested argument list.
+At `handlers[key]()`, reordering the array, defining a named property
+such as `tag` with `Object.defineProperties`, setting a symbol property or
 changing the iterator preserves known candidates from numeric slots.
 When the receiver may be several arrays, each can contribute candidates
 independently. An array with an unknown element or a value stored under

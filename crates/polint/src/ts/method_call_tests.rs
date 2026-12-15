@@ -776,8 +776,11 @@ handlers[key]();
 }
 
 #[test]
-fn iterator_overrides_do_not_erase_computed_index_candidates() {
+fn unrelated_properties_and_iterator_overrides_keep_computed_index_candidates() {
     for update in [
+        "Object.defineProperties(handlers,{tag:{value:true}})",
+        "const d={tag:{value:true}};Object.defineProperties(handlers,d)",
+        "const d=()=>({tag:{value:true}});Object.defineProperties(handlers,d())",
         "handlers[Symbol.toStringTag]='handlers'",
         "handlers[Symbol('tag')]=true",
         "Object.defineProperty(handlers,Symbol(),{value:1})",

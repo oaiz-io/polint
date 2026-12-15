@@ -967,6 +967,7 @@ function fresh() {}
 export function Alias() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,"\0symbol",{value:fresh});begin();o["\0symbol"]()}}/> }
 export function Distinct() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,Symbol.iterator,{value:fresh});begin();o["\0symbol"]()}}/> }
 export function Inherited() { return <button onClick={()=>{const a=[release,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();begin();a[0]()}}/> }
+export function Copied() { return <button onClick={()=>{const a=[release,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();begin();a[0]()}}/> }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -986,7 +987,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         .into_iter()
         .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
         .collect();
-    assert_eq!(lines, [5, 6, 7, 9, 11]);
+    assert_eq!(lines, [5, 6, 7, 9, 11, 12]);
 }
 
 #[test]
@@ -3170,6 +3171,11 @@ function fresh(){}
 export function replaced(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,"\0symbol",{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
 export function otherKey(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,Symbol.iterator,{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
 export function inherited(){return <button onClick={()=>{const x=1,a=[guard,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
+export function copied(){return <button onClick={()=>{const x=1,a=[guard,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
+export function local(){const o={};o.e=guard(1);if(o.e!=null)return;checked()}
+export function setter(){const o={set e(v){}};o.e=guard(1);if(o.e!=null)return;checked()}
+export function alias(){const o={},p=o;o.e=guard(1);p.e=null;if(o.e!=null)return;checked()}
+export function ignored(){const o={};o.e=guard(1);if(o.other!=null)return;checked()}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3237,6 +3243,12 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "42 Covered",
             "43 Unknown",
             "43 Unknown",
+            "44 Unknown",
+            "44 Unknown",
+            "45 Unknown",
+            "46 Unknown",
+            "47 Unknown",
+            "48 Violation",
         ]
     );
 }
@@ -3452,6 +3464,16 @@ fn copied_computed_properties_and_forwarded_mutators_keep_aliases() {
         "const d={[k]:{value:a}};Object.defineProperties({},{...d}).a.reverse()",
         "const d={a:{value:a}};const {...r}=d;Object.create(null,r).a.reverse()",
         "const key='a',d={[key]:{value:a}};const {...r}=d;Object.defineProperties({},r)[key].reverse()",
+        "const key='a',{...r}={[key]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse()",
+        "const set=Object.getOwnPropertyDescriptors(Reflect).set.value;set(a,0,fresh)",
+        "const read=Object.getOwnPropertyDescriptors;const set=read(Reflect).set.value;set({},0,fresh,a)",
+        "const f=Object.getOwnPropertyDescriptors(Object).assign.value;f(a,[fresh])",
+        "const f=Object.getOwnPropertyDescriptors(Object).defineProperty.value;f(a,0,{value:fresh})",
+        "const args=[null,[a,0,fresh]];Reflect.apply(Function.prototype.apply,Reflect.set,args)",
+        "const args=[null,[{},0,fresh,a]];Reflect.apply(Function.prototype.apply,Reflect.set,args)",
+        "const args=[null,a,0,fresh];Reflect.apply(Function.prototype.call,Reflect.set,args)",
+        "const args=[null,[a,0,fresh]];Reflect.apply(Function.prototype.apply.bind(Reflect.set),null,args)",
+        "const m=Object.getOwnPropertyDescriptors(Array.prototype).reverse.value;Reflect.apply(Function.prototype.apply,m,[a])",
         "const d={z:{a:{value:a}}};const {...r}=d.z;Object.create(null,r).a.reverse()",
         "const mk=m=>Object.create(null,m);mk({a:{value:a}}).a.reverse()",
         "function mk(m){return Object.defineProperties({},m)}mk({a:{value:a}}).a.reverse()",

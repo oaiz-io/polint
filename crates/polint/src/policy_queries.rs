@@ -1310,7 +1310,19 @@ fn checked_error_verdict(
             result_place,
             candidate.site,
         ) {
-            DefinitionReach::Elsewhere => continue,
+            DefinitionReach::Elsewhere => {
+                if index.ts_spans.contains_key(&candidate.body)
+                    && stored_guard_result(
+                        &operations[..branch_position],
+                        predicate,
+                        result_place,
+                        candidate.site,
+                    )
+                {
+                    ambiguous = true;
+                }
+                continue;
+            }
             DefinitionReach::Ambiguous => {
                 ambiguous = true;
                 continue;
@@ -1462,6 +1474,35 @@ fn definition_reaching(
     } else {
         DefinitionReach::Elsewhere
     }
+}
+
+/// A JS property assignment first saves the expression result, then
+/// writes that temporary through the reference. The test can observe
+/// the result, but a setter, conversion or alias can change the read.
+fn stored_guard_result(
+    window: &[&MirOperation],
+    predicate: PlaceId,
+    result_place: PlaceId,
+    site: CallSiteId,
+) -> bool {
+    // Both operations have the assignment span. Their stable IDs can
+    // order either one first, so follow the temporary in either order.
+    window.iter().any(|write| {
+        let MirOperationKind::Assign {
+            place,
+            value: MirValue::Place(temporary),
+            mode: AssignMode::ProjectionMutation,
+        } = write.kind
+        else {
+            return false;
+        };
+        place == predicate
+            && window.iter().any(|definition| {
+                definition.span == write.span
+                    && writes_place(definition, temporary)
+                    && classify_write(definition, result_place, site) == DefinitionReach::FromGuard
+            })
+    })
 }
 
 fn writes_place(operation: &MirOperation, place: PlaceId) -> bool {
