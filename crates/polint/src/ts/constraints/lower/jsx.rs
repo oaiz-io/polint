@@ -49,6 +49,8 @@ impl Lowerer<'_> {
             _ => None,
         };
         let modeled = crate::ts::jsx::is_callsite(opening);
+        // Classic JSX can call a factory defined in this package. It
+        // can mutate props and children even for an intrinsic tag.
         let mut props = None;
         for attr in &opening.attributes {
             let (name, value) = match attr {
@@ -70,7 +72,7 @@ impl Lowerer<'_> {
                 }
                 JSXAttributeItem::SpreadAttribute(spread) => {
                     let value = self.expression(&spread.argument);
-                    self.sink(value);
+                    self.consume(value);
                     for (field, values) in self.spread_fields(value) {
                         if let Some(name) = field.strip_prefix("exact:") {
                             for value in values {
@@ -81,7 +83,7 @@ impl Lowerer<'_> {
                     continue;
                 }
             };
-            self.sink(value);
+            self.consume(value);
             if modeled {
                 self.jsx_prop(site, name, value, &mut props);
             }
@@ -140,7 +142,7 @@ impl Lowerer<'_> {
                 JSXChild::Spread(spread) => self.expression(&spread.expression),
                 JSXChild::Text(_) => continue,
             };
-            self.sink(value);
+            self.consume(value);
         }
         FlowVar::Open
     }

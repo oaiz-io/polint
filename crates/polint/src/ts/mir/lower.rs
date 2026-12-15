@@ -1135,10 +1135,39 @@ fn property_init_function_span(property: &oxc_ast::ast::PropertyDefinition<'_>) 
     oxc_span::Span::new(property.key.span().start, property.span.end)
 }
 
+/// Enum member expressions run in declaration order, including in an
+/// exported enum. Ambient declarations have no runtime initialization.
+fn enum_initializers<'a>(
+    statement: &'a Statement<'a>,
+) -> Option<impl Iterator<Item = &'a Expression<'a>>> {
+    let declaration = match statement {
+        Statement::TSEnumDeclaration(declaration) => declaration,
+        Statement::ExportNamedDeclaration(export) => match &export.declaration {
+            Some(Declaration::TSEnumDeclaration(declaration)) => declaration,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(
+        declaration
+            .body
+            .members
+            .iter()
+            .filter(move |_| !declaration.declare)
+            .filter_map(|member| member.initializer.as_ref()),
+    )
+}
+
 fn collect_anonymous_functions_from_statement<'ast>(
     statement: &'ast Statement<'ast>,
     functions: &mut Vec<TsFunctionCandidate<'ast>>,
 ) {
+    if let Some(initializers) = enum_initializers(statement) {
+        for expression in initializers {
+            collect_anonymous_functions_from_expression(expression, true, functions);
+        }
+        return;
+    }
     match statement {
         Statement::BlockStatement(block) => {
             collect_anonymous_functions_from_statements(&block.body, functions);
@@ -2096,6 +2125,12 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
+        if let Some(initializers) = enum_initializers(statement) {
+            for expression in initializers {
+                self.lower_expression(interner, expression, places, operations, unsupported, false);
+            }
+            return;
+        }
         match statement {
             Statement::BlockStatement(block) => {
                 let scope = self.lexical.len();
@@ -3172,6 +3207,24 @@ impl<'source> FunctionLowering<'source> {
                     },
                     MirStatus::Partial,
                 );
+                // IteratorClose can resume a yield with a return completion.
+                // This bypasses catch and runs every enclosing finalizer.
+                let span = yield_expression.span;
+                let normal = self.control.label();
+                self.push_branch(interner, operations, span, ControlShape::Guard(normal));
+                if !self.control.cleanups.is_empty() {
+                    let resume = self.control.label();
+                    self.jump_out(interner, operations, span, resume, JumpKind::Finally);
+                    self.step(interner, operations, span, Step::Label(resume));
+                }
+                self.push_operation(
+                    interner,
+                    operations,
+                    span,
+                    OperationKindDraft::Return { value: None },
+                    MirStatus::Partial,
+                );
+                self.step(interner, operations, span, Step::Label(normal));
                 // The caller supplies the value when it resumes the generator.
                 Some(self.temporary_shape(places, yield_expression.span))
             }

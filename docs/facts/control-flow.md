@@ -309,10 +309,15 @@ same name. A guard on the inner value does not cover the outer value just
 because the names match. Destructuring assignment returns the original
 right-hand value even if the pattern overwrites its source. Computed keys
 and member destinations in nested patterns run in evaluation order. A default
-initializer can be skipped. Leaving a `for...of` or `for await...of` loop
+initializer can be skipped. Runtime enum member initializers run in
+declaration order and can throw or change the value being checked.
+Leaving a `for...of` or `for await...of` loop
 early can transfer control to an enclosing handler if closing the iterator
 fails. An uncaught failure exits the function before cleanup following the
 loop. A `continue` targeting that same loop keeps the iterator open.
+Closing a generator at a suspended `yield` can return directly through
+enclosing `finally` blocks. A `catch` alone cannot ensure that cleanup
+after the yield runs.
 Advancing an iterator, resuming a suspended operation, reading a property
 or binding, assigning a binding, running class initializers and looking up
 the JSX factory can also fail without a local handler.

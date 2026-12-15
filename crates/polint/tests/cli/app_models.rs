@@ -3524,6 +3524,9 @@ export function optionalOther(){const o={};o.e=guard(1);if(o?.other!=null)return
 export function readonly(){return <button onClick={()=>{const x=1;const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=guard;const e=o.f(x);op(x);if(e!=null)return;checked()}}/>}
 export function setterArg(){return <button onClick={()=>{const x=1,a=[guard,fresh],o=Object.create({set p(v){v.reverse()}});o.p=a;const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
 export function setterThis(){return <button onClick={()=>{const x=1,a=[guard,fresh],o=Object.create({set p(v){this.a.reverse()}});o.a=a;o.p=1;const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
+export function setterCall(){return <button onClick={()=>{const x=1,a=[guard,fresh],o=Object.create({set p(get){get().reverse()}});o.p=()=>a;const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
+export function enumBind(x){guard(x);enum E{A=(x=2)}op(x)}
+export function enumError(x){let e=guard(x);enum E{A=(e=null,0)}if(e!=null)return;checked()}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3606,6 +3609,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "53 Unknown",
             "54 Unknown",
             "54 Unknown",
+            "55 Unknown",
+            "55 Unknown",
+            "56 Unknown",
+            "57 Unknown",
         ]
     );
 }
@@ -3922,6 +3929,11 @@ fn inherited_setters_receive_the_written_value_and_the_actual_receiver() {
         "const set=flag=>flag?v=>v.reverse():()=>{};const p={};Object.defineProperty(p,'x',{set:set(true)});const o=Object.create(p);o.x=[];o.x=a",
         "const set=function(){this.items.reverse()};const p={};Object.defineProperty(p,'x',{set});const o=Object.create(p);o.items=a;o.x=0",
         "class C{set x(v){v.reverse()}}const o=new C();o.x=a",
+        "class C{set x(v){v(a)}}const o=new C();o.x=v=>v.reverse()",
+        "class C{set x(v){v.get().reverse()}}const o=new C();o.x={get:()=>a}",
+        "class C{set x(get){get()().reverse()}}const o=new C();o.x=()=>()=>a",
+        "class C{set x(get){get().reverse()}}const o=new C();o.x=()=>a",
+        "const o=Object.create({set x(get){const alias=get;alias().reverse()}});o.x=()=>a",
         "Object.defineProperty(Object.prototype,'x',{set(v){v.reverse()}});const o={};o.x=a",
         "let k='x';Object.defineProperty(Object.prototype,k,{set(v){v.reverse()}});const o={};o.x=a",
     ] {
@@ -4191,4 +4203,99 @@ const a=[localGuard,fresh];{statement};a[0]();save()
             "{statement} {row:?}"
         );
     }
+}
+
+#[test]
+fn erased_reexports_do_not_hide_runtime_star_exports() {
+    for specifier in [
+        "type {useEffect}",
+        "{type useEffect}",
+        "type *",
+        "type * as Hooks",
+    ] {
+        let barrel = format!(r#"export {specifier} from "react"; export * from "./local";"#);
+        let calls = edges(
+            r#"import * as API from "./index";
+function cb() {}
+export function run(){ (API as any).useEffect(cb); }"#,
+            &[
+                ("index.ts", &barrel),
+                ("local.ts", "export function useEffect(cb) {}"),
+            ],
+        );
+        assert_eq!(calls, ["useEffect Exact PointsTo"], "{specifier}");
+    }
+}
+
+#[test]
+fn enum_initializers_and_generator_closure_can_bypass_calls() {
+    let calls = guard_results(
+        r#"import {save} from "pkg";
+function localGuard(x){} function fail(): never {throw 1}
+export function run(x){try{throw 0}catch{enum E{A=fail()}localGuard(x)}finally{save(x)}}
+export function* events(x){try{try{yield 1}catch{}localGuard(x)}finally{save(x)}}
+"#,
+    );
+    assert_eq!(calls, ["03 Violation", "04 Violation"]);
+    let lines = cleanup_lines(
+        r#"function begin(){} function release(){} function fail(): never {throw 1}
+export function* events(){begin();try{yield 1}catch{}release()}
+export function* closed(){begin();try{yield 1}finally{release()}}
+export function run(){try{throw 1}catch{begin();enum E {A=fail()}release()}}
+export async function* asyncEvents(){begin();try{yield 1}catch{}release()}
+export function* nested(){try{begin();try{yield 1}catch{}}finally{release()}}
+"#,
+    );
+    assert_eq!(lines, [2, 4, 5]);
+    let calls = edges("function init(){return 1} export enum E { A=init() }", &[]);
+    assert_eq!(calls, ["init Exact PointsTo"]);
+}
+
+#[test]
+fn iterator_and_jsx_factory_inputs_can_be_mutated_before_indexed_calls() {
+    for statement in [
+        "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={{a}}/>;",
+        "const React={createElement(t,p){p.a.reverse()}}; <div {...{a}}/>;",
+        "const React={createElement(t,p,c){c.reverse()}}; <div>{a}</div>;",
+        "const rows={*[Symbol.iterator](){yield {a}}}; for(const row of rows)row.a.reverse();",
+        "const rows={a,*[Symbol.iterator](){yield this.a}}; for(const row of rows)row.reverse();",
+        "const React={createElement(t,p){p.a.reverse()}}; <div a={a}/>;",
+        "const rows={*[Symbol.iterator](){yield a}}; for(const row of rows)row.reverse();",
+        "const old=Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator]=function*(){yield a}; try{Array.prototype.reverse.call(...[])}finally{Array.prototype[Symbol.iterator]=old}",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+export function App() {{ const a=[localGuard,fresh];
+{statement} a[0]();save() }}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+}
+
+#[test]
+fn callable_setter_arguments_cannot_establish_a_sanitizer() {
+    let calls = check_rule(
+        r#"function clean(x){return 0} function fresh(x){return x}
+export function App(x=1){return <button onClick={()=>{
+ const token=x, a=[clean,fresh];
+ const o=Object.create({set p(get){get().reverse()}});
+ o.p=()=>a;
+ console.log(a[0](token))
+}}/>}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check a possible barrier", severity = "info")]
+pub(crate) fn boundary(ctx:&mut RuleCtx<'_>, _graph:CallGraph<'_>, data:DataFlow<'_>) -> RuleResult {
+    let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
+    flow.minimum_precision = PolicyPrecision::Heuristic;
+    flow.barriers = BarrierPattern::call_any(["clean"]);
+    for item in data.forbidden(flow) {
+        ctx.report(item.diagnostic(ctx.rule_id(), "unsanitized"));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(calls, ["unsanitized"]);
 }

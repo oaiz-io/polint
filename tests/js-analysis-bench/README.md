@@ -130,6 +130,7 @@ the pull request body, unedited.
 
 ```sh
 make js-bench-compare                          # against the merge-base of HEAD and origin/main
+make js-bench-compare JS_BENCH_ARGS="--dump-timeout 2400"  # allow longer library dumps, including Zod
 make js-bench-compare BASE=<revision>          # against another revision
 POLINT_TS_TYPESCRIPT=<typescript package dir> make js-bench-compare   # adds the typed table
 make js-bench-compare JS_BENCH_ARGS="--only zod,axios --runs 1"       # a quick look; not the report

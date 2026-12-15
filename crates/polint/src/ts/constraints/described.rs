@@ -707,6 +707,7 @@ struct Solve<'a> {
     rewritten: usize,
     /// By token: whether a store marked the object as [`REWRITTEN`].
     rewritten_objects: Vec<bool>,
+    consumed: Vec<usize>,
     /// Receivers of methods that can move existing array elements.
     array_mutations: BTreeSet<usize>,
     computed_stores: BTreeSet<usize>,
@@ -822,6 +823,7 @@ impl<'a> Solve<'a> {
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
+            consumed: Vec::new(),
             array_mutations: BTreeSet::new(),
             computed_stores: BTreeSet::new(),
             outside_inputs: Vec::new(),
@@ -1346,6 +1348,7 @@ impl<'a> Solve<'a> {
                     super::Rewrite::Computed => {
                         self.computed_stores.insert(node);
                     }
+                    super::Rewrite::Consumer => self.consumed.push(node),
                     super::Rewrite::Object => {}
                 }
                 // The store holds nothing: it marks the objects it reaches.
@@ -2982,6 +2985,7 @@ impl<'a> Solve<'a> {
                 self.link_extracted_accessors(receivers, dst, field, inherited);
             }
         }
+        self.link_consumer_writes(&computed_receivers, &mut targets);
         self.link_setter_writes(&prototypes, &computed_receivers);
         drop(computed_receivers);
         for (receiver, src) in insertions {

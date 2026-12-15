@@ -278,6 +278,10 @@ Both kinds of JSX edges describe possible work by the renderer.
 Literal `require` and dynamic imports inside JSX handlers use the same
 module resolution as other calls. A local file selected by a path mapping
 takes precedence over a package model with the same name.
+Type-only re-exports do not select runtime models or shadow runtime
+exports from another module. A JSX factory can mutate its input, even
+on an intrinsic tag. Passing an object as a prop or child can therefore
+weaken later calls through that object even with a read-only factory.
 
 | Model | What a rule can see |
 |---|---|
@@ -398,7 +402,10 @@ independently. An array with an unknown element or a value stored under
 an unknown key can still contribute none. The call remains open.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
-destructuring. Changing an array's prototype through `Object.setPrototypeOf`
+destructuring. A consumer can mutate a yielded object even if the program
+never calls `next` explicitly. The analysis allows that mutation on every
+yield, including when a particular consumer only reads the value.
+Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a
 possible write. Conditional overrides of array mutators and aliases of
@@ -449,8 +456,9 @@ assignments in the same package. A call to
 `__proto__` can expose the same prototype. An inherited getter runs with
 the object being read as its receiver, even on a long prototype chain.
 An inherited setter can mutate the assigned value or a field on the
-receiver. The solver follows both inputs for possible mutations. A computed
-key can make more than one setter relevant.
+receiver. The solver follows both inputs for possible mutations, including
+an object returned by a callback supplied to the setter. A computed key
+can make more than one setter relevant.
 For example, writing a replacement method through `o.constructor.prototype`
 can leave only the original method as a conservative candidate, even when
 writing directly through the class prototype would include the replacement.

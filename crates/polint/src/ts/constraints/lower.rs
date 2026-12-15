@@ -433,6 +433,18 @@ impl Lowerer<'_> {
         self.sink(object);
     }
 
+    /// JSX factories and iterator consumers can run application code
+    /// without an explicit call that binds the values they receive.
+    fn consume(&mut self, value: FlowVar) {
+        if !matches!(
+            value,
+            FlowVar::Prim | FlowVar::Open | FlowVar::Outside | FlowVar::Sink
+        ) {
+            self.flows.rewritten.push((value, Rewrite::Consumer));
+            self.sink(value);
+        }
+    }
+
     /// An actual write through an unknown key can affect any escaped
     /// object if its destination came from outside. Merely losing shape
     /// information about an object literal does not have this effect.
@@ -501,6 +513,11 @@ impl Lowerer<'_> {
             // `for…of`) and calls them with values of its own. A replacement
             // iterator can yield values unrelated to the numeric slots.
             self.open_iteration(base);
+            // A symbol method can run with its holder as the receiver,
+            // for example when an iterator yields this.items.
+            if let FlowVar::Function(span) = src {
+                self.copy(FlowVar::This(span), base);
+            }
             self.sink(src);
         }
         if field.starts_with(GETTER_PREFIX) {
@@ -1366,6 +1383,9 @@ impl Lowerer<'_> {
                 }
             }
             ModuleDeclaration::ExportAllDeclaration(declaration) => {
+                if declaration.export_kind.is_type() {
+                    return;
+                }
                 let request = self.request(
                     declaration.source.value.as_str(),
                     ImportSyntax::Import,
@@ -1400,6 +1420,9 @@ impl Lowerer<'_> {
                 self.store(FlowVar::Namespace, "exact:default".into(), value);
             }
             ModuleDeclaration::ExportNamedDeclaration(declaration) => {
+                if declaration.export_kind.is_type() {
+                    return;
+                }
                 if let Some(inner) = &declaration.declaration {
                     self.declaration(inner);
                     let mut bound = Vec::new();
@@ -1415,6 +1438,9 @@ impl Lowerer<'_> {
                     .as_ref()
                     .map(|source| self.request(source.value.as_str(), ImportSyntax::Import, true));
                 for specifier in &declaration.specifiers {
+                    if specifier.export_kind.is_type() {
+                        continue;
+                    }
                     let value = match request {
                         Some(request) => {
                             self.load(request, format!("exact:{}", specifier.local.name()).into())
@@ -1933,6 +1959,9 @@ impl Lowerer<'_> {
                     if expression.delegate {
                         value = self.iteration_values(value);
                     }
+                    // An implicit iterator call can hand this value to a
+                    // mutating consumer without a visible call to next().
+                    self.consume(value);
                     if let Some(frame) = self.frames.last() {
                         let ret = FlowVar::Return(frame.span);
                         self.store(ret, "$elements".into(), value);

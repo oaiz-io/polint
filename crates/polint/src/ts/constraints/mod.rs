@@ -274,6 +274,8 @@ pub(crate) struct FlowRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rewrite {
     Object,
+    /// An implicit consumer may mutate the value or its reachable fields.
+    Consumer,
     /// A property write with no known key, possibly through outside code.
     Computed,
     ArraySlots,

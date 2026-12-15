@@ -199,6 +199,33 @@ impl Links {
 }
 
 impl Solve<'_> {
+    /// A runtime can hand nested props or fields of a yielded object to
+    /// a mutator. Traverse the heap once across all such inputs, including
+    /// cycles, without merging the inputs into the same points-to set.
+    pub(super) fn link_consumer_writes(
+        &self,
+        aliases: &HashMap<usize, Aliases>,
+        targets: &mut BTreeSet<usize>,
+    ) {
+        if self.consumed.is_empty() {
+            return;
+        }
+        let mut pending = self.consumed.clone();
+        let mut seen = vec![false; self.tokens.len()];
+        while let Some(node) = pending.pop() {
+            targets.insert(node);
+            for token in self.sets[node]
+                .iter()
+                .chain(aliases.get(&node).into_iter().flat_map(|a| a.values.iter()))
+            {
+                if token <= PRIM || std::mem::replace(&mut seen[token as usize], true) {
+                    continue;
+                }
+                self.effect_slots(token, self.dynamic_value, &mut pending);
+            }
+        }
+    }
+
     /// An assignment can invoke a setter on the receiver or one of its
     /// prototypes. Propagate both inputs for mutation effects only. A
     /// setter on an implicit prototype has no allocation token, so it
@@ -246,6 +273,7 @@ impl Solve<'_> {
                 .filter(|&token| token > PRIM)
         };
         let mut active = HashSet::new();
+        let mut inputs = Vec::new();
         for (&src, &(this, value)) in &self.setter_inputs {
             for token in receivers(src) {
                 let Token::Function(file, span) = self.tokens[token as usize] else {
@@ -257,6 +285,12 @@ impl Solve<'_> {
                 ] {
                     if let Some(&dst) = self.index.get(&(file as usize, param)) {
                         self.accessor_effects.insert((input, dst));
+                        // Follow calls inside identified setter bodies. The
+                        // effect-only set can include arbitrary functions
+                        // from a computed descriptor.
+                        if self.sets[src].contains(token) {
+                            inputs.push(dst);
+                        }
                         active.insert(src);
                     }
                 }
@@ -316,6 +350,59 @@ impl Solve<'_> {
                     }
                     self.accessor_effects.insert((base, this));
                     self.accessor_effects.insert((store.src, value));
+                }
+            }
+        }
+        self.link_setter_calls(inputs, aliases);
+    }
+
+    /// The setter can invoke the supplied value or a method on its
+    /// receiver. Follow local copies, projections and chained calls.
+    /// These links carry effects only, never a proven call target.
+    fn link_setter_calls(&mut self, mut inputs: Vec<usize>, aliases: &HashMap<usize, Aliases>) {
+        use super::{FlowVar, Token};
+        let mut visited = HashSet::new();
+        while let Some(node) = inputs.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            inputs.extend(self.successors[node].iter().copied().filter(|&dst| {
+                matches!(
+                    self.vars[dst],
+                    Some((_, FlowVar::Local(_) | FlowVar::Temp(_)))
+                )
+            }));
+            inputs.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+            let Some(values) = aliases.get(&node) else {
+                continue;
+            };
+            for call in &self.calls_by_callee[node] {
+                inputs.push(call.result);
+                for token in values.values.iter() {
+                    let Token::Function(file, span) = self.tokens[token as usize] else {
+                        continue;
+                    };
+                    let var = |v| self.index.get(&(file as usize, v)).copied();
+                    if let Some(ret) = var(FlowVar::Return(span)) {
+                        self.accessor_effects.insert((ret, call.result));
+                    }
+                    if let (Some(receiver), Some(this)) = (call.receiver, var(FlowVar::This(span)))
+                    {
+                        self.accessor_effects.insert((receiver, this));
+                    }
+                    for pos in 0..self.functions.get(&(file, span)).copied().unwrap_or(0) {
+                        if let Some(param) = var(FlowVar::Param(span, pos)) {
+                            self.accessor_effects.extend(
+                                call.candidates(usize::from(pos))
+                                    .iter()
+                                    .map(|&arg| (arg, param)),
+                            );
+                        }
+                    }
+                    if let Some(rest) = var(FlowVar::Rest(span)) {
+                        self.accessor_effects
+                            .extend(call.arguments.iter().map(|&arg| (arg, rest)));
+                    }
                 }
             }
         }
