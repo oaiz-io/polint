@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use super::FileId;
+use super::{FileId, ReferenceFact, StableKeyInterner};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct DenseFileIndex {
@@ -70,7 +70,7 @@ impl DenseFileIndex {
 }
 
 #[derive(Debug, Clone, Default)]
-enum FilePositions {
+pub(super) enum FilePositions {
     #[default]
     Empty,
     Contiguous(Range<usize>),
@@ -91,7 +91,7 @@ impl FilePositions {
         Self::Sparse(indexes)
     }
 
-    fn push(&mut self, index: usize) {
+    pub(super) fn push(&mut self, index: usize) {
         *self = match std::mem::take(self) {
             Self::Empty => Self::Contiguous(index..index + 1),
             Self::Contiguous(mut range) if range.end == index => {
@@ -111,7 +111,15 @@ impl FilePositions {
         };
     }
 
-    fn iter(&self) -> FilePositionIter<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Contiguous(range) => range.len(),
+            Self::Sparse(indexes) => indexes.len(),
+        }
+    }
+
+    pub(super) fn iter(&self) -> FilePositionIter<'_> {
         match self {
             Self::Empty => FilePositionIter::Empty,
             Self::Contiguous(range) => FilePositionIter::Contiguous(range.clone()),
@@ -120,7 +128,7 @@ impl FilePositions {
     }
 }
 
-enum FilePositionIter<'a> {
+pub(super) enum FilePositionIter<'a> {
     Empty,
     Contiguous(Range<usize>),
     Sparse(std::slice::Iter<'a, usize>),
@@ -216,6 +224,55 @@ impl DenseIdIndex {
     }
 }
 
+/// Computes the dense lookup-table capacity needed to address both `base`
+/// dense IDs and any sparse IDs present in `ids`, ignoring IDs that overflow
+/// `usize`.
+pub(super) fn max_dense_id(base: usize, ids: impl Iterator<Item = u64>) -> usize {
+    let mut max_len = base;
+    for id in ids {
+        if let Ok(index) = usize::try_from(id)
+            && let Some(needed) = index.checked_add(1)
+        {
+            max_len = max_len.max(needed);
+        }
+    }
+    max_len
+}
+
+/// Deterministic ordering for per-file reference lookups across both full and
+/// thin databases.
+///
+/// Primary ordering is by `ReferenceId`, avoiding stable-key resolution unless
+/// two facts share the same ID, in which case ties break by name, primary span,
+/// and stable key text.
+pub(super) fn compare_references(
+    interner: &StableKeyInterner,
+    left: &ReferenceFact,
+    right: &ReferenceFact,
+) -> Ordering {
+    left.id
+        .cmp(&right.id)
+        .then_with(|| left.name.as_str().cmp(right.name.as_str()))
+        .then_with(|| {
+            let left_span = left
+                .primary_span
+                .as_ref()
+                .map(|span| (span.start_byte, span.end_byte))
+                .unwrap_or((u32::MAX, u32::MAX));
+            let right_span = right
+                .primary_span
+                .as_ref()
+                .map(|span| (span.start_byte, span.end_byte))
+                .unwrap_or((u32::MAX, u32::MAX));
+            left_span.cmp(&right_span)
+        })
+        .then_with(|| {
+            let left_key = interner.resolve(left.stable_key);
+            let right_key = interner.resolve(right.stable_key);
+            left_key.as_ref().cmp(right_key.as_ref())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +363,76 @@ mod tests {
         assert_eq!(index.get(4, &facts), Some(&(4, "four")));
         assert_eq!(index.get(2, &facts), None);
         assert_eq!(index.get(u64::MAX, &facts), None);
+    }
+
+    #[test]
+    fn max_dense_id_grows_for_sparse_ids_and_ignores_overflow() {
+        assert_eq!(max_dense_id(3, std::iter::empty()), 3);
+        assert_eq!(max_dense_id(3, [0, 2].into_iter()), 3);
+        assert_eq!(max_dense_id(2, [1, 17, u64::MAX].into_iter()), 18);
+    }
+
+    #[test]
+    fn compare_references_orders_by_id_then_tie_breakers() {
+        use super::super::{
+            Language, ReferenceId, ReferenceKind, Span, SymbolNamespace, SymbolPrecision,
+            SymbolResolutionStatus,
+        };
+
+        let interner = StableKeyInterner::default();
+        let file = FileId::from_raw(0);
+        let make_ref = |id: u64, name: &str, start: Option<u32>, key: &str| {
+            ReferenceFact::new(
+                ReferenceId::from_raw(id),
+                Language::TypeScript,
+                name.to_string(),
+                name.to_string(),
+                ReferenceKind::Read,
+                SymbolNamespace::Value,
+                Some(file),
+                None,
+                None,
+                None,
+                start.map(|byte| Span::new(file, byte, byte + 1, 1, 1, 1, 2)),
+                None,
+                Vec::new(),
+                interner.intern(key.to_string()),
+                SymbolResolutionStatus::Unresolved,
+                SymbolPrecision::Unresolved,
+            )
+        };
+
+        let mut refs = [
+            make_ref(2, "alpha", Some(1), "k1"),
+            make_ref(1, "beta", Some(1), "k1"),
+            make_ref(1, "alpha", None, "k0"),
+            make_ref(1, "alpha", Some(5), "k2"),
+            make_ref(1, "alpha", Some(5), "k1"),
+            make_ref(1, "alpha", Some(2), "k9"),
+        ];
+        refs.sort_by(|left, right| compare_references(&interner, left, right));
+
+        let ordered = refs
+            .iter()
+            .map(|r| {
+                (
+                    r.id.raw(),
+                    r.name.as_str(),
+                    r.primary_span.as_ref().map(|span| span.start_byte),
+                    interner.resolve(r.stable_key),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered,
+            vec![
+                (1, "alpha", Some(2), std::sync::Arc::from("k9")),
+                (1, "alpha", Some(5), std::sync::Arc::from("k1")),
+                (1, "alpha", Some(5), std::sync::Arc::from("k2")),
+                (1, "alpha", None, std::sync::Arc::from("k0")),
+                (1, "beta", Some(1), std::sync::Arc::from("k1")),
+                (2, "alpha", Some(1), std::sync::Arc::from("k1")),
+            ]
+        );
     }
 }

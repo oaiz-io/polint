@@ -105,10 +105,10 @@ use crate::ts::types::facts::{
 };
 use crate::ts::types::store::{TS_TYPES_STORE_FAMILY, TsTypesStore};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::fact_index::{DenseFileIndex, DenseIdIndex};
+use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references, max_dense_id};
 use super::fact_store::{
     ACCESS_PATH_STORE_FAMILY, ADAPTATION_STORE_FAMILY, ALIAS_STORE_FAMILY, AdaptationFactStore,
     CALL_STORE_FAMILY, CFG_STORE_FAMILY, CfgFactStore, DATA_FLOW_STORE_FAMILY, DOMAIN_STORE_FAMILY,
@@ -137,6 +137,7 @@ use super::lang::Language;
 use super::metadata::*;
 use super::review::ReviewChangeset;
 use super::span::Span;
+use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
 use super::{
     CALLS_PROVIDER_ID, CFG_PROVIDER_ID, CYCLOMATIC_COMPLEXITY_METRIC_NAME, ENTRYPOINTS_PROVIDER_ID,
     FUNCTION_SIZE_METRIC_NAME, GO_SYNTAX_PROVIDER_ID, METRICS_PROVIDER_ID,
@@ -144,110 +145,30 @@ use super::{
     SEMANTIC_MIR_PROVIDER_ID, SYMBOL_GRAPH_PROVIDER_ID, TS_SYNTAX_PROVIDER_ID,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct FactViewIndexes {
-    functions_by_file: DenseFileIndex,
-    imports_by_file: DenseFileIndex,
-    resolved_imports_by_file: DenseFileIndex,
-    module_node_by_file: DenseIdIndex,
-    branches_by_file: DenseFileIndex,
-    tests_by_file: DenseFileIndex,
-    function_metrics_by_file: DenseFileIndex,
-    complexity_metrics_by_file: DenseFileIndex,
-    file_metric_by_file: DenseIdIndex,
-    function_metric_by_function: DenseIdIndex,
-    complexity_metric_by_function: DenseIdIndex,
-    symbols_by_file: DenseFileIndex,
-    definitions_by_file: DenseFileIndex,
-    references_by_file: DenseFileIndex,
-    ts_components_by_file: DenseFileIndex,
-    ts_classes_by_file: DenseFileIndex,
-    string_literals_by_file: DenseFileIndex,
-    jsx_attributes_by_file: DenseFileIndex,
-    go_types_by_file: DenseFileIndex,
-}
-
-impl FactViewIndexes {
-    fn build(db: &AnalysisDb) -> Self {
-        let file_count = db.files().len();
-        let function_count = db
-            .functions()
-            .len()
-            .max(db.function_metrics().len())
-            .max(db.complexity_metrics().len());
-        Self {
-            functions_by_file: DenseFileIndex::build(file_count, db.functions(), |fact| {
-                Some(fact.file)
-            }),
-            imports_by_file: DenseFileIndex::build(file_count, db.imports(), |fact| {
-                Some(fact.file)
-            }),
-            resolved_imports_by_file: DenseFileIndex::build(
-                file_count,
-                db.resolved_imports(),
-                |fact| Some(fact.from_file),
-            ),
-            module_node_by_file: DenseIdIndex::build(file_count, db.module_nodes(), |node| {
-                node.file.map(|file| u64::from(file.raw()))
-            }),
-            branches_by_file: DenseFileIndex::build(file_count, db.branches(), |fact| {
-                Some(fact.file)
-            }),
-            tests_by_file: DenseFileIndex::build(file_count, db.tests(), |fact| Some(fact.file)),
-            function_metrics_by_file: DenseFileIndex::build(
-                file_count,
-                db.function_metrics(),
-                |fact| Some(fact.file),
-            ),
-            complexity_metrics_by_file: DenseFileIndex::build(
-                file_count,
-                db.complexity_metrics(),
-                |fact| Some(fact.file),
-            ),
-            file_metric_by_file: DenseIdIndex::build(file_count, db.file_metrics(), |fact| {
-                Some(u64::from(fact.file.raw()))
-            }),
-            function_metric_by_function: DenseIdIndex::build(
-                function_count,
-                db.function_metrics(),
-                |fact| Some(fact.function.raw()),
-            ),
-            complexity_metric_by_function: DenseIdIndex::build(
-                function_count,
-                db.complexity_metrics(),
-                |fact| Some(fact.function.raw()),
-            ),
-            symbols_by_file: DenseFileIndex::build(file_count, db.symbols(), |fact| fact.file),
-            definitions_by_file: DenseFileIndex::build(file_count, db.definitions(), |fact| {
-                fact.file
-            }),
-            references_by_file: DenseFileIndex::build_sorted_by(
-                file_count,
-                db.references(),
-                |fact| fact.file,
-                |left, right| left.id.cmp(&right.id),
-            ),
-            ts_components_by_file: DenseFileIndex::build(file_count, db.ts_components(), |fact| {
-                Some(fact.file)
-            }),
-            ts_classes_by_file: DenseFileIndex::build(file_count, db.ts_classes(), |fact| {
-                Some(fact.file)
-            }),
-            string_literals_by_file: DenseFileIndex::build(
-                file_count,
-                db.string_literals(),
-                |fact| Some(fact.file),
-            ),
-            jsx_attributes_by_file: DenseFileIndex::build(
-                file_count,
-                db.jsx_attributes(),
-                |fact| Some(fact.file),
-            ),
-            go_types_by_file: DenseFileIndex::build(file_count, db.go_types(), |fact| {
-                Some(fact.file)
-            }),
-        }
-    }
+    functions_by_file: OnceLock<DenseFileIndex>,
+    imports_by_file: OnceLock<DenseFileIndex>,
+    resolved_imports_by_file: OnceLock<DenseFileIndex>,
+    module_node_by_file: OnceLock<DenseIdIndex>,
+    branches_by_file: OnceLock<DenseFileIndex>,
+    tests_by_file: OnceLock<DenseFileIndex>,
+    related_go_tests: OnceLock<GoRelatedTestsIndex>,
+    function_metrics_by_file: OnceLock<DenseFileIndex>,
+    complexity_metrics_by_file: OnceLock<DenseFileIndex>,
+    file_metric_by_file: OnceLock<DenseIdIndex>,
+    function_metric_by_function: OnceLock<DenseIdIndex>,
+    complexity_metric_by_function: OnceLock<DenseIdIndex>,
+    symbols_by_file: OnceLock<DenseFileIndex>,
+    definitions_by_file: OnceLock<DenseFileIndex>,
+    references_by_file: OnceLock<DenseFileIndex>,
+    ts_components_by_file: OnceLock<DenseFileIndex>,
+    ts_classes_by_file: OnceLock<DenseFileIndex>,
+    string_literals_by_file: OnceLock<DenseFileIndex>,
+    jsx_attributes_by_file: OnceLock<DenseFileIndex>,
+    go_types_by_file: OnceLock<DenseFileIndex>,
+    call_graph: OnceLock<CallGraphIndex>,
+    go_types: OnceLock<GoTypesIndex>,
 }
 
 #[derive(Debug)]
@@ -257,9 +178,7 @@ pub struct AnalysisDb {
     pub(crate) fact_meta: FactMetaStore,
     /// Provider-owned stores keyed by primary [`FactFamily`]. Iteration stays ordered.
     pub(crate) fact_stores: BTreeMap<FactFamily, FactStoreEntry>,
-    fact_view_indexes: OnceLock<FactViewIndexes>,
-    call_graph_index: OnceLock<crate::core::view_index::CallGraphIndex>,
-    go_types_index: OnceLock<crate::core::view_index::GoTypesIndex>,
+    fact_view_indexes: OnceLock<Box<FactViewIndexes>>,
     pub(crate) path_contexts: Option<crate::path_context::PathContextIndex>,
     /// Diff-to-target-ref facts, injected by the host for `polint review`.
     ///
@@ -299,8 +218,6 @@ impl Clone for AnalysisDb {
             fact_meta: self.fact_meta.clone(),
             fact_stores: self.fact_stores.clone(),
             fact_view_indexes: self.fact_view_indexes.clone(),
-            call_graph_index: self.call_graph_index.clone(),
-            go_types_index: self.go_types_index.clone(),
             path_contexts: self.path_contexts.clone(),
             changeset: self.changeset.clone(),
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
@@ -439,8 +356,6 @@ impl Default for AnalysisDb {
             fact_meta: FactMetaStore::default(),
             fact_stores,
             fact_view_indexes: OnceLock::new(),
-            call_graph_index: OnceLock::new(),
-            go_types_index: OnceLock::new(),
             path_contexts: None,
             changeset: None,
             deferred_syntax_metadata: Vec::new(),
@@ -804,29 +719,24 @@ impl AnalysisDb {
 
     pub(crate) fn invalidate_fact_view_indexes(&mut self) {
         let _ = self.fact_view_indexes.take();
-        let _ = self.call_graph_index.take();
-        let _ = self.go_types_index.take();
     }
 
     /// The call-graph view's index, built on first use.
-    pub(crate) fn call_graph_index(&self) -> &crate::core::view_index::CallGraphIndex {
-        self.call_graph_index
-            .get_or_init(|| crate::core::view_index::CallGraphIndex::build(self))
+    pub(crate) fn call_graph_index(&self) -> &CallGraphIndex {
+        self.fact_view_indexes()
+            .call_graph
+            .get_or_init(|| CallGraphIndex::build(self))
     }
 
     /// The Go type view's index, built on first use.
-    pub(crate) fn go_types_index(&self) -> &crate::core::view_index::GoTypesIndex {
-        self.go_types_index
-            .get_or_init(|| crate::core::view_index::GoTypesIndex::build(self))
+    pub(crate) fn go_types_index(&self) -> &GoTypesIndex {
+        self.fact_view_indexes()
+            .go_types
+            .get_or_init(|| GoTypesIndex::build(self))
     }
 
     fn fact_view_indexes(&self) -> &FactViewIndexes {
-        self.fact_view_indexes
-            .get_or_init(|| FactViewIndexes::build(self))
-    }
-
-    fn finalize_fact_view_indexes(&mut self) {
-        self.fact_view_indexes = OnceLock::from(FactViewIndexes::build(self));
+        self.fact_view_indexes.get_or_init(Box::default)
     }
 
     /// Injects diff-to-target-ref facts for `polint review`.
@@ -3804,9 +3714,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &FunctionFact> + '_ {
+        let functions = self.functions();
         self.fact_view_indexes()
             .functions_by_file
-            .facts(file, self.functions())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), functions, |fact| Some(fact.file))
+            })
+            .facts(file, functions)
     }
 
     pub fn go_types(&self) -> &[GoTypeDeclFact] {
@@ -3817,9 +3731,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &GoTypeDeclFact> + '_ {
+        let go_types = self.go_types();
         self.fact_view_indexes()
             .go_types_by_file
-            .facts(file, self.go_types())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), go_types, |fact| Some(fact.file))
+            })
+            .facts(file, go_types)
     }
 
     pub fn imports(&self) -> &[ImportFact] {
@@ -3827,9 +3745,13 @@ impl AnalysisDb {
     }
 
     pub(crate) fn imports_for_file(&self, file: FileId) -> impl Iterator<Item = &ImportFact> + '_ {
+        let imports = self.imports();
         self.fact_view_indexes()
             .imports_by_file
-            .facts(file, self.imports())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), imports, |fact| Some(fact.file))
+            })
+            .facts(file, imports)
     }
 
     pub fn resolved_imports(&self) -> &[ResolvedImportFact] {
@@ -3840,9 +3762,15 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ResolvedImportFact> + '_ {
+        let resolved_imports = self.resolved_imports();
         self.fact_view_indexes()
             .resolved_imports_by_file
-            .facts(file, self.resolved_imports())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), resolved_imports, |fact| {
+                    Some(fact.from_file)
+                })
+            })
+            .facts(file, resolved_imports)
     }
 
     pub fn module_nodes(&self) -> &[ModuleNode] {
@@ -3850,9 +3778,15 @@ impl AnalysisDb {
     }
 
     pub(crate) fn module_node_for_file(&self, file: FileId) -> Option<&ModuleNode> {
+        let module_nodes = self.module_nodes();
         self.fact_view_indexes()
             .module_node_by_file
-            .get(u64::from(file.raw()), self.module_nodes())
+            .get_or_init(|| {
+                DenseIdIndex::build(self.files().len(), module_nodes, |node| {
+                    node.file.map(|file| u64::from(file.raw()))
+                })
+            })
+            .get(u64::from(file.raw()), module_nodes)
     }
 
     pub fn module_edges(&self) -> &[ModuleEdge] {
@@ -4022,9 +3956,11 @@ impl AnalysisDb {
     }
 
     pub(crate) fn symbols_for_file(&self, file: FileId) -> impl Iterator<Item = &SymbolFact> + '_ {
+        let symbols = self.symbols();
         self.fact_view_indexes()
             .symbols_by_file
-            .facts(file, self.symbols())
+            .get_or_init(|| DenseFileIndex::build(self.files().len(), symbols, |fact| fact.file))
+            .facts(file, symbols)
     }
 
     pub fn definitions(&self) -> &[DefinitionFact] {
@@ -4035,9 +3971,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &DefinitionFact> + '_ {
+        let definitions = self.definitions();
         self.fact_view_indexes()
             .definitions_by_file
-            .facts(file, self.definitions())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), definitions, |fact| fact.file)
+            })
+            .facts(file, definitions)
     }
 
     pub fn references(&self) -> &[ReferenceFact] {
@@ -4068,9 +4008,19 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ReferenceFact> + '_ {
+        let references = self.references();
         self.fact_view_indexes()
             .references_by_file
-            .facts(file, self.references())
+            .get_or_init(|| {
+                let interner = &self.stable_keys;
+                DenseFileIndex::build_sorted_by(
+                    self.files().len(),
+                    references,
+                    |fact| fact.file,
+                    |left, right| compare_references(interner, left, right),
+                )
+            })
+            .facts(file, references)
     }
 
     pub fn branches(&self) -> &[BranchObligation] {
@@ -4081,9 +4031,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &BranchObligation> + '_ {
+        let branches = self.branches();
         self.fact_view_indexes()
             .branches_by_file
-            .facts(file, self.branches())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), branches, |fact| Some(fact.file))
+            })
+            .facts(file, branches)
     }
 
     pub fn tests(&self) -> &[TestFact] {
@@ -4091,9 +4045,30 @@ impl AnalysisDb {
     }
 
     pub(crate) fn tests_for_file(&self, file: FileId) -> impl Iterator<Item = &TestFact> + '_ {
+        let tests = self.tests();
         self.fact_view_indexes()
             .tests_by_file
-            .facts(file, self.tests())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), tests, |fact| Some(fact.file))
+            })
+            .facts(file, tests)
+    }
+
+    pub(crate) fn related_go_tests_for_file(&self, file: FileId) -> Vec<&TestFact> {
+        let Some(source_file) = self.file(file) else {
+            return Vec::new();
+        };
+        if source_file.language != Language::Go {
+            return Vec::new();
+        }
+        let source_path = Path::new(&source_file.relative_path);
+        if is_go_test_file_path(source_path) {
+            return self.tests_for_file(file).collect();
+        }
+        self.fact_view_indexes()
+            .related_go_tests
+            .get_or_init(|| GoRelatedTestsIndex::build(self))
+            .related_for_source_file(file, source_path.parent(), self.tests())
     }
 
     pub fn coverage(&self) -> &[CoverageFact] {
@@ -4105,9 +4080,15 @@ impl AnalysisDb {
     }
 
     pub(crate) fn file_metric_for_file(&self, file: FileId) -> Option<&FileMetricFact> {
+        let file_metrics = self.file_metrics();
         self.fact_view_indexes()
             .file_metric_by_file
-            .get(u64::from(file.raw()), self.file_metrics())
+            .get_or_init(|| {
+                DenseIdIndex::build(self.files().len(), file_metrics, |fact| {
+                    Some(u64::from(fact.file.raw()))
+                })
+            })
+            .get(u64::from(file.raw()), file_metrics)
     }
 
     pub fn function_metrics(&self) -> &[FunctionMetricFact] {
@@ -4118,18 +4099,30 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &FunctionMetricFact> + '_ {
+        let function_metrics = self.function_metrics();
         self.fact_view_indexes()
             .function_metrics_by_file
-            .facts(file, self.function_metrics())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), function_metrics, |fact| Some(fact.file))
+            })
+            .facts(file, function_metrics)
     }
 
     pub(crate) fn function_metric_for_function(
         &self,
         function: FunctionId,
     ) -> Option<&FunctionMetricFact> {
+        let function_metrics = self.function_metrics();
         self.fact_view_indexes()
             .function_metric_by_function
-            .get(function.raw(), self.function_metrics())
+            .get_or_init(|| {
+                let count = max_dense_id(
+                    self.functions().len(),
+                    function_metrics.iter().map(|fact| fact.function.raw()),
+                );
+                DenseIdIndex::build(count, function_metrics, |fact| Some(fact.function.raw()))
+            })
+            .get(function.raw(), function_metrics)
     }
 
     pub fn complexity_metrics(&self) -> &[ComplexityMetricFact] {
@@ -4140,18 +4133,32 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ComplexityMetricFact> + '_ {
+        let complexity_metrics = self.complexity_metrics();
         self.fact_view_indexes()
             .complexity_metrics_by_file
-            .facts(file, self.complexity_metrics())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), complexity_metrics, |fact| {
+                    Some(fact.file)
+                })
+            })
+            .facts(file, complexity_metrics)
     }
 
     pub(crate) fn complexity_metric_for_function(
         &self,
         function: FunctionId,
     ) -> Option<&ComplexityMetricFact> {
+        let complexity_metrics = self.complexity_metrics();
         self.fact_view_indexes()
             .complexity_metric_by_function
-            .get(function.raw(), self.complexity_metrics())
+            .get_or_init(|| {
+                let count = max_dense_id(
+                    self.functions().len(),
+                    complexity_metrics.iter().map(|fact| fact.function.raw()),
+                );
+                DenseIdIndex::build(count, complexity_metrics, |fact| Some(fact.function.raw()))
+            })
+            .get(function.raw(), complexity_metrics)
     }
 
     pub fn ts_components(&self) -> &[TsComponentFact] {
@@ -4162,9 +4169,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &TsComponentFact> + '_ {
+        let ts_components = self.ts_components();
         self.fact_view_indexes()
             .ts_components_by_file
-            .facts(file, self.ts_components())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), ts_components, |fact| Some(fact.file))
+            })
+            .facts(file, ts_components)
     }
 
     pub fn ts_classes(&self) -> &[TsClassFact] {
@@ -4175,9 +4186,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &TsClassFact> + '_ {
+        let ts_classes = self.ts_classes();
         self.fact_view_indexes()
             .ts_classes_by_file
-            .facts(file, self.ts_classes())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), ts_classes, |fact| Some(fact.file))
+            })
+            .facts(file, ts_classes)
     }
 
     pub fn string_literals(&self) -> &[StringLiteralFact] {
@@ -4188,9 +4203,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &StringLiteralFact> + '_ {
+        let string_literals = self.string_literals();
         self.fact_view_indexes()
             .string_literals_by_file
-            .facts(file, self.string_literals())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), string_literals, |fact| Some(fact.file))
+            })
+            .facts(file, string_literals)
     }
 
     pub fn jsx_attributes(&self) -> &[JsxAttributeFact] {
@@ -4201,9 +4220,13 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &JsxAttributeFact> + '_ {
+        let jsx_attributes = self.jsx_attributes();
         self.fact_view_indexes()
             .jsx_attributes_by_file
-            .facts(file, self.jsx_attributes())
+            .get_or_init(|| {
+                DenseFileIndex::build(self.files().len(), jsx_attributes, |fact| Some(fact.file))
+            })
+            .facts(file, jsx_attributes)
     }
 
     pub fn path_for(&self, file: FileId) -> String {
@@ -4665,7 +4688,6 @@ impl AnalysisDb {
 
     pub(crate) fn finish_all_fact_meta_insertions(&mut self) {
         self.fact_meta.finish_all_insertions();
-        self.finalize_fact_view_indexes();
     }
 
     fn package_metadata(
@@ -6851,5 +6873,490 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
 
     fn replace_normalized_type_value_alias_facts(&mut self, output: TypeValueAliasOutput) {
         AnalysisDb::replace_normalized_type_value_alias_facts(self, output);
+    }
+}
+
+#[cfg(test)]
+mod lazy_index_tests {
+    use super::*;
+    use crate::analysis_api::FactDatabase;
+    use crate::core::{
+        DefinitionId, GoTypeDeclKind, ModuleNodeKind, ReferenceId, ReferenceKind,
+        ResolutionPrecision, ResolutionStatus, SymbolKind, SymbolNamespace, SymbolPrecision,
+        SymbolResolutionStatus,
+    };
+
+    fn sample_span(file: FileId) -> Span {
+        Span::point(file, 1, 1)
+    }
+
+    #[test]
+    fn finish_all_fact_meta_insertions_finalizes_metadata_without_building_view_indexes() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\nfunc Charge() {}\n".to_string(),
+        );
+        let go_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\nfunc TestCharge() {}\n".to_string(),
+        );
+        let function = db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "Charge".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+        db.push_import(ImportFact::new(
+            ImportId::from_raw(0),
+            go_file,
+            None,
+            "fmt".to_string(),
+            sample_span(go_file),
+            Language::Go,
+        ));
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestCharge".to_string(),
+            sample_span(go_test),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        db.replace_metric_facts(
+            vec![FileMetricFact::new(go_file, Language::Go, 2, 2, 34, 1)],
+            vec![FunctionMetricFact::new(
+                function,
+                go_file,
+                "Charge".to_string(),
+                sample_span(go_file),
+                Language::Go,
+                1,
+                16,
+            )],
+            vec![ComplexityMetricFact::new(
+                function,
+                go_file,
+                "Charge".to_string(),
+                sample_span(go_file),
+                Language::Go,
+                1,
+            )],
+        );
+
+        db.finish_all_fact_meta_insertions();
+
+        assert!(db.missing_fact_metadata().is_empty());
+        assert!(db.fact_view_indexes.get().is_none());
+    }
+
+    #[test]
+    fn querying_one_fact_view_builds_only_that_index() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let go_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let ts_file = db.add_file(
+            PathBuf::from("src/web/app.ts"),
+            "src/web/app.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+        db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "Charge".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestCharge".to_string(),
+            sample_span(go_test),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+
+        // Non-Go and missing files short-circuit before creating any index container.
+        assert!(db.related_go_tests_for_file(ts_file).is_empty());
+        assert!(
+            db.related_go_tests_for_file(FileId::from_raw(999))
+                .is_empty()
+        );
+        assert!(db.fact_view_indexes.get().is_none());
+
+        assert_eq!(db.functions_for_file(go_file).count(), 1);
+        let indexes = db
+            .fact_view_indexes
+            .get()
+            .expect("index table initialized on first indexed query");
+        assert!(indexes.functions_by_file.get().is_some());
+        assert!(indexes.imports_by_file.get().is_none());
+        assert!(indexes.resolved_imports_by_file.get().is_none());
+        assert!(indexes.module_node_by_file.get().is_none());
+        assert!(indexes.branches_by_file.get().is_none());
+        assert!(indexes.tests_by_file.get().is_none());
+        assert!(indexes.related_go_tests.get().is_none());
+        assert!(indexes.function_metrics_by_file.get().is_none());
+        assert!(indexes.complexity_metrics_by_file.get().is_none());
+        assert!(indexes.file_metric_by_file.get().is_none());
+        assert!(indexes.function_metric_by_function.get().is_none());
+        assert!(indexes.complexity_metric_by_function.get().is_none());
+        assert!(indexes.symbols_by_file.get().is_none());
+        assert!(indexes.definitions_by_file.get().is_none());
+        assert!(indexes.references_by_file.get().is_none());
+        assert!(indexes.ts_components_by_file.get().is_none());
+        assert!(indexes.ts_classes_by_file.get().is_none());
+        assert!(indexes.string_literals_by_file.get().is_none());
+        assert!(indexes.jsx_attributes_by_file.get().is_none());
+        assert!(indexes.go_types_by_file.get().is_none());
+        assert!(indexes.call_graph.get().is_none());
+        assert!(indexes.go_types.get().is_none());
+
+        // Production Go file builds only `related_go_tests`, not `tests_by_file`.
+        assert_eq!(db.related_go_tests_for_file(go_file).len(), 1);
+        assert!(indexes.related_go_tests.get().is_some());
+        assert!(indexes.tests_by_file.get().is_none());
+
+        // Test Go file builds `tests_by_file`.
+        assert_eq!(db.related_go_tests_for_file(go_test).len(), 1);
+        assert!(indexes.tests_by_file.get().is_some());
+    }
+
+    #[test]
+    fn mutations_invalidate_lazy_indexes_and_prevent_stale_reads() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let go_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+
+        let f0 = db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "First".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+        assert_eq!(db.functions_for_file(go_file).count(), 1);
+        assert!(db.fact_view_indexes.get().is_some());
+
+        // push_function invalidates and exposes new function immediately.
+        let _f1 = db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "Second".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(
+            db.functions_for_file(go_file)
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["First", "Second"]
+        );
+
+        // push_test invalidates related_go_tests and tests_by_file.
+        assert!(db.related_go_tests_for_file(go_file).is_empty());
+        assert!(db.tests_for_file(go_test).next().is_none());
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestPayment".to_string(),
+            sample_span(go_test),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(
+            db.related_go_tests_for_file(go_file)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestPayment"]
+        );
+
+        // add_file invalidates so a newly added companion file is indexed.
+        let extra_test = db.add_file(
+            PathBuf::from("src/payments/extra_test.go"),
+            "src/payments/extra_test.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        assert!(db.fact_view_indexes.get().is_none());
+        db.push_test(TestFact::new(
+            extra_test,
+            None,
+            "TestExtra".to_string(),
+            sample_span(extra_test),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        assert_eq!(
+            db.related_go_tests_for_file(go_file)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestPayment", "TestExtra"]
+        );
+
+        // push_go_type invalidates go_types_by_file.
+        assert_eq!(db.go_types_for_file(go_file).count(), 0);
+        db.push_go_type(GoTypeDeclFact::new(
+            go_file,
+            sample_span(go_file),
+            Some("Charge".to_string()),
+            GoTypeDeclKind::Struct,
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+            0,
+        ));
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(db.go_types_for_file(go_file).count(), 1);
+
+        // replace_metric_facts invalidates metric indexes, including sparse IDs.
+        assert!(db.function_metric_for_function(f0).is_none());
+        let sparse_fn = FunctionId::from_raw(17);
+        db.replace_metric_facts(
+            vec![FileMetricFact::new(go_file, Language::Go, 1, 1, 16, 1)],
+            vec![FunctionMetricFact::new(
+                sparse_fn,
+                go_file,
+                "Sparse".to_string(),
+                sample_span(go_file),
+                Language::Go,
+                1,
+                10,
+            )],
+            vec![ComplexityMetricFact::new(
+                sparse_fn,
+                go_file,
+                "Sparse".to_string(),
+                sample_span(go_file),
+                Language::Go,
+                7,
+            )],
+        );
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(
+            db.function_metric_for_function(sparse_fn)
+                .map(|m| m.name.as_str()),
+            Some("Sparse")
+        );
+        assert_eq!(
+            db.complexity_metric_for_function(sparse_fn)
+                .map(|m| m.cyclomatic_complexity),
+            Some(7)
+        );
+
+        // replace_module_graph_facts invalidates module_node_by_file and resolved_imports_by_file.
+        assert!(db.module_node_for_file(go_file).is_none());
+        db.replace_module_graph_facts(
+            vec![ResolvedImportFact::new(
+                ResolvedImportId::from_raw(0),
+                ImportId::from_raw(0),
+                go_file,
+                Some(ModuleNodeId::from_raw(0)),
+                ResolutionStatus::Resolved,
+                ResolutionPrecision::ExactFile,
+                None,
+            )],
+            vec![ModuleNode::new(
+                ModuleNodeId::from_raw(0),
+                ModuleNodeKind::File,
+                "src/payments/payment.go".to_string(),
+                Some(go_file),
+                None,
+                Some(Language::Go),
+            )],
+            Vec::new(),
+        );
+        assert!(db.fact_view_indexes.get().is_none());
+        assert!(db.module_node_for_file(go_file).is_some());
+        assert_eq!(db.resolved_imports_for_file(go_file).count(), 1);
+
+        // replace_symbol_graph_facts invalidates symbols/definitions/references indexes.
+        assert_eq!(db.references_for_file(go_file).count(), 0);
+        let interner = db.stable_key_interner();
+        let sym = SymbolId::from_raw(10);
+        db.replace_symbol_graph_facts(
+            vec![SymbolFact::new(
+                sym,
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                SymbolKind::Function,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(sample_span(go_file)),
+                true,
+                interner.intern("go|payments|Charge".to_string()),
+                SymbolPrecision::ExactLocal,
+            )],
+            vec![DefinitionFact::new(
+                DefinitionId::from_raw(1),
+                sym,
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                crate::core::DefinitionKind::Declaration,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(sample_span(go_file)),
+                true,
+                true,
+                interner.intern("go|payments|def|Charge".to_string()),
+                SymbolPrecision::ExactLocal,
+            )],
+            vec![ReferenceFact::new(
+                ReferenceId::from_raw(1),
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                ReferenceKind::Call,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(sample_span(go_file)),
+                Some(sym),
+                Vec::new(),
+                interner.intern("go|payments|ref|Charge".to_string()),
+                SymbolResolutionStatus::Resolved,
+                SymbolPrecision::ExactLocal,
+            )],
+        );
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(db.symbols_for_file(go_file).count(), 1);
+        assert_eq!(db.definitions_for_file(go_file).count(), 1);
+        assert_eq!(db.references_for_file(go_file).count(), 1);
+
+        // restore_file_facts invalidates indexes.
+        let cached = CachedFileFacts {
+            imports: vec![ImportFact::new(
+                ImportId::from_raw(0),
+                go_file,
+                None,
+                "context".to_string(),
+                sample_span(go_file),
+                Language::Go,
+            )],
+            ..CachedFileFacts::default()
+        };
+        assert_eq!(db.imports_for_file(go_file).count(), 0);
+        db.restore_file_facts(go_file, cached);
+        assert!(db.fact_view_indexes.get().is_none());
+        assert_eq!(db.imports_for_file(go_file).count(), 1);
+
+        // FactDatabase::store_mut invalidates call_graph and go_types indexes too.
+        let _ = db.call_graph_index();
+        let _ = db.go_types_index();
+        assert!(db.fact_view_indexes.get().is_some());
+        let _ = FactDatabase::store_mut(&mut db, GO_SYNTAX_STORE_FAMILY);
+        assert!(db.fact_view_indexes.get().is_none());
+    }
+
+    #[test]
+    fn cloned_db_invalidates_independently_from_original() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "Original".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+        assert_eq!(db.functions_for_file(go_file).count(), 1);
+
+        let mut cloned = db.clone();
+        cloned.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "AddedOnClone".to_string(),
+            sample_span(go_file),
+            Language::Go,
+            false,
+            true,
+            1,
+            Vec::new(),
+        ));
+
+        assert_eq!(
+            db.functions_for_file(go_file)
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Original"]
+        );
+        assert_eq!(
+            cloned
+                .functions_for_file(go_file)
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Original", "AddedOnClone"]
+        );
     }
 }

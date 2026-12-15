@@ -682,45 +682,7 @@ impl<'a> GoTests<'a> {
 
     /// Returns Go tests related to a source file.
     pub fn related_for_file(self, file: FileId) -> Vec<&'a TestFact> {
-        let Some(source_file) = self.db.file(file) else {
-            return Vec::new();
-        };
-        if source_file.language != Language::Go {
-            return Vec::new();
-        }
-
-        let source_path = std::path::Path::new(&source_file.relative_path);
-        let source_name = source_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-
-        if source_name.ends_with("_test.go") {
-            return self.for_file(file).collect();
-        }
-
-        let source_dir = source_path.parent();
-        self.db
-            .tests()
-            .iter()
-            .filter(|test| {
-                if test.file == file {
-                    return true;
-                }
-                let Some(test_file) = self.db.file(test.file) else {
-                    return false;
-                };
-                if test_file.language != Language::Go {
-                    return false;
-                }
-                let test_path = std::path::Path::new(&test_file.relative_path);
-                let test_name = test_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                test_name.ends_with("_test.go") && test_path.parent() == source_dir
-            })
-            .collect()
+        self.db.related_go_tests_for_file(file)
     }
 }
 
@@ -2440,5 +2402,548 @@ mod tests {
         assert_eq!(legacy.status(), ChangeStatus::Deleted);
         assert!(legacy.is_deleted());
         assert!(legacy.lines().is_empty());
+    }
+
+    #[test]
+    fn lazy_fact_view_indexes_handle_empty_inputs_and_sparse_ids() {
+        let empty = AnalysisDb::new();
+        let missing_file = FileId::from_raw(0);
+        let missing_fn = FunctionId::from_raw(0);
+
+        assert_eq!(Functions::build(&empty).for_file(missing_file).count(), 0);
+        assert_eq!(Imports::build(&empty).for_file(missing_file).count(), 0);
+        assert_eq!(
+            ResolvedImports::build(&empty)
+                .for_file(missing_file)
+                .count(),
+            0
+        );
+        assert!(
+            ModuleGraphFacts::build(&empty)
+                .node_for_file(missing_file)
+                .is_none()
+        );
+        assert_eq!(
+            BranchObligations::build(&empty)
+                .for_file(missing_file)
+                .count(),
+            0
+        );
+        assert_eq!(GoTests::build(&empty).for_file(missing_file).count(), 0);
+        assert!(
+            GoTests::build(&empty)
+                .related_for_file(missing_file)
+                .is_empty()
+        );
+        assert!(FileMetrics::build(&empty).get(missing_file).is_none());
+        assert_eq!(
+            FunctionMetrics::build(&empty)
+                .for_file(missing_file)
+                .count(),
+            0
+        );
+        assert!(FunctionMetrics::build(&empty).get(missing_fn).is_none());
+        assert_eq!(
+            ComplexityMetrics::build(&empty)
+                .for_file(missing_file)
+                .count(),
+            0
+        );
+        assert!(ComplexityMetrics::build(&empty).get(missing_fn).is_none());
+        assert_eq!(Symbols::build(&empty).for_file(missing_file).count(), 0);
+        assert_eq!(
+            Symbols::build(&empty)
+                .definitions_in_file(missing_file)
+                .count(),
+            0
+        );
+        assert_eq!(References::build(&empty).for_file(missing_file).count(), 0);
+        assert_eq!(
+            TsComponents::build(&empty).for_file(missing_file).count(),
+            0
+        );
+        assert_eq!(TsClasses::build(&empty).for_file(missing_file).count(), 0);
+        assert_eq!(
+            StringLiterals::build(&empty).for_file(missing_file).count(),
+            0
+        );
+        assert_eq!(
+            JsxAttributes::build(&empty).for_file(missing_file).count(),
+            0
+        );
+        assert_eq!(GoTypeDecls::build(&empty).for_file(missing_file).count(), 0);
+
+        // Sparse function IDs above `functions().len()` and overflowing IDs.
+        let mut db = AnalysisDb::new();
+        let file = db.add_file(
+            PathBuf::from("src/sparse.go"),
+            "src/sparse.go".to_string(),
+            "package sparse\nfunc sparse() {}\n".to_string(),
+        );
+        let span = Span::point(file, 2, 1);
+        let sparse_fn = FunctionId::from_raw(17);
+        let invalid_fn = FunctionId::from_raw(u64::MAX);
+        let invalid_file = FileId::from_raw(u32::MAX);
+        db.replace_metric_facts(
+            vec![
+                FileMetricFact::new(file, Language::Go, 2, 2, 32, 1),
+                FileMetricFact::new(invalid_file, Language::Go, 1, 1, 1, 0),
+            ],
+            vec![
+                FunctionMetricFact::new(
+                    sparse_fn,
+                    file,
+                    "sparse".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    1,
+                    16,
+                ),
+                FunctionMetricFact::new(
+                    invalid_fn,
+                    file,
+                    "invalid".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    1,
+                    1,
+                ),
+            ],
+            vec![
+                ComplexityMetricFact::new(
+                    sparse_fn,
+                    file,
+                    "sparse".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    5,
+                ),
+                ComplexityMetricFact::new(
+                    invalid_fn,
+                    file,
+                    "invalid".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    1,
+                ),
+            ],
+        );
+
+        let interner = db.stable_key_interner();
+        db.replace_symbol_graph_facts(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                ReferenceFact::new(
+                    ReferenceId::from_raw(7),
+                    Language::Go,
+                    "beta".to_string(),
+                    "beta".to_string(),
+                    ReferenceKind::Read,
+                    SymbolNamespace::Value,
+                    Some(file),
+                    None,
+                    None,
+                    None,
+                    Some(Span::new(file, 10, 14, 1, 11, 1, 15)),
+                    None,
+                    Vec::new(),
+                    interner.intern("ref|beta".to_string()),
+                    SymbolResolutionStatus::Unresolved,
+                    SymbolPrecision::Unresolved,
+                ),
+                ReferenceFact::new(
+                    ReferenceId::from_raw(7),
+                    Language::Go,
+                    "alpha".to_string(),
+                    "alpha".to_string(),
+                    ReferenceKind::Read,
+                    SymbolNamespace::Value,
+                    Some(file),
+                    None,
+                    None,
+                    None,
+                    Some(Span::new(file, 2, 7, 1, 3, 1, 8)),
+                    None,
+                    Vec::new(),
+                    interner.intern("ref|alpha".to_string()),
+                    SymbolResolutionStatus::Unresolved,
+                    SymbolPrecision::Unresolved,
+                ),
+                ReferenceFact::new(
+                    ReferenceId::from_raw(2),
+                    Language::Go,
+                    "first".to_string(),
+                    "first".to_string(),
+                    ReferenceKind::Read,
+                    SymbolNamespace::Value,
+                    Some(file),
+                    None,
+                    None,
+                    None,
+                    Some(span),
+                    None,
+                    Vec::new(),
+                    interner.intern("ref|first".to_string()),
+                    SymbolResolutionStatus::Unresolved,
+                    SymbolPrecision::Unresolved,
+                ),
+            ],
+        );
+
+        assert!(FileMetrics::build(&db).get(file).is_some());
+        assert!(FileMetrics::build(&db).get(invalid_file).is_none());
+        assert_eq!(
+            FunctionMetrics::build(&db)
+                .get(sparse_fn)
+                .map(|m| m.name.as_str()),
+            Some("sparse")
+        );
+        assert!(FunctionMetrics::build(&db).get(invalid_fn).is_none());
+        assert_eq!(
+            ComplexityMetrics::build(&db)
+                .get(sparse_fn)
+                .map(|m| m.cyclomatic_complexity),
+            Some(5)
+        );
+        assert!(ComplexityMetrics::build(&db).get(invalid_fn).is_none());
+        assert_eq!(
+            References::build(&db)
+                .for_file(file)
+                .map(|r| (r.id.raw(), r.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(2, "first"), (7, "alpha"), (7, "beta")]
+        );
+    }
+
+    #[test]
+    fn lazy_fact_view_indexes_handle_simultaneous_first_access() {
+        let mut db = AnalysisDb::new();
+        let go_file = db.add_file(
+            PathBuf::from("src/payments/payment.go"),
+            "src/payments/payment.go".to_string(),
+            "package payments\nfunc Charge() {}\n".to_string(),
+        );
+        let go_test = db.add_file(
+            PathBuf::from("src/payments/payment_test.go"),
+            "src/payments/payment_test.go".to_string(),
+            "package payments\nfunc TestCharge() {}\n".to_string(),
+        );
+        let ts_file = db.add_file(
+            PathBuf::from("src/web/app.tsx"),
+            "src/web/app.tsx".to_string(),
+            "export class Box {}\n".to_string(),
+        );
+        let go_span = Span::point(go_file, 1, 1);
+        let test_span = Span::point(go_test, 1, 1);
+        let ts_span = Span::point(ts_file, 1, 1);
+
+        let go_fn = db.push_function(FunctionFact::new(
+            FunctionId::from_raw(0),
+            go_file,
+            "Charge".to_string(),
+            go_span.clone(),
+            Language::Go,
+            false,
+            true,
+            2,
+            Vec::new(),
+        ));
+        db.push_import(ImportFact::new(
+            crate::core::ImportId::from_raw(0),
+            go_file,
+            None,
+            "fmt".to_string(),
+            go_span.clone(),
+            Language::Go,
+        ));
+        db.push_branch(BranchObligation::new(
+            crate::core::BranchId::from_raw(0),
+            Some(go_fn),
+            go_file,
+            go_span.clone(),
+            "err != nil".to_string(),
+            "true".to_string(),
+            true,
+            "branch".to_string(),
+        ));
+        db.push_test(TestFact::new(
+            go_test,
+            None,
+            "TestChargeCompanion".to_string(),
+            test_span,
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        db.push_test(TestFact::new(
+            go_file,
+            Some(go_fn),
+            "TestChargeInline".to_string(),
+            go_span.clone(),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        db.push_ts_component(TsComponentFact::new(
+            ts_file,
+            None,
+            "App".to_string(),
+            ts_span.clone(),
+        ));
+        db.push_ts_class(TsClassFact::new(
+            ts_file,
+            "Box".to_string(),
+            ts_span.clone(),
+            true,
+            true,
+        ));
+        db.push_string_literal(StringLiteralFact::new(
+            ts_file,
+            "hello".to_string(),
+            ts_span.clone(),
+            Language::Tsx,
+        ));
+        db.push_jsx_attribute(JsxAttributeFact::new(
+            ts_file,
+            "aria-label".to_string(),
+            Some("hello".to_string()),
+            ts_span,
+        ));
+        db.replace_metric_facts(
+            vec![FileMetricFact::new(go_file, Language::Go, 2, 2, 34, 1)],
+            vec![FunctionMetricFact::new(
+                go_fn,
+                go_file,
+                "Charge".to_string(),
+                go_span.clone(),
+                Language::Go,
+                1,
+                16,
+            )],
+            vec![ComplexityMetricFact::new(
+                go_fn,
+                go_file,
+                "Charge".to_string(),
+                go_span.clone(),
+                Language::Go,
+                2,
+            )],
+        );
+        let interner = db.stable_key_interner();
+        let sym = SymbolId::from_raw(1);
+        db.replace_symbol_graph_facts(
+            vec![SymbolFact::new(
+                sym,
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                SymbolKind::Function,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(go_span.clone()),
+                true,
+                interner.intern("go|payments|Charge".to_string()),
+                SymbolPrecision::ExactLocal,
+            )],
+            vec![DefinitionFact::new(
+                DefinitionId::from_raw(1),
+                sym,
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                DefinitionKind::Declaration,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(go_span.clone()),
+                true,
+                true,
+                interner.intern("go|payments|def|Charge".to_string()),
+                SymbolPrecision::ExactLocal,
+            )],
+            vec![ReferenceFact::new(
+                ReferenceId::from_raw(1),
+                Language::Go,
+                "Charge".to_string(),
+                "payments.Charge".to_string(),
+                ReferenceKind::Call,
+                SymbolNamespace::Value,
+                Some(go_file),
+                None,
+                None,
+                None,
+                Some(go_span),
+                Some(sym),
+                Vec::new(),
+                interner.intern("go|payments|ref|Charge".to_string()),
+                SymbolResolutionStatus::Resolved,
+                SymbolPrecision::ExactLocal,
+            )],
+        );
+        db.finish_all_fact_meta_insertions();
+
+        let thread_count = 8;
+        let barrier = std::sync::Barrier::new(thread_count);
+        std::thread::scope(|scope| {
+            let db_ref = &db;
+            let barrier_ref = &barrier;
+            for _ in 0..thread_count {
+                scope.spawn(move || {
+                    barrier_ref.wait();
+                    assert_eq!(
+                        Functions::build(db_ref)
+                            .for_file(go_file)
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["Charge"]
+                    );
+                    assert_eq!(
+                        Imports::build(db_ref)
+                            .for_file(go_file)
+                            .map(|i| i.path.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["fmt"]
+                    );
+                    assert_eq!(
+                        BranchObligations::build(db_ref).for_file(go_file).count(),
+                        1
+                    );
+                    assert_eq!(
+                        GoTests::build(db_ref)
+                            .related_for_file(go_file)
+                            .into_iter()
+                            .map(|t| t.name.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["TestChargeCompanion", "TestChargeInline"]
+                    );
+                    assert_eq!(
+                        GoTests::build(db_ref)
+                            .related_for_file(go_test)
+                            .into_iter()
+                            .map(|t| t.name.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["TestChargeCompanion"]
+                    );
+                    assert_eq!(
+                        FileMetrics::build(db_ref)
+                            .get(go_file)
+                            .map(|m| m.function_count),
+                        Some(1)
+                    );
+                    assert_eq!(
+                        FunctionMetrics::build(db_ref)
+                            .get(go_fn)
+                            .map(|m| m.name.as_str()),
+                        Some("Charge")
+                    );
+                    assert_eq!(
+                        ComplexityMetrics::build(db_ref)
+                            .get(go_fn)
+                            .map(|m| m.cyclomatic_complexity),
+                        Some(2)
+                    );
+                    assert_eq!(Symbols::build(db_ref).for_file(go_file).count(), 1);
+                    assert_eq!(
+                        Symbols::build(db_ref).definitions_in_file(go_file).count(),
+                        1
+                    );
+                    assert_eq!(References::build(db_ref).for_file(go_file).count(), 1);
+                    assert_eq!(TsComponents::build(db_ref).for_file(ts_file).count(), 1);
+                    assert_eq!(TsClasses::build(db_ref).for_file(ts_file).count(), 1);
+                    assert_eq!(StringLiterals::build(db_ref).for_file(ts_file).count(), 1);
+                    assert_eq!(JsxAttributes::build(db_ref).for_file(ts_file).count(), 1);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn go_tests_related_for_file_reflects_mutations_in_database_order() {
+        let mut db = AnalysisDb::new();
+        let prod = db.add_file(
+            PathBuf::from("src/orders/order.go"),
+            "src/orders/order.go".to_string(),
+            "package orders\n".to_string(),
+        );
+        let test_a = db.add_file(
+            PathBuf::from("src/orders/a_test.go"),
+            "src/orders/a_test.go".to_string(),
+            "package orders\n".to_string(),
+        );
+        db.push_test(TestFact::new(
+            test_a,
+            None,
+            "TestA1".to_string(),
+            Span::point(test_a, 1, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+        db.push_test(TestFact::new(
+            prod,
+            None,
+            "TestInline".to_string(),
+            Span::point(prod, 1, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+
+        assert_eq!(
+            GoTests::build(&db)
+                .related_for_file(prod)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestA1", "TestInline"]
+        );
+
+        let test_b = db.add_file(
+            PathBuf::from("src/orders/b_test.go"),
+            "src/orders/b_test.go".to_string(),
+            "package orders\n".to_string(),
+        );
+        db.push_test(TestFact::new(
+            test_b,
+            None,
+            "TestB1".to_string(),
+            Span::point(test_b, 1, 1),
+            Vec::new(),
+            1,
+            0,
+            Vec::new(),
+            0,
+        ));
+
+        assert_eq!(
+            GoTests::build(&db)
+                .related_for_file(prod)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestA1", "TestInline", "TestB1"]
+        );
+        assert_eq!(
+            GoTests::build(&db)
+                .related_for_file(test_b)
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TestB1"]
+        );
     }
 }
