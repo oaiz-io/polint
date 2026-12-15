@@ -268,21 +268,25 @@ impl SharedSyntax {
         verify_private_dir_metadata(facts, &facts_dir.metadata().ok()?).ok()?;
         let root_dir = facts_dir.create_private_child_dir(version_name).ok()?;
         verify_private_dir_metadata(&location.root, &root_dir.metadata().ok()?).ok()?;
-        let store = Self {
+        let gate = Self::open_gate(&location, &root_dir)?;
+        retention::bootstrap_empty_gate(&location, &root_dir, gate)?;
+        Some(Self {
             location,
             root_dir,
             written: AtomicU64::new(0),
-        };
-        store.gate()?;
-        Some(store)
+        })
+    }
+
+    fn open_gate(location: &Location, root_dir: &VerifiedDir) -> Option<File> {
+        verify_private_dir_metadata(&location.root, &root_dir.metadata().ok()?).ok()?;
+        let gate = root_dir.open_private_append_file("gate").ok()?;
+        let metadata = gate.metadata().ok()?;
+        verify_gate_metadata(&location.root.join("gate"), &metadata)?;
+        Some(gate)
     }
 
     fn gate(&self) -> Option<File> {
-        verify_private_dir_metadata(&self.location.root, &self.root_dir.metadata().ok()?).ok()?;
-        let gate = self.root_dir.open_private_append_file("gate").ok()?;
-        let metadata = gate.metadata().ok()?;
-        verify_gate_metadata(&self.location.root.join("gate"), &metadata)?;
-        Some(gate)
+        Self::open_gate(&self.location, &self.root_dir)
     }
 
     fn batch(&self, category: &str) -> Option<Batch<'_>> {
