@@ -19,6 +19,13 @@ pub(super) fn charge(bytes: u64) -> u64 {
     bytes.max(1).div_ceil(4096).saturating_mul(4096)
 }
 
+pub(super) fn encode_header(seconds: u64, total_bytes: u64) -> [u8; 16] {
+    let mut header = [0_u8; 16];
+    header[..8].copy_from_slice(&seconds.to_le_bytes());
+    header[8..].copy_from_slice(&total_bytes.to_le_bytes());
+    header
+}
+
 fn is_id(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -260,6 +267,40 @@ fn due(gate: &mut File, now: u64, budget: u64) -> io::Result<bool> {
     Ok(last > now || now - last >= DAY.as_secs() || values.fold(0, u64::saturating_add) > budget)
 }
 
+pub(super) fn bootstrap_empty_gate(
+    location: &Location,
+    root_dir: &VerifiedDir,
+    mut gate: File,
+) -> Option<()> {
+    if gate.metadata().ok()?.len() != 0 {
+        return Some(());
+    }
+    if gate.try_lock().is_err() {
+        return Some(());
+    }
+    let metadata = gate.metadata().ok()?;
+    if metadata.len() != 0 {
+        return Some(());
+    }
+    super::verify_gate_metadata(&location.root.join("gate"), &metadata)?;
+    if !same_dir_identity(&location.root, root_dir) || !root_dir.child_file_matches("gate", &gate) {
+        return None;
+    }
+    if !root_dir.contains_only_entry("gate") {
+        return Some(());
+    }
+    let Some(seconds) = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+    else {
+        return Some(());
+    };
+    let header = encode_header(seconds, 0);
+    let _ = gate.write_all(&header);
+    Some(())
+}
+
 impl SharedSyntax {
     pub(super) fn maintain(&self) -> Option<()> {
         let mut gate = self.gate()?;
@@ -287,9 +328,7 @@ impl SharedSyntax {
                 now,
             )
             .ok()?;
-            let mut header = [0_u8; 16];
-            header[..8].copy_from_slice(&seconds.to_le_bytes());
-            header[8..].copy_from_slice(&total.to_le_bytes());
+            let header = encode_header(seconds, total);
             gate.set_len(0).ok()?;
             gate.write_all(&header).ok()?;
         }

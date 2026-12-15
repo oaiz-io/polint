@@ -140,10 +140,92 @@ fn records(family: &Path, category: &str) -> BTreeMap<PathBuf, u64> {
         .unwrap()
         .map(|record| {
             let record = record.unwrap();
+            let name = record.file_name();
+            let name = name.to_str().unwrap();
+            assert!(
+                !name.starts_with(".polint-btmp-"),
+                "abandoned temporary file in {category}: {name}"
+            );
             assert_eq!(record.path().extension().unwrap(), "bin");
             (record.path(), record.metadata().unwrap().ino())
         })
         .collect()
+}
+
+fn records_if_present(family: &Path, category: &str) -> BTreeMap<PathBuf, u64> {
+    if family.join(category).exists() {
+        records(family, category)
+    } else {
+        BTreeMap::new()
+    }
+}
+
+fn two_branch_fixture() -> (Worktrees, PathBuf, String, String) {
+    let trees = Worktrees::new();
+    let family = trees.family(&trees.primary);
+    write_file(
+        &trees.linked.join("src/app.ts"),
+        "export function changed() { return 7 }\n",
+    );
+    write_file(
+        &trees.linked.join("src/main.go"),
+        "package main\nfunc changed() {}\n",
+    );
+    let original = trees.sample(&trees.primary, true);
+    let edited = trees.sample(&trees.linked, true);
+    assert_ne!(original, edited);
+    assert!(
+        original.contains("main.go") && original.contains("app.ts"),
+        "{original}"
+    );
+    assert!(
+        edited.contains("main.go") && edited.contains("app.ts") && edited.contains("changed"),
+        "{edited}"
+    );
+    (trees, family, original, edited)
+}
+
+fn run_parallel_waves(trees: &Worktrees, original: &str, edited: &str) {
+    for workers in [8, 4] {
+        let barrier = std::sync::Barrier::new(workers);
+        std::thread::scope(|scope| {
+            for index in 0..workers {
+                let (repo, expected) = if index % 2 == 0 {
+                    (&trees.primary, original)
+                } else {
+                    (&trees.linked, edited)
+                };
+                let fixture = trees;
+                let start = &barrier;
+                scope.spawn(move || {
+                    start.wait();
+                    assert_eq!(fixture.sample(repo, false), expected);
+                });
+            }
+        });
+    }
+}
+
+fn init_empty_shared_store(family: &Path) -> PathBuf {
+    let root = family.parent().unwrap();
+    let facts = root.parent().unwrap();
+    let user_cache = facts.parent().unwrap();
+    let cache_base = user_cache.parent().unwrap();
+    fs::create_dir_all(cache_base).unwrap();
+    for dir in [user_cache, facts, root] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let gate = root.join("gate");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = [0_u8; 16];
+    header[..8].copy_from_slice(&now_secs.to_le_bytes());
+    fs::write(&gate, header).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o600)).unwrap();
+    gate
 }
 
 #[test]
@@ -189,40 +271,29 @@ fn linked_rule_hosts_reuse_both_languages_and_repair_corruption() {
 
 #[test]
 fn branches_coexist_across_parallel_reads_and_publication() {
-    let trees = Worktrees::new();
-    let family = trees.family(&trees.primary);
-    write_file(
-        &trees.linked.join("src/app.ts"),
-        "export function changed() { return 7 }\n",
-    );
-    write_file(
-        &trees.linked.join("src/main.go"),
-        "package main\nfunc changed() {}\n",
-    );
-    let original = trees.sample(&trees.primary, true);
-    let edited = trees.sample(&trees.linked, true);
-    assert_ne!(original, edited);
-    for workers in [8, 4] {
-        let barrier = std::sync::Barrier::new(workers);
-        std::thread::scope(|scope| {
-            for index in 0..workers {
-                let (repo, expected) = if index % 2 == 0 {
-                    (&trees.primary, &original)
-                } else {
-                    (&trees.linked, &edited)
-                };
-                let fixture = &trees;
-                let start = &barrier;
-                scope.spawn(move || {
-                    start.wait();
-                    assert_eq!(&fixture.sample(repo, false), expected);
-                });
-            }
-        });
-    }
+    let (trees, family, original, edited) = two_branch_fixture();
+    assert!(!family.parent().unwrap().exists());
+
+    // Genuine cold start with no prewarming: every worker must produce exact
+    // branch-isolated results while contending for bootstrap and publication.
+    run_parallel_waves(&trees, &original, &edited);
+
+    let gate = family.parent().unwrap().join("gate");
+    assert!(gate.is_file());
+    assert!(fs::metadata(&gate).unwrap().len() >= 16);
+
+    let burst_layers = records_if_present(&family, "layers");
+    let burst_files = records_if_present(&family, "analysis");
+    assert!(!burst_layers.is_empty() && burst_layers.len() <= 4);
+    assert!(burst_files.len() <= 4);
+
+    // Quiescent runs converge to all four layer snapshots and reuse them cleanly
+    // across alternating branches even if best-effort file caching contended.
+    assert_eq!(trees.sample(&trees.primary, false), original);
+    assert_eq!(trees.sample(&trees.linked, false), edited);
     let generations = records(&family, "layers");
     assert_eq!(generations.len(), 4);
-    assert_eq!(records(&family, "analysis").len(), 4);
+    assert!(records_if_present(&family, "analysis").len() <= 4);
     for (repo, expected) in [
         (&trees.primary, &original),
         (&trees.linked, &edited),
@@ -231,13 +302,56 @@ fn branches_coexist_across_parallel_reads_and_publication() {
         assert_eq!(&trees.sample(repo, false), expected);
         assert_eq!(records(&family, "layers"), generations);
     }
+}
+
+#[test]
+fn parallel_branches_publish_exact_records_when_maintenance_is_deferred() {
+    let (trees, family, original, edited) = two_branch_fixture();
+    let gate = init_empty_shared_store(&family);
+    assert_eq!(
+        trees.status(&trees.primary)["shared_syntax"]["family_files"],
+        0
+    );
+
+    // Hold a shared lease across the parallel waves so concurrent readers and
+    // writers race freely without exclusive maintenance interrupting batches.
+    let lease = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
+    lease.try_lock_shared().unwrap();
+    run_parallel_waves(&trees, &original, &edited);
+    drop(lease);
+
+    let generations = records(&family, "layers");
     let files = records(&family, "analysis");
+    assert_eq!(generations.len(), 4);
+    assert_eq!(files.len(), 4);
+    for (repo, expected) in [
+        (&trees.primary, &original),
+        (&trees.linked, &edited),
+        (&trees.primary, &original),
+    ] {
+        assert_eq!(&trees.sample(repo, false), expected);
+        assert_eq!(records(&family, "layers"), generations);
+        assert_eq!(records(&family, "analysis"), files);
+    }
+
+    // Remove every layer snapshot and verify both branches reconstruct their
+    // Go and TypeScript layers while preserving all four per-file inodes.
     for path in generations.keys() {
         fs::remove_file(path).unwrap();
     }
     assert_eq!(trees.sample(&trees.primary, false), original);
     assert_eq!(records(&family, "analysis"), files);
     assert_eq!(records(&family, "layers").len(), 2);
+
+    assert_eq!(trees.sample(&trees.linked, false), edited);
+    assert_eq!(records(&family, "analysis"), files);
+    let reconstructed = records(&family, "layers");
+    assert_eq!(reconstructed.len(), 4);
+    assert!(reconstructed.keys().eq(generations.keys()));
 }
 
 #[test]
