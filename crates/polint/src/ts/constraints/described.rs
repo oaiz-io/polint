@@ -603,6 +603,7 @@ struct Solve<'a> {
     initial_indices: HashSet<(Tok, usize)>,
     /// Reads that may pick a writer from the receiver's element union.
     indexed_reads: Vec<(Tok, usize, usize)>,
+    indirect_reads: BTreeSet<(Tok, usize)>,
     /// By field: whether a function has it without storing it: a member of
     /// the built-in prototypes, or a field the rows do not name.
     function_builtin: Vec<bool>,
@@ -717,6 +718,7 @@ impl<'a> Solve<'a> {
             getter_slots: HashMap::new(),
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
+            indirect_reads: BTreeSet::new(),
             function_builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
@@ -1729,6 +1731,21 @@ impl<'a> Solve<'a> {
         {
             let parents: Vec<Tok> = self.sets[proto].iter().collect();
             for parent in parents {
+                // An untouched constructor prototype contributes no
+                // alternative to an own method installed by an initializer.
+                if !found.holders.is_empty()
+                    && matches!(
+                        self.tokens[parent as usize],
+                        Token::Object(_, Obj::Prototype(_))
+                    )
+                    && !self.stored.contains(&(parent, field))
+                    && !self.slots.contains_key(&(parent, self.proto))
+                    && !self.slots.contains_key(&(parent, self.copied))
+                    && !self.rewritten_objects[parent as usize]
+                    && !self.outside_writes(parent)
+                {
+                    continue;
+                }
                 let inherited = self.walk(parent, field, depth + 1, path);
                 found.holders.extend(&inherited.holders);
                 found.unknown |= inherited.unknown;
@@ -2366,6 +2383,7 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
         let dynamic = self.dynamic_sources();
+        let reads_before = self.indirect_reads.len();
         while let Some((node, kind)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
@@ -2437,6 +2455,24 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::ReflectApply => applied.push(call),
+                    Intrinsic::ReflectGet => {
+                        // An indirect Reflect.get loses the key. Its result
+                        // can still carry a writer or a mutable object.
+                        for &argument in call.candidates(0) {
+                            for token in self.sets[argument].iter() {
+                                if token != UNKNOWN
+                                    && token != PRIM
+                                    && self.indirect_reads.insert((token, call.result))
+                                {
+                                    self.indexed_reads.push((
+                                        token,
+                                        self.callee_elements,
+                                        call.result,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     Intrinsic::SetReceiver(position) => targets.extend(call.candidates(position)),
                     Intrinsic::Set | Intrinsic::PropertyWrite => {
                         // Reflect.set can use an explicit receiver. After
@@ -2535,7 +2571,7 @@ impl<'a> Solve<'a> {
         }
         self.link_getter_writes(&targets);
         self.link_snapshot_writes(&targets, &seen);
-        let changed = self.edges.len() != before;
+        let changed = self.edges.len() != before || self.indirect_reads.len() != reads_before;
         for node in targets {
             self.edge(node, self.sink);
             let tokens = self.sets[node].iter().collect::<Vec<_>>();

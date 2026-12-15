@@ -2873,10 +2873,13 @@ export function alias(){const o=Object.create({run:original}), b=o; o.run(); b.r
 export function conditional(flag){const o=Object.create({run:original}); if(flag)o.run=localGuard; o.run(); save()}
 export function numeric(){const o=Object.create({[1e20]:original}); o[1e20](); o[1e20]=localGuard; save()}
 export function method(){class C{run(){}} const o=new C(); o.run(); o.run=localGuard; save()}
+export function nested(){const o=Object.create({run:original});function install(){o.run=localGuard}o.run();install();save()}
+export function parameter(){const o=Object.create({run:original});function install(t){t.run=localGuard}o.run();install(o);save()}
+export function reader(){const o=Object.create({run:original});read(o);o.run=localGuard;function read(t){t.run()}}
 export function App(){return <div/>}
 "#;
     let report = check_report(source, &[], EDGE_RULE);
-    for line in 3..=7 {
+    for line in 3..=10 {
         let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
             .into_iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -2905,7 +2908,9 @@ export function App(){return <div/>}
             "04 Unknown",
             "05 Unknown",
             "06 Unknown",
-            "07 Unknown"
+            "07 Unknown",
+            "08 Unknown",
+            "09 Unknown"
         ]
     );
 }
@@ -2922,10 +2927,12 @@ export function rest(){const a=[localGuard],o={write:Reflect.set};let k="write";
 export function extracted(){const a=[localGuard],o={write:Reflect.set};let k="write";const set=o[k];set(a,0,fresh);a[0]();save()}
 export function reflectedWriter(){const a=[localGuard],o={write:Reflect.set};let k="write";const set=Reflect.get(o,k);set(a,0,fresh);a[0]();save()}
 export function extractedArray(){const a=[localGuard,fresh],o={a};let k="a";const b=o[k];b.reverse();a[0]();save()}
+export function alias(){const a=[localGuard,fresh],o={a};const get=Reflect.get; get(o,"a").reverse();a[0]();save()}
+export function destructured(){const a=[localGuard,fresh],o={a};const {get}=Reflect;get(o,"a").reverse();a[0]();save()}
 export function App(){return <div/>}
 "#;
     let report = check_report(source, &[], EDGE_RULE);
-    for line in 3..=10 {
+    for line in 3..=12 {
         let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
             .into_iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -2942,7 +2949,7 @@ export function App(){return <div/>}
         );
     }
     let answers = guard_results(source);
-    assert_eq!(answers.len(), 8);
+    assert_eq!(answers.len(), 10);
     assert!(
         answers.iter().all(|answer| answer.ends_with("Unknown")),
         "{answers:?}"

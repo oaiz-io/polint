@@ -89,6 +89,7 @@ pub(crate) enum Intrinsic {
     /// Position of the optional receiver after binding a prefix of Reflect.set.
     SetReceiver(usize),
     ReflectApply,
+    ReflectGet,
     Call,
     Apply,
     ArrayMutation,
@@ -109,6 +110,7 @@ impl Intrinsic {
                 Intrinsic::PropertyWrite
             }
             "exact:deleteProperty" if has(Intrinsic::Reflect) => Intrinsic::PropertyWrite,
+            "exact:get" if has(Intrinsic::Reflect) => Intrinsic::ReflectGet,
             "exact:set" if has(Intrinsic::Reflect) => Intrinsic::Set,
             "exact:apply" if has(Intrinsic::Reflect) => Intrinsic::ReflectApply,
             _ => return None,

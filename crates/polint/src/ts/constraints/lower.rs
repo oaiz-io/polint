@@ -90,7 +90,6 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
-        read_fields: BTreeSet::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
@@ -217,7 +216,6 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
-    read_fields: BTreeSet<Box<str>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
@@ -437,9 +435,6 @@ impl Lowerer<'_> {
     fn load(&mut self, base: FlowVar, field: Box<str>) -> FlowVar {
         let dst = self.temp();
         self.track_intrinsic_read(dst, base, &field);
-        if field.starts_with("exact:") && !self.read_fields.contains(&field) {
-            self.read_fields.insert(field.clone());
-        }
         self.flows.rows.push(FlowRow::Load { dst, base, field });
         dst
     }
@@ -967,31 +962,53 @@ impl Lowerer<'_> {
 
     // Statements.
 
-    // A standalone assignment at body level can initialize an own
-    // method. A conditional assignment, or one after a read of that
-    // key (possibly through an alias), cannot hide inherited methods.
+    // A standalone assignment immediately after a local allocation
+    // can initialize an own method. Source order across functions says
+    // nothing about whether an assignment preceded a particular read.
     fn body_statements(&mut self, statements: &[Statement<'_>]) {
+        let mut fresh = None;
         for statement in statements {
             if self.aborted {
                 return;
             }
-            if let Statement::ExpressionStatement(expr) = statement
+            if let Some(local) = fresh.take()
+                && let Statement::ExpressionStatement(expr) = statement
                 && let Expression::AssignmentExpression(assignment) =
                     expr.expression.get_inner_expression()
                 && assignment.operator.is_assign()
-                && let Some(target) = assignment.left.as_simple_assignment_target()
+                && matches!(
+                    assignment.right.get_inner_expression(),
+                    Expression::FunctionExpression(_)
+                        | Expression::ArrowFunctionExpression(_)
+                        | Expression::Identifier(_)
+                )
+                && let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                && let Expression::Identifier(object) = member.object.get_inner_expression()
+                && self.reference_local(object) == Some(local)
             {
                 let value = self.expression(&assignment.right);
-                let place = self.place(target);
-                if let Place::Field { base, field } = &place
-                    && !self.read_fields.contains(field)
-                {
-                    self.write_field(*base, field.clone(), value, StoreKind::Own);
-                } else {
-                    self.write(&place, value);
-                }
-            } else {
-                self.statement(statement);
+                self.write_field(
+                    local,
+                    format!("exact:{}", member.property.name).into(),
+                    value,
+                    StoreKind::Own,
+                );
+                continue;
+            }
+            let start = self.flows.rows.len();
+            self.statement(statement);
+            if let Statement::VariableDeclaration(declaration) = statement
+                && declaration.kind == VariableDeclarationKind::Const
+                && let Some(last) = declaration.declarations.last()
+                && let BindingPattern::BindingIdentifier(id) = &last.id
+                && let Some(local) = self.binding_local(id.symbol_id.get())
+                && let [init @ .., FlowRow::Copy { dst, src }] = &self.flows.rows[start..]
+                && *dst == local
+                && init
+                    .iter()
+                    .any(|row| matches!(row, FlowRow::Alloc {dst,..} if dst == src))
+            {
+                fresh = Some(local);
             }
         }
     }
