@@ -488,3 +488,341 @@ fn local_maintenance_does_not_remove_shared_generations() {
     assert_eq!(records(&family, "layers"), layers);
     assert_eq!(records(&family, "analysis"), files);
 }
+
+fn dir_inodes_with_ext(dir: &Path, extension: &str) -> BTreeMap<PathBuf, u64> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            (path.extension().and_then(|ext| ext.to_str()) == Some(extension))
+                .then(|| (path, entry.metadata().unwrap().ino()))
+        })
+        .collect()
+}
+
+fn write_profile_rule_pack(repo: &Path, marker: &str) {
+    let source = r#"use std::process::ExitCode;
+
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/syntax-cache-probe",
+    description = "Syntax cache probe __MARKER__.",
+    severity = "warn"
+)]
+fn syntax_cache_probe(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {
+    let label = ctx
+        .options()
+        .settings
+        .get("label")
+        .and_then(|value| value.as_str())
+        .unwrap_or("default")
+        .to_string();
+    let max = ctx.options().max.unwrap_or(0);
+    let rule_id = ctx.rule_id().to_string();
+    let mut diagnostics = Vec::new();
+    for literal in literals.iter() {
+        let file = ctx.file_path(literal.file);
+        diagnostics.push(Diagnostic::warning(
+            rule_id.clone(),
+            file,
+            literal.span.diagnostic_range(),
+            format!("probe:__MARKER__:{label}:{max}:{}", literal.value),
+        ));
+    }
+    for diagnostic in diagnostics {
+        ctx.report(diagnostic);
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/syntax-cache-extra",
+    description = "Second profile rule __MARKER__.",
+    severity = "warn"
+)]
+fn syntax_cache_extra(ctx: &mut RuleCtx<'_>, functions: Functions<'_>) -> RuleResult {
+    let rule_id = ctx.rule_id().to_string();
+    let mut diagnostics = Vec::new();
+    for function in functions.iter() {
+        let file = ctx.file_path(function.file);
+        diagnostics.push(Diagnostic::warning(
+            rule_id.clone(),
+            file,
+            function.span.diagnostic_range(),
+            format!("extra:__MARKER__:{}", function.name),
+        ));
+    }
+    for diagnostic in diagnostics {
+        ctx.report(diagnostic);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![syntax_cache_probe(), syntax_cache_extra()])
+}
+"#
+    .replace("__MARKER__", marker);
+    write_file(&repo.join(".polint/rules/src/main.rs"), &source);
+}
+
+fn write_profile_config(repo: &Path, severity: &str, max: usize, label: &str) {
+    write_file(
+        &repo.join(".polint.toml"),
+        &format!(
+            r#"[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules"]
+
+[profiles.alpha]
+rules = ["local/syntax-cache-probe"]
+
+[profiles.beta]
+rules = ["local/syntax-cache-probe", "local/syntax-cache-extra"]
+
+[[rules.config]]
+id = "local/syntax-cache-probe"
+severity = "{severity}"
+max = {max}
+label = "{label}"
+"#
+        ),
+    );
+}
+
+#[test]
+fn shared_syntax_reuses_per_file_records_on_forced_layer_miss_across_profiles_options_and_rules() {
+    let trees = Worktrees::new();
+    let family = trees.family(&trees.primary);
+    write_profile_rule_pack(&trees.primary, "v1");
+    write_profile_config(&trees.primary, "warn", 1, "first");
+
+    let run_profile = |profile: &str, no_cache: bool| {
+        let mut command = trees.command(&trees.primary);
+        command.args([
+            "check",
+            "--profile",
+            profile,
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ]);
+        if no_cache {
+            command.arg("--no-cache");
+        }
+        stdout_string(command.assert().success())
+    };
+
+    // Cold run under profile alpha matches --no-cache byte-for-byte.
+    let alpha_disabled = run_profile("alpha", true);
+    assert!(
+        alpha_disabled.contains("probe:v1:first:1:ok"),
+        "{alpha_disabled}"
+    );
+    assert!(!alpha_disabled.contains("local/syntax-cache-extra"));
+    assert_eq!(run_profile("alpha", false), alpha_disabled);
+    let initial_layers = records(&family, "layers");
+    let initial_files = records(&family, "analysis");
+    assert_eq!(initial_layers.len(), 2);
+    assert_eq!(initial_files.len(), 2);
+
+    // Switching profile reuses both syntax layers and per-file records without creating duplicates.
+    let beta_disabled = run_profile("beta", true);
+    assert!(
+        beta_disabled.contains("local/syntax-cache-extra"),
+        "{beta_disabled}"
+    );
+    assert_ne!(beta_disabled, alpha_disabled);
+    assert_eq!(run_profile("beta", false), beta_disabled);
+    assert_eq!(records(&family, "layers"), initial_layers);
+    assert_eq!(records(&family, "analysis"), initial_files);
+
+    // Forced layer miss + changed resolved options + profile switch reuses every per-file record.
+    for path in records(&family, "layers").keys() {
+        fs::remove_file(path).unwrap();
+    }
+    write_profile_config(&trees.primary, "error", 9, "second");
+    let updated_options_disabled = run_profile("alpha", true);
+    assert!(
+        updated_options_disabled.contains("probe:v1:second:9:ok"),
+        "{updated_options_disabled}"
+    );
+    assert_eq!(run_profile("alpha", false), updated_options_disabled);
+    assert_eq!(records(&family, "layers").len(), 2);
+    assert_eq!(records(&family, "analysis"), initial_files);
+
+    // Forced layer miss + edited rule code reuses every per-file record.
+    for path in records(&family, "layers").keys() {
+        fs::remove_file(path).unwrap();
+    }
+    write_profile_rule_pack(&trees.primary, "v2");
+    let updated_rule_disabled = run_profile("beta", true);
+    assert!(
+        updated_rule_disabled.contains("probe:v2:second:9:ok")
+            && updated_rule_disabled.contains("extra:v2:app"),
+        "{updated_rule_disabled}"
+    );
+    assert_eq!(run_profile("beta", false), updated_rule_disabled);
+    assert_eq!(records(&family, "layers").len(), 2);
+    assert_eq!(records(&family, "analysis"), initial_files);
+
+    // Editing a source file invalidates its layer and per-file record while reusing the unchanged file.
+    write_file(
+        &trees.primary.join("src/app.ts"),
+        "export function appEdited() {\n  return \"edited\";\n}\n",
+    );
+    let edited_source_disabled = run_profile("beta", true);
+    assert!(
+        edited_source_disabled.contains("extra:v2:appEdited")
+            && edited_source_disabled.contains("probe:v2:second:9:edited"),
+        "{edited_source_disabled}"
+    );
+    assert_eq!(run_profile("beta", false), edited_source_disabled);
+    let after_ts_edit_files = records(&family, "analysis");
+    assert_eq!(after_ts_edit_files.len(), 3);
+    for (path, inode) in &initial_files {
+        assert_eq!(after_ts_edit_files.get(path), Some(inode));
+    }
+    assert_eq!(
+        trees.sample(&trees.primary, false),
+        trees.sample(&trees.primary, true)
+    );
+}
+
+#[test]
+fn local_syntax_cache_reuses_per_file_records_on_forced_layer_miss_across_profiles_options_and_rules()
+ {
+    let trees = Worktrees::new();
+    let local_cache = trees.home.join("local-cache");
+    write_profile_rule_pack(&trees.primary, "v1");
+    write_profile_config(&trees.primary, "warn", 1, "first");
+
+    let run_profile = |profile: &str, no_cache: bool| {
+        let mut command = trees.command(&trees.primary);
+        command.env("POLINT_CACHE_DIR", &local_cache).args([
+            "check",
+            "--profile",
+            profile,
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ]);
+        if no_cache {
+            command.arg("--no-cache");
+        }
+        stdout_string(command.assert().success())
+    };
+    let run_sample = |no_cache: bool| {
+        let mut command = trees.command(&trees.primary);
+        command.env("POLINT_CACHE_DIR", &local_cache).args([
+            "facts",
+            "sample",
+            "--cap",
+            "function_metrics",
+        ]);
+        if no_cache {
+            command.arg("--no-cache");
+        }
+        stdout_string(command.assert().success())
+    };
+
+    // Cold run writes local syntax layers, 2 binary per-file records, and downstream timing JSON.
+    let alpha_disabled = run_profile("alpha", true);
+    assert_eq!(run_profile("alpha", false), alpha_disabled);
+    let initial_manifests = dir_inodes_with_ext(&local_cache.join("layers/manifests"), "bin");
+    let initial_files = dir_inodes_with_ext(&local_cache.join("analysis"), "bin");
+    let initial_timings = dir_inodes_with_ext(&local_cache.join("analysis"), "json");
+    assert_eq!(initial_manifests.len(), 2);
+    assert_eq!(initial_files.len(), 2);
+    assert!(
+        !initial_timings.is_empty(),
+        "expected downstream rule-timing JSON record in local cache"
+    );
+
+    // Profile switch hits local syntax layers, creates zero new per-file records, and writes a new
+    // downstream timing entry because rule selection changed.
+    let beta_disabled = run_profile("beta", true);
+    assert_ne!(beta_disabled, alpha_disabled);
+    assert_eq!(run_profile("beta", false), beta_disabled);
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("layers/manifests"), "bin"),
+        initial_manifests
+    );
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("analysis"), "bin"),
+        initial_files
+    );
+    let after_profile_timings = dir_inodes_with_ext(&local_cache.join("analysis"), "json");
+    assert!(
+        after_profile_timings.len() > initial_timings.len(),
+        "downstream timing entries must remain sensitive to profile/rule changes"
+    );
+
+    // Forced layer miss + changed resolved options + profile switch reuses every per-file record.
+    fs::remove_dir_all(local_cache.join("layers")).unwrap();
+    write_profile_config(&trees.primary, "error", 9, "second");
+    let updated_options_disabled = run_profile("alpha", true);
+    assert!(
+        updated_options_disabled.contains("probe:v1:second:9:ok"),
+        "{updated_options_disabled}"
+    );
+    assert_eq!(run_profile("alpha", false), updated_options_disabled);
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("layers/manifests"), "bin").len(),
+        2
+    );
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("analysis"), "bin"),
+        initial_files
+    );
+    let after_options_timings = dir_inodes_with_ext(&local_cache.join("analysis"), "json");
+    assert!(
+        after_options_timings.len() > after_profile_timings.len(),
+        "downstream timing entries must remain sensitive to resolved option changes"
+    );
+
+    // Forced layer miss + edited rule code reuses every per-file record.
+    fs::remove_dir_all(local_cache.join("layers")).unwrap();
+    write_profile_rule_pack(&trees.primary, "v2");
+    let updated_rule_disabled = run_profile("beta", true);
+    assert!(
+        updated_rule_disabled.contains("probe:v2:second:9:ok")
+            && updated_rule_disabled.contains("extra:v2:app"),
+        "{updated_rule_disabled}"
+    );
+    assert_eq!(run_profile("beta", false), updated_rule_disabled);
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("layers/manifests"), "bin").len(),
+        2
+    );
+    assert_eq!(
+        dir_inodes_with_ext(&local_cache.join("analysis"), "bin"),
+        initial_files
+    );
+
+    // Editing a source file invalidates its local layer and per-file record.
+    write_file(
+        &trees.primary.join("src/main.go"),
+        "package main\n\nimport \"fmt\"\n\nfunc mainEdited() {\n\tfmt.Println(\"edited-go\")\n}\n",
+    );
+    let edited_source_disabled = run_profile("beta", true);
+    assert!(
+        edited_source_disabled.contains("extra:v2:mainEdited")
+            && edited_source_disabled.contains("probe:v2:second:9:edited-go"),
+        "{edited_source_disabled}"
+    );
+    assert_eq!(run_profile("beta", false), edited_source_disabled);
+    let after_go_edit_files = dir_inodes_with_ext(&local_cache.join("analysis"), "bin");
+    assert_eq!(after_go_edit_files.len(), 3);
+    for (path, inode) in &initial_files {
+        assert_eq!(after_go_edit_files.get(path), Some(inode));
+    }
+    assert_eq!(run_sample(false), run_sample(true));
+}

@@ -27,6 +27,9 @@ use crate::go::local_db::LocalFactDb;
 const GO_CACHE_SCHEMA: &str = "go-facts-v3";
 const GO_PROVIDER_ID: &str = "polint.go.syntax";
 const GO_SYNTAX_LAYER_SCHEMA: &str = "go-syntax-layer-v2";
+const GO_SYNTAX_CONFIG_ABSENT: &str = "go_syntax_config_absent";
+const GO_SYNTAX_RULE_ABSENT: &str = "go_syntax_rule_absent";
+const GO_SYNTAX_PLAN_ABSENT: &str = "go_syntax_plan_absent";
 
 thread_local! {
     static GO_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
@@ -111,9 +114,9 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
     db: &mut dyn FactDatabase,
     files: &[&SourceFile],
     cache: &dyn AnalysisCache,
-    config_hash: &str,
-    rule_hash: &str,
-    plan_digest: &str,
+    _config_hash: &str,
+    _rule_hash: &str,
+    _plan_digest: &str,
     parallel: bool,
 ) -> ProviderRunResult {
     let mut cache_stats = CacheStats::default();
@@ -127,7 +130,8 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
         };
     }
 
-    let layer_key = go_syntax_layer_key(files, config_hash, cache.shares_syntax(), parallel);
+    let shares_syntax = cache.shares_syntax();
+    let layer_key = go_syntax_layer_key(files, shares_syntax, parallel);
     // The validator parses the blob to check it; keep that payload so a hit does
     // not deserialize the same bytes a second time.
     let mut validated_payload: Option<SyntaxLayerPayload> = None;
@@ -139,7 +143,7 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
             if !validate_syntax_layer_payload(&payload, digests, GO_SYNTAX_LAYER_SCHEMA, files) {
                 return false;
             }
-            if cache.shares_syntax() && !payload.is_portable() {
+            if shares_syntax && !payload.is_portable() {
                 return false;
             }
             validated_payload = Some(payload);
@@ -166,14 +170,9 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
         LayerCacheReadStatus::BypassedDisabled => {
             cache_stats.record_disabled_bypass();
             cache_stats.record_recompute();
-            let payload = parse_go_syntax_layer_payload(
-                files,
-                cache,
-                config_hash,
-                rule_hash,
-                plan_digest,
-                parallel,
-            );
+            let shared_source_digests = layer_key.shared_source_digests(shares_syntax, files.len());
+            let payload =
+                parse_go_syntax_layer_payload(files, cache, shared_source_digests, parallel);
             let output_digest = payload.output_digest.clone();
             ProviderRunResult {
                 counts: Default::default(),
@@ -190,14 +189,9 @@ pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
                 cache_stats.record_invalid_evicted_read();
             }
             cache_stats.record_recompute();
-            let payload = parse_go_syntax_layer_payload(
-                files,
-                cache,
-                config_hash,
-                rule_hash,
-                plan_digest,
-                parallel,
-            );
+            let shared_source_digests = layer_key.shared_source_digests(shares_syntax, files.len());
+            let payload =
+                parse_go_syntax_layer_payload(files, cache, shared_source_digests, parallel);
             let mut write_diagnostics = Vec::new();
             let output_digest = write_syntax_layer_payload(
                 cache,
@@ -336,12 +330,13 @@ fn decode_syntax_layer_payload(bytes: &[u8]) -> crate::bin_codec::Result<SyntaxL
     })
 }
 
-fn go_syntax_layer_key(
-    files: &[&SourceFile],
-    config_hash: &str,
-    shared: bool,
-    parallel: bool,
-) -> LayerCacheKeyParts {
+/// Builds the cache key for the pure Go syntax layer.
+///
+/// Go syntax extraction consumes only source bytes, relative path, language,
+/// schema, and parser/grammar identity. Unrelated repository config, rule, and
+/// plan digests stay on downstream layers instead; any future parser-affecting
+/// setting must enter this key.
+fn go_syntax_layer_key(files: &[&SourceFile], shared: bool, parallel: bool) -> LayerCacheKeyParts {
     LayerCacheKeyParts {
         layer_kind: LayerCacheKind::GoSyntax,
         provider_id: GO_PROVIDER_ID.to_string(),
@@ -349,7 +344,7 @@ fn go_syntax_layer_key(
         schema_version: GO_CACHE_SCHEMA.to_string(),
         parameter_digest: parser_parameter_digest(files),
         lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "go_syntax_lifecycle_absent"),
-        config_digest: Digest::from_parts(DigestKind::Config, "config_hash", &[config_hash]),
+        config_digest: Digest::absent(DigestKind::Config, GO_SYNTAX_CONFIG_ABSENT),
         toolchain_digest: go_parser_toolchain_digest(GO_PARSER_BACKEND, GO_PARSER_GRAMMAR),
         input_digests: LayerCacheKeyParts::source_inputs(files, shared, parallel),
     }
@@ -372,18 +367,18 @@ fn go_parser_identity() -> String {
     format!("{GO_PARSER_BACKEND}+{GO_PARSER_GRAMMAR}")
 }
 
-fn go_file_cache_key(
-    file: &SourceFile,
-    config_hash: &str,
-    rule_hash: &str,
-    plan_hash: &str,
-) -> FileCacheKeyParts {
+/// Builds the per-file cache key for pure Go syntax facts.
+///
+/// Config, rule, and plan slots use fixed syntax-only sentinels because Go
+/// syntax parsing does not read those inputs; any future parser-affecting
+/// setting must enter this key as well as [`go_syntax_layer_key`].
+fn go_file_cache_key(file: &SourceFile) -> FileCacheKeyParts {
     FileCacheKeyParts {
         relative_path: file.relative_path.clone(),
         content_hash: file.content_hash.clone(),
-        config_hash: config_hash.to_string(),
-        rule_hash: rule_hash.to_string(),
-        plan_hash: plan_hash.to_string(),
+        config_hash: GO_SYNTAX_CONFIG_ABSENT.to_string(),
+        rule_hash: GO_SYNTAX_RULE_ABSENT.to_string(),
+        plan_hash: GO_SYNTAX_PLAN_ABSENT.to_string(),
         schema: GO_CACHE_SCHEMA.to_string(),
         parser_identity: go_parser_identity(),
     }
@@ -439,24 +434,29 @@ fn validate_syntax_layer_payload(
 fn parse_go_syntax_layer_payload(
     files: &[&SourceFile],
     cache: &dyn AnalysisCache,
-    config_hash: &str,
-    rule_hash: &str,
-    plan_digest: &str,
+    shared_source_digests: Option<&[Digest]>,
     parallel: bool,
 ) -> SyntaxLayerPayload {
     let batch = cache.open_file_cache_batch();
+    let shared_hash_at = |index: usize| {
+        shared_source_digests
+            .and_then(|digests| digests.get(index))
+            .map(|digest| digest.value.as_str())
+    };
     let mut results = if parallel {
         files
             .par_iter()
-            .map(|file| {
-                analyze_go_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            .enumerate()
+            .map(|(index, file)| {
+                analyze_go_source_file(file, batch.as_ref(), shared_hash_at(index))
             })
             .collect::<Vec<_>>()
     } else {
         files
             .iter()
-            .map(|file| {
-                analyze_go_source_file(file, batch.as_ref(), config_hash, rule_hash, plan_digest)
+            .enumerate()
+            .map(|(index, file)| {
+                analyze_go_source_file(file, batch.as_ref(), shared_hash_at(index))
             })
             .collect::<Vec<_>>()
     };
@@ -694,13 +694,13 @@ fn go_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<D
 fn analyze_go_source_file(
     file: &SourceFile,
     cache: &dyn FileCacheBatch,
-    config_hash: &str,
-    rule_hash: &str,
-    plan_hash: &str,
+    precomputed_shared_hash: Option<&str>,
 ) -> GoFileAnalysis {
-    let mut key = go_file_cache_key(file, config_hash, rule_hash, plan_hash);
+    let mut key = go_file_cache_key(file);
     if cache.shares_syntax() {
-        key.content_hash = file.shared_syntax_hash().unwrap_or_default();
+        key.content_hash = precomputed_shared_hash
+            .map(str::to_owned)
+            .unwrap_or_else(|| file.shared_syntax_hash().unwrap_or_default());
     }
     let read = cache.read_file(&key);
     if read.status == FileCacheReadStatus::Hit
@@ -2502,8 +2502,12 @@ mod parser_identity_tests {
     #[test]
     fn a_changed_parser_label_changes_the_go_syntax_layer_key() {
         let file = source();
-        let key = go_syntax_layer_key(&[&file], "config", false, false);
+        let key = go_syntax_layer_key(&[&file], false, false);
 
+        assert_eq!(
+            key.config_digest,
+            Digest::absent(DigestKind::Config, GO_SYNTAX_CONFIG_ABSENT)
+        );
         assert_eq!(
             key.toolchain_digest,
             go_parser_toolchain_digest(GO_PARSER_BACKEND, GO_PARSER_GRAMMAR)
@@ -2522,11 +2526,245 @@ mod parser_identity_tests {
 
     #[test]
     fn the_per_file_cache_key_carries_the_parser_identity() {
-        let key = go_file_cache_key(&source(), "config", "rule", "plan");
+        let file = source();
+        let key = go_file_cache_key(&file);
         assert_eq!(
             key.parser_identity,
             format!("{GO_PARSER_BACKEND}+{GO_PARSER_GRAMMAR}")
         );
+        assert_eq!(key.config_hash, GO_SYNTAX_CONFIG_ABSENT);
+        assert_eq!(key.rule_hash, GO_SYNTAX_RULE_ABSENT);
+        assert_eq!(key.plan_hash, GO_SYNTAX_PLAN_ABSENT);
+
+        let changed_source = SourceFile::new(
+            file.id,
+            file.path.clone(),
+            file.relative_path.clone(),
+            file.language,
+            "package payment\nfunc changed() {}\n".into(),
+            "fedcba9876543210".to_string(),
+        );
+        assert_ne!(go_file_cache_key(&changed_source), key);
+        assert_ne!(
+            go_syntax_layer_key(&[&changed_source], false, false),
+            go_syntax_layer_key(&[&file], false, false)
+        );
+    }
+
+    #[test]
+    fn shared_layer_miss_reuses_precomputed_hashes_and_preserves_fallbacks() {
+        use std::sync::Mutex;
+
+        struct RecordingSharedCache {
+            read_keys: Mutex<Vec<FileCacheKeyParts>>,
+            write_keys: Mutex<Vec<FileCacheKeyParts>>,
+        }
+
+        impl RecordingSharedCache {
+            fn new() -> Self {
+                Self {
+                    read_keys: Mutex::new(Vec::new()),
+                    write_keys: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl AnalysisCache for RecordingSharedCache {
+            fn shares_syntax(&self) -> bool {
+                true
+            }
+
+            fn read_file_json(
+                &self,
+                key: &FileCacheKeyParts,
+            ) -> crate::analysis_api::FileCacheReadOutcome {
+                self.read_keys.lock().unwrap().push(key.clone());
+                crate::analysis_api::FileCacheReadOutcome {
+                    status: FileCacheReadStatus::Miss,
+                    value: None,
+                }
+            }
+
+            fn write_file_json(
+                &self,
+                key: &FileCacheKeyParts,
+                _bytes: &[u8],
+            ) -> Result<(), String> {
+                self.write_keys.lock().unwrap().push(key.clone());
+                Ok(())
+            }
+
+            fn read_layer_json(
+                &self,
+                _key: &LayerCacheKeyParts,
+                _validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+            ) -> crate::analysis_api::LayerCacheReadOutcome {
+                crate::analysis_api::LayerCacheReadOutcome {
+                    status: LayerCacheReadStatus::Miss,
+                    output_digest: None,
+                    payload_digest: None,
+                    value: None,
+                }
+            }
+
+            fn write_layer_json(
+                &self,
+                _key: &LayerCacheKeyParts,
+                _output_digest: &Digest,
+                _payload_digest: &Digest,
+                _precision: LayerCachePrecision,
+                _validation: &str,
+                _payload: &[u8],
+            ) -> Result<LayerCacheWriteStatus, String> {
+                Ok(LayerCacheWriteStatus::Written)
+            }
+
+            fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
+                DisabledAnalysisCache.payload_digest_for_json_bytes(payload)
+            }
+        }
+
+        // Precomputed shared digests are used directly instead of recomputing SHA-256.
+        let portable_a = SourceFile::new(
+            FileId::from_raw(0),
+            std::path::PathBuf::from("/repo/src/a.go"),
+            "src/a.go".to_string(),
+            Language::Go,
+            "package a\nfunc Alpha() {}\n".into(),
+            "short-a".to_string(),
+        );
+        let portable_b = SourceFile::new(
+            FileId::from_raw(1),
+            std::path::PathBuf::from("/repo/src/b.go"),
+            "src/b.go".to_string(),
+            Language::Go,
+            "package b\nfunc Beta() {}\n".into(),
+            "short-b".to_string(),
+        );
+        let sentinel_a = "a".repeat(64);
+        let sentinel_b = "b".repeat(64);
+        let precomputed = [
+            Digest {
+                kind: DigestKind::SourceText,
+                value: sentinel_a.clone(),
+            },
+            Digest {
+                kind: DigestKind::SourceText,
+                value: sentinel_b.clone(),
+            },
+        ];
+
+        for parallel in [false, true] {
+            let cache = RecordingSharedCache::new();
+            let payload = parse_go_syntax_layer_payload(
+                &[&portable_a, &portable_b],
+                &cache,
+                Some(&precomputed),
+                parallel,
+            );
+            assert_eq!(payload.files.len(), 2);
+            let mut read_hashes = cache
+                .read_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|key| (key.relative_path.clone(), key.content_hash.clone()))
+                .collect::<Vec<_>>();
+            read_hashes.sort();
+            assert_eq!(
+                read_hashes,
+                vec![
+                    ("src/a.go".to_string(), sentinel_a.clone()),
+                    ("src/b.go".to_string(), sentinel_b.clone()),
+                ]
+            );
+            let mut write_hashes = cache
+                .write_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|key| (key.relative_path.clone(), key.content_hash.clone()))
+                .collect::<Vec<_>>();
+            write_hashes.sort();
+            assert_eq!(write_hashes, read_hashes);
+        }
+
+        // Nonportable-path fallback: empty layer input_digests must still parse all files
+        // and fall back to per-file shared_syntax_hash().
+        let nonportable = SourceFile::new(
+            FileId::from_raw(2),
+            std::path::PathBuf::from("/outside/escape.go"),
+            "../escape.go".to_string(),
+            Language::Go,
+            "package escape\nfunc Escape() {}\n".into(),
+            "short-escape".to_string(),
+        );
+        for parallel in [false, true] {
+            let cache = RecordingSharedCache::new();
+            let mut db = LocalFactDb::new();
+            db.add_source_file_from(&portable_a);
+            db.add_source_file_from(&nonportable);
+            let owned = db.files().to_vec();
+            let refs = owned.iter().collect::<Vec<_>>();
+            let result = analyze_files_with_plan_options_and_cache_stats(
+                &mut db, &refs, &cache, "cfg", "rule", "plan", parallel,
+            );
+            assert!(result.diagnostics.is_empty());
+            assert_eq!(db.functions().len(), 2);
+            let mut observed = cache
+                .read_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|key| (key.relative_path.clone(), key.content_hash.clone()))
+                .collect::<Vec<_>>();
+            observed.sort();
+            assert_eq!(
+                observed,
+                vec![
+                    ("../escape.go".to_string(), String::new()),
+                    (
+                        "src/a.go".to_string(),
+                        portable_a.shared_syntax_hash().unwrap()
+                    ),
+                ]
+            );
+        }
+
+        // Duplicate-path fallback: empty layer input_digests must not drop any file.
+        let duplicate_a = SourceFile::new(
+            FileId::from_raw(3),
+            std::path::PathBuf::from("/repo/src/a.go"),
+            "src/a.go".to_string(),
+            Language::Go,
+            "package a\nfunc AlphaTwo() {}\n".into(),
+            "short-a-2".to_string(),
+        );
+        for parallel in [false, true] {
+            let cache = RecordingSharedCache::new();
+            let payload = parse_go_syntax_layer_payload(
+                &[&portable_a, &duplicate_a],
+                &cache,
+                go_syntax_layer_key(&[&portable_a, &duplicate_a], true, parallel)
+                    .shared_source_digests(true, 2),
+                parallel,
+            );
+            assert_eq!(payload.files.len(), 2);
+            let mut observed = cache
+                .read_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|key| key.content_hash.clone())
+                .collect::<Vec<_>>();
+            observed.sort();
+            let mut expected = vec![
+                portable_a.shared_syntax_hash().unwrap(),
+                duplicate_a.shared_syntax_hash().unwrap(),
+            ];
+            expected.sort();
+            assert_eq!(observed, expected);
+        }
     }
 }
 
@@ -2557,14 +2795,7 @@ mod layer_digest_tests {
         );
         let owned = db.files().to_vec();
         let files = owned.iter().collect::<Vec<_>>();
-        let payload = parse_go_syntax_layer_payload(
-            &files,
-            &DisabledAnalysisCache,
-            "config",
-            "rule",
-            "",
-            false,
-        );
+        let payload = parse_go_syntax_layer_payload(&files, &DisabledAnalysisCache, None, false);
         (db, payload)
     }
 
@@ -2575,7 +2806,7 @@ mod layer_digest_tests {
         let (db, payload) = payload_for("package main\nfunc main() {}\n");
         let owned = db.files().to_vec();
         let files = owned.iter().collect::<Vec<_>>();
-        let layer_key = go_syntax_layer_key(&files, "config", false, false);
+        let layer_key = go_syntax_layer_key(&files, false, false);
 
         let mut stats = CacheStats::default();
         let mut write_diagnostics = Vec::new();
@@ -2624,7 +2855,7 @@ mod layer_digest_tests {
         let (db, payload) = payload_for("package main\nfunc main() {}\n");
         let owned = db.files().to_vec();
         let files = owned.iter().collect::<Vec<_>>();
-        let layer_key = go_syntax_layer_key(&files, "config", false, false);
+        let layer_key = go_syntax_layer_key(&files, false, false);
 
         let mut stats = CacheStats::default();
         let mut write_diagnostics = Vec::new();
