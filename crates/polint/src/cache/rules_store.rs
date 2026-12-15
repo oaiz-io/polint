@@ -1394,27 +1394,28 @@ fn cargo_config_files(
         .collect()
 }
 
-/// The cargo `--config` settings polint adds to a `dev` rule-host build, each
-/// paired with the profile key it sets.
+/// The cargo `--config` settings polint adds to a `dev` rule-host or extension
+/// build, each paired with the profile key it sets.
 ///
 /// Cargo's stock `dev` profile compiles polint and every dependency with full
-/// debug info and keeps incremental state for the `polint` path dependency, which
+/// debug info and writes per-package incremental compilation caches, which
 /// together make one host and its target directory several times larger than the
-/// code they hold. The rule package keeps line tables, so a panic backtrace still
-/// names the rule's file and line; dependencies keep their symbol names but no
-/// debug info, and compile without incremental state, which only pays off for
-/// code that is edited between builds.
-const DEV_PROFILE_DEFAULTS: [(&str, &str); 3] = [
+/// code they hold. The local package keeps line tables, so a panic backtrace
+/// still names the file and line; dependencies keep their symbol names without
+/// debug info, and both the local package and its dependencies compile without
+/// incremental state unless the user overrides those settings.
+const DEV_PROFILE_DEFAULTS: [(&str, &str); 4] = [
     ("debug", r#"profile.dev.debug="line-tables-only""#),
     ("debug", r#"profile.dev.package."*".debug=0"#),
+    ("incremental", "profile.dev.incremental=false"),
     (
         "incremental",
         r#"profile.dev.package."*".incremental=false"#,
     ),
 ];
 
-/// The [`DEV_PROFILE_DEFAULTS`] a `dev` rule-host build of the package in
-/// `rule_pkg_dir`, spawned in `repo_root`, should pass to cargo as `--config`.
+/// The [`DEV_PROFILE_DEFAULTS`] a `dev` build of the package in `rule_pkg_dir`,
+/// spawned in `repo_root`, should pass to cargo as `--config`.
 ///
 /// A default is left out whenever its key is already chosen by the user: in a
 /// `CARGO_PROFILE_DEV_*` variable, in any cargo config file cargo would merge, or
@@ -1426,7 +1427,7 @@ pub(crate) fn dev_profile_settings(rule_pkg_dir: &Path, repo_root: &Path) -> Vec
     })
 }
 
-fn dev_profile_settings_with(
+pub(crate) fn dev_profile_settings_with(
     rule_pkg_dir: &Path,
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
@@ -1855,6 +1856,24 @@ mod tests {
             build_fingerprint(root, &package, &environment),
             "the profile settings polint adds change the built artifact"
         );
+
+        let mut without_root_incremental = environment.clone();
+        without_root_incremental.profile_settings = vec![
+            r#"profile.dev.debug="line-tables-only""#,
+            r#"profile.dev.package."*".debug=0"#,
+            r#"profile.dev.package."*".incremental=false"#,
+        ];
+        assert_ne!(
+            build_fingerprint(root, &package, &with_profile_settings),
+            build_fingerprint(root, &package, &without_root_incremental),
+            "profile.dev.incremental=false participates in the build fingerprint"
+        );
+
+        assert_ne!(
+            build_fingerprint(root, &package, &environment_with("cargo_incremental", "0")),
+            build_fingerprint(root, &package, &environment),
+            "CARGO_INCREMENTAL participates in the build fingerprint"
+        );
     }
 
     fn settings_in(rule_pkg_dir: &Path, repo_root: &Path, env: &[&str]) -> Vec<&'static str> {
@@ -1871,6 +1890,7 @@ mod tests {
             vec![
                 r#"profile.dev.debug="line-tables-only""#,
                 r#"profile.dev.package."*".debug=0"#,
+                "profile.dev.incremental=false",
                 r#"profile.dev.package."*".incremental=false"#,
             ]
         );
@@ -1881,7 +1901,10 @@ mod tests {
         let temp = temp_dir("profile-user");
         let root = temp.path();
         let package = rule_package(root);
-        let incremental_only = vec![r#"profile.dev.package."*".incremental=false"#];
+        let incremental_only = vec![
+            "profile.dev.incremental=false",
+            r#"profile.dev.package."*".incremental=false"#,
+        ];
         let debug_only = vec![
             r#"profile.dev.debug="line-tables-only""#,
             r#"profile.dev.package."*".debug=0"#,
@@ -1906,9 +1929,27 @@ mod tests {
             incremental_only,
             "a cargo config the build merges is the user's choice"
         );
+        write(
+            &root.join(".cargo/config.toml"),
+            "[profile.dev]\nincremental = true\n",
+        );
+        assert_eq!(
+            settings_in(&package, root, &[]),
+            debug_only,
+            "a cargo config incremental choice suppresses both incremental defaults"
+        );
         std::fs::remove_file(root.join(".cargo/config.toml")).expect("remove the config");
 
         let manifest = std::fs::read_to_string(package.join("Cargo.toml")).expect("manifest");
+        write(
+            &package.join("Cargo.toml"),
+            &format!("{manifest}\n[profile.dev]\nincremental = true\n"),
+        );
+        assert_eq!(
+            settings_in(&package, root, &[]),
+            debug_only,
+            "a manifest's [profile.dev] incremental setting suppresses both incremental defaults"
+        );
         write(
             &package.join("Cargo.toml"),
             &format!("{manifest}\n[profile.dev.package.\"*\"]\nincremental = true\n"),

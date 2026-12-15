@@ -39,6 +39,7 @@ fn polint_cmd() -> Command {
     );
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("POLINT_FACT_CACHE", "local");
     command
 }
@@ -443,6 +444,7 @@ fn a_dev_rule_host_is_built_without_full_debug_info_unless_the_user_asks() {
     for setting in [
         r#"--config profile.dev.debug="line-tables-only""#,
         r#"--config profile.dev.package."*".debug=0"#,
+        "--config profile.dev.incremental=false",
         r#"--config profile.dev.package."*".incremental=false"#,
     ] {
         assert!(run.contains(setting), "missing `{setting}` in: {run}");
@@ -453,12 +455,27 @@ fn a_dev_rule_host_is_built_without_full_debug_info_unless_the_user_asks() {
         !chosen.contains("debug="),
         "a debug level the user chose is never overridden: {chosen}"
     );
+    assert!(chosen.contains("--config profile.dev.incremental=false"));
     assert!(chosen.contains(r#"--config profile.dev.package."*".incremental=false"#));
+
+    let incremental = dev_rule_host_run_arguments(&[("CARGO_PROFILE_DEV_INCREMENTAL", "true")]);
+    assert!(
+        !incremental.contains("incremental="),
+        "an incremental setting the user chose is never overridden: {incremental}"
+    );
+    assert!(incremental.contains(r#"--config profile.dev.debug="line-tables-only""#));
+    assert!(incremental.contains(r#"--config profile.dev.package."*".debug=0"#));
 
     let release = dev_rule_host_run_arguments(&[("POLINT_RULES_PROFILE", "release")]);
     assert!(
         !release.contains("--config"),
         "only the dev profile gets size defaults: {release}"
+    );
+
+    let custom = dev_rule_host_run_arguments(&[("POLINT_RULES_PROFILE", "fast")]);
+    assert!(
+        !custom.contains("--config"),
+        "custom profiles do not get dev size defaults: {custom}"
     );
 }
 
