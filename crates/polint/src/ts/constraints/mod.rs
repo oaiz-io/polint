@@ -33,6 +33,10 @@ pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
 /// Like a computed read, it carries effects without naming a target.
 pub(crate) const ENUMERATED_VALUE: &str = "$enumerated_value";
 
+/// Own entries read by Object.create and Object.defineProperties after
+/// the descriptor map reaches the call through ordinary value flow.
+pub(super) const DESCRIPTOR_ENTRIES: &str = "$descriptor_entries";
+
 /// Values installed under keys the rows cannot fold. These supply
 /// possible mutation aliases and method receivers, never exact targets.
 pub(crate) const KEYED_MEMBER: &str = "$keyed";
@@ -108,6 +112,12 @@ pub(crate) enum Intrinsic {
     BoundGet(usize),
     Call,
     Apply,
+    Bind,
+    /// Binding bind to a forwarding method creates a function that can
+    /// bind the method supplied to its next call.
+    BoundBind,
+    /// A bound call or apply with the captured method's node.
+    BoundForward(usize),
     ArrayMutation,
     ArrayInsert(usize),
 }

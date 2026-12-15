@@ -79,6 +79,7 @@ impl Lowerer<'_> {
             Some(kind) => kind,
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
+            None if field == "exact:bind" => Intrinsic::Bind,
             None => {
                 // A computed method can select a mutator even when it
                 // is extracted and invoked later with a different this.
@@ -103,7 +104,7 @@ impl Lowerer<'_> {
                 Intrinsic::ArrayMutation
             }
         };
-        if matches!(kind, Intrinsic::Call | Intrinsic::Apply) {
+        if matches!(kind, Intrinsic::Call | Intrinsic::Apply | Intrinsic::Bind) {
             self.flows.intrinsic_roots.push((dst, kind));
         }
         self.intrinsics.insert(dst, kind);
@@ -695,8 +696,10 @@ impl Lowerer<'_> {
                     if descriptors.is_empty() {
                         self.computed_write(target);
                     }
-                    // A descriptor map can mix named and computed keys.
-                    let descriptor = self.load(arg(1), KEYED_MEMBER.into());
+                    // A helper, copy or earlier store can supply additional
+                    // entries beyond the literal shape available here.
+                    let descriptor =
+                        self.load(arg(1), crate::ts::constraints::DESCRIPTOR_ENTRIES.into());
                     self.keyed_descriptor(target, descriptor);
                 }
                 for (field, values) in descriptors {
@@ -1177,6 +1180,11 @@ impl Lowerer<'_> {
                 self.sink(setter);
             }
             self.rewrite(target);
+        }
+        if !fields.contains_key("exact:value") && !fields.contains_key("exact:get") {
+            // The descriptor itself can come from a parameter or a rest
+            // binding. Keep its effects even without a literal data field.
+            self.keyed_descriptor(target, descriptor);
         }
         if fields.is_empty() {
             self.rewrite(target);

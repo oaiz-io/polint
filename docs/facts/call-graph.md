@@ -426,6 +426,11 @@ inherited getter can read fields on its receiver. The analysis considers
 all known objects inheriting that getter, so a mutation through one
 receiver can weaken calls on another. A mutator can also be passed
 as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
+Binding `call` or `apply` can capture a mutator before its receiver is
+available. A later invocation can supply the array, even through a second
+binding. For descriptor maps returned by helpers, passed as parameters or
+copied through object rest, the solver groups possible entries. A write
+through one property can therefore affect the precision of other properties.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
 This includes receivers read through globals, caught exceptions, generator

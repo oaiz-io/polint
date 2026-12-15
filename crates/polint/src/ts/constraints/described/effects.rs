@@ -148,7 +148,7 @@ impl Links {
 impl Solve<'_> {
     /// An unknown key can name any own field, or an inherited field for
     /// ordinary property reads. Subsequent reads use their own keys.
-    fn effect_slots(&self, receiver: Tok, field: usize, slots: &mut Vec<usize>) {
+    pub(super) fn effect_slots(&self, receiver: Tok, field: usize, slots: &mut Vec<usize>) {
         if field == self.dynamic_value {
             slots.extend(
                 self.slots_of[receiver as usize]

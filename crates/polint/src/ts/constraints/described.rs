@@ -626,6 +626,10 @@ struct Solve<'a> {
     loads_of: Vec<Vec<usize>>,
     /// By node: whether it is the prototype link of an object.
     chain_link: Vec<bool>,
+    /// Prototype slots and their owners. New prototype values add reverse
+    /// links for inherited getters during ordinary delta propagation.
+    prototype_owners: HashMap<usize, Tok>,
+    prototype_children: HashMap<Tok, Vec<Tok>>,
     /// Whether propagation changed anything a prototype walk reads since the
     /// last pass over the lookups: a prototype link's tokens, a stored field
     /// or an escaped object.
@@ -658,6 +662,8 @@ struct Solve<'a> {
     dynamic_value: usize,
     keyed: usize,
     enumerated_value: usize,
+    descriptor_entries: usize,
+    descriptor_maps: Vec<(Tok, usize)>,
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
@@ -745,6 +751,8 @@ impl<'a> Solve<'a> {
             open_fields: HashSet::new(),
             loads_of: Vec::new(),
             chain_link: Vec::new(),
+            prototype_owners: HashMap::new(),
+            prototype_children: HashMap::new(),
             chains_changed: true,
             lookups: Vec::new(),
             lookup_keys: Vec::new(),
@@ -766,6 +774,8 @@ impl<'a> Solve<'a> {
             dynamic_value: 0,
             keyed: 0,
             enumerated_value: 0,
+            descriptor_entries: 0,
+            descriptor_maps: Vec::new(),
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
@@ -798,6 +808,7 @@ impl<'a> Solve<'a> {
         solve.dynamic_value = solve.field(DYNAMIC_VALUE);
         solve.keyed = solve.field(super::KEYED_MEMBER);
         solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
+        solve.descriptor_entries = solve.field(super::DESCRIPTOR_ENTRIES);
         solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
         solve
@@ -1095,6 +1106,9 @@ impl<'a> Solve<'a> {
         }
         self.chain_link[node] =
             field == self.proto || field == self.copied || field == self.snapshot;
+        if field == self.proto {
+            self.prototype_owners.insert(node, token);
+        }
         if self.escaped[token as usize] {
             self.edge(node, self.sink);
         }
@@ -1480,6 +1494,14 @@ impl<'a> Solve<'a> {
     }
 
     fn load(&mut self, load: Load, token: Tok) {
+        if load.field == self.descriptor_entries {
+            if token > PRIM {
+                self.descriptor_maps.push((token, load.dst));
+            } else if token == UNKNOWN {
+                self.add_unknown(load.dst);
+            }
+            return;
+        }
         if load.field == self.dynamic_value || load.field == self.enumerated_value {
             if token == UNKNOWN {
                 // Keep the connection to the receiver when a computed
@@ -1629,6 +1651,18 @@ impl<'a> Solve<'a> {
     fn propagate(&mut self) {
         while let Some(node) = self.queue.pop_front() {
             let delta = std::mem::take(&mut self.delta[node]);
+            if self.chain_link[node]
+                && let Some(&child) = self.prototype_owners.get(&node)
+            {
+                for &parent in &delta {
+                    if parent > PRIM {
+                        self.prototype_children
+                            .entry(parent)
+                            .or_default()
+                            .push(child);
+                    }
+                }
+            }
             // Propagate the whole delta batch to each existing successor first
             // so `sets[dst]` stays cache-hot across the slice. Any successor
             // added later by `loads`/`stores`/`calls`/`boundary` receives the
@@ -2442,6 +2476,7 @@ impl<'a> Solve<'a> {
         let mut array_targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
+        let mut forwarded = Vec::new();
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
         let dynamic = self.dynamic_sources();
@@ -2496,6 +2531,13 @@ impl<'a> Solve<'a> {
                     for call in &self.calls_by_callee[load.dst] {
                         match kind {
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(0)),
+                            Intrinsic::Bind => pending.push((call.result, Intrinsic::BoundBind)),
+                            Intrinsic::Call | Intrinsic::Apply => {
+                                for &method in call.candidates(0) {
+                                    pending.push((call.result, Intrinsic::BoundForward(method)));
+                                    forwarded.push((method, call, 1));
+                                }
+                            }
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
                             Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                                 // A stored bound read can outlive the local
@@ -2556,6 +2598,16 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::ReflectApply => applied.push(call),
+                    // bind can itself be invoked through call or Reflect.apply.
+                    // Its first argument can become the method of a forwarder.
+                    Intrinsic::Bind | Intrinsic::BoundBind => {
+                        for &method in call.candidates(0) {
+                            pending.push((call.result, Intrinsic::BoundForward(method)));
+                        }
+                    }
+                    Intrinsic::BoundForward(method) => {
+                        forwarded.push((method, call, 0));
+                    }
                     Intrinsic::GetDescriptor => pending.push((call.result, Intrinsic::Descriptor)),
                     Intrinsic::GetDescriptors => {
                         pending.push((call.result, Intrinsic::DescriptorMap))
@@ -2592,6 +2644,33 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        // A bound call or apply ignores a later explicit this. Each
+        // additional call forwarder consumes an argument as its method.
+        // After a spread any remaining argument can supply either role.
+        for (method, call, start) in forwarded {
+            let has = |node, kind| seen.contains(&(node, kind));
+            let mut mutates = has(method, Intrinsic::ArrayMutation);
+            let mut forwards = has(method, Intrinsic::Call) || has(method, Intrinsic::Apply);
+            for position in start..call.arguments.len() {
+                let values = call.candidates(position);
+                if mutates {
+                    array_targets.extend(values);
+                }
+                if !forwards {
+                    break;
+                }
+                mutates = values.iter().any(|&v| has(v, Intrinsic::ArrayMutation));
+                if call.spread_from.is_some_and(|first| first <= position) {
+                    if mutates {
+                        array_targets.extend(values);
+                    }
+                    break;
+                }
+                forwards = values
+                    .iter()
+                    .any(|&v| has(v, Intrinsic::Call) || has(v, Intrinsic::Apply));
+            }
+        }
         // The apply function and the method it invokes can both arrive
         // through heap reads. Join their effects after following aliases
         // so discovery order cannot hide a write. The argument array may
@@ -2610,6 +2689,10 @@ impl<'a> Solve<'a> {
                     for kind in effects.get(method).into_iter().flatten() {
                         match kind {
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(1)),
+                            Intrinsic::BoundForward(method) => {
+                                forwarded_mutation |=
+                                    seen.contains(&(*method, Intrinsic::ArrayMutation));
+                            }
                             // Reflect.apply(Function.prototype.call, method,
                             // args) uses args[0] as the method receiver. The
                             // same holds for Function.prototype.apply.
@@ -2698,6 +2781,7 @@ impl<'a> Solve<'a> {
         }
         targets.extend(aliases);
         self.link_getter_writes(&targets);
+        self.link_descriptor_entries();
         self.link_snapshot_writes(&targets, &seen);
         let changed = self.edges.len() != before || self.indirect_reads.len() != reads_before;
         for node in targets {
@@ -2737,23 +2821,11 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        if pending.is_empty() {
-            return;
-        }
-        let mut children = HashMap::<Tok, Vec<Tok>>::new();
-        for &(child, field) in &self.stored {
-            if field == self.proto {
-                let slot = self.slots[&(child, field)];
-                for parent in self.sets[slot].iter().filter(|&t| t > PRIM) {
-                    children.entry(parent).or_default().push(child);
-                }
-            }
-        }
         let mut seen = HashSet::new();
         while let Some((receiver, this)) = pending.pop() {
             if seen.insert((receiver, this)) {
                 self.add(this, receiver);
-                if let Some(derived) = children.get(&receiver) {
+                if let Some(derived) = self.prototype_children.get(&receiver) {
                     pending.extend(derived.iter().map(|&child| (child, this)));
                 }
             }
@@ -2790,6 +2862,35 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// A descriptor map contributes its own values, including entries
+    /// copied by spread, rest or Object.assign. The destination consumes
+    /// these through the unknown-key descriptor path, never as proof of
+    /// which property is defined.
+    fn link_descriptor_entries(&mut self) {
+        let mut seen = HashSet::new();
+        let mut pending = self.descriptor_maps.clone();
+        let mut slots = Vec::new();
+        while let Some((map, dst)) = pending.pop() {
+            if !seen.insert((map, dst)) {
+                continue;
+            }
+            self.effect_slots(map, self.dynamic_value, &mut slots);
+            for slot in slots.drain(..) {
+                self.edge(slot, dst);
+            }
+            for link in [self.snapshot, self.copied] {
+                if let Some(&slot) = self.slots.get(&(map, link)) {
+                    pending.extend(
+                        self.sets[slot]
+                            .iter()
+                            .filter(|&t| t > PRIM)
+                            .map(|t| (t, dst)),
+                    );
+                }
+            }
+        }
+    }
+
     /// One field of an opaque spread can carry a nested object that a
     /// later operation mutates. Resolve that field only when its value
     /// reaches a write, including through parameters, returns and aliases.
@@ -2809,9 +2910,7 @@ impl<'a> Solve<'a> {
         let mut groups = Vec::<(Load, Vec<Tok>)>::new();
         let mut by_read = HashMap::new();
         for &Lookup { load, token, .. } in &self.lookups {
-            if self.snapshot_objects[token as usize]
-                && (!self.internal[load.field] || load.field == self.keyed)
-            {
+            if self.snapshot_objects[token as usize] && !self.internal[load.field] {
                 let group = *by_read.entry((load.field, load.dst)).or_insert_with(|| {
                     groups.push((load, Vec::new()));
                     groups.len() - 1
@@ -2851,9 +2950,7 @@ impl<'a> Solve<'a> {
                     }
                     if let Some(&slot) = self.slots.get(&(source, load.field))
                         && !self.edges.contains(&(slot, load.dst))
-                        // A computed descriptor map supplies its entries
-                        // through the keyed slot even after rest or spread.
-                        && (load.field == self.keyed || writers.contains(&slot)
+                        && (writers.contains(&slot)
                             || *demanded
                                 .entry(load.dst)
                                 .or_insert_with(|| self.reaches_write(load.dst, targets)))
