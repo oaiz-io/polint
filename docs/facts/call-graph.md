@@ -429,9 +429,11 @@ after allocation. Reading `__proto__` can expose the prototype to mutation,
 even when a data property of that name could shadow the inherited getter.
 The legacy `__defineGetter__` and `__defineSetter__` methods can replace
 an indexed property. Other assignments may retain extra inherited candidates.
-Installing an accessor on `Object.prototype` can intercept the first
-assignment to a fresh object. When the key is unknown this can weaken
-unrelated method assignments in the same package. A call to
+Installing an accessor on `Object.prototype`, `Array.prototype` or
+`Function.prototype` can intercept the first assignment to a fresh
+object, array or function. The analysis groups possible receivers of
+these implicit prototypes, so it can also weaken unrelated method
+assignments in the same package. A call to
 `Object.getPrototypeOf`, `Reflect.getPrototypeOf` or a read of
 `__proto__` can expose the same prototype. An inherited getter runs with
 the object being read as its receiver, even on a long prototype chain.

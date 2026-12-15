@@ -315,8 +315,10 @@ Advancing an iterator, resuming a suspended operation, reading a property
 or binding, assigning a binding, running class initializers and looking up
 the JSX factory can also fail without a local handler.
 A cleanup following one of these operations may therefore be reported
-as missing even when the particular property read cannot throw. A
-`finally` block can cover both normal and exceptional exits.
+as missing even when the particular property read cannot throw. This
+includes `x?.y` when `x` always holds null. Similarly, a `for...in` over
+null has no iterations at runtime but can retain an exceptional path.
+A `finally` block can cover both normal and exceptional exits.
 
 An unhandled exception from a TS or JS call can exit the function. For a
 start call with no local handler, the cleanup obligation begins when the

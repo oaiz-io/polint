@@ -99,10 +99,10 @@ pub(crate) enum FlowVar {
 pub(crate) enum Intrinsic {
     Global,
     Object,
-    ObjectPrototype,
-    /// An inherited constructor can be Object. Use this only to track
-    /// possible prototype writes, never to identify a call target.
-    InheritedConstructor,
+    ImplicitPrototype,
+    /// A built-in constructor or an inherited constructor property can
+    /// expose the prototype of a literal. This tracks effects only.
+    ImplicitConstructor,
     GetPrototype,
     /// The indexed properties of an array-like argument to apply.
     ApplySource(FlowVar),
@@ -157,8 +157,9 @@ impl Intrinsic {
         Some(match field {
             "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
             "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
-            "exact:prototype" if has(Self::Object) || has(Self::InheritedConstructor) => {
-                Self::ObjectPrototype
+            "exact:Array" | "exact:Function" if has(Self::Global) => Self::ImplicitConstructor,
+            "exact:prototype" if has(Self::Object) || has(Self::ImplicitConstructor) => {
+                Self::ImplicitPrototype
             }
             "exact:getPrototypeOf" if has(Self::Object) || has(Self::Reflect) => Self::GetPrototype,
             "exact:getOwnPropertyDescriptors" if has(Intrinsic::Object) => {

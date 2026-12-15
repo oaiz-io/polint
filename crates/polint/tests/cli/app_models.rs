@@ -1162,9 +1162,11 @@ export function caught(){begin();try{fail()}catch{}release()}
 export function protectedCall(){begin();try{fail()}finally{release()}}
 export function direct(){begin();release()}
 export function nullable(flag){const done=flag?release:null;begin();done()}
+export function construct(){begin();new (class{constructor(){throw 1}})();release()}
+export function localClass(){const T=class{constructor(){throw 1}};begin();new T();release()}
 "#,
     );
-    assert_eq!(lines, [2, 3, 4, 5, 6, 7, 8, 9, 10, 16]);
+    assert_eq!(lines, [2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18]);
 }
 
 #[test]
@@ -3789,6 +3791,35 @@ const o={f:stable};o.f()}"#;
 }
 
 #[test]
+fn array_and_function_literals_can_inherit_builtin_accessors() {
+    for (constructor, value) in [("Array", "[]"), ("Function", "()=>1")] {
+        for install in [
+            "Object.defineProperty($ctor.prototype,key(),d)",
+            "Reflect.defineProperty(globalThis.$ctor.prototype,key(),d)",
+            "const {prototype:p}=$ctor;Object.defineProperties(p,{[key()]:d})",
+            "$ctor.prototype.__defineGetter__('f',()=>fresh);$ctor.prototype.__defineSetter__('f',()=>{})",
+        ] {
+            let install = install.replace("$ctor", constructor);
+            let source = format!(
+                r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}} function key() {{return "f"}}
+export function App() {{ return <button onClick={{()=>{{
+const d={{get(){{return fresh}},set(v){{}}}};{install};const o={value};o.f=localGuard;o.f();save()
+}}}}/> }}"#
+            );
+            assert_uncertain_handler_guards(&source, 4..=4);
+        }
+        let shadowed = format!(
+            r#"function stable(){{}} function fresh(){{}} function key(){{return 'f'}}
+export function run(){{const {constructor}={{prototype:{{}}}};
+Object.defineProperty({constructor}.prototype,key(),{{get(){{return fresh}}}});
+const o={value};o.f=stable;o.f()}}"#
+        );
+        assert!(edges(&shadowed, &[]).contains(&"stable Exact PointsTo".to_owned()));
+    }
+}
+
+#[test]
 fn getters_on_implicit_or_deep_prototypes_use_the_read_receiver() {
     let deep = format!(
         "const o={}{{get f(){{return this.l}}}}{};o.l=a",
@@ -3797,6 +3828,8 @@ fn getters_on_implicit_or_deep_prototypes_use_the_read_receiver() {
     );
     for statement in [
         "Object.defineProperty(Object.prototype,'f',{get(){return this.l}});const o={l:a}",
+        "Object.defineProperty(Array.prototype,'f',{get(){return this.l}});const o=[];o.l=a",
+        "Object.defineProperty(Function.prototype,'f',{get(){return this.l}});const o=()=>1;o.l=a",
         "Object.prototype.__defineGetter__('f',function(){return this.l});const o={l:a}",
         "Object.defineProperty.call(null,Object.prototype,'f',{get(){return this.l}});const o={l:a}",
         "const def=Object.defineProperty;def(Object.prototype,'f',{get(){return this.l}});const o={l:a}",

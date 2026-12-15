@@ -640,7 +640,7 @@ struct Solve<'a> {
     /// Computed extraction is a possible call, not evidence that an
     /// accessor function belongs in every field the descriptor reaches.
     accessor_effects: BTreeSet<(usize, usize)>,
-    /// Shared receiver and result nodes for each key on Object.prototype.
+    /// Shared receiver and result nodes for each key on implicit prototypes.
     implicit_properties: BTreeMap<usize, (usize, usize)>,
     enumerated: HashSet<usize>,
     /// Source to destination of a shallow copy. Only subsequent reads
@@ -2643,7 +2643,7 @@ impl<'a> Solve<'a> {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
             }
-            if kind == Intrinsic::ObjectPrototype {
+            if kind == Intrinsic::ImplicitPrototype {
                 prototypes.insert(node);
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
@@ -2882,7 +2882,7 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::GetPrototype => {
-                        pending.push((call.result, Intrinsic::ObjectPrototype));
+                        pending.push((call.result, Intrinsic::ImplicitPrototype));
                     }
                     Intrinsic::ReflectGet => {
                         for &src in call.candidates(0).iter().chain(call.candidates(2)) {
@@ -3049,7 +3049,7 @@ impl<'a> Solve<'a> {
         (changed, dynamic)
     }
 
-    // An accessor installed on Object.prototype can intercept even the
+    // An accessor on a built-in prototype can intercept even the
     // first assignment to a fresh object. The implicit prototype has no
     // local allocation. Without the key, open every assignment slot but
     // keep the own data properties supplied by literals.
@@ -3073,7 +3073,7 @@ impl<'a> Solve<'a> {
         }
     }
 
-    /// Object.prototype has no allocation token connecting it to its
+    /// An implicit prototype has no allocation token connecting it to its
     /// descendants. Group all possible receivers and results by property
     /// key. Only mutation effects flow across these links. Adding every
     /// receiver to a computed getter's ordinary this binding would also

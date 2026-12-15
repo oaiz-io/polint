@@ -248,7 +248,7 @@ impl Solve<'_> {
                         }
                         Intrinsic::SetReceiver(position) => writes.properties.extend(arg(position)),
                         Intrinsic::GetPrototype => {
-                            bindings.push((call.result, Intrinsic::ObjectPrototype));
+                            bindings.push((call.result, Intrinsic::ImplicitPrototype));
                         }
                         Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                             for &src in arg(0).iter().chain(arg(2)) {

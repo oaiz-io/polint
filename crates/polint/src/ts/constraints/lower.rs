@@ -1900,6 +1900,7 @@ impl Lowerer<'_> {
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
                     "Object" => self.intrinsic_value(Intrinsic::Object),
+                    "Array" | "Function" => self.intrinsic_value(Intrinsic::ImplicitConstructor),
                     "Reflect" => self.intrinsic_value(Intrinsic::Reflect),
                     "globalThis" | "window" | "self" => self.intrinsic_value(Intrinsic::Global),
                     "arguments" => self.arguments(Some(flow_span(reference.span))),
