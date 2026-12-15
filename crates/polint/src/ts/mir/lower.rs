@@ -4,6 +4,7 @@ use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::ts::assignment::TargetExpressions;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, BinaryOperator, BindingPattern, Class, ClassElement, Declaration,
@@ -11,6 +12,7 @@ use oxc_ast::ast::{
     IdentifierReference, LogicalOperator, MethodDefinition, MethodDefinitionKind,
     ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclarator,
 };
+use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan;
 
 use crate::analysis_api::{
@@ -1220,10 +1222,18 @@ fn collect_anonymous_functions_from_statement<'ast>(
             collect_anonymous_functions_from_statement(&statement.body, functions);
         }
         Statement::ForInStatement(statement) => {
+            TargetExpressions(|expr| {
+                collect_anonymous_functions_from_expression(expr, true, functions)
+            })
+            .visit_for_statement_left(&statement.left);
             collect_anonymous_functions_from_expression(&statement.right, true, functions);
             collect_anonymous_functions_from_statement(&statement.body, functions);
         }
         Statement::ForOfStatement(statement) => {
+            TargetExpressions(|expr| {
+                collect_anonymous_functions_from_expression(expr, true, functions)
+            })
+            .visit_for_statement_left(&statement.left);
             collect_anonymous_functions_from_expression(&statement.right, true, functions);
             collect_anonymous_functions_from_statement(&statement.body, functions);
         }
@@ -1471,7 +1481,17 @@ fn collect_anonymous_functions_from_expression<'ast>(
                 functions,
             );
         }
+        Expression::UpdateExpression(expression) => {
+            TargetExpressions(|expr| {
+                collect_anonymous_functions_from_expression(expr, true, functions)
+            })
+            .visit_simple_assignment_target(&expression.argument);
+        }
         Expression::AssignmentExpression(expression) => {
+            TargetExpressions(|expr| {
+                collect_anonymous_functions_from_expression(expr, true, functions)
+            })
+            .visit_assignment_target(&expression.left);
             collect_anonymous_functions_from_expression(&expression.right, true, functions);
         }
         Expression::AwaitExpression(expression) => {

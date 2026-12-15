@@ -4,6 +4,8 @@
 
 #[cfg(feature = "lang-typescript")]
 mod adapter;
+#[cfg(feature = "lang-typescript")]
+mod assignment;
 #[cfg(not(feature = "lang-typescript"))]
 mod unavailable;
 #[cfg(not(feature = "lang-typescript"))]

@@ -1330,8 +1330,12 @@ fn checked_error_verdict(
         }
         // A nested body, including a getter, can replace the result
         // without an assignment in the operation stream of this body.
-        if place_by_id(db, predicate)
-            .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
+        // Direct eval can also replace a binding without a named write.
+        if operations[guard_position + 1..branch_position]
+            .iter()
+            .any(|op| index.unknown_writes.contains(&(op.body, op.id)))
+            || place_by_id(db, predicate)
+                .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
         {
             ambiguous = true;
             continue;
@@ -1345,6 +1349,27 @@ fn checked_error_verdict(
         let Some(branch_block) = index.blocks.get(&(candidate.body, branch.id)).copied() else {
             return GuardVerdict::unknown(REASON_MISSING_BRANCH_BLOCK, DOMINANCE_FROM_RELATION);
         };
+        // A caught throw can bypass the assignment even though the
+        // invocation itself dominates the test. Require the definition
+        // carrying the successful return to reach every path to the test.
+        if index.ts_spans.contains_key(&candidate.body)
+            && let Some(write) = operations[..branch_position]
+                .iter()
+                .rev()
+                .find(|op| writes_place(op, predicate))
+            && !index
+                .blocks
+                .get(&(write.body, write.id))
+                .is_some_and(|&block| {
+                    matches!(
+                        dominators.answer_for_blocks(block, branch_block),
+                        DominanceAnswer::Holds
+                    )
+                })
+        {
+            ambiguous = true;
+            continue;
+        }
         match dominators.answer_for_blocks(branch_block, event_block) {
             DominanceAnswer::Holds => {}
             DominanceAnswer::DoesNotHold => continue,
@@ -1509,6 +1534,8 @@ struct GuardOutcomeIndex<'a> {
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
     /// Unsupported writes such as destructuring with no known set of roots.
     unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
+    /// A nested direct eval can write any binding of an enclosing body.
+    eval_sites: BTreeMap<FileId, Vec<(MirBodyId, u32)>>,
     suspensions: BTreeMap<MirBodyId, Vec<(BasicBlockId, BasicBlockId)>>,
     /// Normal-control successors, used for the error-path search.
     successors: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
@@ -1616,7 +1643,21 @@ impl<'a> GuardOutcomeIndex<'a> {
             }
         }
 
+        let mut eval_sites = BTreeMap::<_, Vec<_>>::new();
+        for row in db.unsupported_semantics() {
+            if row.language.is_ts_family()
+                && row.construct == "eval"
+                && let Some(body) = row.body
+            {
+                eval_sites
+                    .entry(row.file)
+                    .or_default()
+                    .push((body, row.span.start_byte));
+            }
+        }
+
         Self {
+            eval_sites,
             operations,
             captures,
             free_writes,
@@ -1660,6 +1701,13 @@ impl<'a> GuardOutcomeIndex<'a> {
         let Some(span) = self.ts_spans.get(&body) else {
             return false;
         };
+        if self.eval_sites.get(&span.file).is_some_and(|sites| {
+            sites.iter().any(|&(owner, offset)| {
+                owner != body && (span.start_byte..span.end_byte).contains(&offset)
+            })
+        }) {
+            return true;
+        }
         let Some(writes) = self.free_writes.get(&span.file) else {
             return false;
         };

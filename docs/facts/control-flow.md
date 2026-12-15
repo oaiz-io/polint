@@ -213,7 +213,12 @@ Every result carries `reason` evidence naming what decided it:
 4. the block the error edge enters cannot reach the operation's block in the
    normal-control view.
 
-In TypeScript and JavaScript a shared `finally` block can make a return
+In TypeScript and JavaScript the assignment of the guard result must
+dominate the test. If a catch resumes after a throwing guard, the test
+may read an old value. The query can also return `Unknown` when a closure
+or direct `eval` can replace the result before the test.
+
+A shared `finally` block can make a return
 appear to fall through. For example, in
 `try { if (e != null) return } finally {} op()`, the error edge enters
 the finalizer but never resumes at `op`. The query returns `Unknown`

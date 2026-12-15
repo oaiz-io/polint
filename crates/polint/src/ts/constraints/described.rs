@@ -665,6 +665,7 @@ struct Solve<'a> {
     rewritten_objects: Vec<bool>,
     /// Receivers of methods that can move existing array elements.
     array_mutations: BTreeSet<usize>,
+    computed_stores: BTreeSet<usize>,
     /// Values supplied by an outside caller, import or unknown call.
     outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
@@ -768,6 +769,7 @@ impl<'a> Solve<'a> {
             rewritten: 0,
             rewritten_objects: Vec::new(),
             array_mutations: BTreeSet::new(),
+            computed_stores: BTreeSet::new(),
             outside_inputs: Vec::new(),
             constructible: HashSet::new(),
             rests: HashSet::new(),
@@ -1263,8 +1265,14 @@ impl<'a> Solve<'a> {
             for &(var, kind) in &flows.rewritten {
                 read.insert(var);
                 let node = self.var(file, var);
-                if kind == super::Rewrite::ArraySlots {
-                    self.array_mutations.insert(node);
+                match kind {
+                    super::Rewrite::ArraySlots => {
+                        self.array_mutations.insert(node);
+                    }
+                    super::Rewrite::Computed => {
+                        self.computed_stores.insert(node);
+                    }
+                    super::Rewrite::Object => {}
                 }
                 // The store holds nothing: it marks the objects it reaches.
                 self.stores_by_base[node].push(Store {
@@ -1359,6 +1367,10 @@ impl<'a> Solve<'a> {
                             self.outside_inputs.push(node);
                             self.add_unknown(node);
                         }
+                    }
+                    FlowVar::Outside => {
+                        self.outside_inputs.push(node);
+                        self.add_unknown(node);
                     }
                     FlowVar::Local(_) | FlowVar::Temp(_) if !written.contains(&var) => {
                         self.add_unknown(node)
@@ -1462,7 +1474,11 @@ impl<'a> Solve<'a> {
 
     fn load(&mut self, load: Load, token: Tok) {
         if load.field == self.dynamic_value || load.field == self.enumerated_value {
-            if token != UNKNOWN && token != PRIM {
+            if token == UNKNOWN {
+                // Keep the connection to the receiver when a computed
+                // read can return an escaped object, e.g. a proxy trap.
+                self.add_unknown(load.dst);
+            } else if token != PRIM {
                 self.indirect_reads.insert((token, load.dst));
             }
             return;
@@ -2275,12 +2291,8 @@ impl<'a> Solve<'a> {
     /// and through properties of unknown objects, including descriptor
     /// and collection reads. Only receivers with an unknown alternative
     /// need this check. Concrete aliases already carry the write.
-    fn mutates_outside_array(&self) -> bool {
-        if !self
-            .array_mutations
-            .iter()
-            .any(|&node| self.sets[node].contains(UNKNOWN))
-        {
+    fn mutates_outside(&self, writes: &BTreeSet<usize>) -> bool {
+        if !writes.iter().any(|&node| self.sets[node].contains(UNKNOWN)) {
             return false;
         }
         let mut visited = vec![false; self.sets.len()];
@@ -2289,7 +2301,7 @@ impl<'a> Solve<'a> {
             if std::mem::replace(&mut visited[node], true) || !self.sets[node].contains(UNKNOWN) {
                 continue;
             }
-            if self.array_mutations.contains(&node) {
+            if writes.contains(&node) {
                 return true;
             }
             pending.extend(&self.successors[node]);
@@ -2308,7 +2320,8 @@ impl<'a> Solve<'a> {
         // back. Moving its elements is a write by this package, so an
         // indexed read cannot rely on outside code leaving it intact.
         // Named properties and arrays kept local are unaffected.
-        if self.mutates_outside_array() {
+        let computed = self.mutates_outside(&self.computed_stores);
+        if !computed && self.mutates_outside(&self.array_mutations) {
             work.extend(
                 self.indexed_reads
                     .iter()
@@ -2319,7 +2332,10 @@ impl<'a> Solve<'a> {
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
         for token in 0..self.tokens.len() {
-            if !self.loads_of[token].is_empty() && self.reads_rewritten(token as Tok) {
+            if !self.loads_of[token].is_empty()
+                && ((computed && self.outside_writes(token as Tok))
+                    || self.reads_rewritten(token as Tok))
+            {
                 work.extend(&self.loads_of[token]);
             }
         }
@@ -2611,6 +2627,7 @@ impl<'a> Solve<'a> {
         // A possible mutation of a computed value invalidates the
         // source objects. Joining their values into the result instead
         // would also propagate them to unrelated calls and heap slots.
+        self.computed_stores.extend(&targets);
         self.array_mutations.extend(&array_targets);
         targets.extend(array_targets);
         let (aliases, fields) = self.computed_mutations(dynamic, &targets);

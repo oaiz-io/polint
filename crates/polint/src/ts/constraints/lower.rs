@@ -397,7 +397,10 @@ impl Lowerer<'_> {
     }
 
     fn copy(&mut self, dst: FlowVar, src: FlowVar) {
-        debug_assert!(!matches!(dst, FlowVar::Open | FlowVar::Prim));
+        debug_assert!(!matches!(
+            dst,
+            FlowVar::Open | FlowVar::Outside | FlowVar::Prim
+        ));
         if dst != src {
             self.copy_sources.entry(dst).or_default().push(src);
             self.flows.rows.push(FlowRow::Copy { dst, src });
@@ -405,7 +408,10 @@ impl Lowerer<'_> {
     }
 
     fn sink(&mut self, value: FlowVar) {
-        if !matches!(value, FlowVar::Prim | FlowVar::Open | FlowVar::Sink) {
+        if !matches!(
+            value,
+            FlowVar::Prim | FlowVar::Open | FlowVar::Outside | FlowVar::Sink
+        ) {
             self.flows.rows.push(FlowRow::Copy {
                 dst: FlowVar::Sink,
                 src: value,
@@ -419,10 +425,21 @@ impl Lowerer<'_> {
     /// as rewritten, so that an unknown value in one of their fields is not
     /// taken for something only outside code could have put there.
     fn rewrite(&mut self, object: FlowVar) {
-        if !matches!(object, FlowVar::Prim | FlowVar::Open | FlowVar::Sink) {
+        if !matches!(
+            object,
+            FlowVar::Prim | FlowVar::Open | FlowVar::Outside | FlowVar::Sink
+        ) {
             self.flows.rewritten.push((object, Rewrite::Object));
         }
         self.sink(object);
+    }
+
+    /// An actual write through an unknown key can affect any escaped
+    /// object if its destination came from outside. Merely losing shape
+    /// information about an object literal does not have this effect.
+    fn computed_write(&mut self, base: FlowVar) {
+        self.flows.rewritten.push((base, Rewrite::Computed));
+        self.sink(base);
     }
 
     fn join(&mut self, left: FlowVar, right: FlowVar) -> FlowVar {
@@ -567,7 +584,7 @@ impl Lowerer<'_> {
             self.store(array, "$elements".into(), FlowVar::Rest(span));
         } else {
             // Arguments past the parameters reach the function only here.
-            self.store(array, "$elements".into(), FlowVar::Open);
+            self.store(array, "$elements".into(), FlowVar::Outside);
         }
         array
     }
@@ -1124,7 +1141,7 @@ impl Lowerer<'_> {
                 self.statements(&statement.block.body);
                 if let Some(handler) = &statement.handler {
                     if let Some(param) = &handler.param {
-                        self.bind(&param.pattern, FlowVar::Open);
+                        self.bind(&param.pattern, FlowVar::Outside);
                     }
                     self.statements(&handler.body.body);
                 }
@@ -1710,7 +1727,7 @@ impl Lowerer<'_> {
                         src: value,
                     });
                 }
-                self.rewrite(*base);
+                self.computed_write(*base);
                 self.sink(value);
             }
             Place::Global => self.sink(value),
@@ -1846,11 +1863,11 @@ impl Lowerer<'_> {
                         .is_some_and(|app| app.globals.iter().any(|g| g == name)) =>
                     {
                         let value = self.temp();
-                        self.copy(value, FlowVar::Open);
+                        self.copy(value, FlowVar::Outside);
                         self.flows.globals.push((value, name.into()));
                         value
                     }
-                    _ => FlowVar::Open,
+                    _ => FlowVar::Outside,
                 },
             },
             Expression::MetaProperty(_) | Expression::Super(_) => FlowVar::Open,
@@ -1873,7 +1890,7 @@ impl Lowerer<'_> {
                         self.store(ret, "$elements".into(), value);
                     }
                 }
-                FlowVar::Open
+                FlowVar::Outside
             }
             Expression::BinaryExpression(binary) => self.binary(binary),
             Expression::CallExpression(call) => self.call(call),
@@ -1980,7 +1997,7 @@ impl Lowerer<'_> {
                         if let Some(field) = field {
                             self.write_field(base, field, FlowVar::Open, StoreKind::Possible);
                         } else {
-                            self.rewrite(base);
+                            self.computed_write(base);
                         }
                     } else {
                         self.expression(&unary.argument);

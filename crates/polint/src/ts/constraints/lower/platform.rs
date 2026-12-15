@@ -55,7 +55,7 @@ fn array_effects(field: &str) -> Option<(bool, Option<usize>)> {
 impl Lowerer<'_> {
     pub(super) fn intrinsic_value(&mut self, kind: Intrinsic) -> FlowVar {
         let value = self.temp();
-        self.copy(value, FlowVar::Open);
+        self.copy(value, FlowVar::Outside);
         self.flows.intrinsic_roots.push((value, kind));
         self.intrinsics.insert(value, kind);
         value
@@ -120,7 +120,10 @@ impl Lowerer<'_> {
 
     pub(super) fn platform_call(&mut self, call: &CallExpression<'_>) -> Option<FlowVar> {
         let global = self.global_path(&call.callee).map(|path| {
-            let name = path.strip_prefix("globalThis.").unwrap_or(&path);
+            let mut name = path.as_str();
+            while let Some(("globalThis" | "window" | "self", rest)) = name.split_once('.') {
+                name = rest;
+            }
             format!("global:{name}")
         });
         let member = match call.callee.get_inner_expression() {
@@ -510,9 +513,9 @@ impl Lowerer<'_> {
         if let Some(start) = spread {
             match method.operation {
                 Some(Operation::SetProperty) if start <= 3 => {
-                    self.rewrite(arg(0));
+                    self.computed_write(arg(0));
                     for &target in &arguments[start..] {
-                        self.rewrite(target);
+                        self.computed_write(target);
                     }
                 }
                 Some(
@@ -522,7 +525,7 @@ impl Lowerer<'_> {
                     | Operation::SetPrototype,
                 ) if start == 0 => {
                     for &target in arguments {
-                        self.rewrite(target);
+                        self.computed_write(target);
                     }
                 }
                 _ => {}
@@ -635,7 +638,7 @@ impl Lowerer<'_> {
                     self.rewrite(target);
                     self.write_field(target, field, arg(2), StoreKind::Possible);
                 } else {
-                    self.rewrite(target);
+                    self.computed_write(target);
                     self.sink(arg(2));
                 }
             }
@@ -655,7 +658,7 @@ impl Lowerer<'_> {
                         StoreKind::Possible,
                     );
                 } else {
-                    self.rewrite(arg(0));
+                    self.computed_write(arg(0));
                     self.sink(arg(2));
                 }
             }
@@ -667,7 +670,7 @@ impl Lowerer<'_> {
                 };
                 let descriptors = self.known_fields(arg(1));
                 if descriptors.is_empty() && arg(1) != FlowVar::Prim {
-                    self.rewrite(target);
+                    self.computed_write(target);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -954,7 +957,12 @@ impl Lowerer<'_> {
         // An unknown receiver could refer to unrelated arrays. Avoid
         // synthesizing a numeric store through it. The solver links
         // indexed reads on the concrete rewritten tokens to their elements.
-        if fields.contains_key("$array") && !self.sources(receiver).contains(&FlowVar::Open) {
+        if fields.contains_key("$array")
+            && !self
+                .sources(receiver)
+                .iter()
+                .any(|source| matches!(source, FlowVar::Open | FlowVar::Outside))
+        {
             // The solver propagates future inserts through the same load.
             // Link each newly discovered slot once, even across many writes.
             let elements = if let Some(&elements) = self.array_unions.get(&receiver) {
@@ -1140,7 +1148,7 @@ impl Lowerer<'_> {
         // The property name or descriptor may no longer be available.
         // Leave reads through any alias open, including iterator reads.
         if let Some((&target, values)) = arguments.split_first() {
-            self.rewrite(target);
+            self.computed_write(target);
             for &value in values {
                 self.sink(value);
             }
@@ -1150,7 +1158,7 @@ impl Lowerer<'_> {
     fn reflect_write(&mut self, arguments: &[FlowVar]) {
         // An indirect call has lost its literal property name.
         if let Some(&target) = arguments.get(3).or_else(|| arguments.first()) {
-            self.rewrite(target);
+            self.computed_write(target);
         }
         if let Some(&value) = arguments.get(2) {
             self.sink(value);

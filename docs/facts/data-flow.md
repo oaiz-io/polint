@@ -260,7 +260,8 @@ The solver has no TypeScript or JavaScript flow program yet. If the scan
 includes these files, `flows` adds `FlowUnknown::NoProgram` once to the
 answer and `is_complete()` returns false. Completeness applies to the whole
 scan, even for a query that matches only Go code. Mixed scans still return
-any Go flows found. The separate `forbidden` query can still search the bounded
+any Go flows found. For a Go-only scan, set `include = ["**/*.go"]` under
+`[workspace]` in `.polint.toml`. The separate `forbidden` query can still search the bounded
 value-flow graph.
 
 ### Setup

@@ -79,6 +79,9 @@ pub(crate) enum FlowVar {
     Rest(FlowSpan),
     /// A value the rows do not describe.
     Open,
+    /// An open value supplied by other code, which can return an escaped
+    /// object. Widening a model signature alone does not imply this.
+    Outside,
     /// Values that reach code the rows do not describe: they escape.
     Sink,
     /// Primitive values only: no object, no function.
@@ -215,6 +218,8 @@ pub(crate) struct FlowRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rewrite {
     Object,
+    /// A property write with no known key, possibly through outside code.
+    Computed,
     ArraySlots,
 }
 

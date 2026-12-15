@@ -9,6 +9,7 @@ use crate::analysis_api::{
 use crate::internal_core::{
     Diagnostic, DiagnosticRange as TextRange, FileId, FunctionId, Language, Span,
 };
+use crate::ts::assignment::TargetExpressions;
 use anyhow::{Context, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -20,6 +21,7 @@ use oxc_ast::ast::{
     ModuleExportName, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, RegExpLiteral,
     Statement, TemplateLiteral, VariableDeclarator,
 };
+use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1782,10 +1784,18 @@ fn extract_anonymous_callables_from_statement(
             extract_anonymous_callables_from_statement(db, ctx, &statement.body);
         }
         Statement::ForInStatement(statement) => {
+            TargetExpressions(|expr| {
+                extract_anonymous_callables_from_expression(db, ctx, expr, true)
+            })
+            .visit_for_statement_left(&statement.left);
             extract_anonymous_callables_from_expression(db, ctx, &statement.right, true);
             extract_anonymous_callables_from_statement(db, ctx, &statement.body);
         }
         Statement::ForOfStatement(statement) => {
+            TargetExpressions(|expr| {
+                extract_anonymous_callables_from_expression(db, ctx, expr, true)
+            })
+            .visit_for_statement_left(&statement.left);
             extract_anonymous_callables_from_expression(db, ctx, &statement.right, true);
             extract_anonymous_callables_from_statement(db, ctx, &statement.body);
         }
@@ -2110,7 +2120,17 @@ fn extract_anonymous_callables_from_expression(
                 include_self,
             );
         }
+        Expression::UpdateExpression(expression) => {
+            TargetExpressions(|expr| {
+                extract_anonymous_callables_from_expression(db, ctx, expr, true)
+            })
+            .visit_simple_assignment_target(&expression.argument);
+        }
         Expression::AssignmentExpression(expression) => {
+            TargetExpressions(|expr| {
+                extract_anonymous_callables_from_expression(db, ctx, expr, true)
+            })
+            .visit_assignment_target(&expression.left);
             extract_anonymous_callables_from_expression(db, ctx, &expression.right, true);
         }
         Expression::AwaitExpression(expression) => {

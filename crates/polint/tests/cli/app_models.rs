@@ -3147,6 +3147,15 @@ export function arm(){let x=1;switch(0){case 0:guard(x);break;default:function x
 export function discriminant(){let x=1;switch(guard(x)){case 1:break;default:function x(){}return}op(x)}
 export function inheritedKey(){let n=0;const x={__proto__:{get __proto__(){return ++n}}};try{throw 0}catch{guard(x.__proto__)}op(x.__proto__)}
 export function ownKey(){const x={["__proto__"]:1};try{throw 0}catch{guard(x.__proto__)}op(x.__proto__)}
+export function evaluated(){let e=guard(1);eval("e=null");if(e!=null)return;checked()}
+export function catchEval(){let e=guard(1);try{throw 0}catch{eval("e=null")}if(e!=null)return;checked()}
+export function nestedEval(){let e=guard(1);try{throw 0}catch{function clear(){eval("e=null")}clear()}if(e!=null)return;checked()}
+export function key(){let x=1;guard(x);try{throw 0}catch{const o={};o[(()=>x=2)()]=0}op(x)}
+export function update(){let x=1;guard(x);try{throw 0}catch{const o={};o[(()=>x=2)()]++}op(x)}
+export function loop(){let x=1;guard(x);try{throw 0}catch{const o={};for(o[(()=>x=2)()] of [0]){}}op(x)}
+export function assigned(){let e=guard(1);try{throw 0}catch{const o={};o[(()=>e=null)()]=0}if(e!=null)return;checked()}
+export function swallowed(){let e;switch(0){case 0:try{e=guard(1)}catch{}break;default:return}if(e!=null)return;checked()}
+export function exits(){let e;try{e=guard(1)}catch{return}if(e!=null)return;checked()}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3192,6 +3201,15 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "22 Covered",
             "23 Unknown",
             "24 Covered",
+            "25 Unknown",
+            "26 Unknown",
+            "27 Unknown",
+            "28 Unknown",
+            "29 Unknown",
+            "30 Unknown",
+            "31 Unknown",
+            "32 Unknown",
+            "33 Covered",
         ]
     );
 }
@@ -3215,12 +3233,27 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
         "Array.prototype.reverse.call(mystery(a))",
         "Reflect.apply(Array.prototype.reverse,mystery(a),[])",
         r#"Object.getOwnPropertyDescriptor(o,"a").value.reverse()"#,
+        r#"let v="value";Object.getOwnPropertyDescriptor(o,"a")[v].reverse()"#,
+        r#"let v="value";Object.getOwnPropertyDescriptor(o,"a")[v].length=0;a.push(fresh)"#,
+        r#"Object.values(Object.getOwnPropertyDescriptor(o,"a"))[0].reverse()"#,
+        r#"let i=0;Object.getOwnPropertyDescriptor(o,"a").value[i]=fresh"#,
+        r#"let i=0;Reflect.set(Object.getOwnPropertyDescriptor(o,"a").value,i,fresh)"#,
+        "let i=0;mystery(a)[i]=fresh",
         r#"Object.fromEntries([["a",a]]).a.reverse()"#,
         r#"Object.groupBy([a],()=>"x").x[0].reverse()"#,
         r#"Map.groupBy([a],()=>"x").get("x")[0].reverse()"#,
         "[a].with(0,a)[0].reverse()",
         // A method called slice can also return its receiver.
         "a.slice=()=>a;mystery(a).slice().reverse()",
+        "try{mystery(a)}catch(e){e.reverse()}",
+        "try{mystery(a)}catch({x}){x.reverse()}",
+        "mystery(a);globalThis.g.reverse()",
+        "mystery(a);window.g.reverse()",
+        "mystery(a);g.reverse()",
+        "function* g(){const x=yield;x.reverse()}const it=g();it.next();mystery(a,it)",
+        "async function* g(){const x=yield;x.reverse()}const it=g();it.next();mystery(a,it)",
+        "mystery(a,function(){arguments[0].reverse()})",
+        r#"const px=new Proxy({},{get(){return a}});let k="x";px[k].reverse()"#,
     ] {
         let row = edges(&handler(statement), &[]);
         assert!(
@@ -3249,6 +3282,31 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
 }
 
 #[test]
+fn computed_stores_through_outside_values_can_change_escaped_methods() {
+    for (receiver, tier) in [
+        ("mystery(a)", "Conservative"),
+        (
+            r#"Object.getOwnPropertyDescriptor({a},"a").value"#,
+            "Conservative",
+        ),
+        ("mystery({})", "Exact"),
+    ] {
+        let source = format!(
+            r#"import {{mystery}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a={{m:localGuard}};let k="m";{receiver}[k]=fresh;a.m()
+}}}}/>}}"#
+        );
+        let row = edges(&source, &[]);
+        assert!(
+            row.contains(&format!("localGuard {tier} PointsTo")),
+            "{receiver} {row:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_writes_and_reflective_getters_open_the_original_indexed_call() {
     for statement in [
         r#"const o={sub:{a}};let k="sub",i=0;Reflect.get(o,k).a[i]=fresh"#,
@@ -3256,6 +3314,9 @@ fn nested_writes_and_reflective_getters_open_the_original_indexed_call() {
         r#"const o={sub:{a}};let k="sub";const t=Reflect.get(o,k).a;t.length=0;t.push(fresh)"#,
         "globalThis.Object.entries({a})[0][1].reverse()",
         "globalThis.Object.values({a})[0].reverse()",
+        "window.Object.values({a})[0].reverse()",
+        "self.Object.entries({a})[0][1].reverse()",
+        "globalThis.globalThis.Object.values({a})[0].reverse()",
         "const O=Object;O.entries({a})[0][1].reverse()",
         "const {values}=Object;values({a})[0].reverse()",
         r#"const get=Reflect.get;get(get({o:{a}},"o"),"a").reverse()"#,

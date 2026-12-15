@@ -751,7 +751,11 @@ impl FileProjection<'_, '_> {
         for var in &described.open {
             if matches!(
                 var,
-                FlowVar::Open | FlowVar::Sink | FlowVar::Prim | FlowVar::Function(_)
+                FlowVar::Open
+                    | FlowVar::Outside
+                    | FlowVar::Sink
+                    | FlowVar::Prim
+                    | FlowVar::Function(_)
             ) {
                 continue;
             }
@@ -897,7 +901,10 @@ impl FileProjection<'_, '_> {
         if named.is_some()
             && let Some(tokens) = described.open_named.get(&index)
             && !tokens.is_empty()
-            && !matches!(call.callee, FlowVar::Open | FlowVar::Prim)
+            && !matches!(
+                call.callee,
+                FlowVar::Open | FlowVar::Outside | FlowVar::Prim
+            )
         {
             let open = self.var(FlowVar::Open, false);
             if callee != open {
@@ -1140,6 +1147,7 @@ impl FileProjection<'_, '_> {
             FlowVar::Local(symbol) => self.place_fmt(format_args!("local#{symbol}")),
             FlowVar::Temp(temp) => self.place_fmt(format_args!("temp#{temp}")),
             FlowVar::Open => self.place_str("open"),
+            FlowVar::Outside => self.var(FlowVar::Open, false),
             FlowVar::Sink => self.place_str("sink"),
             FlowVar::Prim => self.place_str("prim"),
             FlowVar::Function(span) if is_copy(span) => match nodes.value(span) {

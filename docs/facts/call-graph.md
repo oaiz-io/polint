@@ -240,6 +240,12 @@ import by its local binding (`start`) or its external label
 enabled rule requests `CallGraph`. Request both views to ensure that the
 labels are available when the rule runs alone.
 
+Labels alone do not uniquely identify the origin. Both global `fetch` and
+an import of `fetch` from a package named `platform` can produce
+`platform#fetch`. When both reach the same call, the graph can keep a
+single edge with the `Model` algorithm. A package export and a modeled
+factory result can also share a label.
+
 Built-in models add `Conservative` edges with the `Model` algorithm.
 A single site can have both the import edge and edges to scheduled functions.
 For example, if `load` comes from `actions`, then `useEffect(load, [])` has
@@ -389,11 +395,16 @@ This includes nested reads such as `Reflect.get(o, k).items.reverse()`.
 An assignment through an unknown index or a change to `items.length`
 can also replace a known element. A dynamic key can select a getter
 that returns a nested property of the supplied receiver. Qualified
-calls such as `globalThis.Object.entries(o)` enumerate the argument.
+calls such as `globalThis.Object.entries(o)` and `window.Object.values(o)`
+enumerate the argument when the global name is unshadowed.
 The analysis follows the possible mutation through the `items` field
 without treating every property of `o` as a target of the call.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
+This includes receivers read through globals, caught exceptions, generator
+resumption values, `arguments` and computed properties of unknown objects.
+A write through an unknown key on such a receiver can also replace a named
+method of an escaped object, so this may weaken unrelated method calls.
 Such a call can weaken indexed reads of any escaped array in the package,
 even when the receiver at runtime is a different array. Appending with
 `push` alone does not move existing elements. Reversing a fresh spread
