@@ -824,7 +824,7 @@ impl Lowerer<'_> {
         match property {
             Some(SYMBOL_PROPERTY) => self.load(target, SYMBOL_KEY.into()),
             Some(key) => self.load(target, format!("exact:{key}").into()),
-            None => self.unknown_field_read(target),
+            None => self.dynamic_value(target),
         }
     }
 

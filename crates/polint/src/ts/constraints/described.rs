@@ -16,7 +16,9 @@ mod packages;
 use packages::Boundary;
 
 use super::copies::{Reaching, Substitutions};
-use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, Intrinsic, TsValueFlows};
+use super::{
+    CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowObject, FlowRow, FlowSpan, FlowVar, Intrinsic, TsValueFlows,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Obj {
@@ -647,6 +649,7 @@ struct Solve<'a> {
     snapshot_objects: Vec<bool>,
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
+    dynamic_value: usize,
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
@@ -744,6 +747,7 @@ impl<'a> Solve<'a> {
             snapshot: 0,
             snapshot_objects: Vec::new(),
             callee_elements: 0,
+            dynamic_value: 0,
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
@@ -770,6 +774,7 @@ impl<'a> Solve<'a> {
         solve.copied = solve.field(COPIED_FROM);
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
+        solve.dynamic_value = solve.field(DYNAMIC_VALUE);
         solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
         solve
@@ -1424,6 +1429,12 @@ impl<'a> Solve<'a> {
     }
 
     fn load(&mut self, load: Load, token: Tok) {
+        if load.field == self.dynamic_value {
+            if token != UNKNOWN && token != PRIM {
+                self.indirect_reads.insert((token, load.dst));
+            }
+            return;
+        }
         if token != UNKNOWN
             && token != PRIM
             && (self.numeric[load.field] || load.field == self.callee_elements)
@@ -2310,10 +2321,13 @@ impl<'a> Solve<'a> {
     /// receiver can contribute inherited properties to the read.
     fn dynamic_sources(&self) -> HashMap<usize, Vec<usize>> {
         let mut dynamic = HashMap::<usize, Vec<usize>>::new();
-        for &(token, field, dst) in &self.indexed_reads {
-            if field != self.callee_elements {
-                continue;
-            }
+        let callees = self
+            .indexed_reads
+            .iter()
+            .filter_map(|&(token, field, dst)| {
+                (field == self.callee_elements).then_some((token, dst))
+            });
+        for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
             let mut pending = vec![(token, true)];
             let mut visited = HashSet::new();
             while let Some((receiver, inherit)) = pending.pop() {
@@ -2454,15 +2468,8 @@ impl<'a> Solve<'a> {
                         // can still carry a writer or a mutable object.
                         for &argument in call.candidates(0) {
                             for token in self.sets[argument].iter() {
-                                if token != UNKNOWN
-                                    && token != PRIM
-                                    && self.indirect_reads.insert((token, call.result))
-                                {
-                                    self.indexed_reads.push((
-                                        token,
-                                        self.callee_elements,
-                                        call.result,
-                                    ));
+                                if token != UNKNOWN && token != PRIM {
+                                    self.indirect_reads.insert((token, call.result));
                                 }
                             }
                         }
@@ -2543,26 +2550,21 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        // A dynamic call needs only writer effects. Pass object aliases
-        // through a computed read when it feeds a write, without naming
-        // every unrelated method as a target of a dynamic call.
+        // A possible mutation of a computed value invalidates the
+        // source objects. Joining their values into the result instead
+        // would also propagate them to unrelated calls and heap slots.
         let mut demanded = HashMap::new();
-        let mut links = Vec::new();
+        let mut aliases = Vec::new();
         for (src, reads) in dynamic {
-            for dst in reads {
-                if !self.edges.contains(&(src, dst))
-                    && *demanded
-                        .entry(dst)
-                        .or_insert_with(|| self.reaches_effect(dst, &targets, false))
-                {
-                    links.push((src, dst));
-                }
+            if reads.into_iter().any(|dst| {
+                *demanded
+                    .entry(dst)
+                    .or_insert_with(|| self.reaches_effect(dst, &targets, false))
+            }) {
+                aliases.push(src);
             }
         }
-        links.sort_unstable();
-        for (src, dst) in links {
-            self.edge(src, dst);
-        }
+        targets.extend(aliases);
         self.link_getter_writes(&targets);
         self.link_snapshot_writes(&targets, &seen);
         let changed = self.edges.len() != before || self.indirect_reads.len() != reads_before;
@@ -2740,7 +2742,9 @@ impl<'a> Solve<'a> {
                 return true;
             }
             pending.extend(&self.successors[node]);
-            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+            if include_calls {
+                pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+            }
         }
         false
     }

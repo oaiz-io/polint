@@ -25,6 +25,10 @@ use std::ops::Range;
 /// package alone holds and writes by name; it reads nothing otherwise.
 pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 
+/// A computed value read used only to follow possible mutation effects.
+/// It must not connect every property of an object to the result.
+pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
+
 /// The field of an object that holds the functions installed on it under a
 /// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
 /// makes them methods of the object, which receive its receivers as `this`.

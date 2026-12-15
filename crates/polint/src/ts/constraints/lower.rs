@@ -38,9 +38,9 @@ use oxc_span::{GetSpan, Span};
 
 use super::described::SNAPSHOT_SOURCE;
 use super::{
-    CALLEE_ELEMENTS, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar, FunctionExtent,
-    GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction, SETTER_PREFIX,
-    TsValueFlows,
+    CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowObject, FlowRequest, FlowRow, FlowSpan, FlowVar,
+    FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER, LoweredFunction,
+    SETTER_PREFIX, TsValueFlows,
 };
 use crate::analysis_api::{ImportSyntax, SourceFile};
 use crate::ts::parse::parse_ts_file;
@@ -2024,9 +2024,14 @@ impl Lowerer<'_> {
             Some(field) => self.load(base, field),
             None => {
                 self.sink(base);
-                self.unknown_field_read(base)
+                self.dynamic_value(base)
             }
         }
+    }
+
+    fn dynamic_value(&mut self, base: FlowVar) -> FlowVar {
+        let value = self.load(base, DYNAMIC_VALUE.into());
+        self.join(value, FlowVar::Open)
     }
 
     /// An unknown key can select an array element or a stored writer,
