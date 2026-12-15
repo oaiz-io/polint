@@ -35,8 +35,8 @@ use crate::ts::constraints::described::{
     Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
 };
 use crate::ts::constraints::{
-    CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER,
-    TsValueFlows, lower_ts_source_value_flows,
+    CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
+    KEYED_MEMBER, TsValueFlows, lower_ts_source_value_flows,
 };
 
 use super::{FunctionPlaces, GraphBuilder, TsFileAnalysis};
@@ -658,7 +658,7 @@ impl FileProjection<'_, '_> {
             // A callee read through `o[k]` reaches the graph through
             // `element_reads` alone, and a function installed under a key the
             // rows cannot fold is a member the describe solve alone keeps.
-            if matches!(row, FlowRow::Load { field, .. } if matches!(field.as_ref(), CALLEE_ELEMENTS | DYNAMIC_VALUE))
+            if matches!(row, FlowRow::Load { field, .. } if matches!(field.as_ref(), CALLEE_ELEMENTS | DYNAMIC_VALUE | ENUMERATED_VALUE))
                 || matches!(row, FlowRow::Store { field, .. } if field.as_ref() == KEYED_MEMBER)
             {
                 continue;

@@ -3224,6 +3224,8 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
+                // A private brand check throws when its RHS is a primitive.
+                self.implicit_throw(interner, operations, private_in.span);
                 Some(self.temporary_shape(places, private_in.span))
             }
             Expression::ArrowFunctionExpression(function) => {

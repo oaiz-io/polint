@@ -167,6 +167,7 @@ impl Lowerer<'_> {
         };
         let (mut arguments, spread) = self.arguments_of(&call.arguments);
         self.join_spread_positions(&mut arguments, spread);
+        let mut applied_result = None;
         // A Reflect alias can match the collection or function method
         // selector. Retain the possible write to the explicit target.
         if matches!(member_name.as_deref(), Some("set" | "apply"))
@@ -186,14 +187,14 @@ impl Lowerer<'_> {
                         let spread = positional.is_none().then_some(0);
                         let values = positional
                             .unwrap_or_else(|| vec![self.load(*args, "$elements".into())]);
-                        self.model_invoke(
+                        applied_result = Some(self.model_invoke(
                             flow_span(normalized_call_expression_span(self.source, call)),
                             "global:Reflect.apply",
                             *callee,
                             *this,
                             values,
                             spread,
-                        );
+                        ));
                     }
                 }
                 _ => {}
@@ -227,6 +228,10 @@ impl Lowerer<'_> {
                 .is_some_and(|expression| self.is_symbol_key(expression))
                 .then(|| SYMBOL_PROPERTY.to_string())
         });
+        // Even a statically expanded spread can shift the second
+        // syntax argument out of the property-key position.
+        let property = property
+            .filter(|_| !matches!(call.arguments.first(), Some(Argument::SpreadElement(_))));
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let value = self.instantiate(
             selector,
@@ -238,14 +243,16 @@ impl Lowerer<'_> {
             key.as_deref(),
             property.as_deref(),
         );
+        if let Some(returned) = applied_result {
+            self.copy(value, returned);
+        }
         // A Reflect alias can match the collection get selector. Keep
         // the possible property value beside that open collection result.
         if member_name.as_deref() == Some("get")
             && !matches!(selector.operation, Some(Operation::GetProperty))
             && self.has_intrinsic(receiver, Intrinsic::Reflect)
-            && let Some(&target) = arguments.first()
         {
-            let read = self.property_read(target, property.as_deref());
+            let read = self.property_read(site, &arguments, property.as_deref());
             self.copy(value, read);
         }
         if spread.is_some() {
@@ -301,13 +308,14 @@ impl Lowerer<'_> {
         let callee = self.load(receiver, format!("exact:{name}").into());
         let (arguments, spread_from) = self.arguments_of(&call.arguments);
         self.invalidate_receiver(callee, receiver, &arguments);
+        let result = self.temp();
         self.forward_bound_calls(
             callee,
             flow_span(normalized_call_expression_span(self.source, call)),
             &arguments,
             spread_from,
+            result,
         );
-        let result = self.temp();
         self.flows.calls.push(FlowCall {
             site: flow_span(normalized_call_expression_span(self.source, call)),
             callee,
@@ -610,7 +618,7 @@ impl Lowerer<'_> {
                 self.open_iteration(arg(0));
             }
             Some(Operation::GetProperty) => {
-                let read = self.property_read(arg(0), property);
+                let read = self.property_read(site, arguments, property);
                 self.copy(result, read);
             }
             Some(Operation::SetProperty) => {
@@ -687,7 +695,14 @@ impl Lowerer<'_> {
                         }
                     }
                 }
-                // Outside values can contribute further properties.
+                // A heap load, a shallow copy or an own getter can
+                // supply values absent from the literal field list.
+                let value = self.load(arg(0), crate::ts::constraints::ENUMERATED_VALUE.into());
+                if matches!(method.operation, Some(Operation::Entries)) {
+                    self.entry_pair(site, result, FlowVar::Prim, value);
+                } else {
+                    self.store(result, "$elements".into(), value);
+                }
                 self.store(result, "$elements".into(), FlowVar::Open);
             }
             Some(Operation::ArrayFrom) => {
@@ -820,12 +835,44 @@ impl Lowerer<'_> {
         value
     }
 
-    fn property_read(&mut self, target: FlowVar, property: Option<&str>) -> FlowVar {
-        match property {
-            Some(SYMBOL_PROPERTY) => self.load(target, SYMBOL_KEY.into()),
-            Some(key) => self.load(target, format!("exact:{key}").into()),
-            None => self.dynamic_value(target),
-        }
+    fn property_read(
+        &mut self,
+        site: FlowSpan,
+        arguments: &[FlowVar],
+        property: Option<&str>,
+    ) -> FlowVar {
+        let Some(&target) = arguments.first() else {
+            return FlowVar::Open;
+        };
+        let field: Box<str> = match property {
+            Some(SYMBOL_PROPERTY) => SYMBOL_KEY.into(),
+            Some(key) => format!("exact:{key}").into(),
+            None => {
+                let read = self.dynamic_value(target);
+                let receiver = arguments.get(2).copied().unwrap_or(target);
+                if receiver != target {
+                    let through_this = self.dynamic_value(receiver);
+                    self.copy(read, through_this);
+                }
+                // An unknown accessor can return this itself.
+                return self.join(read, receiver);
+            }
+        };
+        let read = self.load(target, field.clone());
+        // Reflect.get searches the target, but runs an accessor with
+        // the supplied receiver as this, even for an inherited getter.
+        let getter = self.load(target, accessor_field(true, &field));
+        let receiver = arguments.get(2).copied().unwrap_or(target);
+        let returned = self.model_invoke(
+            site,
+            "global:Reflect.get",
+            getter,
+            receiver,
+            Vec::new(),
+            None,
+        );
+        self.copy(read, returned);
+        read
     }
 
     fn entry_pair(&mut self, site: FlowSpan, result: FlowVar, key: FlowVar, value: FlowVar) {
@@ -1172,6 +1219,7 @@ impl Lowerer<'_> {
         site: FlowSpan,
         arguments: &[FlowVar],
         spread: Option<usize>,
+        result: FlowVar,
     ) {
         let sources = self.sources(callee);
         for source in &sources {
@@ -1191,7 +1239,7 @@ impl Lowerer<'_> {
             let mut args = binding.prefix;
             args.extend_from_slice(arguments);
             self.indirect_write(binding.target, binding.receiver, &args);
-            self.model_invoke(
+            let returned = self.model_invoke(
                 site,
                 "member:bind",
                 binding.target,
@@ -1201,6 +1249,7 @@ impl Lowerer<'_> {
                     .spread_from
                     .or_else(|| spread.map(|position| position + count)),
             );
+            self.copy(result, returned);
         }
     }
 

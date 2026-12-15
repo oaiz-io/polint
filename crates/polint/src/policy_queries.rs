@@ -1015,6 +1015,9 @@ fn known_data_property(
         let Some(dest) = place_by_id(db, id) else {
             continue;
         };
+        if value.is_some_and(|v| exposes_root(db, v, &place.root)) {
+            return false;
+        }
         if dest.root != place.root || !dest.projections.is_empty() {
             continue;
         }
@@ -1047,6 +1050,20 @@ fn known_data_property(
             });
     }
     false
+}
+
+/// A copy can make the local aggregate available to a guard or to
+/// implicitly invoked code outside this body. A field read alone does
+/// not expose its containing object.
+fn exposes_root(db: &AnalysisDb, value: &MirValue, root: &PlaceRoot) -> bool {
+    match value {
+        MirValue::Place(id) => place_by_id(db, *id)
+            .is_some_and(|place| &place.root == root && place.projections.is_empty()),
+        MirValue::Aggregate { fields, .. } => fields
+            .iter()
+            .any(|field| exposes_root(db, &field.value, root)),
+        _ => false,
+    }
 }
 
 fn reassignment_between(
@@ -1091,6 +1108,11 @@ fn reassignment_between(
             .flatten()
             .any(|place| !place.projections.is_empty());
     if projected {
+        // The guard itself runs after the first read. A method can
+        // change its receiver and another argument can carry an alias.
+        if !candidate.direct_identifier || candidate.arguments.len() != 1 {
+            return Reassignment::Unknown;
+        }
         if arguments.iter().flatten().any(|place| {
             !place.projections.is_empty()
                 && !known_data_property(
@@ -1142,8 +1164,13 @@ fn reassignment_between(
         }
         let assignment = assigned_place_and_value(operation)
             .and_then(|(id, value)| Some((place_by_id(db, id)?, value)))
-            .filter(|(written, _)| {
-                roots.contains(&written.root) || (projected && !written.projections.is_empty())
+            .filter(|(written, value)| {
+                roots.contains(&written.root)
+                    || (projected
+                        && (!written.projections.is_empty()
+                            || value.is_some_and(|v| {
+                                roots.iter().any(|root| exposes_root(db, v, root))
+                            })))
             });
         if assignment.is_none()
             // Calls can mutate a projected value through the receiver,
@@ -1218,7 +1245,8 @@ fn reassignment_between(
         // element establishes a replacement of the bound value.
         if place.root == written.root
             || (ts
-                && (!written.projections.is_empty()
+                && (!roots.contains(&written.root)
+                    || !written.projections.is_empty()
                     || !place.projections.is_empty()
                     || alias_status(db, candidate.arguments[binding.guard_position], *source)
                         != Some(AliasStatus::NoAlias)))
@@ -2794,6 +2822,7 @@ struct ControlCallEvent {
     site: CallSiteId,
     /// Place holding the call's returned value, when the frontend recorded one.
     result: Option<PlaceId>,
+    direct_identifier: bool,
     /// Argument places in source order.
     arguments: Vec<PlaceId>,
     file: String,
@@ -2980,6 +3009,10 @@ fn control_event_for_edge(
         operation: site.operation,
         site: site.id,
         result: site.result,
+        // The TS frontend can identify a method without a receiver
+        // place. For complex callees it records only the evidence "call".
+        direct_identifier: site.receiver.is_none()
+            && matches!(&site.callee, CallCallee::Identifier { name, .. } if name != "call"),
         arguments: site.arguments.clone(),
         file: db.path_for(site.file),
         range: site.span.diagnostic_range(),

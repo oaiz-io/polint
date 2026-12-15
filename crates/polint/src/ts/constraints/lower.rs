@@ -1418,7 +1418,8 @@ impl Lowerer<'_> {
                         }
                         None => {
                             self.sink(value);
-                            self.bind(&property.value, FlowVar::Open);
+                            let loaded = self.dynamic_value(value);
+                            self.bind(&property.value, loaded);
                         }
                     }
                 }
@@ -1435,10 +1436,27 @@ impl Lowerer<'_> {
                     }
                 }
                 if let Some(rest) = &pattern.rest {
-                    self.bind(&rest.argument, FlowVar::Open);
+                    let copy = self.array_rest(rest.span, value);
+                    self.bind(&rest.argument, copy);
                 }
             }
         }
+    }
+
+    /// Rest allocates a fresh array, but the values yielded by the
+    /// iterator can still refer to objects in the original array.
+    fn array_rest(&mut self, span: Span, value: FlowVar) -> FlowVar {
+        let copy = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst: copy,
+            object: FlowObject::Site(flow_span(span)),
+        });
+        let elements = self.load(value, "$elements".into());
+        self.store(copy, "$array".into(), FlowVar::Prim);
+        self.store(copy, "$spread".into(), FlowVar::Prim);
+        self.store(copy, "$elements".into(), elements);
+        self.store(copy, "$elements".into(), FlowVar::Open);
+        copy
     }
 
     fn array_element(&mut self, value: FlowVar, index: usize) -> FlowVar {
@@ -1480,7 +1498,8 @@ impl Lowerer<'_> {
                     }
                 }
                 if let Some(rest) = &pattern.rest {
-                    self.assign(&rest.target, FlowVar::Open);
+                    let copy = self.array_rest(rest.span, value);
+                    self.assign(&rest.target, copy);
                 }
             }
             AssignmentTargetPattern::ObjectAssignmentTarget(pattern) => {
@@ -1504,7 +1523,8 @@ impl Lowerer<'_> {
                                 }
                                 None => {
                                     self.sink(value);
-                                    self.assign_with_default(&property.binding, FlowVar::Open);
+                                    let loaded = self.dynamic_value(value);
+                                    self.assign_with_default(&property.binding, loaded);
                                 }
                             }
                         }
@@ -2181,8 +2201,8 @@ impl Lowerer<'_> {
         let (callee, receiver) = self.callee(&call.callee);
         let (arguments, spread_from) = self.arguments_of(&call.arguments);
         let site = flow_span(normalized_call_expression_span(self.source, call));
-        self.forward_bound_calls(callee, site, &arguments, spread_from);
         let result = self.temp();
+        self.forward_bound_calls(callee, site, &arguments, spread_from, result);
         let wrapped = if spread_from.is_none() {
             self.wrapper_result(&call.callee, &arguments, site)
         } else {

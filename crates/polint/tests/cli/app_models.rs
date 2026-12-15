@@ -748,6 +748,7 @@ export function write(o) { try { o.p = 1; localGuard(1); } catch {} save(); }
 export function key(o) { try { o[x] = localGuard(1); let x; } catch {} save(); }
 export function jsx() { try { const el = <Later x={localGuard(1)} />; } catch {} save(); const Later = () => null; }
 export function spread(props) { try { const el = <div {...props} x={localGuard(1)} />; } catch {} save(); }
+export class Brand { #p; test() { try { #p in null; localGuard(1); } catch {} save(); } }
 "#,
     );
     assert_eq!(
@@ -767,6 +768,7 @@ export function spread(props) { try { const el = <div {...props} x={localGuard(1
             "15 Violation",
             "16 Violation",
             "17 Violation",
+            "18 Violation",
         ]
     );
 }
@@ -2973,7 +2975,7 @@ export function App(){return <div/>}"#,
 #[test]
 fn argument_identity_checks_declarations_dominating_values_and_implicit_calls() {
     let calls = check_rule(
-        r#"function guard(x){} function op(x){}
+        r#"function guard(p,x){if(x)x.p=2; if(this)this.p=2} function op(x){}
 export function redeclare(){var x=1; try{throw 0}catch(x){var x=2;guard(x)}op(x)}
 export function inner(){let x=1;guard(x);try{throw 0}catch{function x(){};op(x)}}
 export function hoisted(){let x=1;guard(x);try{throw 0}catch{op(x);function x(){}}}
@@ -2984,6 +2986,12 @@ export function assign(){const a=[1,2],y={get change(){Object.assign(a,{0:2})}};
 export function coerce(){const a=[1,2],y={valueOf(){Reflect.set(a,0,2);return 1}};try{throw 0}catch{guard(a[0])}+y;op(a[0])}
 export function stable(){const x={p:1};try{throw 0}catch{guard(x.p)}op(x.p)}
 export function restored(){let x=1;guard(x);try{throw 0}catch{class x{}}op(x)}
+let shared; const external={get change(){shared.p=2},valueOf(){shared.p=2;return 0}};
+export function argument(){const x={p:1};try{throw 0}catch{guard(x.p,x)}op(x.p)}
+export function method(){const x={p:1,guard};try{throw 0}catch{x.guard(x.p)}op(x.p)}
+export function getter(){const x={p:1};shared=x;try{throw 0}catch{guard(x.p)}external.change;op(x.p)}
+export function conversion(){const x={p:1};shared=x;try{throw 0}catch{guard(x.p)}+external;op(x.p)}
+export function lateAlias(){const x={p:1};guard(x.p);shared=x;external.change;op(x.p)}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3011,7 +3019,57 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "08 Unknown",
             "09 Unknown",
             "10 Covered",
-            "11 Covered"
+            "11 Covered",
+            "13 Unknown",
+            "14 Unknown",
+            "15 Unknown",
+            "16 Unknown",
+            "17 Unknown"
         ]
+    );
+}
+
+#[test]
+fn reflective_reads_and_destructuring_retain_mutable_aliases_in_handlers() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function fresh(){}
+export function App(){return <>
+<button onClick={()=>{const a=[localGuard,fresh],o={get a(){return this.items}};Reflect.get(o,"a",{items:a}).reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={a};Reflect.get(...[o,"a"],"junk").reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={a},args=[o,"a"];Reflect.get(...args,"junk").reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={a};const get=Reflect.get.bind(null,o);get("a").reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const [,...b]=[1,a];b[0].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],items=[1,a];let b;[,...b]=items;b[0].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];let k="a";const {[k]:b}={a};b.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard];let k="w",w;({[k]:w}={w:Reflect.set});w(a,0,fresh);a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const {...c}={a};Object.values(c)[0].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const s={get a(){return a}};Object.entries(s)[0][1].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={a};Reflect.apply(Reflect.get,null,[o,"a"]).reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={a},h=[];h.push(Reflect.get.bind(null,o));h[0]("a").reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh],o={get a(){return this}};let k="a";Reflect.get(o,k,a).reverse();a[0]();save()}}/>
+</>}
+"#;
+    let report = check_report(source, &[], EDGE_RULE);
+    for line in 4..=16 {
+        let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            row.contains(&"localGuard Conservative PointsTo"),
+            "{line} {row:?}"
+        );
+        assert!(
+            !row.iter()
+                .any(|message| message.starts_with("localGuard Exact")),
+            "{line} {row:?}"
+        );
+    }
+    let answers = guard_results(source);
+    assert_eq!(answers.len(), 13);
+    assert!(
+        answers.iter().all(|answer| answer.ends_with("Unknown")),
+        "{answers:?}"
     );
 }

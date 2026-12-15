@@ -606,6 +606,7 @@ struct Solve<'a> {
     /// Reads that may pick a writer from the receiver's element union.
     indexed_reads: Vec<(Tok, usize, usize)>,
     indirect_reads: BTreeSet<(Tok, usize)>,
+    enumerated: HashSet<usize>,
     /// By field: whether a function has it without storing it: a member of
     /// the built-in prototypes, or a field the rows do not name.
     function_builtin: Vec<bool>,
@@ -650,6 +651,7 @@ struct Solve<'a> {
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
     dynamic_value: usize,
+    enumerated_value: usize,
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
@@ -722,6 +724,7 @@ impl<'a> Solve<'a> {
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
+            enumerated: HashSet::new(),
             function_builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
@@ -748,6 +751,7 @@ impl<'a> Solve<'a> {
             snapshot_objects: Vec::new(),
             callee_elements: 0,
             dynamic_value: 0,
+            enumerated_value: 0,
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
@@ -775,6 +779,7 @@ impl<'a> Solve<'a> {
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
         solve.dynamic_value = solve.field(DYNAMIC_VALUE);
+        solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
         solve.elements = solve.field("$elements");
         solve.rewritten = solve.field(REWRITTEN);
         solve
@@ -1429,8 +1434,11 @@ impl<'a> Solve<'a> {
     }
 
     fn load(&mut self, load: Load, token: Tok) {
-        if load.field == self.dynamic_value {
+        if load.field == self.dynamic_value || load.field == self.enumerated_value {
             if token != UNKNOWN && token != PRIM {
+                if load.field == self.enumerated_value {
+                    self.enumerated.insert(load.dst);
+                }
                 self.indirect_reads.insert((token, load.dst));
             }
             return;
@@ -2332,7 +2340,10 @@ impl<'a> Solve<'a> {
         // destination, including when several aliases lead to it.
         let mut receivers = HashMap::<usize, Vec<_>>::new();
         for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
-            receivers.entry(dst).or_default().push((token, true));
+            receivers
+                .entry(dst)
+                .or_default()
+                .push((token, !self.enumerated.contains(&dst)));
         }
         let mut visited = HashSet::new();
         for (dst, mut pending) in receivers {
@@ -2397,6 +2408,7 @@ impl<'a> Solve<'a> {
         let mut targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
+        let mut reflective_reads = BTreeSet::new();
         let dynamic = self.dynamic_sources();
         let reads_before = self.indirect_reads.len();
         while let Some((node, kind)) = pending.pop() {
@@ -2419,6 +2431,14 @@ impl<'a> Solve<'a> {
                         match kind {
                             Intrinsic::ArrayMutation => targets.extend(call.candidates(0)),
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
+                            Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
+                                // A stored bound read can outlive the local
+                                // binding that supplied the target or this.
+                                for &src in call.candidates(1).iter().chain(call.candidates(3)) {
+                                    pending.push((call.result, Intrinsic::BoundGet(src)));
+                                }
+                                pending.push((call.result, kind));
+                            }
                             Intrinsic::Set | Intrinsic::SetReceiver(_) => {
                                 let position = match kind {
                                     Intrinsic::SetReceiver(position) => position,
@@ -2471,14 +2491,16 @@ impl<'a> Solve<'a> {
                     }
                     Intrinsic::ReflectApply => applied.push(call),
                     Intrinsic::ReflectGet => {
-                        // An indirect Reflect.get loses the key. Its result
-                        // can still carry a writer or a mutable object.
-                        for &argument in call.candidates(0) {
-                            for token in self.sets[argument].iter() {
-                                if token != UNKNOWN && token != PRIM {
-                                    self.indirect_reads.insert((token, call.result));
-                                }
-                            }
+                        for &src in call.candidates(0).iter().chain(call.candidates(2)) {
+                            reflective_reads.insert((src, call.result));
+                        }
+                    }
+                    Intrinsic::BoundGet(src) => {
+                        reflective_reads.insert((src, call.result));
+                        // The remaining prefix can shift the receiver to
+                        // either of the first two argument positions.
+                        for &arg in call.candidates(0).iter().chain(call.candidates(1)) {
+                            reflective_reads.insert((arg, call.result));
                         }
                     }
                     Intrinsic::SetReceiver(position) => targets.extend(call.candidates(position)),
@@ -2511,6 +2533,7 @@ impl<'a> Solve<'a> {
             }
             for call in applied {
                 let mut writes = false;
+                let mut reads = false;
                 let mut inserts = false;
                 for method in call.candidates(0) {
                     for kind in effects.get(method).into_iter().flatten() {
@@ -2520,6 +2543,11 @@ impl<'a> Solve<'a> {
                             | Intrinsic::Set
                             | Intrinsic::SetReceiver(_) => writes = true,
                             Intrinsic::ArrayInsert(_) => inserts = true,
+                            Intrinsic::ReflectGet => reads = true,
+                            Intrinsic::BoundGet(src) => {
+                                reads = true;
+                                reflective_reads.insert((*src, call.result));
+                            }
                             _ => {}
                         }
                     }
@@ -2529,6 +2557,9 @@ impl<'a> Solve<'a> {
                         let Some(&elements) = self.slots.get(&(token, self.elements)) else {
                             continue;
                         };
+                        if reads {
+                            reflective_reads.insert((elements, call.result));
+                        }
                         if writes {
                             targets.insert(elements);
                         }
@@ -2537,6 +2568,19 @@ impl<'a> Solve<'a> {
                         }
                     }
                 }
+            }
+        }
+        // An indirect Reflect.get loses its key. A getter can return
+        // either a field value or the receiver itself. Keep both effects
+        // without merging every field into the value of the call.
+        for (src, dst) in reflective_reads {
+            for token in self.sets[src].iter() {
+                if token != UNKNOWN && token != PRIM {
+                    self.indirect_reads.insert((token, dst));
+                }
+            }
+            if self.computed_writes(dst, &targets).is_none() {
+                targets.insert(src);
             }
         }
         // A new insertion can carry an intrinsic or an import name even
@@ -2771,7 +2815,9 @@ impl<'a> Solve<'a> {
                 self.successors[node]
                     .iter()
                     .copied()
-                    .filter(|&next| self.vars[next].is_some()),
+                    // Enumeration puts the read into an array, and
+                    // possibly an entry pair, before any use of it.
+                    .filter(|&next| self.vars[next].is_some() || self.enumerated.contains(&dst)),
             );
         }
         Some(keys)

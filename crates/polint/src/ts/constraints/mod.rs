@@ -29,6 +29,10 @@ pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 /// It must not connect every property of an object to the result.
 pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
 
+/// An own value copied into an Object.values or Object.entries result.
+/// Like a computed read, it carries effects without naming a target.
+pub(crate) const ENUMERATED_VALUE: &str = "$enumerated_value";
+
 /// The field of an object that holds the functions installed on it under a
 /// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
 /// makes them methods of the object, which receive its receivers as `this`.
@@ -94,6 +98,8 @@ pub(crate) enum Intrinsic {
     SetReceiver(usize),
     ReflectApply,
     ReflectGet,
+    /// Node supplying the target or receiver captured by Reflect.get.bind.
+    BoundGet(usize),
     Call,
     Apply,
     ArrayMutation,

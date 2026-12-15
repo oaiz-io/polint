@@ -70,7 +70,9 @@ and legacy evaluation orders when they differ. For example, a member
 decorator can throw before a class decorator factory runs under legacy emit.
 Decorator expressions on a member and its parameters run before the group
 is applied. Shared paths can overstate failures, as can a harmless initializer.
-Instance initializers run during construction.
+Instance initializers run during construction. A private brand check
+such as `#field in value` can transfer control to a handler after evaluating
+the right operand because a primitive operand throws.
 
 Reading or writing a binding can throw before a call starts, including
 during argument evaluation. A plain assignment evaluates the right side
@@ -290,7 +292,11 @@ places share the same unknown index. For a projected argument, the
 analysis looks for a single known data property on a local object or array
 literal, such as `items[0]`. Its initialization must dominate the guard.
 A conditional assignment can leave a getter in place. A call since
-initialization can install an accessor. Repeated getter reads can return different values. A path through
+initialization can install an accessor. Repeated getter reads can return
+different values. A guard can also mutate the object through its receiver,
+another argument or a saved alias. For a property comparison, the check
+requires a direct, single-argument guard and can give up on seeing a copy
+of the object, even if the alias is never used. A path through
 `await` or `yield` between reads also leaves identity unknown because the
 object can change during suspension. Getters and coercion can run code
 implicitly. Even a nested call such as `items.reverse()` in an unused

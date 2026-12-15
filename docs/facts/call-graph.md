@@ -378,7 +378,13 @@ also leave the inherited method visible. A direct method assignment
 immediately after a local allocation can establish an own method.
 Other assignments may retain extra inherited candidates.
 
-A computed read or `Reflect.get` can expose an array to a later mutation.
+A computed read, including a destructuring read, or `Reflect.get` can
+expose an array to a later mutation. A getter can read from the explicit
+receiver of `Reflect.get`. A leading spread can shift the property key,
+so that read may consider several fields. Array rest keeps possible
+element aliases without assuming a fixed position. This can include
+elements skipped by the pattern. `Object.values` and `Object.entries`
+can also expose mutable objects through a shallow copy or an own getter.
 The writer itself can come from an inherited getter, an object rest
 copy or a method extracted into a local variable. Following a possible
 write can weaken an edge even when the new target remains unknown.
