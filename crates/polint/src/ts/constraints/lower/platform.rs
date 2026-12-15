@@ -975,19 +975,13 @@ impl Lowerer<'_> {
         if fields.is_empty() {
             return false;
         }
-        // An assignment to a single field does not describe the rest of
-        // a parameter, heap load or call result. Keep the opaque source
-        // alongside known stores, even when a binding supplied those stores.
-        if fields.contains_key(SNAPSHOT_SOURCE)
-            || self.sources(source).iter().any(|base| {
-                *base != FlowVar::Prim
-                    && !self.copy_sources.contains_key(base)
-                    && !self.literal_objects.contains(base)
-            })
-        {
-            // A second snapshot can still carry fields discovered only
-            // when the first source reaches the heap.
-            self.store(target, SNAPSHOT_SOURCE.into(), source);
+        // A write through an alias can add a field even to a literal.
+        // Keep the source link so a later mutation of a copied value can
+        // reach that field after the solver has resolved the alias.
+        self.store(target, SNAPSHOT_SOURCE.into(), source);
+        if !snapshot {
+            // Object.assign can overwrite existing properties, including
+            // keys that only become visible when aliases are resolved.
             self.rewrite(target);
         }
         if fields.contains_key("$elements") {

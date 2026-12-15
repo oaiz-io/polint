@@ -2665,7 +2665,7 @@ export function App() { return <button onClick={()=>{
     const b={run:computed}; delete b["run"]; b.run();
     const c={run:optional}; delete c?.run; c.run();
     const d={run:reflected}; const remove=Reflect.deleteProperty; remove(d,"run"); d.run();
-    const e={run:stable}; e.run();
+    const e={run:stable,other:direct}; delete e.other; e.run();
 }}/>; }"#,
         &[],
     );
@@ -2723,5 +2723,143 @@ export function App() { return <button onClick={()=>{
     assert!(
         calls.contains(&"unchanged Exact PointsTo".to_owned()),
         "{calls:?}"
+    );
+}
+
+#[test]
+fn later_numeric_descriptors_do_not_prove_an_inherited_call_was_a_guard() {
+    let source = r#"import { save } from "pkg";
+function localGuard() {}
+function original() {}
+export function big(){const c=Object.create({[1e20]:original}); c[1e20](); save(); Object.defineProperty(c,1e20,{value:localGuard});}
+export function reflect(){const c=Object.create({[1e20]:original}); c[1e20](); save(); Reflect.defineProperty(c,1e20,{value:localGuard});}
+export function index(){const c=Object.create({0:original}); c[0](); save(); Object.defineProperty(c,0,{value:localGuard});}
+"#;
+    let report = check_report(source, &[], EDGE_RULE);
+    for line in 4..=6 {
+        let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        for name in ["original", "localGuard"] {
+            assert!(
+                row.contains(&format!("{name} Conservative PointsTo").as_str()),
+                "{line} {row:?}"
+            );
+            assert!(
+                !row.iter()
+                    .any(|message| message.starts_with(&format!("{name} Exact"))),
+                "{line} {row:?}"
+            );
+        }
+    }
+    assert_eq!(
+        guard_results(source),
+        ["04 Unknown", "05 Unknown", "06 Unknown"]
+    );
+}
+
+#[test]
+fn getters_inherited_writers_and_shallow_copies_can_change_indexed_targets() {
+    let calls = edges(
+        r#"function getter() {} function dynamic() {} function extra() {} function spread() {}
+function rest() {} function deleted() {} function fresh() {} function inherited() {}
+export function App() { return <>
+    <button onClick={()=>{const a=[getter]; const o={get write(){return Reflect.set}}; o.write(a,0,fresh); a[0]()}}/>
+    <button onClick={()=>{const a=[dynamic]; const o={__proto__:{write:Reflect.set}}; let k="write"; o[k](a,0,fresh); a[0]()}}/>
+    <button onClick={()=>{const a=[extra]; const b={tag:1}; const box={b}; box.b.items=a; const c={...b}; c.items.fill(fresh); a[0]()}}/>
+    <button onClick={()=>{const a=[spread]; const b={get items(){return a}}; const c={...b}; c.items.fill(fresh); a[0]()}}/>
+    <button onClick={()=>{const a=[rest]; const b={get items(){return a}}; const {...c}=b; c.items.fill(fresh); a[0]()}}/>
+    <button onClick={()=>{const a=[deleted]; Object.setPrototypeOf(a,{0:inherited}); delete a[0]; a[0]()}}/>
+</>; }"#,
+        &[],
+    );
+    for name in [
+        "getter",
+        "dynamic",
+        "extra",
+        "spread",
+        "rest",
+        "deleted",
+        "inherited",
+    ] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn bound_arguments_respect_lexical_scope_spreads_and_repeated_reads() {
+    let calls = check_rule(
+        r#"function guard(x,y) {}
+function op(x,y) {}
+export function shadow(x){try{throw 2}catch(x){guard(x)}op(x)}
+export function block(){let x=1;{let x=2;guard(x)}op(x)}
+export function caught(x){try{throw {x:2}}catch({x}){guard(x)}op(x)}
+export function local(x){try{throw 0}catch{const [x]=[2];guard(x)}op(x)}
+export function changed(x){try{throw 0}catch(x){function change(){x=2} guard(x);change();op(x)}}
+export function same(x){try{throw 2}catch(x){guard(x);op(x)}}
+export function outer(x){guard(x);try{throw 0}catch(x){}op(x)}
+export function remove(){const x={p:1};try{throw 0}catch{guard(x.p)} delete x?.p;op(x.p)}
+export function pattern(){let x=[2];try{throw 0}catch{guard([x]=x)}op(x)}
+export function spreadGuard(){let x=1;try{throw 0}catch{guard(...[0,2],x)}op(0,x)}
+export function spreadEvent(){let x=1;guard(0,x);op(...[0,2],x)}
+export function getter(){let n=0,x={get p(){return ++n}};try{throw 0}catch{guard(x.p)}op(x.p)}
+export function installed(){const x={p:1};Object.defineProperty(x,"p",{get(){return Math.random()}});guard(x.p);op(x.p)}
+export async function waiting(){const x={p:1};guard(x.p);await 0;op(x.p)}
+export function* yielding(){const x={p:1};guard(x.p);yield;op(x.p)}
+export async function later(){const x={p:1};guard(x.p);op(x.p);await 0}
+export function plain(){const x={p:1};try{throw 0}catch{guard(x.p)}op(x.p)}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check scope and argument identity", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for position in 0..=1 {
+        let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+        query.max_paths = 32;
+        query.argument_binding = Some(ArgumentBinding::new(position,position));
+        for hit in control.guard_outcomes(query) {
+            let line = hit.range().start_line;
+            if matches!(line, 12 | 13) == (position == 1) {
+                ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+                    format!("{line:02} {:?}", hit.outcome())));
+            }
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "03 Unknown",
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Covered",
+            "09 Covered",
+            "10 Unknown",
+            "11 Unknown",
+            "12 Unknown",
+            "13 Unknown",
+            "14 Unknown",
+            "15 Unknown",
+            "16 Unknown",
+            "17 Unknown",
+            "18 Covered",
+            "19 Covered",
+        ]
     );
 }

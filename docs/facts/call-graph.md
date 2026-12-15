@@ -371,10 +371,14 @@ from target selection. For example, binding the target and key of
 `Reflect.set` still allows its caller to supply a different receiver.
 A possible write can occur after a read or fail against a non-writable
 property. A read on a rewritten object can therefore retain both the
-candidate own property and an inherited method.
+candidate own property and an inherited method. This includes numeric
+keys supplied to `Object.defineProperty` and `Reflect.defineProperty`.
+A getter can return a writer that the caller invokes immediately. A
+dynamic method lookup can also select a writer from the prototype.
 Deleting a property with `delete` or `Reflect.deleteProperty` can expose
-an inherited method. This can also make reads of unrelated properties on
-the same receiver conservative.
+an inherited method. A known key in a `delete` expression opens that field.
+A dynamic key or `Reflect.deleteProperty` can also make reads of unrelated
+properties on the same receiver conservative.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
@@ -384,7 +388,9 @@ unknown fields can carry nested aliases. The graph leaves their reads open
 and may include keys the copy excluded. When a spread and an explicit
 property supply the same field, both targets can remain conservative
 candidates regardless of order. An unrelated assignment on a loaded
-object does not establish its complete shape. A write through a copied
+object does not establish its complete shape. An alias can add a field
+even to a literal. Spreads and rest copies can receive the result of an
+own getter, including an array that a later call mutates. A write through a copied
 alias can still leave the replacement target missing at an open site.
 Later `let` initializers, getters, nested
 spreads and writes through arbitrary function calls can still be missed.

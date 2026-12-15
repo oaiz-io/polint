@@ -267,6 +267,12 @@ it. A fulfilled promise can also differ from the operand of `await`, and
 the caller supplies the value of a resumed `yield`. The operand alone
 cannot prove the identity of the expression result.
 
+A catch parameter or block declaration can hide an outer binding of the
+same name. A guard on the inner value does not cover the outer value just
+because the names match. Destructuring assignment returns the original
+right-hand value even if the pattern overwrites its source. A spread at
+or before a bound argument leaves its runtime position uncertain.
+
 Postfix updates such as `guard(x++)` pass the previous value. A later
 `op(x)` cannot rely on that guard. A write after a protected call can
 also reach its next execution through a loop.
@@ -280,8 +286,12 @@ object. This includes deleting a property. A call between two reads can
 mutate the object, so it can also prevent a proof, even for an unrelated
 call. The same applies to a write to an unrelated property. When a key is
 unknown, two indexed reads cannot establish identity just because their
-places share the same unknown index. Reads of a stable literal key such
-as `items[0]` can still establish identity. Getters and coercion can run code
+places share the same unknown index. For a projected argument, the
+analysis looks for a single known data property on a local object or array
+literal, such as `items[0]`. A call since initialization can install an
+accessor. Repeated getter reads can return different values. A path through
+`await` or `yield` between reads also leaves identity unknown because the
+object can change during suspension. Getters and coercion can run code
 implicitly. A possible write in a body that never runs can therefore cost
 a proof. For a nonlocal name the check considers writes in the same file.
 An imported live binding can change inside another module. In non-strict

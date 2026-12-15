@@ -27,11 +27,11 @@ use oxc_ast::ast::{
     BindingPattern, CallExpression, ChainElement, Class, ClassElement, Declaration,
     ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters,
     Function, FunctionType, IdentifierReference, ImportDeclarationSpecifier, LogicalOperator,
-    MethodDefinitionKind, ModuleDeclaration, ModuleExportName, NewExpression, ObjectExpression,
-    ObjectProperty, ObjectPropertyKind, Program, PropertyKey, PropertyKind, SimpleAssignmentTarget,
-    Statement, TSModuleDeclaration, TSModuleDeclarationBody, TSModuleDeclarationName,
-    TSModuleReference, TaggedTemplateExpression, UnaryOperator, UpdateExpression,
-    VariableDeclaration, VariableDeclarationKind,
+    MemberExpression, MethodDefinitionKind, ModuleDeclaration, ModuleExportName, NewExpression,
+    ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, PropertyKind,
+    SimpleAssignmentTarget, Statement, TSModuleDeclaration, TSModuleDeclarationBody,
+    TSModuleDeclarationName, TSModuleReference, TaggedTemplateExpression, UnaryOperator,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_semantic::{AstNodes, ScopeId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
@@ -90,7 +90,6 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
-        literal_objects: BTreeSet::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
@@ -217,7 +216,6 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
-    literal_objects: BTreeSet<FlowVar>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
@@ -1861,12 +1859,19 @@ impl Lowerer<'_> {
                         // Deleting an own field can expose an inherited one.
                         // Evaluate its reference without reading the getter.
                         let base = self.expression(member.object());
-                        self.rewrite(base);
-                        if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(member) =
-                            member
-                        {
-                            let key = self.expression(&member.expression);
-                            self.sink(key);
+                        let field = match member {
+                            MemberExpression::ComputedMemberExpression(m) => {
+                                self.expression_field(&m.expression)
+                            }
+                            MemberExpression::StaticMemberExpression(m) => {
+                                Some(format!("exact:{}", m.property.name).into())
+                            }
+                            MemberExpression::PrivateFieldExpression(_) => None,
+                        };
+                        if let Some(field) = field {
+                            self.write_field(base, field, FlowVar::Open);
+                        } else {
+                            self.rewrite(base);
                         }
                     } else {
                         self.expression(&unary.argument);
@@ -2212,7 +2217,6 @@ impl Lowerer<'_> {
 
     fn object(&mut self, object: &ObjectExpression<'_>) -> FlowVar {
         let instance = self.temp();
-        self.literal_objects.insert(instance);
         self.flows.rows.push(FlowRow::Alloc {
             dst: instance,
             object: FlowObject::Site(flow_span(object.span)),

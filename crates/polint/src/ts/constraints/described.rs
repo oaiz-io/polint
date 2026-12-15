@@ -504,6 +504,7 @@ const OUTSIDE_FIELD: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
 struct Store {
+    possible: bool,
     src: usize,
     field: usize,
 }
@@ -607,6 +608,9 @@ struct Solve<'a> {
     /// By token: the slots of its fields.
     slots_of: Vec<Vec<usize>>,
     stored: HashSet<(Tok, usize)>,
+    /// A later store through a binding or a deletion can leave an
+    /// inherited method visible at a read of this particular key.
+    open_fields: HashSet<(Tok, usize)>,
     /// By token: where loads from it write.
     loads_of: Vec<Vec<usize>>,
     /// By node: whether it is the prototype link of an object.
@@ -713,6 +717,7 @@ impl<'a> Solve<'a> {
             slots: HashMap::new(),
             slots_of: Vec::new(),
             stored: HashSet::new(),
+            open_fields: HashSet::new(),
             loads_of: Vec::new(),
             chain_link: Vec::new(),
             chains_changed: true,
@@ -1202,7 +1207,11 @@ impl<'a> Solve<'a> {
                             self.initial_indices
                                 .extend(self.sets[base].iter().map(|token| (token, field)));
                         }
-                        self.stores_by_base[base].push(Store { src, field });
+                        self.stores_by_base[base].push(Store {
+                            src,
+                            field,
+                            possible: (!direct || src == open) && !self.internal[field],
+                        });
                     }
                 }
             }
@@ -1211,6 +1220,7 @@ impl<'a> Solve<'a> {
                 let node = self.var(file, *var);
                 // The store holds nothing: it marks the objects it reaches.
                 self.stores_by_base[node].push(Store {
+                    possible: false,
                     src: node,
                     field: self.rewritten,
                 });
@@ -1476,6 +1486,9 @@ impl<'a> Solve<'a> {
                 self.snapshot_objects[token as usize] = true;
             }
             let slot = self.slot(token, store.field);
+            if store.possible && self.open_fields.insert((token, store.field)) {
+                self.chains_changed = true;
+            }
             self.store_field(token, store.field);
             self.edge(store.src, slot);
         }
@@ -1580,7 +1593,8 @@ impl<'a> Solve<'a> {
     /// own property at every read. Preserve the inherited alternatives.
     fn may_inherit(&self, token: Tok, field: usize) -> bool {
         !self.stored.contains(&(token, field))
-            || (self.rewritten_objects[token as usize]
+            || ((self.rewritten_objects[token as usize]
+                || self.open_fields.contains(&(token, field)))
                 && !self.internal[field]
                 && field != self.proto
                 && self.slots.contains_key(&(token, self.proto)))
@@ -2281,8 +2295,24 @@ impl<'a> Solve<'a> {
         let mut dynamic = HashMap::<usize, Vec<usize>>::new();
         for &(token, field, dst) in &self.indexed_reads {
             if field == self.callee_elements {
-                for &slot in &self.slots_of[token as usize] {
-                    dynamic.entry(slot).or_default().push(dst);
+                let mut pending = vec![token];
+                let mut visited = HashSet::new();
+                while let Some(receiver) = pending.pop() {
+                    if !visited.insert(receiver) {
+                        continue;
+                    }
+                    for &slot in &self.slots_of[receiver as usize] {
+                        dynamic.entry(slot).or_default().push(dst);
+                    }
+                    for field in [self.proto, self.copied] {
+                        if let Some(&slot) = self.slots.get(&(receiver, field)) {
+                            pending.extend(
+                                self.sets[slot]
+                                    .iter()
+                                    .filter(|&t| t != UNKNOWN && t != PRIM),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2425,6 +2455,7 @@ impl<'a> Solve<'a> {
                     self.store(
                         Store {
                             src,
+                            possible: false,
                             field: self.elements,
                         },
                         token,
@@ -2442,6 +2473,7 @@ impl<'a> Solve<'a> {
                 self.store(
                     Store {
                         src: node,
+                        possible: false,
                         field: self.rewritten,
                     },
                     token,
@@ -2473,7 +2505,8 @@ impl<'a> Solve<'a> {
             if load.file == OUTSIDE_FIELD
                 || !fields.contains(&load.field)
                 || !checked.insert((load.file, load.row))
-                || !self.reaches_write(load.dst, targets)
+                || (self.calls_by_callee[load.dst].is_empty()
+                    && !self.reaches_write(load.dst, targets))
             {
                 continue;
             }
@@ -2516,6 +2549,16 @@ impl<'a> Solve<'a> {
                 groups[group].1.push(token);
             }
         }
+        let getters: HashMap<_, _> = self
+            .fields
+            .iter()
+            .filter_map(|(name, &accessor)| {
+                Some((
+                    *self.fields.get(name.strip_prefix(super::GETTER_PREFIX)?)?,
+                    accessor,
+                ))
+            })
+            .collect();
         let mut demanded = HashMap::new();
         let mut sources = HashMap::new();
         let mut visited = vec![usize::MAX; self.tokens.len()];
@@ -2535,6 +2578,26 @@ impl<'a> Solve<'a> {
                         continue;
                     }
                     visited[source as usize] = group;
+                    // A shallow copy reads an enumerable own getter once
+                    // and stores its result, not the accessor itself.
+                    if let Some(&getter) = getters.get(&load.field)
+                        && let Some(&slot) = self.slots.get(&(source, getter))
+                    {
+                        let functions = self.sets[slot]
+                            .iter()
+                            .filter_map(|v| {
+                                if let Token::Function(file, span) = self.tokens[v as usize] {
+                                    Some((file, span))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        for (file, span) in functions {
+                            let result = self.var(file as usize, FlowVar::Return(span));
+                            self.edge(result, load.dst);
+                        }
+                    }
                     if let Some(&slot) = self.slots.get(&(source, load.field))
                         && !self.edges.contains(&(slot, load.dst))
                         && (writers.contains(&slot)

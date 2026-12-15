@@ -2021,6 +2021,9 @@ struct FunctionLowering<'source> {
     closure_capture_names: Rc<BTreeMap<(u32, u32), Vec<String>>>,
     parameters: BTreeMap<String, PlaceRoot>,
     locals: BTreeMap<String, PlaceRoot>,
+    /// Restore lexical bindings when their block ends. Function-scoped
+    /// var declarations do not participate in this stack.
+    lexical: Vec<(String, Option<PlaceRoot>)>,
     control: Control,
 }
 
@@ -2051,6 +2054,7 @@ impl<'source> FunctionLowering<'source> {
             closure_capture_names,
             parameters: BTreeMap::new(),
             locals: BTreeMap::new(),
+            lexical: Vec::new(),
             control: Control::default(),
         }
     }
@@ -2090,9 +2094,9 @@ impl<'source> FunctionLowering<'source> {
     ) {
         match statement {
             Statement::BlockStatement(block) => {
-                for statement in &block.body {
-                    self.lower_statement(interner, statement, places, operations, unsupported);
-                }
+                let scope = self.lexical.len();
+                self.lower_statements(interner, &block.body, places, operations, unsupported);
+                self.restore_bindings(scope);
             }
             Statement::ExpressionStatement(statement) => {
                 if let Some(shape) = self.lower_expression(
@@ -2252,10 +2256,14 @@ impl<'source> FunctionLowering<'source> {
             | Statement::ForStatement(_)
             | Statement::ForInStatement(_)
             | Statement::ForOfStatement(_) => {
-                self.lower_loop(interner, statement, places, operations, unsupported)
+                let scope = self.lexical.len();
+                self.lower_loop(interner, statement, places, operations, unsupported);
+                self.restore_bindings(scope);
             }
             Statement::SwitchStatement(statement) => {
-                self.lower_switch(interner, statement, places, operations, unsupported)
+                let scope = self.lexical.len();
+                self.lower_switch(interner, statement, places, operations, unsupported);
+                self.restore_bindings(scope);
             }
             Statement::TryStatement(statement) => {
                 self.lower_try(interner, statement, places, operations, unsupported)
@@ -2362,6 +2370,14 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         let Some(name) = binding_identifier_name(&declarator.id) else {
+            for id in declarator.id.get_binding_identifiers() {
+                self.insert_local(
+                    places,
+                    &id.name,
+                    (!declarator.kind.is_var()).then_some(id.span),
+                    None,
+                );
+            }
             if let Some(init) = &declarator.init {
                 self.lower_expression(interner, init, places, operations, unsupported, false);
             }
@@ -2382,9 +2398,10 @@ impl<'source> FunctionLowering<'source> {
             );
             return;
         };
-        let key = self.insert_local_typed(
+        let key = self.insert_local(
             places,
             &name,
+            (!declarator.kind.is_var()).then_some(declarator.span),
             declarator
                 .init
                 .as_ref()
@@ -2973,7 +2990,7 @@ impl<'source> FunctionLowering<'source> {
                 // value, including through another alias of the receiver.
                 if unary.operator.as_str() == "delete"
                     && let Some(place) = operand
-                    && !place.projections.is_empty()
+                    && unary.argument.get_member_expr().is_some()
                 {
                     self.push_assign(
                         interner,
@@ -3623,6 +3640,16 @@ impl<'source> FunctionLowering<'source> {
                 unsupported,
                 false,
             );
+            // The assignment expression returns the original RHS even
+            // when the pattern replaces the binding it was read from.
+            let result = self.temporary_shape(places, assignment.span);
+            self.write_choice(
+                interner,
+                operations,
+                assignment.right.span(),
+                &result,
+                source.as_ref(),
+            );
             self.assignment_target_shape(
                 interner,
                 &assignment.left,
@@ -3630,7 +3657,7 @@ impl<'source> FunctionLowering<'source> {
                 operations,
                 unsupported,
             );
-            return source;
+            return Some(result);
         }
         let target = self.assignment_target_shape(
             interner,
@@ -4353,21 +4380,42 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
-    fn insert_local(&mut self, places: &mut PlaceTableBuilder, name: &str) -> String {
-        self.insert_local_typed(places, name, None)
+    fn restore_bindings(&mut self, mark: usize) {
+        for (name, previous) in self.lexical.drain(mark..).rev() {
+            if let Some(root) = previous {
+                self.locals.insert(name, root);
+            } else {
+                self.locals.remove(&name);
+            }
+        }
     }
 
-    fn insert_local_typed(
+    fn insert_local(
         &mut self,
         places: &mut PlaceTableBuilder,
         name: &str,
+        lexical: Option<oxc_span::Span>,
         ty: Option<TypeShape>,
     ) -> String {
-        let root = PlaceRoot::Local {
-            function: self.function,
-            name: name.to_string(),
+        // A spelling alone cannot distinguish a shadowing declaration
+        // from the binding it hides. Give the inner place its own identity.
+        let root = if let Some(span) = lexical
+            && (self.locals.contains_key(name) || self.parameters.contains_key(name))
+        {
+            PlaceRoot::Temporary {
+                body: self.body,
+                ordinal: span.start,
+            }
+        } else {
+            PlaceRoot::Local {
+                function: self.function,
+                name: name.to_string(),
+            }
         };
-        self.locals.insert(name.to_string(), root.clone());
+        let previous = self.locals.insert(name.to_string(), root.clone());
+        if lexical.is_some() {
+            self.lexical.push((name.to_string(), previous));
+        }
         self.insert_typed_place(places, root, Vec::new(), ty, PlaceStatus::Resolved)
     }
 

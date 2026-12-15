@@ -877,6 +877,18 @@ enum IdentityAnswer {
 
 /// Relates one guard argument to one protected-call argument.
 ///
+// A spread can contribute zero or many arguments. Subsequent
+// positions in the syntax need not match runtime positions.
+fn spread_before_or_at(db: &AnalysisDb, call: &ControlCallEvent, position: usize) -> bool {
+    call.arguments[..=position].iter().any(|id| {
+        place_by_id(db, *id).is_some_and(|place| {
+            place.projections.iter().any(|p| {
+                matches!(p, PlaceProjection::IndexUnknown { evidence } if evidence == "spread argument")
+            })
+        })
+    })
+}
+
 /// Cheapest evidence first: the same place, then a projection of the same
 /// place, then a must-alias answer. A flow-sensitivity gate runs afterwards
 /// because alias answers are flow-insensitive and say nothing about *when* two
@@ -895,6 +907,13 @@ fn identity_answer(
     ) else {
         return IdentityAnswer::Indeterminate(REASON_ARGUMENT_POSITION_OUT_OF_RANGE);
     };
+
+    if index.ts_spans.contains_key(&candidate.body)
+        && (spread_before_or_at(db, candidate, binding.guard_position)
+            || spread_before_or_at(db, event, binding.event_position))
+    {
+        return IdentityAnswer::Indeterminate(REASON_ALIAS_INDETERMINATE);
+    }
 
     let bound = match place_relation(db, guard_argument, event_argument) {
         PlaceRelation::Same => IdentityAnswer::Bound(IDENTITY_SAME_PLACE),
@@ -970,6 +989,46 @@ enum Reassignment {
     Unreadable,
 }
 
+// Repeated reads can invoke a getter twice. Only a known own data
+// property of a local aggregate can support projected identity here.
+fn known_data_property(db: &AnalysisDb, place: &PlaceFact, before: &[&MirOperation]) -> bool {
+    let [PlaceProjection::Property(key) | PlaceProjection::IndexKnown(key)] =
+        place.projections.as_slice()
+    else {
+        return false;
+    };
+    for step in before.iter().rev() {
+        // A call can install an accessor on a previously plain object.
+        if matches!(step.kind, MirOperationKind::Call { .. }) {
+            return false;
+        }
+        let Some((id, value)) = assigned_place_and_value(step) else {
+            continue;
+        };
+        let Some(dest) = place_by_id(db, id) else {
+            continue;
+        };
+        if dest.root != place.root || !dest.projections.is_empty() {
+            continue;
+        }
+        let Some(MirValue::Aggregate { fields, .. }) = value else {
+            return false;
+        };
+        return fields
+            .iter()
+            .rev()
+            .find(|field| field.name.is_none() || field.name.as_ref() == Some(key))
+            .is_some_and(|field| {
+                field.name.is_some()
+                    && matches!(
+                        field.value,
+                        MirValue::Literal { .. } | MirValue::Place(_) | MirValue::Aggregate { .. }
+                    )
+            });
+    }
+    false
+}
+
 fn reassignment_between(
     db: &AnalysisDb,
     candidate: &ControlCallEvent,
@@ -1011,22 +1070,26 @@ fn reassignment_between(
             .iter()
             .flatten()
             .any(|place| !place.projections.is_empty());
-    // The same unknown index represents many possible keys. Equality of
-    // the interned places is not evidence that the two reads used one key.
-    if projected
-        && arguments.iter().flatten().any(|place| {
-            place.projections.iter().any(|projection| {
-                matches!(
-                    projection,
-                    PlaceProjection::IndexUnknown { .. } | PlaceProjection::Unknown { .. }
-                )
-            })
-        })
-    {
-        return Reassignment::Unknown;
+    if projected {
+        if arguments.iter().flatten().any(|place| {
+            !place.projections.is_empty() && !known_data_property(db, place, &operations[..start])
+        }) {
+            return Reassignment::Unknown;
+        }
+        // Code outside the current body may mutate the receiver while
+        // execution is suspended, even without an intervening call.
+        if let Some(edges) = index.suspensions.get(&candidate.body) {
+            let (Some(from), Some(to)) = (candidate.block, event.block) else {
+                return Reassignment::Unknown;
+            };
+            if edges.iter().any(|&(suspend, resume)| {
+                !matches!(index.reaches(from, suspend), BlockReach::DoesNotReach)
+                    && !matches!(index.reaches(resume, to), BlockReach::DoesNotReach)
+            }) {
+                return Reassignment::Unknown;
+            }
+        }
     }
-    // An intervening call can run a closure that rebinds a captured
-    // argument. The local operation list does not contain its writes.
     let captured = index.captures.get(&candidate.body).is_some_and(|places| {
         places
             .iter()
@@ -1058,6 +1121,9 @@ fn reassignment_between(
             // Calls can mutate a projected value through the receiver,
             // an argument or a captured alias, including built-in methods.
             && !((captured || projected) && matches!(operation.kind, MirOperationKind::Call { .. }))
+            // Optional deletion evaluates to a temporary on the joined
+            // path, so its destination may no longer be a projection.
+            && !(projected && matches!(operation.kind, MirOperationKind::Assign { mode: AssignMode::UnknownWrite, .. }))
             && !index
                 .unknown_writes
                 .contains(&(operation.body, operation.id))
@@ -1351,6 +1417,7 @@ struct GuardOutcomeIndex<'a> {
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
     /// Unsupported writes such as destructuring with no known set of roots.
     unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
+    suspensions: BTreeMap<MirBodyId, Vec<(BasicBlockId, BasicBlockId)>>,
     /// Normal-control successors, used for the error-path search.
     successors: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
     /// Normal-control condition edges, used to name the error edge.
@@ -1419,7 +1486,17 @@ impl<'a> GuardOutcomeIndex<'a> {
 
         let mut successors = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
         let mut condition_edges = BTreeMap::<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>::new();
+        let mut suspensions = BTreeMap::<_, Vec<_>>::new();
         for edge in db.cfg_edges() {
+            if matches!(
+                edge.kind,
+                CfgEdgeKind::AwaitSuspend | CfgEdgeKind::YieldSuspend
+            ) {
+                suspensions
+                    .entry(edge.cfg_function)
+                    .or_default()
+                    .push((edge.from_block, edge.to_block));
+            }
             if edge.view != CfgView::NormalControl {
                 continue;
             }
@@ -1451,6 +1528,11 @@ impl<'a> GuardOutcomeIndex<'a> {
                         && row.conservative_action == ConservativeAction::HavocAffectedPlaces
                 })
                 .filter_map(|row| Some((row.body?, row.operation?)))
+                .collect(),
+            suspensions: db
+                .cfg_functions()
+                .iter()
+                .filter_map(|cfg| Some((cfg.body, suspensions.remove(&cfg.id)?)))
                 .collect(),
             successors,
             condition_edges,
@@ -1487,6 +1569,12 @@ impl<'a> GuardOutcomeIndex<'a> {
             PlaceRoot::Global { name, .. } | PlaceRoot::Unknown { evidence: name } => {
                 writes.contains_key(name.as_str())
             }
+            // Shadowing bindings have distinct temporary roots. Without
+            // a name to compare, a nested free write may refer to them.
+            PlaceRoot::Temporary { .. } => writes
+                .values()
+                .flatten()
+                .any(|offset| (span.start_byte..span.end_byte).contains(offset)),
             _ => false,
         }
     }

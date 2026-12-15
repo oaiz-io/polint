@@ -300,7 +300,12 @@ impl FunctionLowering<'_> {
                 ForStatementLeft::VariableDeclaration(variable) => {
                     for declarator in &variable.declarations {
                         if let Some(name) = binding_identifier_name(&declarator.id) {
-                            let key = self.insert_local(places, &name);
+                            let key = self.insert_local(
+                                places,
+                                &name,
+                                (!variable.kind.is_var()).then_some(declarator.span),
+                                None,
+                            );
                             self.push_assign(
                                 interner,
                                 operations,
@@ -458,6 +463,7 @@ impl FunctionLowering<'_> {
         // A handler is reachable from throwing operations, not from
         // entering the protected region. A bypass here would incorrectly
         // refute dominance of the first call in the block.
+        let scope = self.lexical.len();
         self.lower_statements(
             interner,
             &statement.block.body,
@@ -465,6 +471,7 @@ impl FunctionLowering<'_> {
             operations,
             unsupported,
         );
+        self.restore_bindings(scope);
         self.step(interner, operations, span, normal);
         if let (Some(label), Some(handler)) = (catch, &statement.handler) {
             self.control.handler = failure;
@@ -472,7 +479,7 @@ impl FunctionLowering<'_> {
             self.step(interner, operations, span, Step::Label(label));
             if let Some(param) = &handler.param {
                 if let Some(name) = binding_identifier_name(&param.pattern) {
-                    let key = self.insert_local(places, &name);
+                    let key = self.insert_local(places, &name, Some(param.span), None);
                     self.push_assign(
                         interner,
                         operations,
@@ -484,6 +491,9 @@ impl FunctionLowering<'_> {
                         AssignMode::DeclarationBinding,
                     );
                 } else {
+                    for id in param.pattern.get_binding_identifiers() {
+                        self.insert_local(places, &id.name, Some(id.span), None);
+                    }
                     self.lower_binding_pattern_expressions(
                         interner,
                         &param.pattern,
@@ -508,6 +518,7 @@ impl FunctionLowering<'_> {
                 operations,
                 unsupported,
             );
+            self.restore_bindings(scope);
             self.step(interner, operations, span, normal);
         }
         self.control.handler = outer;
@@ -519,6 +530,7 @@ impl FunctionLowering<'_> {
             self.step(interner, operations, span, normal);
             self.step(interner, operations, span, Step::Label(cleanup.entry));
             self.lower_statements(interner, &finalizer.body, places, operations, unsupported);
+            self.restore_bindings(scope);
             // The finalizer runs once. Without tracking a pending completion
             // value, resume conservatively along every incoming completion.
             for target in cleanup.resumes {
