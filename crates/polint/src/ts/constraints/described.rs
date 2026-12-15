@@ -2327,9 +2327,16 @@ impl<'a> Solve<'a> {
             .filter_map(|&(token, field, dst)| {
                 (field == self.callee_elements).then_some((token, dst))
             });
+        // A computed read can see many objects sharing the same
+        // prototype and snapshot sources. Visit each source once per
+        // destination, including when several aliases lead to it.
+        let mut receivers = HashMap::<usize, Vec<_>>::new();
         for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
-            let mut pending = vec![(token, true)];
-            let mut visited = HashSet::new();
+            receivers.entry(dst).or_default().push((token, true));
+        }
+        let mut visited = HashSet::new();
+        for (dst, mut pending) in receivers {
+            visited.clear();
             while let Some((receiver, inherit)) = pending.pop() {
                 if !visited.insert((receiver, inherit)) {
                     continue;
@@ -2736,14 +2743,26 @@ impl<'a> Solve<'a> {
             // callee inside it can acquire a writer tag only after we
             // pass the container to the load.
             if targets.contains(&node)
-                || !self.stores_by_base[node].is_empty()
+                || self.stores_by_base[node]
+                    .iter()
+                    .any(|store| include_calls || store.possible)
                 || (include_calls && node != dst && !self.calls_by_callee[node].is_empty())
             {
                 return true;
             }
-            pending.extend(&self.successors[node]);
             if include_calls {
+                pending.extend(&self.successors[node]);
                 pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+            } else {
+                // A computed value may be copied into a local or passed
+                // to a writer. Crossing another heap slot here would
+                // treat every value ever stored there as the same object.
+                pending.extend(
+                    self.successors[node]
+                        .iter()
+                        .copied()
+                        .filter(|&next| self.vars[next].is_some()),
+                );
             }
         }
         false
