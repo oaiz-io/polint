@@ -12,6 +12,7 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod effects;
 mod packages;
 use packages::Boundary;
 
@@ -2334,121 +2335,6 @@ impl<'a> Solve<'a> {
         true
     }
 
-    /// Unknown keys can select a writer or an object a later call
-    /// mutates. A copied getter supplies its result. Only the original
-    /// receiver can contribute inherited properties to the read.
-    fn dynamic_sources(&self) -> HashMap<usize, Vec<usize>> {
-        let mut dynamic = HashMap::<usize, Vec<usize>>::new();
-        let callees = self
-            .indexed_reads
-            .iter()
-            .filter_map(|&(token, field, dst)| {
-                (field == self.callee_elements).then_some((token, dst))
-            });
-        let mut pending = callees
-            .chain(self.indirect_reads.iter().copied())
-            .map(|(token, dst)| {
-                (
-                    token,
-                    self.dynamic_value,
-                    dst,
-                    !self.enumerated.contains(&dst),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut visited = HashSet::new();
-        let mut projections = HashMap::new();
-        let mut slots = Vec::new();
-        while let Some((receiver, field, dst, inherit)) = pending.pop() {
-            if !visited.insert((receiver, field, dst, inherit)) {
-                continue;
-            }
-            // Only the first read of o[k].a has an unknown key. Follow
-            // subsequent loads on the possible objects without merging
-            // those objects into the ordinary points-to set of o[k].
-            if field == self.dynamic_value {
-                slots.extend(
-                    self.slots_of[receiver as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&slot| !self.chain_link[slot]),
-                );
-                for &getter in self.getter_slots.get(&receiver).into_iter().flatten() {
-                    slots.extend(self.getter_results(getter));
-                }
-            } else {
-                slots.extend(self.slots.get(&(receiver, field)));
-                if self.numeric[field] {
-                    slots.extend(self.slots.get(&(receiver, self.elements)));
-                }
-                if let Some(&getter) = self.accessors.get(&field)
-                    && let Some(&slot) = self.slots.get(&(receiver, getter))
-                {
-                    slots.extend(self.getter_results(slot));
-                }
-            }
-            let loads = projections
-                .entry(dst)
-                .or_insert_with(|| self.projected_reads(dst));
-            for slot in slots.drain(..) {
-                dynamic.entry(slot).or_default().push(dst);
-                if loads.is_empty() {
-                    continue;
-                }
-                for token in self.sets[slot].iter() {
-                    if token != UNKNOWN && token != PRIM {
-                        pending.extend(
-                            loads
-                                .iter()
-                                .map(|&(key, next, inherited)| (token, key, next, inherited)),
-                        );
-                    }
-                }
-            }
-            for link in [self.proto, self.copied, self.snapshot] {
-                if link == self.proto && !inherit {
-                    continue;
-                }
-                if let Some(&slot) = self.slots.get(&(receiver, link)) {
-                    pending.extend(
-                        self.sets[slot]
-                            .iter()
-                            .filter(|&t| t != UNKNOWN && t != PRIM)
-                            .map(|t| (t, field, dst, link == self.proto)),
-                    );
-                }
-            }
-        }
-        dynamic
-    }
-
-    /// The next property reads through aliases of a computed result.
-    /// Enumeration first stores the value in an array or entry pair.
-    fn projected_reads(&self, dst: usize) -> Vec<(usize, usize, bool)> {
-        let mut loads = Vec::new();
-        let mut pending = vec![dst];
-        let mut seen = HashSet::new();
-        while let Some(node) = pending.pop() {
-            if node == self.sink || node == self.export || !seen.insert(node) {
-                continue;
-            }
-            for load in &self.loads_by_base[node] {
-                let key =
-                    if load.field == self.callee_elements || load.field == self.enumerated_value {
-                        self.dynamic_value
-                    } else {
-                        load.field
-                    };
-                loads.push((key, load.dst, load.field != self.enumerated_value));
-            }
-            pending.extend(&self.successors[node]);
-            if let Some(copies) = self.snapshot_copies.get(&node) {
-                pending.extend(copies);
-            }
-        }
-        loads
-    }
-
     // A getter with no return node has no value to propagate.
     fn getter_results(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
         self.sets[slot].iter().filter_map(|v| {
@@ -2483,7 +2369,7 @@ impl<'a> Solve<'a> {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
-            if let Some(reads) = dynamic.get(&node) {
+            if let Some(reads) = dynamic.get(node) {
                 pending.extend(reads.iter().map(|&dst| (dst, kind)));
             }
             for load in &self.loads_by_base[node] {
@@ -2671,28 +2557,7 @@ impl<'a> Solve<'a> {
         // A possible mutation of a computed value invalidates the
         // source objects. Joining their values into the result instead
         // would also propagate them to unrelated calls and heap slots.
-        let mut demanded = HashMap::new();
-        let mut aliases = Vec::new();
-        let mut fields = BTreeSet::new();
-        for (src, reads) in dynamic {
-            for dst in reads {
-                let Some(keys) = demanded
-                    .entry(dst)
-                    .or_insert_with(|| self.computed_writes(dst, &targets))
-                else {
-                    aliases.push(src);
-                    break;
-                };
-                if !keys.is_empty() {
-                    for token in self.sets[src].iter() {
-                        fields.extend(
-                            keys.iter()
-                                .filter_map(|&key| self.slots.get(&(token, key)).copied()),
-                        );
-                    }
-                }
-            }
-        }
+        let (aliases, fields) = self.computed_mutations(dynamic, &targets);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
@@ -2860,7 +2725,7 @@ impl<'a> Solve<'a> {
                 }
             }
             // The value can pass through an object field or array entry.
-            // A shallow copy is a different object, so only projected_reads
+            // A shallow copy is a different object, so only the projection walk
             // follows the extra links to copies.
             pending.extend(&self.successors[node]);
         }

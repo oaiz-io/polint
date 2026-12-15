@@ -1,0 +1,286 @@
+//! Resolve reads through computed values for mutation effects. These
+//! aliases must not become ordinary points-to candidates at unrelated calls.
+
+use super::{
+    BTreeMap, BTreeSet, HashMap, HashMapExt, HashSet, HashSetExt, PRIM, Solve, Tok, TokenSet,
+    VecDeque,
+};
+
+/// Keep sparse aliases cheap even for a token numbered near the end of
+/// a large package. Once the set becomes dense, forward a word at a time.
+#[derive(Default)]
+struct Aliases {
+    values: TokenSet,
+    delta: Vec<(usize, u64)>,
+}
+
+impl Aliases {
+    fn add(&mut self, word: usize, bits: u64, universe: usize) -> bool {
+        let fresh = if let TokenSet::Bits { words, len } = &mut self.values {
+            let fresh = bits & !words[word];
+            words[word] |= bits;
+            *len += fresh.count_ones() as usize;
+            fresh
+        } else {
+            let mut remaining = bits;
+            let mut fresh = 0;
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros();
+                if self.values.insert(word as Tok * 64 + bit, universe) {
+                    fresh |= 1 << bit;
+                }
+                remaining &= remaining - 1;
+            }
+            fresh
+        };
+        if fresh == 0 {
+            return false;
+        }
+        let enqueue = self.delta.is_empty();
+        if let Some((last, mask)) = self.delta.last_mut()
+            && *last == word
+        {
+            *mask |= fresh;
+        } else {
+            self.delta.push((word, fresh));
+        }
+        enqueue
+    }
+}
+
+struct Read {
+    field: usize,
+    dst: usize,
+    inherit: bool,
+    receivers: Vec<Tok>,
+}
+
+/// Several receivers can share the same prototype or the same set of
+/// spread sources. Expand each such set once per property and destination.
+#[derive(Default)]
+struct Links {
+    by_receiver: HashMap<Tok, Vec<(bool, usize)>>,
+    groups: HashMap<Vec<Tok>, usize>,
+    slots: Vec<usize>,
+    visited: HashSet<(usize, usize, bool, usize)>,
+}
+
+impl Links {
+    fn follow(&mut self, solve: &Solve<'_>, receiver: Tok, read: &Read, reads: &mut Vec<Read>) {
+        let links = self.by_receiver.entry(receiver).or_insert_with(|| {
+            let mut links = Vec::new();
+            for key in [solve.proto, solve.copied, solve.snapshot] {
+                if let Some(&slot) = solve.slots.get(&(receiver, key)) {
+                    let tokens = solve.sets[slot]
+                        .iter()
+                        .filter(|&t| t > PRIM)
+                        .collect::<Vec<_>>();
+                    if !tokens.is_empty() {
+                        let group = *self.groups.entry(tokens).or_insert_with(|| {
+                            self.slots.push(slot);
+                            self.slots.len() - 1
+                        });
+                        links.push((key == solve.proto, group));
+                    }
+                }
+            }
+            links
+        });
+        for &(inherit, group) in links.iter() {
+            if (!inherit || read.inherit)
+                && self.visited.insert((read.dst, read.field, inherit, group))
+            {
+                reads.push(Read {
+                    field: read.field,
+                    dst: read.dst,
+                    inherit,
+                    receivers: solve.sets[self.slots[group]]
+                        .iter()
+                        .filter(|&t| t > PRIM)
+                        .collect(),
+                });
+            }
+        }
+    }
+}
+
+impl Solve<'_> {
+    /// An unknown key can name any own field, or an inherited field for
+    /// ordinary property reads. Subsequent reads use their own keys.
+    fn effect_slots(&self, receiver: Tok, field: usize, slots: &mut Vec<usize>) {
+        if field == self.dynamic_value {
+            slots.extend(
+                self.slots_of[receiver as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&slot| !self.chain_link[slot]),
+            );
+            for &getter in self.getter_slots.get(&receiver).into_iter().flatten() {
+                slots.extend(self.getter_results(getter));
+            }
+        } else {
+            slots.extend(self.slots.get(&(receiver, field)));
+            if self.numeric[field] {
+                slots.extend(self.slots.get(&(receiver, self.elements)));
+            }
+            if let Some(&getter) = self.accessors.get(&field)
+                && let Some(&slot) = self.slots.get(&(receiver, getter))
+            {
+                slots.extend(self.getter_results(slot));
+            }
+        }
+    }
+
+    pub(super) fn dynamic_sources(&self) -> Vec<Vec<usize>> {
+        let mut initial = BTreeMap::<usize, Vec<Tok>>::new();
+        let callees = self
+            .indexed_reads
+            .iter()
+            .filter_map(|&(token, field, dst)| {
+                (field == self.callee_elements).then_some((token, dst))
+            });
+        for (token, dst) in callees.chain(self.indirect_reads.iter().copied()) {
+            initial.entry(dst).or_default().push(token);
+        }
+        if initial.is_empty() {
+            return Vec::new();
+        }
+        let mut reads = initial
+            .into_iter()
+            .map(|(dst, receivers)| Read {
+                field: self.dynamic_value,
+                dst,
+                inherit: !self.enumerated.contains(&dst),
+                receivers,
+            })
+            .collect::<Vec<_>>();
+        let mut dynamic = vec![Vec::new(); self.sets.len()];
+        let mut visited = HashMap::<(usize, usize, bool), TokenSet>::new();
+        let mut links = Links::default();
+        let mut aliases = HashMap::<usize, Aliases>::new();
+        let mut pending = VecDeque::new();
+        let mut slots = Vec::new();
+        let mut delta = Vec::new();
+        loop {
+            while let Some(read) = reads.pop() {
+                let seen = visited
+                    .entry((read.dst, read.field, read.inherit))
+                    .or_default();
+                for &receiver in &read.receivers {
+                    if seen.insert(receiver, self.tokens.len()) {
+                        self.effect_slots(receiver, read.field, &mut slots);
+                        links.follow(self, receiver, &read, &mut reads);
+                    }
+                }
+                let values = aliases.entry(read.dst).or_default();
+                for slot in slots.drain(..) {
+                    dynamic[slot].push(read.dst);
+                    for token in self.sets[slot].iter() {
+                        if token > PRIM
+                            && values.add(token as usize / 64, 1 << (token % 64), self.tokens.len())
+                        {
+                            pending.push_back(read.dst);
+                        }
+                    }
+                }
+            }
+            let Some(node) = pending.pop_front() else {
+                break;
+            };
+            // Forward each new receiver only once per alias. Enumerations
+            // pass through array slots, sometimes via an entry pair.
+            delta.clear();
+            std::mem::swap(&mut aliases.entry(node).or_default().delta, &mut delta);
+            for &next in self.successors[node]
+                .iter()
+                .chain(self.snapshot_copies.get(&node).into_iter().flatten())
+            {
+                if next == self.sink || next == self.export {
+                    continue;
+                }
+                let values = aliases.entry(next).or_default();
+                for &(word, bits) in &delta {
+                    if values.add(word, bits, self.tokens.len()) {
+                        pending.push_back(next);
+                    }
+                }
+            }
+            for load in &self.loads_by_base[node] {
+                let field =
+                    if load.field == self.callee_elements || load.field == self.enumerated_value {
+                        self.dynamic_value
+                    } else {
+                        load.field
+                    };
+                let mut receivers = Vec::new();
+                for &(word, mut bits) in &delta {
+                    while bits != 0 {
+                        receivers.push((word as Tok) * 64 + bits.trailing_zeros());
+                        bits &= bits - 1;
+                    }
+                }
+                reads.push(Read {
+                    field,
+                    dst: load.dst,
+                    inherit: load.field != self.enumerated_value,
+                    receivers,
+                });
+            }
+        }
+        dynamic
+    }
+
+    pub(super) fn computed_mutations(
+        &self,
+        dynamic: Vec<Vec<usize>>,
+        targets: &BTreeSet<usize>,
+    ) -> (Vec<usize>, BTreeSet<usize>) {
+        let mut aliases = Vec::new();
+        let mut fields = BTreeSet::new();
+        let mut demanded = HashMap::new();
+        for (src, reads) in dynamic.into_iter().enumerate() {
+            for dst in reads {
+                let Some((keys, seen)) = demanded.entry(dst).or_insert_with(|| {
+                    self.computed_writes(dst, targets)
+                        .map(|keys| (keys, TokenSet::default()))
+                }) else {
+                    aliases.push(src);
+                    break;
+                };
+                if !keys.is_empty() {
+                    // The same receiver can occur in many slots. A named
+                    // store only needs to open each affected field once.
+                    for token in self.sets[src].iter() {
+                        if token > PRIM && seen.insert(token, self.tokens.len()) {
+                            fields.extend(
+                                keys.iter()
+                                    .filter_map(|&key| self.slots.get(&(token, key)).copied()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (aliases, fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_new_aliases_enqueue_a_read_across_sparse_and_dense_sets() {
+        let mut aliases = Aliases::default();
+        assert!(aliases.add(1, 1 << 63, 128));
+        assert!(!aliases.add(1, 1 << 63, 128));
+        assert!(!aliases.add(0, u64::MAX, 128));
+        assert!(matches!(aliases.values, TokenSet::Bits { .. }));
+        assert_eq!(aliases.delta, [(1, 1 << 63), (0, u64::MAX)]);
+        aliases.delta.clear();
+        assert!(!aliases.add(0, u64::MAX, 128));
+        assert!(aliases.add(1, u64::MAX, 128));
+        assert_eq!(aliases.delta, [(1, u64::MAX >> 1)]);
+        assert_eq!(aliases.values.iter().count(), 128);
+    }
+}
