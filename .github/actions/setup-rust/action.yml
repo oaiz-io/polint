@@ -1,0 +1,242 @@
+name: Setup Rust toolchain
+description: >-
+  Install the repository-pinned or explicitly requested Rust toolchain into a
+  deterministic job-local RUSTUP_HOME and verify the active compiler,
+  components, and targets.
+
+inputs:
+  toolchain:
+    description: >-
+      Explicit Rust toolchain channel override. When empty, reads
+      [toolchain].channel from rust-toolchain.toml.
+    required: false
+    default: ""
+  components:
+    description: Comma-separated list of rustup components to install.
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated list of rustup target triples to install.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      name: Resolve toolchain and isolate RUSTUP_HOME
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+
+        python_bin=""
+        for candidate in python3 python; do
+          if command -v "${candidate}" >/dev/null 2>&1 \
+            && "${candidate}" -c 'import tomllib' </dev/null >/dev/null 2>&1; then
+            python_bin="${candidate}"
+            break
+          fi
+        done
+
+        if [[ -z "${python_bin}" ]]; then
+          echo "::error::Python 3.11+ with standard-library tomllib is required to resolve the Rust toolchain." >&2
+          exit 1
+        fi
+
+        "${python_bin}" - <<'PY'
+        import os
+        import pathlib
+        import re
+        import sys
+        import tomllib
+
+        SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+        def fail(message: str) -> None:
+            print(f"::error::{message}", file=sys.stderr)
+            sys.exit(1)
+
+
+        def validate_list(raw: str, label: str) -> str:
+            items: list[str] = []
+            for part in raw.replace("\n", ",").split(","):
+                token = part.strip()
+                if not token:
+                    continue
+                if not SAFE_TOKEN.fullmatch(token):
+                    fail(f"Invalid {label} entry: {token!r}")
+                if token not in items:
+                    items.append(token)
+            return ",".join(items)
+
+
+        raw_toolchain = os.environ.get("INPUT_TOOLCHAIN", "").strip()
+        if raw_toolchain:
+            toolchain = raw_toolchain
+            source = "input"
+        else:
+            toolchain_file = pathlib.Path("rust-toolchain.toml")
+            if not toolchain_file.is_file():
+                fail("rust-toolchain.toml is missing and no explicit toolchain input was provided.")
+            try:
+                with toolchain_file.open("rb") as fh:
+                    parsed = tomllib.load(fh)
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                fail(f"Failed to parse rust-toolchain.toml: {exc}")
+            table = parsed.get("toolchain")
+            channel = table.get("channel") if isinstance(table, dict) else None
+            if not isinstance(channel, str) or not channel.strip():
+                fail("rust-toolchain.toml must define a non-empty [toolchain].channel string.")
+            toolchain = channel.strip()
+            source = "rust-toolchain.toml"
+
+        if not SAFE_TOKEN.fullmatch(toolchain):
+            fail(f"Invalid Rust toolchain specification from {source}: {toolchain!r}")
+
+        components = validate_list(os.environ.get("INPUT_COMPONENTS", ""), "components")
+        targets = validate_list(os.environ.get("INPUT_TARGETS", ""), "targets")
+
+        runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+        if not runner_temp:
+            fail("RUNNER_TEMP must be set to isolate RUSTUP_HOME.")
+        if "\n" in runner_temp or "\r" in runner_temp:
+            fail("RUNNER_TEMP must not contain newline characters.")
+
+        # Use a deterministic directory name so downstream Rust cache keys stay
+        # stable across runs while excluding preinstalled runner toolchains.
+        rustup_home = os.path.normpath(os.path.join(runner_temp, "polint-rustup"))
+        os.makedirs(rustup_home, exist_ok=True)
+
+        github_output = os.environ.get("GITHUB_OUTPUT", "")
+        github_env = os.environ.get("GITHUB_ENV", "")
+        if not github_output or not github_env:
+            fail("GITHUB_OUTPUT and GITHUB_ENV must be set.")
+
+        with open(github_output, "a", encoding="utf-8", newline="\n") as out:
+            out.write(f"toolchain={toolchain}\n")
+            out.write(f"components={components}\n")
+            out.write(f"targets={targets}\n")
+            out.write(f"rustup_home={rustup_home}\n")
+
+        with open(github_env, "a", encoding="utf-8", newline="\n") as env_out:
+            env_out.write(f"RUSTUP_HOME={rustup_home}\n")
+
+        print(f"Resolved Rust toolchain {toolchain} (from {source}); RUSTUP_HOME={rustup_home}")
+        PY
+
+    - id: toolchain
+      name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      with:
+        toolchain: ${{ steps.resolve.outputs.toolchain }}
+        components: ${{ steps.resolve.outputs.components }}
+        targets: ${{ steps.resolve.outputs.targets }}
+
+    - name: Pin RUSTUP_TOOLCHAIN and verify toolchain
+      shell: bash
+      env:
+        EXPECTED_TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
+        EXPECTED_COMPONENTS: ${{ steps.resolve.outputs.components }}
+        EXPECTED_TARGETS: ${{ steps.resolve.outputs.targets }}
+      run: |
+        set -euo pipefail
+
+        # Override rust-toolchain.toml before invoking rustup so querying the
+        # isolated RUSTUP_HOME never triggers a lazy install of another channel
+        # or unrequested components.
+        export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+
+        raw_toolchains="$(rustup toolchain list --quiet)"
+        toolchain_count=0
+        installed_toolchain=""
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          if [[ -z "${line}" ]]; then
+            continue
+          fi
+          toolchain_count=$((toolchain_count + 1))
+          installed_toolchain="${line}"
+        done <<< "${raw_toolchains}"
+
+        if [[ "${toolchain_count}" -ne 1 ]]; then
+          echo "::error::Expected exactly 1 installed Rust toolchain in isolated RUSTUP_HOME, found ${toolchain_count}:" >&2
+          printf '%s\n' "${raw_toolchains}" >&2
+          exit 1
+        fi
+
+        case "${installed_toolchain}" in
+          "${EXPECTED_TOOLCHAIN}"|"${EXPECTED_TOOLCHAIN}"-*|"${EXPECTED_TOOLCHAIN}".*)
+            ;;
+          *)
+            echo "::error::Installed Rust toolchain '${installed_toolchain}' does not match requested '${EXPECTED_TOOLCHAIN}'." >&2
+            exit 1
+            ;;
+        esac
+
+        export RUSTUP_TOOLCHAIN="${installed_toolchain}"
+        printf 'RUSTUP_TOOLCHAIN=%s\n' "${installed_toolchain}" >> "${GITHUB_ENV}"
+
+        active_toolchain_output="$(rustup show active-toolchain)"
+        printf 'Active toolchain: %s\n' "${active_toolchain_output}"
+        printf 'Installed toolchains:\n%s\n' "${raw_toolchains}"
+        rustc -vV
+        cargo -V
+
+        active_toolchain_line="${active_toolchain_output%%$'\n'*}"
+        active_toolchain_line="${active_toolchain_line%$'\r'}"
+        active_toolchain="${active_toolchain_line%% *}"
+        if [[ "${active_toolchain}" != "${installed_toolchain}" ]]; then
+          echo "::error::Expected active Rust toolchain '${installed_toolchain}', got '${active_toolchain}'." >&2
+          exit 1
+        fi
+
+        installed_targets="$(rustup target list --installed)"
+        printf 'Installed targets:\n%s\n' "${installed_targets}"
+
+        if [[ -n "${EXPECTED_TARGETS}" ]]; then
+          IFS=',' read -r -a requested_targets <<< "${EXPECTED_TARGETS}"
+          for target in "${requested_targets[@]}"; do
+            found=0
+            while IFS= read -r installed_target; do
+              installed_target="${installed_target%$'\r'}"
+              if [[ "${installed_target}" == "${target}" ]]; then
+                found=1
+                break
+              fi
+            done <<< "${installed_targets}"
+            if [[ "${found}" -ne 1 ]]; then
+              echo "::error::Requested Rust target '${target}' is not installed for toolchain '${installed_toolchain}'." >&2
+              exit 1
+            fi
+          done
+        fi
+
+        if [[ -n "${EXPECTED_COMPONENTS}" ]]; then
+          installed_components="$(rustup component list --installed)"
+          IFS=',' read -r -a requested_components <<< "${EXPECTED_COMPONENTS}"
+          for component in "${requested_components[@]}"; do
+            found=0
+            while IFS= read -r installed_component; do
+              installed_component="${installed_component%$'\r'}"
+              case "${installed_component}" in
+                "${component}"|"${component}"-*)
+                  found=1
+                  break
+                  ;;
+              esac
+            done <<< "${installed_components}"
+            if [[ "${found}" -ne 1 ]]; then
+              echo "::error::Requested Rust component '${component}' is not installed for toolchain '${installed_toolchain}'." >&2
+              exit 1
+            fi
+            case "${component}" in
+              rustfmt) cargo fmt --version ;;
+              clippy) cargo clippy --version ;;
+            esac
+          done
+        fi

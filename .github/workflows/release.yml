@@ -49,10 +49,10 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.WORKFLOW_PUSH_TOKEN != '' && secrets.WORKFLOW_PUSH_TOKEN || github.token }}
 
-      - uses: dtolnay/rust-toolchain@stable
-
       - name: Sync main
         run: git pull --rebase origin main
+
+      - uses: ./.github/actions/setup-rust
 
       - name: Bump version
         id: bump
@@ -107,7 +107,7 @@ jobs:
         with:
           ref: ${{ needs.bump-and-tag.outputs.tag }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
 
       - name: Publish
         env:
@@ -166,14 +166,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
-
-      # rust-toolchain.toml pins the active toolchain channel, so dtolnay/rust-toolchain@stable's
-      # `targets:` installs std on `stable` rather than the pinned toolchain used by cargo below.
-      - name: Ensure cross target std is installed
-        run: rustup target add ${{ matrix.target }}
 
       - name: Build polint
         run: cargo build --locked --release -p polint --target ${{ matrix.target }}
