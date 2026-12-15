@@ -2562,14 +2562,31 @@ impl<'a> Solve<'a> {
         // would also propagate them to unrelated calls and heap slots.
         let mut demanded = HashMap::new();
         let mut aliases = Vec::new();
+        let mut fields = BTreeSet::new();
         for (src, reads) in dynamic {
-            if reads.into_iter().any(|dst| {
-                *demanded
+            for dst in reads {
+                let Some(keys) = demanded
                     .entry(dst)
-                    .or_insert_with(|| self.reaches_effect(dst, &targets, false))
-            }) {
-                aliases.push(src);
+                    .or_insert_with(|| self.computed_writes(dst, &targets))
+                else {
+                    aliases.push(src);
+                    break;
+                };
+                if !keys.is_empty() {
+                    for token in self.sets[src].iter() {
+                        fields.extend(
+                            keys.iter()
+                                .filter_map(|&key| self.slots.get(&(token, key)).copied()),
+                        );
+                    }
+                }
             }
+        }
+        // A named store through an alias can change that field without
+        // replacing every method of every possible receiver.
+        let open = self.var(0, FlowVar::Open);
+        for slot in fields {
+            self.edge(open, slot);
         }
         targets.extend(aliases);
         self.link_getter_writes(&targets);
@@ -2728,11 +2745,39 @@ impl<'a> Solve<'a> {
         seen
     }
 
-    fn reaches_write(&self, dst: usize, targets: &BTreeSet<usize>) -> bool {
-        self.reaches_effect(dst, targets, true)
+    /// Follow a computed value through local copies and arguments.
+    /// A named assignment affects only that key. A mutating method can
+    /// replace arbitrary fields, represented here by None.
+    fn computed_writes(&self, dst: usize, targets: &BTreeSet<usize>) -> Option<BTreeSet<usize>> {
+        let mut pending = vec![dst];
+        let mut seen = HashSet::new();
+        let mut keys = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            if targets.contains(&node) {
+                return None;
+            }
+            for store in &self.stores_by_base[node] {
+                if store.possible {
+                    keys.insert(store.field);
+                    if self.numeric[store.field] {
+                        keys.insert(self.elements);
+                    }
+                }
+            }
+            pending.extend(
+                self.successors[node]
+                    .iter()
+                    .copied()
+                    .filter(|&next| self.vars[next].is_some()),
+            );
+        }
+        Some(keys)
     }
 
-    fn reaches_effect(&self, dst: usize, targets: &BTreeSet<usize>, include_calls: bool) -> bool {
+    fn reaches_write(&self, dst: usize, targets: &BTreeSet<usize>) -> bool {
         let mut pending = vec![dst];
         let mut seen = HashSet::default();
         while let Some(node) = pending.pop() {
@@ -2743,27 +2788,13 @@ impl<'a> Solve<'a> {
             // callee inside it can acquire a writer tag only after we
             // pass the container to the load.
             if targets.contains(&node)
-                || self.stores_by_base[node]
-                    .iter()
-                    .any(|store| include_calls || store.possible)
-                || (include_calls && node != dst && !self.calls_by_callee[node].is_empty())
+                || !self.stores_by_base[node].is_empty()
+                || (node != dst && !self.calls_by_callee[node].is_empty())
             {
                 return true;
             }
-            if include_calls {
-                pending.extend(&self.successors[node]);
-                pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
-            } else {
-                // A computed value may be copied into a local or passed
-                // to a writer. Crossing another heap slot here would
-                // treat every value ever stored there as the same object.
-                pending.extend(
-                    self.successors[node]
-                        .iter()
-                        .copied()
-                        .filter(|&next| self.vars[next].is_some()),
-                );
-            }
+            pending.extend(&self.successors[node]);
+            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
         }
         false
     }

@@ -2929,10 +2929,12 @@ export function reflectedWriter(){const a=[localGuard],o={write:Reflect.set};let
 export function extractedArray(){const a=[localGuard,fresh],o={a};let k="a";const b=o[k];b.reverse();a[0]();save()}
 export function alias(){const a=[localGuard,fresh],o={a};const get=Reflect.get; get(o,"a").reverse();a[0]();save()}
 export function destructured(){const a=[localGuard,fresh],o={a};const {get}=Reflect;get(o,"a").reverse();a[0]();save()}
+export function indexed(){const a=[localGuard],o={a};let k="a";o[k][0]=fresh;a[0]();save()}
+export function unrelated(){const a=[localGuard],o={a};let k="a";o[k].tag=1;a[0]()}
 export function App(){return <div/>}
 "#;
     let report = check_report(source, &[], EDGE_RULE);
-    for line in 3..=12 {
+    for line in 3..=13 {
         let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
             .into_iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -2948,8 +2950,13 @@ export function App(){return <div/>}
             "{line} {row:?}"
         );
     }
+    assert!(
+        diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .any(|d| d["range"]["start_line"] == 14 && d["message"] == "localGuard Exact PointsTo")
+    );
     let answers = guard_results(source);
-    assert_eq!(answers.len(), 10);
+    assert_eq!(answers.len(), 11);
     assert!(
         answers.iter().all(|answer| answer.ends_with("Unknown")),
         "{answers:?}"
