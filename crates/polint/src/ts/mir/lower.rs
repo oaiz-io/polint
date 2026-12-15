@@ -4225,61 +4225,165 @@ impl<'source> FunctionLowering<'source> {
         Some(shape)
     }
 
-    /// Destructuring can write enclosing bindings through the pattern itself,
-    /// a computed key, or a conditional initializer. Record possible writes
-    /// without treating a default expression as an unconditional call.
-    fn assignment_writes<'a, 'b>(
-        &'b self,
-        interner: &'b crate::internal_core::StableKeyInterner,
-        places: &'b mut PlaceTableBuilder,
-        operations: &'b mut Vec<OperationDraft>,
-    ) -> impl oxc_ast_visit::Visit<'a> + 'b {
-        use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, SimpleAssignmentTarget};
-        use oxc_ast_visit::{Visit, walk};
-
-        struct Writes<F>(F);
-        impl<'a, F: FnMut(&IdentifierReference<'_>)> Visit<'a> for Writes<F> {
-            fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
-                    (self.0)(id);
-                } else {
-                    let mut base = target
-                        .as_member_expression()
-                        .map(|member| member.object())
-                        .or_else(|| target.get_expression());
-                    while let Some(expr) = base {
-                        if let Some(id) = expr.get_identifier_reference() {
-                            (self.0)(id);
-                        }
-                        base = expr.get_member_expr().map(|member| member.object());
-                    }
-                }
-                walk::walk_simple_assignment_target(self, target);
+    /// Simple destinations evaluate their reference before selecting the
+    /// value. Nested patterns instead consume the value after defaulting.
+    fn lower_assignment_element(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        target: &oxc_ast::ast::AssignmentTarget<'_>,
+        default: Option<&Expression<'_>>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        let span = target.span();
+        let simple = target.as_simple_assignment_target();
+        let destination = simple.and_then(|reference| {
+            self.simple_assignment_target_shape(
+                interner,
+                reference,
+                places,
+                operations,
+                unsupported,
+            )
+        });
+        self.implicit_throw(interner, operations, span);
+        if let Some(init) = default {
+            self.lower_default(interner, init, places, operations, unsupported);
+        }
+        if simple.is_none() {
+            self.lower_assignment_pattern(interner, target, places, operations, unsupported);
+        } else if let Some(mut place) = destination {
+            // A write through a member can also invalidate the base that
+            // an earlier guard tested.
+            if !place.projections.is_empty() {
+                place.projections.clear();
+                place.key = self.insert_shape(places, &place);
             }
+            self.destructured_write(interner, operations, span, place.key);
+        }
+    }
 
-            fn visit_assignment_target_property_identifier(
-                &mut self,
-                property: &AssignmentTargetPropertyIdentifier<'a>,
-            ) {
-                (self.0)(&property.binding);
-                walk::walk_assignment_target_property_identifier(self, property);
+    fn destructured_write(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        key: String,
+    ) {
+        self.implicit_throw(interner, operations, span);
+        self.push_assign(
+            interner,
+            operations,
+            span,
+            key,
+            ValueDraft::Unknown {
+                evidence: "destructured value".into(),
+            },
+            AssignMode::UnknownWrite,
+        );
+    }
+
+    fn lower_assignment_pattern(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        target: &oxc_ast::ast::AssignmentTarget<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        use oxc_ast::ast::{
+            AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty,
+        };
+        // RequireObjectCoercible or GetIterator precedes all destinations.
+        self.implicit_throw(interner, operations, target.span());
+        fn split<'a>(
+            item: &'a AssignmentTargetMaybeDefault<'a>,
+        ) -> (&'a AssignmentTarget<'a>, Option<&'a Expression<'a>>) {
+            match item {
+                AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(field) => {
+                    (&field.binding, Some(&field.init))
+                }
+                _ => (item.to_assignment_target(), None),
             }
         }
-
-        Writes(move |id: &IdentifierReference<'_>| {
-            if let Some(place) = self.lower_identifier(id.name.as_str(), places, true) {
-                self.push_assign(
-                    interner,
-                    operations,
-                    id.span,
-                    place.key,
-                    ValueDraft::Unknown {
-                        evidence: "destructured value".into(),
-                    },
-                    AssignMode::UnknownWrite,
-                );
+        let rest = match target {
+            AssignmentTarget::ObjectAssignmentTarget(object) => {
+                for property in &object.properties {
+                    match property {
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(field) => {
+                            if field.computed
+                                && let Some(key) = field.name.as_expression()
+                            {
+                                self.lower_expression(
+                                    interner,
+                                    key,
+                                    places,
+                                    operations,
+                                    unsupported,
+                                    false,
+                                );
+                                self.implicit_throw(interner, operations, key.span());
+                            }
+                            let (target, default) = split(&field.binding);
+                            self.lower_assignment_element(
+                                interner,
+                                target,
+                                default,
+                                places,
+                                operations,
+                                unsupported,
+                            );
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(field) => {
+                            self.implicit_throw(interner, operations, field.span);
+                            if let Some(init) = &field.init {
+                                self.lower_default(interner, init, places, operations, unsupported);
+                            }
+                            if let Some(place) =
+                                self.lower_identifier(&field.binding.name, places, true)
+                            {
+                                self.destructured_write(
+                                    interner, operations, field.span, place.key,
+                                );
+                            }
+                        }
+                    }
+                }
+                &object.rest
             }
-        })
+            AssignmentTarget::ArrayAssignmentTarget(array) => {
+                for item in &array.elements {
+                    if let Some(item) = item {
+                        let (target, default) = split(item);
+                        self.lower_assignment_element(
+                            interner,
+                            target,
+                            default,
+                            places,
+                            operations,
+                            unsupported,
+                        );
+                    } else {
+                        self.implicit_throw(interner, operations, array.span);
+                    }
+                }
+                &array.rest
+            }
+            _ => return,
+        };
+        if let Some(rest) = rest {
+            self.lower_assignment_element(
+                interner,
+                &rest.target,
+                None,
+                places,
+                operations,
+                unsupported,
+            );
+        } else if matches!(target, AssignmentTarget::ArrayAssignmentTarget(_)) {
+            self.implicit_throw(interner, operations, target.span());
+        }
     }
 
     fn assignment_target_shape(
@@ -4290,99 +4394,25 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) -> Option<PlaceShape> {
-        match target {
-            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
-                self.lower_identifier(identifier.name.as_str(), places, true)
-            }
-            oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
-                self.lower_static_member(interner, member, places, operations, unsupported, true)
-            }
-            oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
-                self.lower_computed_member(interner, member, places, operations, unsupported, true)
-            }
-            oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(private) => {
-                self.lower_private_field(interner, private, places, operations, unsupported, true)
-            }
-            oxc_ast::ast::AssignmentTarget::TSAsExpression(expression) => self.lower_expression(
+        if let Some(simple) = target.as_simple_assignment_target() {
+            return self.simple_assignment_target_shape(
                 interner,
-                &expression.expression,
+                simple,
                 places,
                 operations,
                 unsupported,
-                true,
-            ),
-            oxc_ast::ast::AssignmentTarget::TSSatisfiesExpression(expression) => self
-                .lower_expression(
-                    interner,
-                    &expression.expression,
-                    places,
-                    operations,
-                    unsupported,
-                    true,
-                ),
-            oxc_ast::ast::AssignmentTarget::TSNonNullExpression(expression) => self
-                .lower_expression(
-                    interner,
-                    &expression.expression,
-                    places,
-                    operations,
-                    unsupported,
-                    true,
-                ),
-            oxc_ast::ast::AssignmentTarget::TSTypeAssertion(expression) => self.lower_expression(
-                interner,
-                &expression.expression,
-                places,
-                operations,
-                unsupported,
-                true,
-            ),
-            oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(_)
-            | oxc_ast::ast::AssignmentTarget::ArrayAssignmentTarget(_) => {
-                self.implicit_throw(interner, operations, target.span());
-                // Computed keys run after the nullish check, in property
-                // order. Reading or assigning each selected property can
-                // throw before the next key is evaluated.
-                if let oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(object) = target {
-                    use oxc_ast::ast::AssignmentTargetProperty;
-                    for property in &object.properties {
-                        if let AssignmentTargetProperty::AssignmentTargetPropertyProperty(field) =
-                            property
-                            && field.computed
-                            && let Some(key) = field.name.as_expression()
-                        {
-                            self.lower_expression(
-                                interner,
-                                key,
-                                places,
-                                operations,
-                                unsupported,
-                                false,
-                            );
-                        }
-                        self.implicit_throw(interner, operations, property.span());
-                        self.assignment_writes(interner, places, operations)
-                            .visit_assignment_target_property(property);
-                    }
-                    if let Some(rest) = &object.rest {
-                        self.assignment_writes(interner, places, operations)
-                            .visit_assignment_target_rest(rest);
-                    }
-                } else {
-                    self.assignment_writes(interner, places, operations)
-                        .visit_assignment_target(target);
-                }
-                self.push_unsupported(
-                    interner,
-                    operations,
-                    unsupported,
-                    target.span(),
-                    "complex destructuring",
-                    (Vec::new(), ConservativeAction::HavocAffectedPlaces),
-                );
-                None
-            }
+            );
         }
+        self.lower_assignment_pattern(interner, target, places, operations, unsupported);
+        self.push_unsupported(
+            interner,
+            operations,
+            unsupported,
+            target.span(),
+            "complex destructuring",
+            (Vec::new(), ConservativeAction::HavocAffectedPlaces),
+        );
+        None
     }
 
     fn simple_assignment_target_shape(

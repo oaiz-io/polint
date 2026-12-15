@@ -35,9 +35,9 @@ use crate::ts::parse::{parse_ts_source, source_type};
 /// binary format, which carries no field names: any change to the cached
 /// TypeScript fact types (a field added, removed or reordered) changes this name,
 /// or an old entry decodes into the wrong fields.
-const TS_CACHE_SCHEMA: &str = "ts-facts-v19";
+const TS_CACHE_SCHEMA: &str = "ts-facts-v20";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
-const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v15";
+const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v16";
 const TS_SYNTAX_CONFIG_ABSENT: &str = "ts_syntax_config_absent";
 const TS_SYNTAX_RULE_ABSENT: &str = "ts_syntax_rule_absent";
 const TS_SYNTAX_PLAN_ABSENT: &str = "ts_syntax_plan_absent";
@@ -935,408 +935,41 @@ fn extract_commonjs_require_imports(
         source,
         language,
     };
-    for statement in &program.body {
-        collect_require_imports_from_statement(db, ctx, statement);
+    // Use the AST walk for the entire program. Imports in JSX handlers,
+    // defaults and computed destinations must participate in the same
+    // module resolution as imports in ordinary function bodies.
+    struct Imports<'db, 'src> {
+        db: &'db mut dyn FactDatabase,
+        ctx: TsAstCtx<'src>,
     }
-}
 
-fn collect_require_imports_from_statement(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    statement: &Statement<'_>,
-) {
-    match statement {
-        Statement::BlockStatement(block) => {
-            for statement in &block.body {
-                collect_require_imports_from_statement(db, ctx, statement);
-            }
-        }
-        Statement::ExpressionStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.expression);
-        }
-        Statement::ReturnStatement(statement) => {
-            if let Some(argument) = &statement.argument {
-                collect_require_imports_from_expression(db, ctx, argument);
-            }
-        }
-        Statement::IfStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.test);
-            collect_require_imports_from_statement(db, ctx, &statement.consequent);
-            if let Some(alternate) = &statement.alternate {
-                collect_require_imports_from_statement(db, ctx, alternate);
-            }
-        }
-        Statement::DoWhileStatement(statement) => {
-            collect_require_imports_from_statement(db, ctx, &statement.body);
-            collect_require_imports_from_expression(db, ctx, &statement.test);
-        }
-        Statement::WhileStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.test);
-            collect_require_imports_from_statement(db, ctx, &statement.body);
-        }
-        Statement::ForStatement(statement) => {
-            if let Some(init) = &statement.init {
-                collect_require_imports_from_for_init(db, ctx, init);
-            }
-            if let Some(test) = &statement.test {
-                collect_require_imports_from_expression(db, ctx, test);
-            }
-            if let Some(update) = &statement.update {
-                collect_require_imports_from_expression(db, ctx, update);
-            }
-            collect_require_imports_from_statement(db, ctx, &statement.body);
-        }
-        Statement::ForInStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.right);
-            collect_require_imports_from_statement(db, ctx, &statement.body);
-        }
-        Statement::ForOfStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.right);
-            collect_require_imports_from_statement(db, ctx, &statement.body);
-        }
-        Statement::SwitchStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.discriminant);
-            for case in &statement.cases {
-                if let Some(test) = &case.test {
-                    collect_require_imports_from_expression(db, ctx, test);
-                }
-                for statement in &case.consequent {
-                    collect_require_imports_from_statement(db, ctx, statement);
-                }
-            }
-        }
-        Statement::ThrowStatement(statement) => {
-            collect_require_imports_from_expression(db, ctx, &statement.argument);
-        }
-        Statement::TryStatement(statement) => {
-            for statement in &statement.block.body {
-                collect_require_imports_from_statement(db, ctx, statement);
-            }
-            if let Some(handler) = &statement.handler {
-                for statement in &handler.body.body {
-                    collect_require_imports_from_statement(db, ctx, statement);
-                }
-            }
-            if let Some(finalizer) = &statement.finalizer {
-                for statement in &finalizer.body {
-                    collect_require_imports_from_statement(db, ctx, statement);
-                }
-            }
-        }
-        Statement::VariableDeclaration(variable) => {
-            for declarator in &variable.declarations {
-                if let Some(init) = &declarator.init {
-                    collect_require_imports_from_expression(db, ctx, init);
-                }
-            }
-        }
-        Statement::FunctionDeclaration(function) => {
-            collect_require_imports_from_function(db, ctx, function);
-        }
-        Statement::ClassDeclaration(class) => {
-            collect_require_imports_from_class(db, ctx, class);
-        }
-        Statement::ExportNamedDeclaration(declaration) => {
-            if let Some(declaration) = &declaration.declaration {
-                collect_require_imports_from_declaration(db, ctx, declaration);
-            }
-        }
-        Statement::ExportDefaultDeclaration(declaration) => {
-            collect_require_imports_from_export_default(db, ctx, &declaration.declaration);
-        }
-        _ => {}
-    }
-}
-
-fn collect_require_imports_from_expression(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    expression: &Expression<'_>,
-) {
-    match expression {
-        Expression::CallExpression(call) => {
-            if callee_text(&call.callee).as_deref() == Some("require")
+    impl<'a> oxc_ast_visit::Visit<'a> for Imports<'_, '_> {
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if call
+                .callee
+                .get_identifier_reference()
+                .is_some_and(|id| id.name == "require")
                 && let Some(Argument::StringLiteral(path)) = call.arguments.first()
             {
-                let span = span_from_oxc(db, ctx.file, path.span);
-                push_require_import(db, ctx.file, path.value.as_str(), span, ctx.language);
+                let span = span_from_oxc(self.db, self.ctx.file, path.span);
+                push_require_import(
+                    self.db,
+                    self.ctx.file,
+                    path.value.as_str(),
+                    span,
+                    self.ctx.language,
+                );
             }
-            collect_require_imports_from_expression(db, ctx, &call.callee);
-            for argument in &call.arguments {
-                collect_require_imports_from_argument(db, ctx, argument);
-            }
+            oxc_ast_visit::walk::walk_call_expression(self, call);
         }
-        Expression::ArrayExpression(array) => {
-            for element in &array.elements {
-                collect_require_imports_from_array_element(db, ctx, element);
-            }
-        }
-        Expression::AssignmentExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.right);
-        }
-        Expression::AwaitExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.argument);
-        }
-        Expression::ArrowFunctionExpression(function) => {
-            collect_require_imports_from_arrow_function(db, ctx, function);
-        }
-        Expression::BinaryExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.left);
-            collect_require_imports_from_expression(db, ctx, &expression.right);
-        }
-        Expression::ClassExpression(class) => collect_require_imports_from_class(db, ctx, class),
-        Expression::ConditionalExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.test);
-            collect_require_imports_from_expression(db, ctx, &expression.consequent);
-            collect_require_imports_from_expression(db, ctx, &expression.alternate);
-        }
-        Expression::FunctionExpression(function) => {
-            collect_require_imports_from_function(db, ctx, function);
-        }
-        Expression::ImportExpression(import_expression) => {
-            push_dynamic_import_expression(db, ctx, import_expression);
-        }
-        Expression::LogicalExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.left);
-            collect_require_imports_from_expression(db, ctx, &expression.right);
-        }
-        Expression::NewExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.callee);
-            for argument in &expression.arguments {
-                collect_require_imports_from_argument(db, ctx, argument);
-            }
-        }
-        Expression::ObjectExpression(object) => {
-            for property in &object.properties {
-                match property {
-                    ObjectPropertyKind::ObjectProperty(property) => {
-                        collect_require_imports_from_expression(db, ctx, &property.value);
-                    }
-                    ObjectPropertyKind::SpreadProperty(spread) => {
-                        collect_require_imports_from_expression(db, ctx, &spread.argument);
-                    }
-                }
-            }
-        }
-        Expression::ParenthesizedExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::SequenceExpression(expression) => {
-            for expression in &expression.expressions {
-                collect_require_imports_from_expression(db, ctx, expression);
-            }
-        }
-        Expression::TaggedTemplateExpression(tagged) => {
-            collect_require_imports_from_expression(db, ctx, &tagged.tag);
-            for expression in &tagged.quasi.expressions {
-                collect_require_imports_from_expression(db, ctx, expression);
-            }
-        }
-        Expression::UnaryExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.argument);
-        }
-        Expression::YieldExpression(expression) => {
-            if let Some(argument) = &expression.argument {
-                collect_require_imports_from_expression(db, ctx, argument);
-            }
-        }
-        Expression::TSAsExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::TSSatisfiesExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::TSNonNullExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::TSTypeAssertion(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::TSInstantiationExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::ComputedMemberExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.object);
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Expression::StaticMemberExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.object);
-        }
-        Expression::PrivateFieldExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.object);
-        }
-        _ => {}
-    }
-}
 
-fn collect_require_imports_from_declaration(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    declaration: &Declaration<'_>,
-) {
-    match declaration {
-        Declaration::VariableDeclaration(variable) => {
-            for declarator in &variable.declarations {
-                if let Some(init) = &declarator.init {
-                    collect_require_imports_from_expression(db, ctx, init);
-                }
-            }
+        fn visit_import_expression(&mut self, import: &oxc_ast::ast::ImportExpression<'a>) {
+            push_dynamic_import_expression(self.db, self.ctx, import);
+            oxc_ast_visit::walk::walk_import_expression(self, import);
         }
-        Declaration::FunctionDeclaration(function) => {
-            collect_require_imports_from_function(db, ctx, function);
-        }
-        Declaration::ClassDeclaration(class) => {
-            collect_require_imports_from_class(db, ctx, class);
-        }
-        _ => {}
     }
-}
 
-fn collect_require_imports_from_export_default(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    declaration: &ExportDefaultDeclarationKind<'_>,
-) {
-    match declaration {
-        ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
-            collect_require_imports_from_function(db, ctx, function);
-        }
-        ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-            collect_require_imports_from_class(db, ctx, class);
-        }
-        ExportDefaultDeclarationKind::CallExpression(call) => {
-            if callee_text(&call.callee).as_deref() == Some("require")
-                && let Some(Argument::StringLiteral(path)) = call.arguments.first()
-            {
-                let span = span_from_oxc(db, ctx.file, path.span);
-                push_require_import(db, ctx.file, path.value.as_str(), span, ctx.language);
-            }
-            for argument in &call.arguments {
-                collect_require_imports_from_argument(db, ctx, argument);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_require_imports_from_function(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    function: &Function<'_>,
-) {
-    if let Some(body) = function.body.as_deref() {
-        for statement in &body.statements {
-            collect_require_imports_from_statement(db, ctx, statement);
-        }
-    }
-}
-
-fn collect_require_imports_from_arrow_function(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    function: &ArrowFunctionExpression<'_>,
-) {
-    if let Some(expression) = function.get_expression() {
-        collect_require_imports_from_expression(db, ctx, expression);
-    } else {
-        for statement in &function.body.statements {
-            collect_require_imports_from_statement(db, ctx, statement);
-        }
-    }
-}
-
-fn collect_require_imports_from_class(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    class: &Class<'_>,
-) {
-    crate::ts::visit_class_definition_expressions(class, |expr| {
-        collect_require_imports_from_expression(db, ctx, expr);
-    });
-    for element in &class.body.body {
-        match element {
-            ClassElement::StaticBlock(block) => {
-                for statement in &block.body {
-                    collect_require_imports_from_statement(db, ctx, statement);
-                }
-            }
-            ClassElement::MethodDefinition(method) => {
-                collect_require_imports_from_function(db, ctx, &method.value);
-            }
-            ClassElement::PropertyDefinition(property) => {
-                if let Some(value) = &property.value {
-                    collect_require_imports_from_expression(db, ctx, value);
-                }
-            }
-            ClassElement::AccessorProperty(property) => {
-                if let Some(value) = &property.value {
-                    collect_require_imports_from_expression(db, ctx, value);
-                }
-            }
-            ClassElement::TSIndexSignature(_) => {}
-        }
-    }
-}
-
-fn collect_require_imports_from_for_init(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    init: &ForStatementInit<'_>,
-) {
-    match init {
-        ForStatementInit::VariableDeclaration(variable) => {
-            for declarator in &variable.declarations {
-                if let Some(init) = &declarator.init {
-                    collect_require_imports_from_expression(db, ctx, init);
-                }
-            }
-        }
-        ForStatementInit::CallExpression(call) => {
-            if callee_text(&call.callee).as_deref() == Some("require")
-                && let Some(Argument::StringLiteral(path)) = call.arguments.first()
-            {
-                let span = span_from_oxc(db, ctx.file, path.span);
-                push_require_import(db, ctx.file, path.value.as_str(), span, ctx.language);
-            }
-            for argument in &call.arguments {
-                collect_require_imports_from_argument(db, ctx, argument);
-            }
-        }
-        ForStatementInit::ParenthesizedExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        _ => {}
-    }
-}
-
-fn collect_require_imports_from_argument(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    argument: &Argument<'_>,
-) {
-    match argument {
-        Argument::SpreadElement(spread) => {
-            collect_require_imports_from_expression(db, ctx, &spread.argument);
-        }
-        Argument::CallExpression(call) => {
-            if callee_text(&call.callee).as_deref() == Some("require")
-                && let Some(Argument::StringLiteral(path)) = call.arguments.first()
-            {
-                let span = span_from_oxc(db, ctx.file, path.span);
-                push_require_import(db, ctx.file, path.value.as_str(), span, ctx.language);
-            }
-            for argument in &call.arguments {
-                collect_require_imports_from_argument(db, ctx, argument);
-            }
-        }
-        Argument::ParenthesizedExpression(expression) => {
-            collect_require_imports_from_expression(db, ctx, &expression.expression);
-        }
-        Argument::ImportExpression(import_expression) => {
-            push_dynamic_import_expression(db, ctx, import_expression);
-        }
-        _ => {}
-    }
+    Imports { db, ctx }.visit_program(program);
 }
 
 fn push_dynamic_import_expression(
@@ -1353,18 +986,6 @@ fn push_dynamic_import_expression(
             let span = span_from_oxc(db, ctx.file, import_expression.span);
             push_module_import(db, ctx.file, DYNAMIC_IMPORT_SPECIFIER, span, ctx.language);
         }
-    }
-}
-
-fn collect_require_imports_from_array_element(
-    db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    element: &ArrayExpressionElement<'_>,
-) {
-    if let Some(expression) = element.as_expression() {
-        collect_require_imports_from_expression(db, ctx, expression);
-    } else if let ArrayExpressionElement::SpreadElement(spread) = element {
-        collect_require_imports_from_expression(db, ctx, &spread.argument);
     }
 }
 

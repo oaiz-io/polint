@@ -298,8 +298,12 @@ cannot prove the identity of the expression result.
 A catch parameter or block declaration can hide an outer binding of the
 same name. A guard on the inner value does not cover the outer value just
 because the names match. Destructuring assignment returns the original
-right-hand value even if the pattern overwrites its source. A spread at
-or before a bound argument leaves its runtime position uncertain.
+right-hand value even if the pattern overwrites its source. Computed keys
+and member destinations in nested patterns run in evaluation order. A default
+initializer can be skipped. Leaving a `for...of` or `for await...of` loop
+early can transfer control to an enclosing handler if closing the iterator
+fails. A `continue` targeting that same loop keeps the iterator open.
+A spread at or before a bound argument leaves its runtime position uncertain.
 
 Postfix updates such as `guard(x++)` pass the previous value. A later
 `op(x)` cannot rely on that guard. A write after a protected call can

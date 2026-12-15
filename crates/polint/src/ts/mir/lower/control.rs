@@ -223,8 +223,20 @@ impl FunctionLowering<'_> {
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         let span = statement.span();
-        let head = self.control.label();
         let exit = self.control.label();
+        // An abrupt exit closes the iterator. Its return method can throw
+        // into the enclosing handler, after any finalizers in the body.
+        // Allocate the loop head inside this region so continue stays in it.
+        let close =
+            matches!(statement, Statement::ForOfStatement(_)) && self.control.handler.is_some();
+        if close {
+            let entry = self.control.label();
+            self.control.cleanups.push(Cleanup {
+                entry,
+                resumes: BTreeSet::new(),
+            });
+        }
+        let head = self.control.label();
         let next = match statement {
             Statement::DoWhileStatement(_) | Statement::ForStatement(_) => self.control.label(),
             _ => head,
@@ -381,6 +393,28 @@ impl FunctionLowering<'_> {
             _ => {}
         }
         self.step(interner, operations, span, Step::Jump(head, None));
+        if close {
+            let cleanup = self.control.cleanups.pop().expect("iterator close region");
+            let mut resumes = cleanup.resumes.into_iter();
+            if let Some(last) = resumes.next_back() {
+                self.step(interner, operations, span, Step::Label(cleanup.entry));
+                self.implicit_throw(interner, operations, span);
+                for target in resumes {
+                    self.step(
+                        interner,
+                        operations,
+                        span,
+                        Step::MayJump(target, JumpKind::Cleanup),
+                    );
+                }
+                self.step(
+                    interner,
+                    operations,
+                    span,
+                    Step::Jump(last, Some(JumpKind::Cleanup)),
+                );
+            }
+        }
         self.step(interner, operations, span, Step::Label(exit));
         self.control.breaks.pop();
         self.control.continues.pop();
