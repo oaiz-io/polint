@@ -2443,6 +2443,7 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
         let mut reflective_reads = BTreeSet::new();
+        let mut descriptor_copies = None;
         let dynamic = self.dynamic_sources();
         let reads_before = self.indirect_reads.len();
         while let Some((node, kind)) = pending.pop() {
@@ -2452,6 +2453,25 @@ impl<'a> Solve<'a> {
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
             if let Some(reads) = dynamic.get(node) {
                 pending.extend(reads.iter().map(|&dst| (dst, kind)));
+            }
+            if matches!(kind, Intrinsic::DescriptorMap | Intrinsic::Descriptor) {
+                // A descriptor's fields can be read through a shallow copy
+                // or an inheriting object. Copy these field effects only:
+                // spreading a function does not copy its call behavior.
+                let copies = descriptor_copies.get_or_insert_with(|| {
+                    let mut copies = HashMap::<usize, Vec<usize>>::new();
+                    for (dst, stores) in self.stores_by_base.iter().enumerate() {
+                        for store in stores {
+                            if [self.snapshot, self.copied, self.proto].contains(&store.field) {
+                                copies.entry(store.src).or_default().push(dst);
+                            }
+                        }
+                    }
+                    copies
+                });
+                if let Some(destinations) = copies.get(&node) {
+                    pending.extend(destinations.iter().map(|&dst| (dst, kind)));
+                }
             }
             for load in &self.loads_by_base[node] {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
