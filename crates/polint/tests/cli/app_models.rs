@@ -963,6 +963,9 @@ export function Nested() { begin(); return <div key={1}><b key={release()}>text<
 export function After() { return <div key={begin()} title={release()}/>; }
 export function Conditional(b) { begin(); return <div key={b && release()}>text</div>; }
 export function Throws(other) { begin(); try { return <div key={release()} title={other()}/>; } catch {} }
+function fresh() {}
+export function Alias() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,"\0symbol",{value:fresh});begin();o["\0symbol"]()}}/> }
+export function Distinct() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,Symbol.iterator,{value:fresh});begin();o["\0symbol"]()}}/> }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -982,7 +985,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         .into_iter()
         .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
         .collect();
-    assert_eq!(lines, [5, 6, 7]);
+    assert_eq!(lines, [5, 6, 7, 9]);
 }
 
 #[test]
@@ -3162,6 +3165,9 @@ export function sibling(){let x=1;function mutate(){eval("x=2")}function f(){gua
 export function siblingGetter(){let x=1;const o={get y(){eval("x=2")}};function f(){guard(x);o.y;op(x)}f()}
 export function separateLocal(){let x=1;function mutate(){eval("x=2")}function f(){let x=0;guard(x);mutate();op(x)}f()}
 export function separateCase(n){let e=guard(1);switch(n){default:if(e!=null)return;checked();break;case 1:e=null;break}}
+function fresh(){}
+export function replaced(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,"\0symbol",{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
+export function otherKey(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,Symbol.iterator,{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3222,6 +3228,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "37 Unknown",
             "38 Covered",
             "39 Covered",
+            "41 Unknown",
+            "41 Unknown",
+            "42 Covered",
+            "42 Covered",
         ]
     );
 }
@@ -3401,4 +3411,41 @@ export function before(){localGuard();try{<></>}catch{}save()}
             "07 Covered"
         ]
     );
+}
+
+#[test]
+fn copied_computed_properties_and_forwarded_mutators_keep_aliases() {
+    for statement in [
+        "const p={[k]:a};({...p}).a.reverse()",
+        "const p={[k]:a};Object.assign({},p).a.reverse()",
+        "const p={[k]:a};Object.create(p).a.reverse()",
+        "const p={[k]:a};const {...c}=p;c.a.reverse()",
+        "const p={get [k](){return a}};p.a.reverse()",
+        "const p={get [k](){return a}};Object.create(p).a.reverse()",
+        "class C{get [k](){return a}}const p=new C();p.a.reverse()",
+        "const p={};Object.defineProperty(p,k,{get:()=>a});p.a.reverse()",
+        "const p={};Object.defineProperties(p,{[k]:{get:()=>a}});p.a.reverse()",
+        "const p=Object.create(null,{[k]:{get:()=>a}});p.a.reverse()",
+        "Reflect.apply(Function.prototype.call,Array.prototype.reverse,[a])",
+        "Reflect.apply(Function.prototype.apply,Array.prototype.reverse,[a,[]])",
+        "const c={v:Function.prototype.call};Reflect.apply(c.v, Array.prototype.reverse,[a])",
+        "const apply=Reflect.apply,c=Function.prototype.call;apply(c,Array.prototype.reverse,[a])",
+        r#"Reflect.get({"\0symbol":a},"\0symbol").reverse()"#,
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a=[localGuard,fresh];let k="a";{statement};a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    let source = r#"function stable(){} function fresh(){}
+export function App(){return <button onClick={()=>{
+const a=[stable,fresh];let k="a";const p={[k]:a};
+const c={...p};c.a.tag=1;[...c.a].reverse();
+const inherited=Object.create(p);({...inherited}).a?.reverse();a[0]()
+}}/>}"#;
+    assert!(edges(source, &[]).contains(&"stable Exact PointsTo".to_owned()));
 }

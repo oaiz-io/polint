@@ -163,6 +163,11 @@ impl Solve<'_> {
             slots.extend(self.slots.get(&(receiver, field)));
             if !self.internal[field] && field != self.proto {
                 slots.extend(self.slots.get(&(receiver, self.keyed)));
+                if let Some(&getter) = self.accessors.get(&self.keyed)
+                    && let Some(&slot) = self.slots.get(&(receiver, getter))
+                {
+                    slots.extend(self.getter_results(slot));
+                }
             }
             if self.numeric[field] {
                 slots.extend(self.slots.get(&(receiver, self.elements)));
@@ -173,6 +178,49 @@ impl Solve<'_> {
                 slots.extend(self.getter_results(slot));
             }
         }
+    }
+
+    /// Only start an unknown-key lookup where a keyed property could
+    /// be visible. A shallow copy takes own fields, then a prototype
+    /// walk can expose those fields on objects inheriting the copy.
+    fn keyed_receivers(&self) -> Vec<bool> {
+        let getter = self.accessors.get(&self.keyed).copied();
+        let mut pending = Vec::new();
+        for &(token, field) in &self.stored {
+            if field == self.keyed || Some(field) == getter {
+                pending.push(token);
+            }
+        }
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut dependents = vec![Vec::new(); self.tokens.len()];
+        for &(token, field) in &self.stored {
+            if field == self.proto || field == self.copied || field == self.snapshot {
+                let slot = self.slots[&(token, field)];
+                for source in self.sets[slot].iter().filter(|&t| t > PRIM) {
+                    dependents[source as usize].push((token, field == self.proto));
+                }
+            }
+        }
+        let mut visible = vec![false; self.tokens.len()];
+        let mut inherited = Vec::new();
+        for inherit in [false, true] {
+            while let Some(token) = pending.pop() {
+                if std::mem::replace(&mut visible[token as usize], true) {
+                    continue;
+                }
+                for &(target, prototype) in &dependents[token as usize] {
+                    if inherit == prototype {
+                        pending.push(target);
+                    } else if prototype {
+                        inherited.push(target);
+                    }
+                }
+            }
+            pending = std::mem::take(&mut inherited);
+        }
+        visible
     }
 
     pub(super) fn dynamic_sources(&self) -> Vec<Vec<usize>> {
@@ -197,15 +245,18 @@ impl Solve<'_> {
             .collect::<Vec<_>>();
         // A named load can select a value stored under an unknown
         // key. Reuse the same effect relation as for unknown reads.
-        for (receiver, loads) in self.loads_of.iter().enumerate() {
-            let token = receiver as Tok;
-            if !loads.is_empty() && self.slots.contains_key(&(token, self.keyed)) {
-                reads.extend(loads.iter().map(|&dst| Read {
-                    field: self.keyed,
-                    dst,
-                    inherit: false,
-                    receivers: vec![token],
-                }));
+        let keyed = self.keyed_receivers();
+        if !keyed.is_empty() {
+            for lookup in &self.lookups {
+                let field = lookup.load.field;
+                if keyed[lookup.token as usize] && !self.internal[field] && field != self.proto {
+                    reads.push(Read {
+                        field: self.keyed,
+                        dst: lookup.load.dst,
+                        inherit: true,
+                        receivers: vec![lookup.token],
+                    });
+                }
             }
         }
         if reads.is_empty() {

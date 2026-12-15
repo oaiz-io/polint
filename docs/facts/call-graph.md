@@ -408,6 +408,10 @@ without treating every property of `o` as a target of the call.
 This includes aliases stored under unknown keys or passed through several
 computed reads. A computed method such as `a[k].call(a)` can also select
 an array mutator, even when the runtime key names a read-only method.
+A spread, rest binding or `Object.assign` can copy a computed own property,
+including the value returned by a getter. A prototype can supply a computed
+property without making it part of such a copy. A mutator can also be passed
+as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
 This includes receivers read through globals, caught exceptions, generator
@@ -461,7 +465,8 @@ object's named fields as they were, and a call through one of them keeps its
 answer. A function under a symbol key escapes, since the runtime calls it
 with values of its own. Evaluating a symbol's arguments can still mutate
 the object. Ordinary properties such as `Symbol.length` need not hold a
-symbol and may select an array index.
+symbol and may select an array index. String property names remain
+distinct from symbols even when the string contains a NUL character.
 
 A function installed on an object under a key the analysis cannot fold
 (`methods.forEach(m => { app[m] = function () { ... } })`) is a method of

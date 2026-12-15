@@ -868,14 +868,13 @@ impl Lowerer<'_> {
                         {
                             self.store(base, field, function);
                         } else {
-                            if let Some(field) = &field
-                                && matches!(
-                                    method.kind,
-                                    MethodDefinitionKind::Get | MethodDefinitionKind::Set
-                                )
-                            {
+                            if matches!(
+                                method.kind,
+                                MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                            ) {
                                 let getter = method.kind == MethodDefinitionKind::Get;
-                                self.store(base, accessor_field(getter, field), function);
+                                let key = field.as_deref().unwrap_or(KEYED_MEMBER);
+                                self.store(base, accessor_field(getter, key), function);
                             }
                             // An accessor, or a method under a key the rows
                             // cannot name, runs for whoever reads or calls
@@ -2416,10 +2415,9 @@ impl Lowerer<'_> {
                 }),
                 value => self.expression(value),
             };
-            if let Some(field) = &field {
-                let getter = property.kind == PropertyKind::Get;
-                self.store(instance, accessor_field(getter, field), value);
-            }
+            let getter = property.kind == PropertyKind::Get;
+            let key = field.as_deref().unwrap_or(KEYED_MEMBER);
+            self.store(instance, accessor_field(getter, key), value);
             self.sink(value);
             self.rewrite(instance);
             return;

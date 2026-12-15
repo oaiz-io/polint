@@ -2568,12 +2568,21 @@ impl<'a> Solve<'a> {
             }
             for call in applied {
                 let mut writes = false;
+                let mut forwarded_mutation = false;
                 let mut reads = false;
                 let mut inserts = false;
                 for method in call.candidates(0) {
                     for kind in effects.get(method).into_iter().flatten() {
                         match kind {
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(1)),
+                            // Reflect.apply(Function.prototype.call, method,
+                            // args) uses args[0] as the method receiver. The
+                            // same holds for Function.prototype.apply.
+                            Intrinsic::Call | Intrinsic::Apply => {
+                                forwarded_mutation |= call.candidates(1).iter().any(|receiver| {
+                                    seen.contains(&(*receiver, Intrinsic::ArrayMutation))
+                                });
+                            }
                             Intrinsic::PropertyWrite
                             | Intrinsic::Set
                             | Intrinsic::SetReceiver(_) => writes = true,
@@ -2594,6 +2603,9 @@ impl<'a> Solve<'a> {
                         };
                         if reads {
                             reflective_reads.insert((elements, call.result));
+                        }
+                        if forwarded_mutation {
+                            array_targets.insert(elements);
                         }
                         if writes {
                             targets.insert(elements);
