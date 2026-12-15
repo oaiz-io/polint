@@ -44,6 +44,26 @@ polint cache clean --category analysis
 polint cache clean
 ```
 
+### Sidecar output cache and review scratch
+
+Language sidecar wire outputs are stored under `.polint/cache/sidecar/` (or
+`$POLINT_CACHE_DIR/sidecar/`) in separate per-language family subdirectories:
+`sidecar/go/<digest>.ndjson` for the Go semantic sidecar and
+`sidecar/ts/<digest>.ndjson` for the TypeScript type sidecar. Each response is
+decoded and validated before it is published atomically via a temporary file in
+its family directory, so failed, timed-out, corrupt, or truncated sidecar runs
+never publish an entry or evict valid ones. After a successful publication,
+each family independently retains at most **2** finalized entries, evicting the
+oldest recognized entries beyond 2 while leaving temporary, unrecognized, and
+other-family files untouched. Concurrent reads, writes, and evictions are
+coordinated per family, and concurrent races or unreadable entries degrade to
+safe cache misses. `--no-cache` disables sidecar cache reads and writes.
+
+`polint review` serializes the diff changeset into a unique temporary file
+under `review/` that remains readable across every configured local rule host
+in the run and is automatically unlinked when the run finishes or exits with an
+error.
+
 ### Shared syntax in Git worktrees
 
 On Unix, the primary checkout and linked worktrees of one Git repository

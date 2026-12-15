@@ -11,6 +11,9 @@ use crate::go::semantic::process::{
     resolve_go_semantic_frontend,
 };
 use crate::go::semantic::protocol::{GoSemanticOutput, GoSemanticProtocolError, decode_ndjson};
+use crate::subprocess::{
+    SidecarOutputFamily, prepare_staged_output, publish_staged_output, read_cached,
+};
 
 #[derive(Debug)]
 pub enum GoSemanticClientError {
@@ -114,66 +117,77 @@ impl GoSemanticClient {
         let go_version = local_go_toolchain_version().unwrap_or_default();
         let cache_key =
             go_semantic_sidecar_cache_key(&digest, &go_version, upstream_digest, config);
-        let cache_path = cache_dir.join(format!("{cache_key}.ndjson"));
 
-        if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-            match decode_ndjson(&cached_bytes) {
-                Ok(output) => {
-                    tracing::info!(
-                        target: "polint::kernel::stage",
-                        provider = "polint.go.semantic",
-                        "sidecar cache hit"
-                    );
-                    return Ok(GoSemanticClientRun {
-                        output,
-                        frontend_digest: digest,
-                    });
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&cache_path);
-                }
-            }
-        }
-
-        let mut command = command_for_frontend(&frontend, &self.root, config.offline)?;
-        let request_files = RequestFiles::write(config)?;
-        append_request_args(&mut command, &self.root, config, &request_files);
-        // The sidecar writes straight into a file next to the cache entry, which
-        // only becomes the entry once the run succeeded and decoded: a failed or
-        // truncated run never leaves an entry a later run would replay.
-        let _ = std::fs::create_dir_all(cache_dir);
-        let stdout = tempfile::NamedTempFile::new_in(cache_dir)
-            .or_else(|_| tempfile::NamedTempFile::new())
-            .map_err(|error| {
-                GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
-                    "could not create the go semantic frontend output file: {error}"
-                )))
-            })?;
-        let writer = stdout.reopen().map_err(|error| {
-            GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
-                "could not reopen the go semantic frontend output file: {error}"
-            )))
-        })?;
-        run_with_timeout_to_file(command, self.timeout, writer)?;
-        tracing::debug!(
-            target: "polint::kernel::stage",
-            provider = "polint.go.semantic",
-            timeout_ms = self.timeout.as_millis() as u64,
-            "go semantic sidecar returned"
-        );
-
-        let bytes = std::fs::read(stdout.path()).map_err(|error| {
-            GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
-                "could not read the go semantic frontend output: {error}"
-            )))
-        })?;
-        let output = decode_ndjson(&bytes).map_err(GoSemanticClientError::from)?;
-        let _ = stdout.persist(&cache_path);
-        Ok(GoSemanticClientRun {
-            output,
-            frontend_digest: digest,
+        run_cached_with_invoker(cache_dir, &cache_key, digest, |writer| {
+            let mut command = command_for_frontend(&frontend, &self.root, config.offline)?;
+            let request_files = RequestFiles::write(config)?;
+            append_request_args(&mut command, &self.root, config, &request_files);
+            run_with_timeout_to_file(command, self.timeout, writer)?;
+            tracing::debug!(
+                target: "polint::kernel::stage",
+                provider = "polint.go.semantic",
+                timeout_ms = self.timeout.as_millis() as u64,
+                "go semantic sidecar returned"
+            );
+            Ok(())
         })
     }
+}
+
+fn run_cached_with_invoker<F>(
+    cache_dir: &Path,
+    cache_key: &str,
+    frontend_digest: String,
+    invoke: F,
+) -> Result<GoSemanticClientRun, GoSemanticClientError>
+where
+    F: FnOnce(std::fs::File) -> Result<(), GoSemanticClientError>,
+{
+    if let Some(output) = read_cached(
+        cache_dir,
+        SidecarOutputFamily::GoSemantic,
+        cache_key,
+        decode_ndjson,
+    ) {
+        tracing::info!(
+            target: "polint::kernel::stage",
+            provider = "polint.go.semantic",
+            "sidecar cache hit"
+        );
+        return Ok(GoSemanticClientRun {
+            output,
+            frontend_digest,
+        });
+    }
+
+    // The sidecar writes straight into a staged file inside the Go cache
+    // family directory, which only becomes a finalized entry after the run
+    // succeeds and decodes: a failed or truncated run never publishes an entry
+    // or evicts existing valid entries.
+    let mut staged =
+        prepare_staged_output(cache_dir, SidecarOutputFamily::GoSemantic).map_err(|error| {
+            GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
+                "could not create the go semantic frontend output file: {error}"
+            )))
+        })?;
+    let writer = staged.reopen_writer().map_err(|error| {
+        GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
+            "could not reopen the go semantic frontend output file: {error}"
+        )))
+    })?;
+    invoke(writer)?;
+
+    let bytes = staged.read_all().map_err(|error| {
+        GoSemanticClientError::Process(GoSemanticProcessError::CommandFailed(format!(
+            "could not read the go semantic frontend output: {error}"
+        )))
+    })?;
+    let output = decode_ndjson(&bytes).map_err(GoSemanticClientError::from)?;
+    publish_staged_output(cache_key, staged);
+    Ok(GoSemanticClientRun {
+        output,
+        frontend_digest,
+    })
 }
 
 /// Reads a file the sidecar wrote through another handle, from its start.
@@ -642,5 +656,147 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    fn valid_go_ndjson(package_id: &str) -> String {
+        format!(
+            "{{\"schema\":\"polint-go-semantic-4\",\"kind\":\"session_begin\"}}\n\
+             {{\"schema\":\"polint-go-semantic-4\",\"kind\":\"package\",\"package_id\":\"{package_id}\"}}\n\
+             {{\"schema\":\"polint-go-semantic-4\",\"kind\":\"session_end\"}}\n"
+        )
+    }
+
+    fn go_cache_entries(cache_dir: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(SidecarOutputFamily::GoSemantic.family_dir(cache_dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.ends_with(".ndjson"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn run_cached_retains_two_go_entries_and_hits_without_reinvoking() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let keys = ["1111111111111111", "2222222222222222", "3333333333333333"];
+
+        for (index, key) in keys.iter().enumerate() {
+            let payload = valid_go_ndjson(&format!("pkg-{index}"));
+            let run = run_cached_with_invoker(temp.path(), key, "digest".to_string(), |mut out| {
+                out.write_all(payload.as_bytes()).expect("write payload");
+                Ok(())
+            })
+            .expect("valid Go sidecar run");
+            assert_eq!(run.output.rows.len(), 1);
+        }
+
+        assert_eq!(
+            go_cache_entries(temp.path()),
+            vec![format!("{}.ndjson", keys[1]), format!("{}.ndjson", keys[2]),]
+        );
+
+        let mut invoked = false;
+        let hit = run_cached_with_invoker(temp.path(), keys[2], "digest".to_string(), |_| {
+            invoked = true;
+            Ok(())
+        })
+        .expect("cached hit");
+        assert!(!invoked, "cache hit must not reinvoke the Go sidecar");
+        assert_eq!(hit.output.rows.len(), 1);
+    }
+
+    #[test]
+    fn run_cached_failed_or_truncated_go_run_does_not_publish_or_evict_valid_entries() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let k1 = "aaaaaaaaaaaaaaaa";
+        let k2 = "bbbbbbbbbbbbbbbb";
+        let k3 = "cccccccccccccccc";
+
+        for (key, pkg) in [(k1, "pkg-a"), (k2, "pkg-b")] {
+            let payload = valid_go_ndjson(pkg);
+            run_cached_with_invoker(temp.path(), key, "digest".to_string(), |mut out| {
+                out.write_all(payload.as_bytes()).expect("write payload");
+                Ok(())
+            })
+            .expect("seed valid entry");
+        }
+
+        // Failed invocation must not publish or evict.
+        let failed = run_cached_with_invoker(temp.path(), k3, "digest".to_string(), |mut out| {
+            out.write_all(b"partial output").expect("write partial");
+            Err(GoSemanticClientError::Process(
+                GoSemanticProcessError::CommandFailed("sidecar boom".to_string()),
+            ))
+        });
+        assert!(matches!(failed, Err(GoSemanticClientError::Process(_))));
+
+        // Truncated output missing session_end must fail decode and not publish or evict.
+        let truncated =
+            run_cached_with_invoker(temp.path(), k3, "digest".to_string(), |mut out| {
+                out.write_all(
+                    b"{\"schema\":\"polint-go-semantic-4\",\"kind\":\"session_begin\"}\n",
+                )
+                .expect("write truncated");
+                Ok(())
+            });
+        assert!(matches!(
+            truncated,
+            Err(GoSemanticClientError::Protocol(
+                GoSemanticProtocolError::MissingEnd
+            ))
+        ));
+
+        assert_eq!(
+            go_cache_entries(temp.path()),
+            vec![format!("{k1}.ndjson"), format!("{k2}.ndjson")]
+        );
+        let leftovers = std::fs::read_dir(SidecarOutputFamily::GoSemantic.family_dir(temp.path()))
+            .expect("read go dir")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".part"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "leftover staged files: {leftovers:?}");
+    }
+
+    #[test]
+    fn run_cached_go_family_does_not_evict_ts_entries() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ts_key = "1111111111111111";
+        crate::subprocess::publish_bytes(
+            temp.path(),
+            SidecarOutputFamily::TsTypes,
+            ts_key,
+            b"{\"schema\":\"polint-ts-types-1\",\"kind\":\"session_begin\"}\n\
+              {\"schema\":\"polint-ts-types-1\",\"kind\":\"session_end\"}\n",
+        );
+
+        for key in ["1111111111111111", "2222222222222222", "3333333333333333"] {
+            let payload = valid_go_ndjson(key);
+            run_cached_with_invoker(temp.path(), key, "digest".to_string(), |mut out| {
+                out.write_all(payload.as_bytes()).expect("write payload");
+                Ok(())
+            })
+            .expect("publish go entry");
+        }
+
+        assert!(
+            SidecarOutputFamily::TsTypes
+                .family_dir(temp.path())
+                .join(format!("{ts_key}.ndjson"))
+                .is_file(),
+            "Go sidecar eviction must leave TS sidecar entries untouched"
+        );
     }
 }
