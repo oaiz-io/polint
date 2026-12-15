@@ -11,7 +11,7 @@ pub(super) enum Boundary {
     CommonJs(Rc<str>),
     Export(Rc<str>),
     Member(Rc<str>),
-    Client(Rc<str>),
+    Client(Rc<str>, usize),
     Method(Rc<str>),
     Global(Rc<str>),
 }
@@ -71,7 +71,7 @@ impl Boundary {
             // punctuation in the label. A CommonJS default property is an
             // export even though its label already contains a dot.
             Self::Export(path) => Some(Self::Member(format!("{path}.{name}").into())),
-            Self::Client(base) => {
+            Self::Client(base, instance) => {
                 let full = format!("{base}.{name}");
                 for factory in &app.factories {
                     let Some(path) = full
@@ -88,7 +88,7 @@ impl Boundary {
                         .iter()
                         .any(|m| m.strip_prefix(path).is_some_and(|s| s.starts_with('.')))
                     {
-                        return Some(Self::Client(full.into()));
+                        return Some(Self::Client(full.into(), *instance));
                     }
                 }
                 None
@@ -111,7 +111,7 @@ impl Boundary {
 impl Solve<'_> {
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
-    /// Returns whether a new identity link can carry names on another pass.
+    /// Returns whether a new link can carry names on another pass.
     pub(super) fn package_calls(&mut self) -> bool {
         let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
             return false;
@@ -121,7 +121,9 @@ impl Solve<'_> {
             return false;
         }
         let mut seen = HashSet::new();
-        let mut identities = Vec::new();
+        let mut links = Vec::new();
+        let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
+        let mut reads = Vec::new();
         let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
         while let Some((node, value)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, value.clone())) {
@@ -130,11 +132,23 @@ impl Solve<'_> {
             for &dst in &self.successors[node] {
                 pending.push((dst, value.clone()));
             }
+            // The unknown token cannot distinguish packages. Match writes
+            // by the imported path or the producing factory call instead.
+            // Keep the outside value too, since the write may not execute.
+            for store in &self.stores_by_base[node] {
+                if !self.internal[store.field] && store.field != self.proto {
+                    writes
+                        .entry((value.clone(), store.field))
+                        .or_default()
+                        .push(store.src);
+                }
+            }
             for load in &self.loads_by_base[node] {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
                 if let Some(member) = value.member(field, app) {
+                    reads.push(((value.clone(), load.field), load.dst));
                     pending.push((load.dst, member));
                 }
             }
@@ -171,7 +185,7 @@ impl Solve<'_> {
                     if factory.name == label {
                         pending.push((
                             call.result,
-                            Boundary::Client(factory.result.as_str().into()),
+                            Boundary::Client(factory.result.as_str().into(), call.result),
                         ));
                     }
                 }
@@ -197,7 +211,7 @@ impl Solve<'_> {
                     }
                     if callback.identity && self.descriptions[file].identities.insert(index) {
                         // Retain the open return as well as possible callbacks.
-                        identities.extend(candidates.iter().map(|&arg| (arg, call.result)));
+                        links.extend(candidates.iter().map(|&arg| (arg, call.result)));
                     }
                 }
             }
@@ -220,11 +234,16 @@ impl Solve<'_> {
                 }
             }
         }
-        let changed = !identities.is_empty();
-        for (src, dst) in identities {
+        let before = self.edges.len();
+        for (key, dst) in reads {
+            if let Some(sources) = writes.get(&key) {
+                links.extend(sources.iter().map(|&src| (src, dst)));
+            }
+        }
+        for (src, dst) in links {
             self.edge(src, dst);
         }
-        changed
+        self.edges.len() != before
     }
 
     fn callback_slots(

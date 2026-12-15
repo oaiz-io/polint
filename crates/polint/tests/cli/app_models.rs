@@ -208,6 +208,60 @@ export const api = make({});"#,
 }
 
 #[test]
+fn package_member_writes_keep_local_and_external_candidates_separate_by_receiver() {
+    let calls = edges(
+        r#"import {createClient} from "@oaiz/sdk";
+import {obj} from "pkg";
+import {obj as other} from "other";
+function local() {} function auth() {} function assigned() {} function nested() {} function common() {}
+export function run() {
+    obj.f = local; obj.f(); other.f();
+    const c = createClient({}), d = createClient({});
+    c.auth.getUser = auth; c.auth.getUser(); d.auth.getUser();
+    const e = createClient({}); Object.assign(e.auth, {getUser:assigned}); e.auth.getUser();
+    const g = createClient({}); g.auth = {getUser:nested}; g.auth.getUser();
+    const mod = require("lib"); mod.f = common; mod.f();
+}"#,
+        &[],
+    );
+    for target in ["local", "auth", "assigned", "nested", "common"] {
+        let local = calls
+            .iter()
+            .filter(|s| s.starts_with(&format!("{target} ")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            local,
+            [&format!("{target} Conservative PointsTo")],
+            "{calls:?}"
+        );
+    }
+    for label in ["pkg#obj.f", "other#obj.f", "lib#f"] {
+        assert!(
+            calls.contains(&format!("{label} Conservative Syntactic")),
+            "{calls:?}"
+        );
+    }
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|s| s.as_str() == "@oaiz/sdk#client.auth.getUser Conservative Model")
+            .count(),
+        4,
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn package_member_writes_cannot_establish_a_guard() {
+    let outcomes = guard_results(
+        r#"import {obj, save} from "pkg";
+function localGuard() {}
+export function run() { obj.f = localGuard; const {f} = obj; f(); save(); }"#,
+    );
+    assert_eq!(outcomes, ["03 Unknown"]);
+}
+
+#[test]
 fn react_hooks_and_jsx_events_schedule_callbacks_conservatively() {
     let calls = edges(
         r#"import React from "react";

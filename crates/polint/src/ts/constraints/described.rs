@@ -68,9 +68,9 @@ pub(crate) enum ExternalOrigin {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) named: BTreeMap<FlowSpan, u8>,
-    /// Named calls (by call index) whose callee is read from a receiver
-    /// outside code may have constructed, and whose callee set also holds an
-    /// unknown value: the functions the set holds, which the call may invoke.
+    /// Local candidates of open calls on outside instances and named
+    /// package values, indexed by call. Neither has a local allocation
+    /// for the graph to read these functions from.
     pub(crate) open_named: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) open: BTreeSet<FlowVar>,
     /// The open variables whose unknown value has one explanation: code
@@ -3501,13 +3501,13 @@ impl<'a> Solve<'a> {
             })
             .collect();
         let dynamic = loop {
-            // Imported names share an unknown token. A new identity link can
+            // Imported names share an unknown token. A new link can
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             self.link_getter_receivers();
-            let new_identity = self.package_calls();
+            let new_link = self.package_calls();
             let (new_insertion, dynamic) = self.apply_intrinsic_writes();
-            if self.queue.is_empty() && !new_identity && !new_insertion && !self.chains_changed {
+            if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {
                 break dynamic;
             }
             drop(dynamic);
@@ -3536,12 +3536,9 @@ impl<'a> Solve<'a> {
                 continue;
             }
             let mut sites = BTreeMap::<FlowSpan, Option<u8>>::new();
-            // A site whose callee set holds functions beside an unknown value
-            // is named only when its callee is read from a receiver outside
-            // code may have constructed: an outside value, or an object that
-            // holds an outside instance. Elsewhere the unknown value says
-            // only that the object read from escaped, and the earlier answer
-            // at the site stands.
+            // An outside instance or a named package value can hold local
+            // functions alongside the unknown value. Keep those candidates
+            // without closing the site.
             let mut open = BTreeMap::<usize, BTreeSet<Token>>::new();
             let mut unnamed = BTreeSet::<FlowSpan>::new();
             let mut empty = BTreeSet::<FlowSpan>::new();
@@ -3618,7 +3615,9 @@ impl<'a> Solve<'a> {
                     // stays open in that one way.
                     self.descriptions[file].callee_open_by_field.insert(index);
                 } else if set.contains(UNKNOWN) {
-                    if self.read_on_instance(file, call.callee, &loads_by_dst) {
+                    if self.descriptions[file].external.contains_key(&index)
+                        || self.read_on_instance(file, call.callee, &loads_by_dst)
+                    {
                         open.entry(index).or_default().extend(
                             set.iter()
                                 .map(|token| self.tokens[token as usize])

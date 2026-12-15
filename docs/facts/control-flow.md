@@ -45,6 +45,8 @@ intrinsic tag can throw in the JSX factory, for example when it coerces
 a key. A handler can then bypass calls following the element. A fragment
 also invokes the factory after its children. Looking up the classic factory
 or fragment type can throw before any prop or child runs.
+Consequently, `begin(); return <div x={release()}/>` can report missing
+cleanup even in an app built with the automatic runtime.
 
 Alternative targets of one call have no order relative to each other.
 For example, `(flag ? authorize : write)()` cannot guard its own write.

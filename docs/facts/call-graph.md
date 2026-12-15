@@ -132,6 +132,11 @@ from being claimed: `(0, _a.default)()` after Babel's interop helper, whose
 other branch reads `default` from `{ default: obj }`, is exact when module
 `a` exports one function there.
 
+An exact target does not establish that the call executes. TypeScript
+value flow can include assignments later in the function. For example,
+`let f; f?.(); f = run` can show an exact target of `run` even though
+the optional call skips invocation. Use control flow to check ordering.
+
 A field that nothing stores on a function the package keeps to itself, and
 that is no member of the built-in `Function.prototype` or `Object.prototype`
 (`call`, `bind`, `name`, `toString`, …), is absent and reads `undefined`. This
@@ -230,6 +235,12 @@ named properties through the value flows it can see. Relative files resolved wit
 analysis retain their local targets. A named default function or class
 declaration exports a live binding. If the defining module reassigns it,
 an imported call can have both the original and the replacement as candidates.
+This also applies to visible writes to named properties of imported objects
+and modeled clients. After `client.auth.getUser = local`, a call can reach
+both `local` and the package method conservatively. Clients from separate
+factory call sites are tracked separately. Repeated calls at one site can
+share candidates. Unmodeled return values and writes through unknown keys
+can still lose the local target.
 
 These edges have `Conservative` precision and the `Syntactic` algorithm.
 The named external edge replaces the local import symbol at that site.
