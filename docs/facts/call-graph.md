@@ -239,6 +239,9 @@ Walks that require `SetupAware` or higher skip it. URL schemes such as
 The labels identify a binding at the package boundary. The package can be absent,
 its exports can vary by version or runtime, and an unresolved bare path
 alias may look like a package. A call can remain open and have other targets.
+A path resolved to a local file keeps that identity even if the file
+contains syntax the value analysis cannot lower. Such imports remain open
+without acquiring framework models from the spelling of the path.
 The graph does not traverse dependencies or verify their implementations.
 When the enabled rules request call facts, policies can match a direct
 import by its local binding (`start`) or its external label
@@ -424,6 +427,12 @@ after allocation. Reading `__proto__` can expose the prototype to mutation,
 even when a data property of that name could shadow the inherited getter.
 The legacy `__defineGetter__` and `__defineSetter__` methods can replace
 an indexed property. Other assignments may retain extra inherited candidates.
+Installing an accessor on `Object.prototype` can intercept the first
+assignment to a fresh object. When the key is unknown this can weaken
+unrelated method assignments in the same package.
+For example, writing a replacement method through `o.constructor.prototype`
+can leave only the original method as a conservative candidate, even when
+writing directly through the class prototype would include the replacement.
 
 A computed read, including a destructuring read, or `Reflect.get` can
 expose an array to a later mutation. A getter can read from the explicit
@@ -453,8 +462,14 @@ receiver can weaken calls on another. A mutator can also be passed
 as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
 Invoking `bind` through `call` or `Reflect.apply` can capture a mutator
 receiver or part of a property writer's argument list. Binding `call` or
-`apply` can capture a mutator before its receiver is available. A later invocation can supply the array, even through a second
-binding. For descriptor maps returned by helpers, passed as parameters or
+`apply` can capture a mutator before its receiver is available. A later
+invocation can supply the array, even through a second binding. In
+`apply.bind(call)(reverse, [a])`, the receiver comes from the argument
+list. The solver follows nested lists, including inherited elements and
+getters. Once a list loses positional information, any of its elements
+can contribute a possible receiver.
+
+For descriptor maps returned by helpers, passed as parameters or
 copied through object rest, the solver groups possible entries. An
 accessor on a descriptor can itself supply the getter. A write
 through one property can therefore affect the precision of other properties.

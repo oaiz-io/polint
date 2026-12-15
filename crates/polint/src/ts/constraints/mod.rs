@@ -99,6 +99,7 @@ pub(crate) enum FlowVar {
 pub(crate) enum Intrinsic {
     Global,
     Object,
+    ObjectPrototype,
     PropertyWrite,
     Reflect,
     Set,
@@ -135,8 +136,12 @@ pub(crate) enum Intrinsic {
     /// Binding bind to a forwarding method creates a function that can
     /// bind the method supplied to its next call.
     BoundBind(usize),
-    /// A bound call or apply with the captured method's node.
-    BoundForward(usize),
+    /// A bound call or apply can capture the method and its receiver.
+    BoundForward {
+        method: usize,
+        apply: bool,
+        receiver: Option<usize>,
+    },
     ArrayMutation,
     ArrayInsert(usize),
 }
@@ -146,6 +151,7 @@ impl Intrinsic {
         Some(match field {
             "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
             "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
+            "exact:prototype" if has(Intrinsic::Object) => Intrinsic::ObjectPrototype,
             "exact:getOwnPropertyDescriptors" if has(Intrinsic::Object) => {
                 Intrinsic::GetDescriptors
             }

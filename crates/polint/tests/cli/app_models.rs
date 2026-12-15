@@ -104,6 +104,44 @@ fn jsx_handler_imports_resolve_local_modules_before_package_models() {
 }
 
 #[test]
+fn unlowered_local_modules_do_not_select_framework_models() {
+    for (prelude, method) in [
+        ("import {useEffect} from 'react';", "useEffect"),
+        ("", "require('react').useEffect"),
+        ("", "(await import('react')).useEffect"),
+    ] {
+        let source = format!(
+            "{prelude} function cb() {{}} export function App() {{return <button onClick={{async()=>{method}(cb)}}/>}}"
+        );
+        let calls = edges(
+            &source,
+            &[
+                (
+                    "../tsconfig.json",
+                    r#"{"compilerOptions":{"baseUrl":".","paths":{"react":["./src/local.ts"]}}}"#,
+                ),
+                (
+                    "local.ts",
+                    "export function useEffect(cb) { return 1 } class C { accessor x = 1 }",
+                ),
+            ],
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|edge| edge.ends_with("Conservative Model")),
+            "{source} {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|edge| edge.starts_with("react#") || edge.starts_with("cb ")),
+            "{source} {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn package_edges_use_the_export_name_and_respect_lexical_shadowing() {
     let calls = edges(
         r#"import foo, { "default.run" as quoted } from "a";
@@ -1021,6 +1059,9 @@ export function Throws(other) { try { const e = <div key={localGuard()} title={o
 export function Conditional(b) { const e = <div key={b && localGuard()}>t</div>; save(); return e; }
 export function Nested() { const e = <div key={1}><b key={localGuard()}>t</b></div>; save(); return e; }
 export function Spread(x) { return <div {...x} key={localGuard()} title={save()}/>; }
+export function Inline() { return <div {...{a:1}} key={localGuard()} title={save()}/>; }
+export function InlineChild() { return <div {...{a:1}} key={localGuard()}>{save()}</div>; }
+export function NestedSpread(x) { return <div {...{...x}} key={localGuard()} title={save()}/>; }
 "#,
     );
     assert_eq!(
@@ -1037,8 +1078,32 @@ export function Spread(x) { return <div {...x} key={localGuard()} title={save()}
             "11 Violation",
             "12 Violation",
             "13 Covered",
-            "14 Covered"
+            "14 Covered",
+            "15 Violation",
+            "16 Violation",
+            "17 Covered"
         ]
+    );
+}
+
+#[test]
+fn non_equality_null_operations_can_throw_before_a_guard_or_cleanup() {
+    let calls = guard_results(
+        r#"import { save } from "pkg";
+function localGuard(x) {}
+export function right(x) { try { if (x > null) return; localGuard(x) } catch {} save(x) }
+export function left(x) { try { if (null < x) return; localGuard(x) } catch {} save(x) }
+export function instance(x) { try { if (x instanceof null) return; localGuard(x) } catch {} save(x) }
+"#,
+    );
+    assert_eq!(calls, ["03 Violation", "04 Violation", "05 Violation"]);
+    assert_eq!(
+        cleanup_lines(
+            r#"function begin() {} function release() {}
+export function run(x) { try { try { begin() } catch {} if (x > null) {} release() } catch {} }
+"#
+        ),
+        [2]
     );
 }
 
@@ -1052,9 +1117,13 @@ export async function asyncLeave(){try{for await(const x of it()){try{begin()}ca
 export function outer(){try{outer:do{for(const x of it()){try{begin()}catch{} continue outer}}while(false);release()}catch{}}
 export function closed(){try{for(const x of it()){try{begin();break}finally{release()}}}catch{}}
 export function nested(){try{for(const x of it()){try{begin()}catch{} do{break}while(false);release()}}catch{}}
+export function uncaught(){for(const x of it()){try{begin()}catch{} break}release()}
+export async function asyncUncaught(){for await(const x of it()){try{begin()}catch{} break}release()}
+export function uncaughtOuter(){outer:do{for(const x of it()){try{begin()}catch{} continue outer}}while(false);release()}
+export function beforeClose(){for(const x of it()){try{begin()}finally{release()}break}}
 "#,
     );
-    assert_eq!(lines, [3, 4, 5]);
+    assert_eq!(lines, [3, 4, 5, 8, 9, 10]);
 }
 
 #[test]
@@ -1073,9 +1142,10 @@ export function Distinct() { return <button onClick={()=>{const o={"\0symbol":re
 export function Inherited() { return <button onClick={()=>{const a=[release,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();begin();a[0]()}}/> }
 export function Copied() { return <button onClick={()=>{const a=[release,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();begin();a[0]()}}/> }
 export function Readonly() { return <button onClick={()=>{const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=release;begin();o.f()}}/> }
+export function InlineSpread() { return <div {...{a:1}} key={begin()} title={release()}/>; }
 "#,
     );
-    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13]);
+    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13, 14]);
 }
 
 fn cleanup_lines(source: &str) -> Vec<u64> {
@@ -3568,6 +3638,85 @@ export function before(){localGuard();try{<></>}catch{}save()}
             "07 Covered"
         ]
     );
+}
+
+#[test]
+fn inherited_legacy_accessors_can_intercept_the_first_assignment() {
+    for install in [
+        "p.__defineGetter__('f',()=>fresh);p.__defineSetter__('f',()=>{})",
+        "p.__defineGetter__.call(p,'f',()=>fresh);p.__defineSetter__.call(p,'f',()=>{})",
+        "Reflect.apply(p.__defineGetter__,p,['f',()=>fresh]);Reflect.apply(p.__defineSetter__,p,['f',()=>{}])",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+export function App() {{ return <button onClick={{()=>{{
+const p=Object.prototype;{install};const a={{}};a.f=localGuard;a.f();save()
+}}}}/> }}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    assert_eq!(
+        cleanup_lines(
+            r#"function begin(){} function release(){} function fresh(){}
+export function run(){Object.prototype.__defineGetter__('f',()=>fresh);Object.prototype.__defineSetter__('f',()=>{});const o={};o.f=release;begin();o.f()}
+"#
+        ),
+        [2]
+    );
+}
+
+#[test]
+fn bound_forwarders_keep_receivers_inside_argument_lists() {
+    for statement in [
+        "F.apply.bind(F.call)(Array.prototype.reverse,[a])",
+        "const list=[a,[0,1,fresh]];F.apply.bind(F.apply)(Array.prototype.splice,list)",
+        "const list=[a,0,1,fresh];F.apply.bind(F.call)(Array.prototype.splice,list)",
+        "const list=[a,'0',()=>fresh];F.apply.bind(F.call)(Object.prototype.__defineGetter__,list)",
+        "const list=[];list.push(a);F.apply.bind(F.call)(a.reverse,list)",
+        "F.apply.bind(F.call)(Reflect.set,[null,a,0,fresh])",
+        "F.apply.bind(F.apply)(Reflect.set,[null,[{},0,fresh,a]])",
+        "F.apply.bind(F.apply)(Object.assign,[null,[a,[fresh]]])",
+        "F.call.bind(F.apply)(Reflect.set,null,[a,0,fresh])",
+        "F.call.bind(F.call)(Reflect.set,null,{},0,fresh,a)",
+        "F.call.bind(F.call)(Reflect.set,null,a,0,fresh)",
+        "F.call.bind(F.call)(Object.assign,null,a,[fresh])",
+        "F.call.bind(F.call)(Object.defineProperty,null,a,0,{value:fresh})",
+        "const f=F.apply.bind(F.call);Reflect.apply(f,null,[a.reverse,[a]])",
+        "const f=F.apply.bind(F.call);f.call(null,a.reverse,[a])",
+        "const f=F.apply.bind(F.call);f.apply(null,[a.reverse,[a]])",
+        "const f=F.apply.bind(F.call,a.reverse);f([a])",
+        "F.apply.bind(F.call)(F.call,[a.reverse,a])",
+        "F.apply.bind(F.apply)(F.call,[a.reverse,[a]])",
+        "F.apply.bind(F.call)(F.apply,[a.reverse,a,[]])",
+        "F.apply.bind(F.call)(F.bind,[a.reverse,a])()",
+        "const f=F.apply.bind(F.call);const g=f(F.bind,[F.apply,F.call]);g(a.reverse,[a])",
+        "const f=F.call.bind(F.call,Reflect.set,null,{},0,fresh);f(a)",
+        "F.bind.call(F.apply,Reflect.set)(null,[a,0,fresh])",
+        "F.bind.call(F.apply,F.call)(a.reverse,[a])",
+        "Reflect.apply(F.bind,F.apply,[F.call])(a.reverse,[a])",
+        "const list=Object.create({0:a,length:1});F.apply.bind(F.call)(a.reverse,list)",
+        "F.apply.bind(F.call)(a.reverse,{get 0(){return a},length:1})",
+        "const l=Object.create({0:a.reverse});l[1]=a;l.length=2;F.apply.bind(F.call)(F.call,l)",
+        "F.apply.bind(F.call)(F.call,{get 0(){return a.reverse},1:a,length:2})",
+        "F.apply.bind(Reflect.apply)(null,{0:a.reverse,get 1(){return a},2:[],length:3})",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const F=Function.prototype,a=[localGuard,fresh];{statement};a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    let control = r#"function stable(){} function fresh(){}
+export function run(){
+    const a=[stable,fresh], outer=[a,fresh], F=Function.prototype;
+    F.call.bind(F.call)(Array.prototype.reverse,outer);
+    a[0]();
+}"#;
+    assert!(edges(control, &[]).contains(&"stable Exact PointsTo".to_owned()));
 }
 
 #[test]

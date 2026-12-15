@@ -1,0 +1,290 @@
+//! Mutation effects of calls that pass a method and its receiver through
+//! other functions. A stored argument list retains elements, but loses
+//! positions. Keep its effects separate from ordinary call targets.
+
+use super::{BTreeSet, Call, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Arguments {
+    /// Offset in the original call, including any unknown-length spread.
+    Direct(usize),
+    /// Keep all sources together. A getter can supply the method while
+    /// another element of the same list supplies its receiver.
+    List(Rc<[usize]>),
+}
+
+impl Arguments {
+    fn at<'a>(&'a self, call: &'a Call, position: usize) -> &'a [usize] {
+        match self {
+            Self::Direct(first) => call.candidates(first + position),
+            Self::List(slots) => slots,
+        }
+    }
+
+    fn tail(&self, call: &Call) -> Self {
+        match self {
+            // Once inside a spread the remaining positions all have the
+            // same candidates. Saturating here also bounds cyclic wrappers.
+            Self::Direct(first) => {
+                Self::Direct((first + 1).min(call.spread_from.unwrap_or(call.arguments.len())))
+            }
+            Self::List(_) => self.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Invocation<'a> {
+    pub(super) method: usize,
+    pub(super) call: &'a Call,
+    pub(super) start: usize,
+    pub(super) apply: bool,
+    pub(super) receiver: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Effects {
+    pub(super) accessors: BTreeSet<usize>,
+    pub(super) arrays: BTreeSet<usize>,
+    pub(super) properties: BTreeSet<usize>,
+    pub(super) reads: BTreeSet<(usize, usize)>,
+    pub(super) insertions: BTreeSet<(usize, usize)>,
+}
+
+impl Call {
+    pub(super) fn bind_forwarder(
+        &self,
+        method: usize,
+        first: usize,
+        apply: bool,
+        pending: &mut Vec<(usize, Intrinsic)>,
+    ) {
+        let captured = self.candidates(first);
+        let unbound = captured.is_empty() || self.spread_from.is_some_and(|start| start <= first);
+        for receiver in captured
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(unbound.then_some(None))
+        {
+            pending.push((
+                self.result,
+                Intrinsic::BoundForward {
+                    method,
+                    apply,
+                    receiver,
+                },
+            ));
+        }
+    }
+}
+
+impl Solve<'_> {
+    /// CreateListFromArrayLike uses ordinary property reads. Indexed
+    /// values may come from a getter or an inherited property.
+    fn list_sources(&self, list: usize) -> Vec<usize> {
+        let mut sources = Vec::new();
+        let mut visited = HashSet::new();
+        let mut pending = vec![list];
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                sources.extend(self.slots.get(&(token, self.elements)));
+                for &getter in self.getter_slots.get(&token).into_iter().flatten() {
+                    sources.extend(self.getter_results(getter));
+                }
+                for link in [self.proto, self.copied, self.snapshot] {
+                    pending.extend(self.slots.get(&(token, link)));
+                }
+            }
+        }
+        sources
+    }
+
+    /// Resolve forwarded invocations only once both the wrapper and its
+    /// method have propagated. Each step consumes a receiver, and apply
+    /// also replaces the remaining arguments with the supplied list.
+    pub(super) fn forwarded_effects(
+        &self,
+        seen: &HashSet<(usize, Intrinsic)>,
+        forwarded: &[Invocation<'_>],
+        bindings: &mut Vec<(usize, Intrinsic)>,
+    ) -> Effects {
+        let mut writes = Effects::default();
+        if forwarded.is_empty() {
+            return writes;
+        }
+        let mut effects = HashMap::<_, Vec<_>>::new();
+        for &(method, kind) in seen {
+            // Descriptor projections can carry a distinct source for each
+            // property read. Only the resulting methods can be invoked.
+            if matches!(
+                kind,
+                Intrinsic::Descriptor { .. } | Intrinsic::ComputedAccessor(_)
+            ) {
+                continue;
+            }
+            effects.entry(method).or_default().push(kind);
+        }
+        let mut lists = HashMap::<_, Rc<[usize]>>::new();
+        let mut pending = Vec::new();
+        let mut visited = HashSet::new();
+        for &Invocation {
+            method,
+            call,
+            start,
+            apply,
+            receiver,
+        } in forwarded
+        {
+            visited.clear();
+            let mut dispatch =
+                |pending: &mut Vec<_>, target, captured: Option<usize>, args: &Arguments, apply| {
+                    if !effects.contains_key(&target) {
+                        return;
+                    }
+                    let (receivers, rest) = if captured.is_some() {
+                        (captured.as_slice(), args.clone())
+                    } else {
+                        (args.at(call, 0), args.tail(call))
+                    };
+                    for &this in receivers {
+                        if apply {
+                            // An omitted or empty list still invokes the method.
+                            pending.push((target, this, Arguments::Direct(call.arguments.len())));
+                            for &list in rest.at(call, 0) {
+                                let slots = lists
+                                    .entry(list)
+                                    .or_insert_with(|| self.list_sources(list).into());
+                                if !slots.is_empty() {
+                                    pending.push((target, this, Arguments::List(Rc::clone(slots))));
+                                }
+                            }
+                        } else {
+                            pending.push((target, this, rest.clone()));
+                        }
+                    }
+                };
+            dispatch(
+                &mut pending,
+                method,
+                receiver,
+                &Arguments::Direct(start),
+                apply,
+            );
+            while let Some((method, receiver, args)) = pending.pop() {
+                if !visited.insert((method, receiver, args.clone())) {
+                    continue;
+                }
+                for &kind in effects.get(&method).into_iter().flatten() {
+                    let arg = |index| args.at(call, index);
+                    match kind {
+                        Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
+                            writes.accessors.insert(receiver);
+                        }
+                        Intrinsic::ArrayMutation => {
+                            writes.arrays.insert(receiver);
+                        }
+                        Intrinsic::ArrayInsert(first) => match args {
+                            Arguments::Direct(start) => {
+                                let start =
+                                    (start + first).min(call.spread_from.unwrap_or(usize::MAX));
+                                writes.insertions.extend(
+                                    call.arguments
+                                        .iter()
+                                        .skip(start)
+                                        .map(|&src| (receiver, src)),
+                                );
+                            }
+                            Arguments::List(ref slots) => {
+                                writes
+                                    .insertions
+                                    .extend(slots.iter().map(|&slot| (receiver, slot)));
+                            }
+                        },
+                        Intrinsic::PropertyWrite | Intrinsic::Set => {
+                            writes.properties.extend(arg(0));
+                            if kind == Intrinsic::Set {
+                                writes.properties.extend(arg(3));
+                            }
+                        }
+                        Intrinsic::SetReceiver(position) => writes.properties.extend(arg(position)),
+                        Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
+                            for &src in arg(0).iter().chain(arg(2)) {
+                                writes.reads.insert((src, call.result));
+                            }
+                            if let Intrinsic::BoundGet(src) = kind {
+                                writes.reads.insert((src, call.result));
+                            }
+                        }
+                        Intrinsic::Bind | Intrinsic::BoundBind(_) => {
+                            let bound = match kind {
+                                Intrinsic::BoundBind(captured) => captured,
+                                _ => receiver,
+                            };
+                            for &target in arg(0) {
+                                if seen.contains(&(bound, Intrinsic::Bind)) {
+                                    bindings.push((call.result, Intrinsic::BoundBind(target)));
+                                }
+                                for wrapper in [Intrinsic::Call, Intrinsic::Apply] {
+                                    if !seen.contains(&(bound, wrapper)) {
+                                        continue;
+                                    }
+                                    let apply = wrapper == Intrinsic::Apply;
+                                    match args {
+                                        Arguments::Direct(first) => {
+                                            call.bind_forwarder(target, first + 1, apply, bindings);
+                                        }
+                                        // The list might supply just the method or
+                                        // both the method and its receiver.
+                                        Arguments::List(ref slots) => {
+                                            for receiver in
+                                                slots.iter().copied().map(Some).chain([None])
+                                            {
+                                                bindings.push((
+                                                    call.result,
+                                                    Intrinsic::BoundForward {
+                                                        method: target,
+                                                        apply,
+                                                        receiver,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // A captured receiver can escape with the bound method.
+                            dispatch(&mut pending, bound, None, &args, false);
+                        }
+                        Intrinsic::Call | Intrinsic::Apply => {
+                            dispatch(
+                                &mut pending,
+                                receiver,
+                                None,
+                                &args,
+                                kind == Intrinsic::Apply,
+                            );
+                        }
+                        Intrinsic::BoundForward {
+                            method,
+                            apply,
+                            receiver,
+                        } => {
+                            dispatch(&mut pending, method, receiver, &args, apply);
+                        }
+                        Intrinsic::ReflectApply => {
+                            for &target in arg(0) {
+                                dispatch(&mut pending, target, None, &args.tail(call), true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        writes
+    }
+}

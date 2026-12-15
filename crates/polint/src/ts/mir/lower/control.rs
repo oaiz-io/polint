@@ -225,10 +225,9 @@ impl FunctionLowering<'_> {
         let span = statement.span();
         let exit = self.control.label();
         // An abrupt exit closes the iterator. Its return method can throw
-        // into the enclosing handler, after any finalizers in the body.
+        // after any finalizers in the body, even with no enclosing handler.
         // Allocate the loop head inside this region so continue stays in it.
-        let close =
-            matches!(statement, Statement::ForOfStatement(_)) && self.control.handler.is_some();
+        let close = matches!(statement, Statement::ForOfStatement(_));
         if close {
             let entry = self.control.label();
             self.control.cleanups.push(Cleanup {
@@ -395,11 +394,9 @@ impl FunctionLowering<'_> {
         self.step(interner, operations, span, Step::Jump(head, None));
         if close {
             let cleanup = self.control.cleanups.pop().expect("iterator close region");
-            let mut resumes = cleanup.resumes.into_iter();
-            if let Some(last) = resumes.next_back() {
+            if !cleanup.resumes.is_empty() {
                 self.step(interner, operations, span, Step::Label(cleanup.entry));
-                self.implicit_throw(interner, operations, span);
-                for target in resumes {
+                for target in cleanup.resumes {
                     self.step(
                         interner,
                         operations,
@@ -407,11 +404,14 @@ impl FunctionLowering<'_> {
                         Step::MayJump(target, JumpKind::Cleanup),
                     );
                 }
-                self.step(
+                // Failed close unwinds to the current handler or leaves the
+                // function when there is none, just like an explicit throw.
+                self.push_operation(
                     interner,
                     operations,
                     span,
-                    Step::Jump(last, Some(JumpKind::Cleanup)),
+                    OperationKindDraft::Throw { value: None },
+                    MirStatus::Partial,
                 );
             }
         }

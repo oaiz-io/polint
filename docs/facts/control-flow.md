@@ -37,8 +37,10 @@ the automatic runtime can evaluate `save()` before `guard()`. A key
 expression cannot prove that a later prop or child was guarded. Both
 orders still evaluate an unconditional key before the next statement
 on normal completion. Guard and cleanup checks keep each order consistent
-across the element, including nested tags. A key after a spread uses
-source order because TypeScript falls back to `createElement`. Even an
+across the element, including nested tags. TypeScript falls back to
+`createElement` for a key after a nonliteral spread or an object literal
+that itself contains a spread. A plain literal such as `{...{a: 1}}`
+still permits the automatic runtime to evaluate the key last. Even an
 intrinsic tag can throw in the JSX factory, for example when it coerces
 a key. A handler can then bypass calls following the element. A fragment
 also invokes the factory after its children. Looking up the classic factory
@@ -302,7 +304,10 @@ right-hand value even if the pattern overwrites its source. Computed keys
 and member destinations in nested patterns run in evaluation order. A default
 initializer can be skipped. Leaving a `for...of` or `for await...of` loop
 early can transfer control to an enclosing handler if closing the iterator
-fails. A `continue` targeting that same loop keeps the iterator open.
+fails. An uncaught failure exits the function before cleanup following the
+loop. A `continue` targeting that same loop keeps the iterator open.
+Comparisons with `null` other than equality or inequality can throw during
+conversion, so an enclosing handler can bypass a later guard.
 A spread at or before a bound argument leaves its runtime position uncertain.
 
 Postfix updates such as `guard(x++)` pass the previous value. A later

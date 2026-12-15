@@ -13,6 +13,7 @@ use std::rc::Rc;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod effects;
+mod forward;
 mod packages;
 use packages::Boundary;
 
@@ -1412,7 +1413,8 @@ impl<'a> Solve<'a> {
                         }
                     }
                     FlowVar::RequestNamespace(request) | FlowVar::RequestModule(request) => {
-                        if let Some(target) = request_target(file, request)
+                        let local = request_target(file, request);
+                        if let Some(target) = local
                             .filter(|&target| self.files.get(target).is_some_and(|f| f.lowered))
                         {
                             let target_var = if matches!(var, FlowVar::RequestNamespace(_)) {
@@ -1423,7 +1425,8 @@ impl<'a> Solve<'a> {
                             let src = self.var(target, target_var);
                             self.edge(src, node);
                         } else {
-                            if let Some(request) = flows.requests.get(request as usize)
+                            if local.is_none()
+                                && let Some(request) = flows.requests.get(request as usize)
                                 && let Some(boundary) = Boundary::request(
                                     &request.specifier,
                                     matches!(var, FlowVar::RequestModule(_)),
@@ -2529,8 +2532,7 @@ impl<'a> Solve<'a> {
         let mut targets = BTreeSet::new();
         let mut array_targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
-        let mut applied = Vec::new();
-        let mut forwarded: Vec<(usize, &Call, usize)> = Vec::new();
+        let mut forwarded = Vec::<forward::Invocation<'_>>::new();
         let elements_of = |node: usize| {
             self.sets[node]
                 .iter()
@@ -2541,23 +2543,40 @@ impl<'a> Solve<'a> {
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
         let mut accessor_reads = BTreeSet::new();
+        let mut installers = BTreeSet::new();
         let (dynamic, computed_receivers) = self.dynamic_sources();
         let group = effects::read_groups(&dynamic);
         let mut sent = HashSet::new();
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
         let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
-        loop {
+        let writes = loop {
             let Some((node, kind)) = pending.pop() else {
                 if linked_binds == seen.len() {
-                    break;
+                    // A nested invocation can itself return a bound method.
+                    // Propagate these results before finalizing its effects.
+                    let writes = self.forwarded_effects(&seen, &forwarded, &mut pending);
+                    pending.retain(|pair| {
+                        pair.0 != self.sink && pair.0 != self.export && !seen.contains(pair)
+                    });
+                    if pending.is_empty() {
+                        break writes;
+                    }
+                    continue;
                 }
                 // A bound call can itself forward bind. Wait until both
                 // the forwarder and its method have reached the call.
                 linked_binds = seen.len();
                 let direct = bindings.len();
-                for &(forwarder, call, start) in &forwarded {
-                    if seen.contains(&(forwarder, Intrinsic::Bind)) {
+                for &forward::Invocation {
+                    method: forwarder,
+                    call,
+                    start,
+                    receiver,
+                    ..
+                } in &forwarded
+                {
+                    if receiver.is_none() && seen.contains(&(forwarder, Intrinsic::Bind)) {
                         for &method in call.candidates(start) {
                             bindings.push((method, call, start + 1));
                         }
@@ -2573,6 +2592,21 @@ impl<'a> Solve<'a> {
                     if seen.contains(&(method, Intrinsic::Bind)) {
                         for &captured in call.candidates(start) {
                             pending.push((call.result, Intrinsic::BoundBind(captured)));
+                        }
+                    }
+                    // The bind operation may itself have been forwarded.
+                    // Preserve whether its target takes a list even when
+                    // there was no direct read of the target's bind field.
+                    for kind in [Intrinsic::Call, Intrinsic::Apply] {
+                        if seen.contains(&(method, kind)) {
+                            for &target in call.candidates(start) {
+                                call.bind_forwarder(
+                                    target,
+                                    start + 1,
+                                    kind == Intrinsic::Apply,
+                                    &mut pending,
+                                );
+                            }
                         }
                     }
                     if seen.contains(&(method, Intrinsic::ArrayMutation)) {
@@ -2698,6 +2732,9 @@ impl<'a> Solve<'a> {
                 if field.as_ref() == "exact:bind" {
                     for call in &self.calls_by_callee[load.dst] {
                         match kind {
+                            Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
+                                installers.extend(call.candidates(0));
+                            }
                             Intrinsic::ArrayMutation => array_targets.extend(call.candidates(0)),
                             Intrinsic::Bind => {
                                 for &method in call.candidates(0) {
@@ -2706,8 +2743,15 @@ impl<'a> Solve<'a> {
                             }
                             Intrinsic::Call | Intrinsic::Apply => {
                                 for &method in call.candidates(0) {
-                                    pending.push((call.result, Intrinsic::BoundForward(method)));
-                                    forwarded.push((method, call, 1));
+                                    let apply = kind == Intrinsic::Apply;
+                                    call.bind_forwarder(method, 1, apply, &mut pending);
+                                    forwarded.push(forward::Invocation {
+                                        method,
+                                        call,
+                                        start: 1,
+                                        apply,
+                                        receiver: None,
+                                    });
                                 }
                             }
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
@@ -2739,6 +2783,9 @@ impl<'a> Solve<'a> {
             }
             for call in &self.calls_by_callee[node] {
                 match kind {
+                    Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
+                        installers.extend(call.receiver);
+                    }
                     Intrinsic::ArrayMutation => array_targets.extend(call.receiver),
                     Intrinsic::ArrayInsert(first) => {
                         if let Some(receiver) = call.receiver {
@@ -2751,10 +2798,26 @@ impl<'a> Solve<'a> {
                             );
                         }
                     }
-                    Intrinsic::ReflectApply => applied.push(call),
+                    Intrinsic::ReflectApply => {
+                        for &method in call.candidates(0) {
+                            forwarded.push(forward::Invocation {
+                                method,
+                                call,
+                                start: 1,
+                                apply: true,
+                                receiver: None,
+                            });
+                        }
+                    }
                     Intrinsic::Call | Intrinsic::Apply => {
                         if let Some(method) = call.receiver {
-                            forwarded.push((method, call, 0));
+                            forwarded.push(forward::Invocation {
+                                method,
+                                call,
+                                start: 0,
+                                apply: kind == Intrinsic::Apply,
+                                receiver: None,
+                            });
                         }
                     }
                     // bind can itself be invoked through call or Reflect.apply.
@@ -2768,11 +2831,28 @@ impl<'a> Solve<'a> {
                             bindings.push((method, call, 0));
                         }
                         for &method in call.candidates(0) {
-                            pending.push((call.result, Intrinsic::BoundForward(method)));
+                            pending.push((
+                                call.result,
+                                Intrinsic::BoundForward {
+                                    method,
+                                    apply: false,
+                                    receiver: None,
+                                },
+                            ));
                         }
                     }
-                    Intrinsic::BoundForward(method) => {
-                        forwarded.push((method, call, 0));
+                    Intrinsic::BoundForward {
+                        method,
+                        apply,
+                        receiver,
+                    } => {
+                        forwarded.push(forward::Invocation {
+                            method,
+                            call,
+                            start: 0,
+                            apply,
+                            receiver,
+                        });
                     }
                     Intrinsic::GetDescriptor | Intrinsic::GetDescriptors => {
                         for &source in call.candidates(0) {
@@ -2828,120 +2908,11 @@ impl<'a> Solve<'a> {
                     _ => {}
                 }
             }
-        }
-        // A bound call or apply ignores a later explicit this. Each
-        // additional call forwarder consumes an argument as its method.
-        // After a spread any remaining argument can supply either role.
-        let writes_property = |method| {
-            seen.contains(&(method, Intrinsic::PropertyWrite))
-                || seen.contains(&(method, Intrinsic::Set))
-                || (0..=3).any(|p| seen.contains(&(method, Intrinsic::SetReceiver(p))))
         };
-        for (method, call, start) in forwarded {
-            if writes_property(method) {
-                // call passes the arguments after thisArg directly. apply
-                // passes an argument list. A bound forwarder can be either,
-                // and a stored list may have lost its positional information.
-                for &arg in call.candidates(start + 1) {
-                    targets.insert(arg);
-                    targets.extend(elements_of(arg));
-                }
-                targets.extend(call.candidates(start + 4));
-            }
-            let has = |node, kind| seen.contains(&(node, kind));
-            let mut mutates = has(method, Intrinsic::ArrayMutation);
-            let mut forwards = has(method, Intrinsic::Call) || has(method, Intrinsic::Apply);
-            for position in start..call.arguments.len() {
-                let values = call.candidates(position);
-                if mutates {
-                    array_targets.extend(values);
-                }
-                if !forwards {
-                    break;
-                }
-                mutates = values.iter().any(|&v| has(v, Intrinsic::ArrayMutation));
-                if call.spread_from.is_some_and(|first| first <= position) {
-                    if mutates {
-                        array_targets.extend(values);
-                    }
-                    break;
-                }
-                forwards = values
-                    .iter()
-                    .any(|&v| has(v, Intrinsic::Call) || has(v, Intrinsic::Apply));
-            }
-        }
-        // The apply function and the method it invokes can both arrive
-        // through heap reads. Join their effects after following aliases
-        // so discovery order cannot hide a write. The argument array may
-        // have been changed, so any element can supply the destination.
-        if !applied.is_empty() {
-            let mut effects = HashMap::<_, Vec<_>>::new();
-            for &(method, kind) in &seen {
-                effects.entry(method).or_default().push(kind);
-            }
-            for call in applied {
-                let mut writes = false;
-                let mut forwarded_mutation = false;
-                let mut forwarded_write = false;
-                let mut reads = false;
-                let mut inserts = false;
-                for method in call.candidates(0) {
-                    for kind in effects.get(method).into_iter().flatten() {
-                        match kind {
-                            Intrinsic::ArrayMutation => array_targets.extend(call.candidates(1)),
-                            Intrinsic::BoundForward(method) => {
-                                forwarded_write |= writes_property(*method);
-                                forwarded_mutation |=
-                                    seen.contains(&(*method, Intrinsic::ArrayMutation));
-                            }
-                            // Reflect.apply(Function.prototype.call, method,
-                            // args) uses args[0] as the method receiver. The
-                            // same holds for Function.prototype.apply.
-                            Intrinsic::Call | Intrinsic::Apply => {
-                                forwarded_write |=
-                                    call.candidates(1).iter().copied().any(writes_property);
-                                forwarded_mutation |= call.candidates(1).iter().any(|receiver| {
-                                    seen.contains(&(*receiver, Intrinsic::ArrayMutation))
-                                });
-                            }
-                            Intrinsic::PropertyWrite
-                            | Intrinsic::Set
-                            | Intrinsic::SetReceiver(_) => writes = true,
-                            Intrinsic::ArrayInsert(_) => inserts = true,
-                            Intrinsic::ReflectGet => reads = true,
-                            Intrinsic::BoundGet(src) => {
-                                reads = true;
-                                reflective_reads.insert((*src, call.result));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                for &arguments in call.candidates(2) {
-                    for token in self.sets[arguments].iter() {
-                        let Some(&elements) = self.slots.get(&(token, self.elements)) else {
-                            continue;
-                        };
-                        if reads {
-                            reflective_reads.insert((elements, call.result));
-                        }
-                        if forwarded_mutation {
-                            array_targets.insert(elements);
-                        }
-                        if forwarded_write {
-                            targets.extend(elements_of(elements));
-                        }
-                        if writes || forwarded_write {
-                            targets.insert(elements);
-                        }
-                        if inserts {
-                            insertions.extend(call.candidates(1).iter().map(|&r| (r, elements)));
-                        }
-                    }
-                }
-            }
-        }
+        targets.extend(writes.properties);
+        array_targets.extend(writes.arrays);
+        reflective_reads.extend(writes.reads);
+        insertions.extend(writes.insertions);
         // The effect relation already tracks projections from a computed
         // value. Forward the invocation's receiver and return there too,
         // without assigning a concrete callee to an unknown property.
@@ -3022,6 +2993,13 @@ impl<'a> Solve<'a> {
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
+        if installers
+            .iter()
+            .chain(&writes.accessors)
+            .any(|&node| seen.contains(&(node, Intrinsic::ObjectPrototype)))
+        {
+            self.open_inherited_assignments(open);
+        }
         for slot in fields {
             self.edge(open, slot);
         }
@@ -3047,6 +3025,30 @@ impl<'a> Solve<'a> {
             }
         }
         (changed, dynamic)
+    }
+
+    // An accessor installed on Object.prototype can intercept even the
+    // first assignment to a fresh object. The implicit prototype has no
+    // local allocation. Without the key, open every assignment slot but
+    // keep the own data properties supplied by literals.
+    fn open_inherited_assignments(&mut self, open: usize) {
+        let mut slots = BTreeSet::new();
+        for (base, stores) in self.stores_by_base.iter().enumerate() {
+            let temporary = matches!(self.vars[base], Some((_, FlowVar::Temp(_))));
+            for store in stores {
+                if self.internal[store.field] || (temporary && !store.possible) {
+                    continue;
+                }
+                for token in self.sets[base].iter() {
+                    if let Some(&slot) = self.slots.get(&(token, store.field)) {
+                        slots.insert(slot);
+                    }
+                }
+            }
+        }
+        for slot in slots {
+            self.edge(open, slot);
+        }
     }
 
     fn accessor_functions(

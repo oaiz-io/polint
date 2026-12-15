@@ -1727,38 +1727,28 @@ fn binary_operator_text(source: &str, binary: &oxc_ast::ast::BinaryExpression<'_
         .to_string()
 }
 
-fn ts_nil_test(expression: &Expression<'_>) -> Option<BranchNilTest> {
+fn ts_nil_test<'a, 'ast>(
+    expression: &'a Expression<'ast>,
+) -> Option<(&'a Expression<'ast>, BranchNilTest)> {
     let Expression::BinaryExpression(binary) = expression else {
         return None;
     };
-    let compares_null = matches!(&binary.left, Expression::NullLiteral(_))
-        || matches!(&binary.right, Expression::NullLiteral(_));
-    if !compares_null {
-        return None;
-    }
-    // `== null` also matches `undefined`, so its non-null edge proves non-nil.
-    // `=== null` does not: a value that is `undefined` takes the same edge, so
-    // only the null edge carries a conclusion.
-    match binary.operator {
-        BinaryOperator::Equality => Some(BranchNilTest::Exhaustive { nil_on_true: true }),
-        BinaryOperator::Inequality => Some(BranchNilTest::Exhaustive { nil_on_true: false }),
-        BinaryOperator::StrictEquality => Some(BranchNilTest::NilEdgeOnly { nil_on_true: true }),
-        BinaryOperator::StrictInequality => Some(BranchNilTest::NilEdgeOnly { nil_on_true: false }),
-        _ => None,
-    }
-}
-
-fn ts_null_operand<'a, 'ast>(expression: &'a Expression<'ast>) -> Option<&'a Expression<'ast>> {
-    let Expression::BinaryExpression(binary) = expression else {
-        return None;
+    let operand = match (&binary.left, &binary.right) {
+        (Expression::NullLiteral(_), other) | (other, Expression::NullLiteral(_)) => other,
+        _ => return None,
     };
-    if matches!(&binary.left, Expression::NullLiteral(_)) {
-        Some(&binary.right)
-    } else if matches!(&binary.right, Expression::NullLiteral(_)) {
-        Some(&binary.left)
-    } else {
-        None
-    }
+    // Only equality tests can be replaced by a nil predicate. Other
+    // operators can coerce their operands or throw, e.g. Symbol() > null.
+    // Strict equality does not match undefined, so only its null edge
+    // carries a conclusion.
+    let test = match binary.operator {
+        BinaryOperator::Equality => BranchNilTest::Exhaustive { nil_on_true: true },
+        BinaryOperator::Inequality => BranchNilTest::Exhaustive { nil_on_true: false },
+        BinaryOperator::StrictEquality => BranchNilTest::NilEdgeOnly { nil_on_true: true },
+        BinaryOperator::StrictInequality => BranchNilTest::NilEdgeOnly { nil_on_true: false },
+        _ => return None,
+    };
+    Some((operand, test))
 }
 
 fn type_shape_for_ts_expression(expression: &Expression<'_>) -> TypeShape {
@@ -2211,9 +2201,8 @@ impl<'source> FunctionLowering<'source> {
                 );
             }
             Statement::IfStatement(statement) => {
-                let nil_test = ts_nil_test(&statement.test);
-                let predicate_expression =
-                    ts_null_operand(&statement.test).unwrap_or(&statement.test);
+                let (operand, nil_test) = ts_nil_test(&statement.test).unzip();
+                let predicate_expression = operand.unwrap_or(&statement.test);
                 let predicate_place_key = self
                     .lower_expression(
                         interner,
@@ -3935,14 +3924,22 @@ impl<'source> FunctionLowering<'source> {
         // A self-closing tag ends at the end of its opening element.
         // Only give children a separate step when there are any to visit.
         let steps = attributes.len() + usize::from(!element.children.is_empty());
-        // TypeScript falls back to createElement for a key after a spread.
-        // Otherwise the automatic transform extracts the first key.
+        // TypeScript can inline a plain object literal spread. Only an
+        // opaque spread before key forces the classic createElement order.
         let boundaries = if let Some(key) = attributes.iter().position(is_key)
             && key + 1 < steps
-            && !attributes[..key]
-                .iter()
-                .any(|a| matches!(a, JSXAttributeItem::SpreadAttribute(_)))
-        {
+            && !attributes[..key].iter().any(|a| {
+                let JSXAttributeItem::SpreadAttribute(spread) = a else {
+                    return false;
+                };
+                match &spread.argument {
+                    Expression::ObjectExpression(object) => object
+                        .properties
+                        .iter()
+                        .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_))),
+                    _ => true,
+                }
+            }) {
             let mut order: Vec<_> = (0..steps).collect();
             order[key..].rotate_left(1);
             self.alternate_order(order)
@@ -4959,8 +4956,8 @@ impl<'source> FunctionLowering<'source> {
         expression: &Expression<'_>,
         lowered: Option<PlaceShape>,
     ) {
-        let nil_test = ts_nil_test(expression);
-        let predicate_place_key = if let Some(operand) = ts_null_operand(expression) {
+        let (operand, nil_test) = ts_nil_test(expression).unzip();
+        let predicate_place_key = if let Some(operand) = operand {
             self.lower_expression(
                 interner,
                 operand,

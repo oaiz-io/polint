@@ -126,6 +126,8 @@ impl Lowerer<'_> {
                 | Intrinsic::Bind
                 | Intrinsic::LookupGetter
                 | Intrinsic::LookupSetter
+                | Intrinsic::DefineGetter
+                | Intrinsic::DefineSetter
         ) {
             self.flows.intrinsic_roots.push((dst, kind));
         }

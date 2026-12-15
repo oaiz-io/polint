@@ -255,7 +255,7 @@ impl GraphBuilder {
             .iter()
             .map(|path| install_of(path).0)
             .collect::<Vec<_>>();
-        let (requests, links): (Vec<_>, Vec<_>) = flows
+        let (mut requests, links): (Vec<_>, Vec<_>) = flows
             .iter()
             .enumerate()
             .map(|(index, (file, file_flows))| {
@@ -273,9 +273,11 @@ impl GraphBuilder {
                         else {
                             return (None, Vec::new());
                         };
-                        match target.filter(lowered) {
+                        // Keep local resolution even when the file could not
+                        // be lowered. Its name must not select a package model.
+                        match *target {
                             Some(target) if packages[target] != packages[index] => {
-                                (None, vec![target])
+                                (None, Some(target).filter(lowered).into_iter().collect())
                             }
                             Some(target) => (Some(target), Vec::new()),
                             None => (None, alternatives.iter().copied().filter(lowered).collect()),
@@ -348,6 +350,13 @@ impl GraphBuilder {
                 request_target,
             )
         });
+        // The graph cannot link a module place from an unlowered file.
+        // Project its imports as open values after deciding package identity.
+        for request in requests.iter_mut().flatten() {
+            if request.is_some_and(|target| !flow_refs[target].lowered) {
+                *request = None;
+            }
+        }
         let earlier_callees = self
             .inner
             .constraints()
