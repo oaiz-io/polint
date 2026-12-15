@@ -1144,6 +1144,30 @@ export function protectedNext(){try{for(const x of it()){begin()}}finally{releas
 }
 
 #[test]
+fn uncaught_binding_class_and_call_failures_skip_later_cleanup() {
+    let lines = cleanup_lines(
+        r#"function begin() {} function release() {} function fail(){throw 1}
+export function early(){try{begin()}catch{}void x;let x;release()}
+export function missing(){begin();void absent;release()}
+export function write(){const x=1;begin();x=2;release()}
+export function call(){begin();fail();release()}
+export function invoke(){const f=0;begin();f();release()}
+export function staticBlock(){begin();class C{static{throw 1}}release()}
+export function initializer(){begin();const C=class{static x=absent};release()}
+export function App(){return <button onClick={()=>{begin();void x;let x;release()}}/>}
+export class Child extends Object { constructor(){begin();void this;super();release()} }
+export function after(){const x=1;begin();void x;release()}
+export function safe(){begin();typeof absent;release()}
+export function caught(){begin();try{fail()}catch{}release()}
+export function protectedCall(){begin();try{fail()}finally{release()}}
+export function direct(){begin();release()}
+export function nullable(flag){const done=flag?release:null;begin();done()}
+"#,
+    );
+    assert_eq!(lines, [2, 3, 4, 5, 6, 7, 8, 9, 10, 16]);
+}
+
+#[test]
 fn jsx_cleanup_must_run_in_both_evaluation_orders() {
     let lines = cleanup_lines(
         r#"function begin() {}
@@ -1167,8 +1191,9 @@ export function Protected() { begin(); try { return <div/> } finally {release()}
     );
     // Even an intrinsic tag can fail during factory lookup before the
     // first prop runs. A property read after acquisition can also throw.
-    // Capturing the method before acquisition avoids that exceptional path.
-    assert_eq!(lines, [3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]);
+    // Capturing the method avoids that read, but its callable targets
+    // alone cannot establish that the saved value must be callable.
+    assert_eq!(lines, [3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 16]);
 }
 
 fn cleanup_lines(source: &str) -> Vec<u64> {

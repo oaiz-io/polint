@@ -521,7 +521,11 @@ fn missing_guard_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision, query.guard.values());
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Guard(&query.guard),
+    );
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let mut results = Vec::new();
@@ -647,7 +651,11 @@ fn guard_outcome_results(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision, query.guard.values());
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Guard(&query.guard),
+    );
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let index = GuardOutcomeIndex::new(db);
@@ -1955,7 +1963,11 @@ fn missing_cleanup_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision, query.cleanup.values());
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Cleanup(&query.cleanup),
+    );
     let by_function = control_events_by_function(&events);
     let postdominators = BlockRelation::postdominators(db);
     let mut results = Vec::new();
@@ -2240,6 +2252,7 @@ impl EvaluationOrders {
 struct BlockRelation {
     by_source: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
     orders: EvaluationOrders,
+    normal_returns: BTreeMap<BasicBlockId, BasicBlockId>,
 }
 
 impl BlockRelation {
@@ -2251,7 +2264,11 @@ impl BlockRelation {
         for (source, destination) in edges {
             by_source.entry(source).or_default().push(destination);
         }
-        Self { by_source, orders }
+        Self {
+            by_source,
+            orders,
+            normal_returns: BTreeMap::new(),
+        }
     }
 
     fn dominators(db: &AnalysisDb) -> Self {
@@ -2264,12 +2281,36 @@ impl BlockRelation {
     }
 
     fn postdominators(db: &AnalysisDb) -> Self {
-        Self::new(
+        let mut relation = Self::new(
             db.cfg_postdominators()
                 .iter()
                 .map(|fact| (fact.postdominated, fact.postdominator)),
             EvaluationOrders::new(db, true),
-        )
+        );
+        // A start that throws out of its function never returns a resource.
+        // Begin the obligation at its normal continuation. An intervening call
+        // can still exit exceptionally, and local handlers remain observable.
+        let exits = exceptional_exits(db);
+        let uncaught = db
+            .cfg_edges()
+            .iter()
+            .filter(|edge| {
+                edge.kind == CfgEdgeKind::ImplicitThrow && exits.contains(&edge.to_block)
+            })
+            .map(|edge| edge.from_block)
+            .collect::<BTreeSet<_>>();
+        for edge in db.cfg_edges() {
+            if edge.view == CfgView::NormalControl
+                && edge.kind == CfgEdgeKind::Normal
+                && edge.from_block != edge.to_block
+                && uncaught.contains(&edge.from_block)
+            {
+                relation
+                    .normal_returns
+                    .insert(edge.from_block, edge.to_block);
+            }
+        }
+        relation
     }
 
     /// Switch tests and transformed decorators can execute in a different
@@ -2295,6 +2336,7 @@ impl BlockRelation {
     }
 
     fn answer_for_blocks(&self, candidate: BasicBlockId, event: BasicBlockId) -> DominanceAnswer {
+        let event = self.normal_returns.get(&event).copied().unwrap_or(event);
         if candidate == event {
             return DominanceAnswer::Holds;
         }
@@ -3059,20 +3101,44 @@ fn call_sites_by_id(db: &AnalysisDb) -> BTreeMap<CallSiteId, &CallSiteFact> {
 const SCHEDULED_CALLBACK: &str = "scheduled_callback";
 const ALTERNATIVE_TARGET: &str = "alternative_call_target";
 
+fn exceptional_exits(db: &AnalysisDb) -> BTreeSet<BasicBlockId> {
+    db.cfg_blocks()
+        .iter()
+        .filter(|block| block.kind == BasicBlockKind::ExitExceptional)
+        .map(|block| block.id)
+        .collect()
+}
+
+enum ControlProof<'a> {
+    Guard(&'a GuardPattern),
+    Cleanup(&'a EventPattern),
+}
+
 fn ordered_control_call_events(
     db: &AnalysisDb,
     minimum_precision: PolicyPrecision,
-    proof_names: &[String],
+    proof: ControlProof<'_>,
 ) -> Vec<ControlCallEvent> {
+    let proof_names = match proof {
+        ControlProof::Guard(pattern) => pattern.values(),
+        ControlProof::Cleanup(pattern) => pattern.values(),
+    };
     let site_by_id = call_sites_by_id(db);
     let operation_orders = control_orders_by_operation(db);
     let blocks = cfg_blocks_by_operation(db);
     let mut events = Vec::new();
     let mut alternatives = BTreeSet::new();
+    // If a non-callable guard exits the function, it cannot reach the
+    // protected operation. A non-callable cleanup instead leaves the
+    // resource outstanding even when the exception is uncaught.
+    let exits = match proof {
+        ControlProof::Guard(_) => exceptional_exits(db),
+        ControlProof::Cleanup(_) => BTreeSet::new(),
+    };
     let unwinding = db
         .cfg_edges()
         .iter()
-        .filter(|edge| edge.kind == CfgEdgeKind::ImplicitThrow)
+        .filter(|edge| edge.kind == CfgEdgeKind::ImplicitThrow && !exits.contains(&edge.to_block))
         .map(|edge| edge.from_block)
         .collect::<BTreeSet<_>>();
 

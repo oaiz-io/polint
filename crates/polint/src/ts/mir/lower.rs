@@ -694,8 +694,8 @@ impl TsMirLowering {
             &prepared,
         ));
 
-        // Resolve bindings only for files with binding accesses under an exception
-        // handler. All bodies share the same Oxc scopes and parsed tree.
+        // Resolve bindings on the first access that can throw. Uncaught
+        // errors also affect cleanup. All bodies share the same Oxc scopes.
         let semantic = std::cell::LazyCell::new(|| {
             oxc_semantic::SemanticBuilder::new()
                 .build(parsed.program())
@@ -2805,7 +2805,6 @@ impl<'source> FunctionLowering<'source> {
         match expression {
             Expression::Identifier(identifier) => {
                 if !assignment_destination
-                    && self.control.handler.is_some()
                     && (self.access_may_throw)(BindingAccess::Read(identifier))
                 {
                     self.implicit_throw(interner, operations, identifier.span);
@@ -3260,17 +3259,13 @@ impl<'source> FunctionLowering<'source> {
                 self.lower_class_expression(interner, class, places, operations, unsupported)
             }
             Expression::ThisExpression(this) => {
-                if self.control.handler.is_some()
-                    && (self.access_may_throw)(BindingAccess::Receiver(&this.node_id))
-                {
+                if (self.access_may_throw)(BindingAccess::Receiver(&this.node_id)) {
                     self.implicit_throw(interner, operations, this.span);
                 }
                 Some(self.keyword_shape(places, "this", this.span, assignment_destination))
             }
             Expression::Super(parent) => {
-                if self.control.handler.is_some()
-                    && (self.access_may_throw)(BindingAccess::Receiver(&parent.node_id))
-                {
+                if (self.access_may_throw)(BindingAccess::Receiver(&parent.node_id)) {
                     self.implicit_throw(interner, operations, parent.span);
                 }
                 Some(self.keyword_shape(places, "super", parent.span, assignment_destination))
@@ -3395,7 +3390,7 @@ impl<'source> FunctionLowering<'source> {
         }
         // Static initializers have their own call-site owners. Their
         // failures can unwind this scope after all computed keys.
-        if static_work && self.control.handler.is_some() {
+        if static_work {
             steps.push((Phase::Definition, None));
         }
 
@@ -3668,10 +3663,7 @@ impl<'source> FunctionLowering<'source> {
         );
         // A compound assignment reads the binding before the right side.
         // Plain assignment only checks it at PutValue, after the right side.
-        let binding = self
-            .control
-            .handler
-            .and_then(|_| assignment_identifier(&assignment.left));
+        let binding = assignment_identifier(&assignment.left);
         if !assignment.operator.is_assign()
             && (target
                 .as_ref()
@@ -4696,8 +4688,7 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         callee: &Expression<'_>,
     ) {
-        if self.control.handler.is_some()
-            && let Some(id) = callee.get_identifier_reference()
+        if let Some(id) = callee.get_identifier_reference()
             && (self.access_may_throw)(BindingAccess::Invoke(id))
         {
             self.implicit_throw(interner, operations, id.span);

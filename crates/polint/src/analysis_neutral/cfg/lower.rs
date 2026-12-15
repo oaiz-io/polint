@@ -162,6 +162,11 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
         body: &crate::analysis_neutral::mir_body::MirBody,
     ) {
         let has_exceptional_control = self.inputs.terminators_for_body(body.id).any(|terminator| {
+            if body.language.is_ts_family()
+                && matches!(terminator.kind, MirTerminatorKind::Call { .. })
+            {
+                return true;
+            }
             matches!(
                 terminator.kind,
                 MirTerminatorKind::Throw { .. }
@@ -179,11 +184,16 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             .any(|row| matches!(row.construct.as_str(), "parser recovery" | "ERROR"));
         self.builder
             .start_function(interner, body, has_exceptional_control);
-        self.lower_body(interner, body.id);
+        self.lower_body(interner, body.id, body.language);
         self.builder.finish_function();
     }
 
-    fn lower_body(&mut self, interner: &crate::internal_core::StableKeyInterner, body: MirBodyId) {
+    fn lower_body(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        body: MirBodyId,
+        language: Language,
+    ) {
         let mut blocks = self
             .inputs
             .blocks_by_body
@@ -461,6 +471,17 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                             from,
                             *unwind,
                             &cfg_blocks,
+                            CfgEdgeKind::ImplicitThrow,
+                        );
+                    } else if language.is_ts_family()
+                        && let Some(exit) = self.builder.exceptional_exit_block()
+                    {
+                        // An uncaught exception skips later calls, even when
+                        // this function has no local exception handler.
+                        self.builder.add_possible_edge(
+                            interner,
+                            from,
+                            exit,
                             CfgEdgeKind::ImplicitThrow,
                         );
                     }

@@ -56,6 +56,11 @@ checks invocation only. A call to a known local guard can count even if it
 throws and a catch block swallows the exception. An indirect call inside a
 protected region can instead throw *before* invocation if its value is
 non-callable. A single known callable target then cannot prove coverage.
+For cleanup, this uncertainty also matters when the exception leaves the
+function. For example, `const done = flag ? release : null; begin(); done()`
+can fail before invoking `release`. A saved method that always holds a
+function can also produce Unknown. A direct function declaration avoids
+this uncertainty.
 
 A switch tests the case expressions before entering its default arm, even
 when that arm appears first. Where control flow establishes the order across
@@ -307,10 +312,19 @@ early can transfer control to an enclosing handler if closing the iterator
 fails. An uncaught failure exits the function before cleanup following the
 loop. A `continue` targeting that same loop keeps the iterator open.
 Advancing an iterator, resuming a suspended operation, reading a property
-or looking up the JSX factory can also fail without a local handler.
+or binding, assigning a binding, running class initializers and looking up
+the JSX factory can also fail without a local handler.
 A cleanup following one of these operations may therefore be reported
 as missing even when the particular property read cannot throw. A
 `finally` block can cover both normal and exceptional exits.
+
+An unhandled exception from a TS or JS call can exit the function. For a
+start call with no local handler, the cleanup obligation begins when the
+call returns normally. In `begin(); work(); release()`, an exception from
+`work` can skip `release`. This is a same-function check, so a call to a
+helper that always returns can still produce a finding. If a local handler
+can resume after the start throws, the check also follows that path.
+
 Comparisons with `null` other than equality or inequality can throw during
 conversion, so an enclosing handler can bypass a later guard.
 A spread at or before a bound argument leaves its runtime position uncertain.
@@ -411,8 +425,8 @@ These are real limits of the model, not gaps in a particular run:
   same-function depth. Values above `1` do not enable interprocedural search yet.
 - `require_error_cleanup` is surfaced as evidence. A cleanup call clears a start
   when it post-dominates that start, which one call reaching every exit does.
-  Cleanup split across exits is not yet proved: a function that calls cleanup
-  separately on each path, or from a `finally` block, is still reported.
+  Separate cleanup sites on different exits can still be reported. One
+  shared cleanup in a `finally` block can cover every exit.
 - `report_unknown_coverage` (default `false`) decides what happens when the
   dominance or post-dominance relation cannot answer. See
   [Unestablished dominance](#unestablished-dominance). `guard_outcomes` always
