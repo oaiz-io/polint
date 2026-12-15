@@ -130,7 +130,7 @@ fn root_artifact_guard_clears_root_outputs_and_preserves_dependencies() {
             "deps/f83c33daae02592e-truncated_helper-feedface01234567.{helper_crate}.14d5417b-cgu.0.rcgu.o"
         )),
         debug.join(format!(
-            "incremental/{pkg_crate}-deadbeef01234567/s-1/dep-graph.bin"
+            "incremental/{pkg_crate}-2wy5hgqpetk24/s-1/dep-graph.bin"
         )),
     ];
     let kept_files = [
@@ -145,15 +145,32 @@ fn root_artifact_guard_clears_root_outputs_and_preserves_dependencies() {
         debug.join(format!(
             ".fingerprint/{sibling_pkg}-1122334455667788/invoked.timestamp"
         )),
+        debug.join(format!(
+            "incremental/{sibling_crate}-3xz9kqm12ab34/s-1/dep-graph.bin"
+        )),
     ];
     for path in root_files.iter().chain(kept_files.iter()) {
         write_file(path, "artifact");
     }
 
+    let lease_path = target.path().join(format!("polint-hosts/{pkg}.lock"));
     {
         let _guard = RuleHostRootArtifactGuard::new(
             target.path().to_path_buf(),
-            vec![pkg.to_string(), helper.to_string()],
+            pkg.to_string(),
+            vec![helper.to_string()],
+        );
+        // While the guard is alive, an eviction sweep attempting an exclusive
+        // lock on the lease file must see it held shared and skip this host.
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .expect("guard must create package lease file");
+        assert!(
+            probe.try_lock().is_err(),
+            "exclusive lock on {} must fail while guard holds shared lease",
+            lease_path.display()
         );
         for path in &root_files {
             assert!(
@@ -174,6 +191,16 @@ fn root_artifact_guard_clears_root_outputs_and_preserves_dependencies() {
         }
     }
 
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lease_path)
+        .expect("lease file remains openable after guard drop");
+    assert!(
+        probe.try_lock().is_ok(),
+        "exclusive lock on {} must succeed after guard drops",
+        lease_path.display()
+    );
     for path in &root_files {
         assert!(
             !path.exists(),
@@ -14732,7 +14759,8 @@ fn thin_sdk_rule_pack_matches_embedded_engine_byte_for_byte() {
         let helper_name = format!("{pkg_name}-helper");
         let root_guard = RuleHostRootArtifactGuard::new(
             target_dir.clone(),
-            vec![pkg_name.clone(), helper_name.clone()],
+            pkg_name.clone(),
+            vec![helper_name.clone()],
         );
         let host = target_dir
             .join("debug")
@@ -14973,8 +15001,6 @@ fn main() -> ExitCode {
         let check_out = stdout_string(
             polint_cmd()
                 .current_dir(dir.path())
-                .env("POLINT_RULES_TARGET_DIR", &target_dir)
-                .env("POLINT_CACHE_STORE", "off")
                 .args([
                     "check",
                     "--format",
@@ -14994,8 +15020,6 @@ fn main() -> ExitCode {
         let inspect_out = stdout_string(
             polint_cmd()
                 .current_dir(dir.path())
-                .env("POLINT_RULES_TARGET_DIR", &target_dir)
-                .env("POLINT_CACHE_STORE", "off")
                 .args(["inspect", "rule", "--format", "json"])
                 .assert()
                 .success(),
@@ -15150,8 +15174,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     let after_edit = stdout_string(
         polint_cmd()
             .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", &target_dir)
-            .env("POLINT_CACHE_STORE", "off")
             .args([
                 "check",
                 "--format",
@@ -15173,10 +15195,7 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     std::fs::remove_file(thin_dir.path().join(".cargo/config.toml")).unwrap();
     let registered = |with_variable: bool| {
         let mut command = polint_cmd();
-        command
-            .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", &target_dir)
-            .env("POLINT_CACHE_STORE", "off");
+        command.current_dir(thin_dir.path());
         if with_variable {
             command.env("POLINT_TEST_CARGO_ENV", "from-the-shell");
         }
@@ -15203,8 +15222,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
         stdout_string(
             polint_cmd()
                 .current_dir(thin_dir.path())
-                .env("POLINT_RULES_TARGET_DIR", &target_dir)
-                .env("POLINT_CACHE_STORE", "off")
                 .args(["check", "--format", "json", "--fail-on", "none"])
                 .assert()
                 .success(),
@@ -15235,8 +15252,6 @@ fn thin_added_after_first_check(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> 
     ] {
         let failed = polint_cmd()
             .current_dir(thin_dir.path())
-            .env("POLINT_RULES_TARGET_DIR", &target_dir)
-            .env("POLINT_CACHE_STORE", "off")
             .env(variable, "1")
             .args([
                 "check",
