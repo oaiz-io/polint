@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt
       - name: cargo fmt
@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
       - name: cargo doc
         env:
@@ -47,7 +47,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: ""
@@ -61,9 +60,43 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/setup-rust
         with:
           toolchain: "1.95"
+      - name: verify MSRV matches Cargo.toml
+        env:
+          EXPECTED_MSRV: "1.95"
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tomllib
+
+          with open("Cargo.toml", "rb") as fh:
+              cargo = tomllib.load(fh)
+          declared = cargo.get("workspace", {}).get("package", {}).get("rust-version")
+          expected = os.environ["EXPECTED_MSRV"]
+          if declared != expected:
+              print(
+                  f"::error::MSRV job toolchain ({expected!r}) does not match "
+                  f"[workspace.package].rust-version ({declared!r}) in Cargo.toml.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          rustc_out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          parts = rustc_out.split()
+          active_version = parts[1] if len(parts) >= 2 and parts[0] == "rustc" else ""
+          if not (active_version == declared or active_version.startswith(f"{declared}.")):
+              print(
+                  f"::error::Active rustc ({rustc_out!r}) does not match "
+                  f"[workspace.package].rust-version ({declared!r}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified MSRV {declared} ({rustc_out})")
+          PY
       - uses: Swatinem/rust-cache@v2
       - name: cargo check (workspace MSRV)
         run: cargo check --workspace --all-targets --all-features --locked
@@ -89,7 +122,7 @@ jobs:
             args: --no-default-features --features lang-typescript
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -129,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -184,7 +217,7 @@ jobs:
       - name: install TypeScript for the type sidecar
         run: npm install --no-save --no-audit --no-fund typescript@5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -216,7 +249,7 @@ jobs:
             crates/polint/src/go-sidecar/polint-go-frontend/go.sum
             crates/polint/src/go-sidecar/polint-go-symbols/go.sum
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -256,7 +289,7 @@ jobs:
             crates/polint/src/go-sidecar/polint-go-frontend/go.sum
             crates/polint/src/go-sidecar/polint-go-symbols/go.sum
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
 
       - uses: Swatinem/rust-cache@v2
 
@@ -310,7 +343,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
         with:
           key: install-smoke-release-profile
@@ -348,7 +381,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
       - name: Build polint (debug)
         run: cargo build -p polint --locked
