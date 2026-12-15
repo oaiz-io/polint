@@ -245,6 +245,9 @@ const UNNAMED_MEMBER: &str = "$member";
 /// by a string key never finds one.
 const SYMBOL_KEY: &str = "$symbol";
 
+/// Accessors a reflective read with an unknown key may invoke.
+const ANY_GETTER: &str = "$any_getter";
+
 /// The field that holds the getter (or the setter) of `field`: a read of
 /// `field` from an object that has one runs it.
 pub(super) fn accessor_field(getter: bool, field: &str) -> Box<str> {
@@ -469,6 +472,9 @@ impl Lowerer<'_> {
             // iterator can yield values unrelated to the numeric slots.
             self.open_iteration(base);
             self.sink(src);
+        }
+        if field.starts_with(GETTER_PREFIX) {
+            self.emit_store(base, ANY_GETTER.into(), src, StoreKind::Unindexed);
         }
         self.emit_store(base, field, src, kind);
     }

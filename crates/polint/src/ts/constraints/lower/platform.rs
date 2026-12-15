@@ -119,9 +119,10 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn platform_call(&mut self, call: &CallExpression<'_>) -> Option<FlowVar> {
-        let global = self
-            .global_path(&call.callee)
-            .map(|path| format!("global:{path}"));
+        let global = self.global_path(&call.callee).map(|path| {
+            let name = path.strip_prefix("globalThis.").unwrap_or(&path);
+            format!("global:{name}")
+        });
         let member = match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(member) => {
                 Some((&member.object, member.property.name.as_str().to_string()))
@@ -854,6 +855,18 @@ impl Lowerer<'_> {
                     let through_this = self.dynamic_value(receiver);
                     self.copy(read, through_this);
                 }
+                // A getter can follow several properties of its actual
+                // receiver before returning a mutable object.
+                let getter = self.load(target, ANY_GETTER.into());
+                let returned = self.model_invoke(
+                    site,
+                    "global:Reflect.get",
+                    getter,
+                    receiver,
+                    Vec::new(),
+                    None,
+                );
+                self.copy(read, returned);
                 // An unknown accessor can return this itself.
                 return self.join(read, receiver);
             }

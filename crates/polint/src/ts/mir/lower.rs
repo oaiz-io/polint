@@ -2082,6 +2082,13 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
+        self.predeclare_block(statements, places);
+        for statement in statements {
+            self.lower_statement(interner, statement, places, operations, unsupported);
+        }
+    }
+
+    fn predeclare_block(&mut self, statements: &[Statement<'_>], places: &mut PlaceTableBuilder) {
         // A block function is available even before its declaration.
         // A class also hides outer names throughout its lexical scope.
         for statement in statements {
@@ -2095,9 +2102,6 @@ impl<'source> FunctionLowering<'source> {
             if let Some(id) = id {
                 self.insert_local(places, &id.name, id.span, true, None);
             }
-        }
-        for statement in statements {
-            self.lower_statement(interner, statement, places, operations, unsupported);
         }
     }
 
@@ -2685,7 +2689,7 @@ impl<'source> FunctionLowering<'source> {
                 fields: object
                     .properties
                     .iter()
-                    .map(|property| match property {
+                    .filter_map(|property| match property {
                         ObjectPropertyKind::ObjectProperty(property) => {
                             if property.computed {
                                 self.lower_expression(
@@ -2698,21 +2702,26 @@ impl<'source> FunctionLowering<'source> {
                                 );
                                 self.implicit_throw(interner, operations, property.key.span());
                             }
-                            (
-                                constant_property_key(&property.key),
-                                self.lower_value(
+                            let name = constant_property_key(&property.key);
+                            let value = self
+                                .lower_value(
                                     interner,
                                     &property.value,
                                     places,
                                     operations,
                                     unsupported,
                                 )
-                                .unwrap_or_else(|| {
-                                    ValueDraft::Unknown {
-                                        evidence: "object property value".to_string(),
-                                    }
-                                }),
-                            )
+                                .unwrap_or_else(|| ValueDraft::Unknown {
+                                    evidence: "object property value".to_string(),
+                                });
+                            // The colon form sets the prototype. Its value
+                            // is evaluated but is not an own data field.
+                            let prototype = !property.computed
+                                && !property.shorthand
+                                && !property.method
+                                && property.kind == oxc_ast::ast::PropertyKind::Init
+                                && name.as_deref() == Some("__proto__");
+                            (!prototype).then_some((name, value))
                         }
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             let value = self
@@ -2727,7 +2736,7 @@ impl<'source> FunctionLowering<'source> {
                                     evidence: "object spread value".to_string(),
                                 });
                             self.implicit_throw(interner, operations, spread.span);
-                            (None, value)
+                            Some((None, value))
                         }
                     })
                     .collect(),

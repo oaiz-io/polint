@@ -404,6 +404,11 @@ impl FunctionLowering<'_> {
             unsupported,
             false,
         );
+        // The discriminant runs outside the switch scope. All tests
+        // and arms then share a single set of block declarations.
+        for case in &switch.cases {
+            self.predeclare_block(&case.consequent, places);
+        }
         let mut default = exit;
         let mut labels = Vec::with_capacity(switch.cases.len());
         // Test in order, then lay the arms out consecutively for fallthrough.
@@ -428,7 +433,9 @@ impl FunctionLowering<'_> {
         self.step(interner, operations, switch.span, Step::Jump(default, None));
         for (case, label) in switch.cases.iter().zip(labels) {
             self.step(interner, operations, case.span, Step::Label(label));
-            self.lower_statements(interner, &case.consequent, places, operations, unsupported);
+            for statement in &case.consequent {
+                self.lower_statement(interner, statement, places, operations, unsupported);
+            }
         }
         self.step(interner, operations, switch.span, Step::Label(exit));
         self.control.breaks.pop();

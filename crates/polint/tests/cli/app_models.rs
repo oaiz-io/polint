@@ -3139,6 +3139,14 @@ export function early(){const e=guard(1);if(e!=null)return;checked()}
 export function always(){const e=guard(1);try{if(e!=null)return}finally{checked()}}
 export function failure(){const e=guard(1);if(e!=null){checked();return}}
 export function wrapped(){const e=guard(1);if(e!=null)return;try{checked()}finally{}}
+export function closure(){let e=guard(1);try{throw 0}catch{function clear(){e=null}clear()}if(e!=null)return;checked()}
+export function accessor(){let e=guard(1);try{throw 0}catch{const o={get x(){e=null}};o.x}if(e!=null)return;checked()}
+export function initializer(){let e=guard(1);try{throw 0}catch{class C{static{e=null}}}if(e!=null)return;checked()}
+export function separate(){let e=guard(1);try{throw 0}catch{function clear(){let e=null}clear()}if(e!=null)return;checked()}
+export function arm(){let x=1;switch(0){case 0:guard(x);break;default:function x(){}return}op(x)}
+export function discriminant(){let x=1;switch(guard(x)){case 1:break;default:function x(){}return}op(x)}
+export function inheritedKey(){let n=0;const x={__proto__:{get __proto__(){return ++n}}};try{throw 0}catch{guard(x.__proto__)}op(x.__proto__)}
+export function ownKey(){const x={["__proto__"]:1};try{throw 0}catch{guard(x.__proto__)}op(x.__proto__)}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3176,6 +3184,14 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "14 Violation",
             "15 Violation",
             "16 Covered",
+            "17 Unknown",
+            "18 Unknown",
+            "19 Unknown",
+            "20 Covered",
+            "21 Unknown",
+            "22 Covered",
+            "23 Unknown",
+            "24 Covered",
         ]
     );
 }
@@ -3229,5 +3245,29 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
             row.iter().any(|e| e == "localGuard Exact PointsTo"),
             "{statement} {row:?}"
         );
+    }
+}
+
+#[test]
+fn nested_writes_and_reflective_getters_open_the_original_indexed_call() {
+    for statement in [
+        r#"const o={sub:{a}};let k="sub",i=0;Reflect.get(o,k).a[i]=fresh"#,
+        r#"const o={sub:{a}};let k="sub",i=0;Reflect.set(Reflect.get(o,k).a,i,fresh)"#,
+        r#"const o={sub:{a}};let k="sub";const t=Reflect.get(o,k).a;t.length=0;t.push(fresh)"#,
+        "globalThis.Object.entries({a})[0][1].reverse()",
+        "globalThis.Object.values({a})[0].reverse()",
+        "const O=Object;O.entries({a})[0][1].reverse()",
+        "const {values}=Object;values({a})[0].reverse()",
+        r#"const get=Reflect.get;get(get({o:{a}},"o"),"a").reverse()"#,
+        r#"const p={get x(){return this.o.b.a}};let k="x";Reflect.get(p,k,{o:{b:{a}}}).reverse()"#,
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const a=[localGuard,fresh];{statement};a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
     }
 }

@@ -313,9 +313,17 @@ getter can therefore cost a proof. A catch parameter remains distinct
 from an outer variable of the same name when a `var` initializer writes
 to it. Reusing the name in a later block or declaration creates a
 distinct binding even without an initializer. This distinction also
-applies when checking which guard result a branch tests. Block functions
-and classes also hide outer bindings. For a nonlocal name the check
-considers writes in the same file.
+applies when checking which guard result a branch tests. A nested function
+or getter can replace the result before the test. Even a nested write that
+never runs can make the check return `Unknown`. For a nonlocal name the
+check considers writes in the same file.
+
+Block functions and classes in a switch hide outer bindings across all
+case tests and arms. The discriminant still uses the enclosing scope.
+In an object literal, `{ __proto__: p }` can expose an inherited getter.
+Only the computed form `{ ["__proto__"]: p }` of these two expressions
+creates an own data property.
+
 An imported live binding can change inside another module. In non-strict
 CommonJS, writing to `arguments[0]` can change the first parameter. The
 identity check can miss both changes and report `Covered`.

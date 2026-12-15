@@ -2773,6 +2773,11 @@ impl<'a> Solve<'a> {
                 return None;
             }
             for store in &self.stores_by_base[node] {
+                // A computed assignment or length change can replace
+                // any slot even without a named, possible store.
+                if store.field == self.rewritten {
+                    return None;
+                }
                 if store.possible {
                     keys.insert(store.field);
                     if self.numeric[store.field] {

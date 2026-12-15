@@ -386,6 +386,10 @@ element aliases without assuming a fixed position. This can include
 elements skipped by the pattern. `Object.values` and `Object.entries`
 can also expose mutable objects through a shallow copy or an own getter.
 This includes nested reads such as `Reflect.get(o, k).items.reverse()`.
+An assignment through an unknown index or a change to `items.length`
+can also replace a known element. A dynamic key can select a getter
+that returns a nested property of the supplied receiver. Qualified
+calls such as `globalThis.Object.entries(o)` enumerate the argument.
 The analysis follows the possible mutation through the `items` field
 without treating every property of `o` as a target of the call.
 An array passed to unknown code can come back as the receiver of

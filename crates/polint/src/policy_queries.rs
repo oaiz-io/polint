@@ -843,7 +843,7 @@ fn guard_candidate_verdict(
         DominanceAnswer::Holds => {}
     }
     let control = if query.require_checked_error {
-        checked_error_verdict(candidate, event, dominators, index)
+        checked_error_verdict(db, candidate, event, dominators, index)
     } else {
         GuardVerdict::covered(REASON_GUARD_DOMINATES_OPERATION)
     };
@@ -1283,6 +1283,7 @@ fn assigned_place_and_value(operation: &MirOperation) -> Option<(PlaceId, Option
 /// Decides whether the guard's returned error is tested and its error path
 /// leaves before the protected operation.
 fn checked_error_verdict(
+    db: &AnalysisDb,
     candidate: &ControlCallEvent,
     event: &ControlCallEvent,
     dominators: &BlockRelation,
@@ -1326,6 +1327,14 @@ fn checked_error_verdict(
                 continue;
             }
             DefinitionReach::FromGuard => {}
+        }
+        // A nested body, including a getter, can replace the result
+        // without an assignment in the operation stream of this body.
+        if place_by_id(db, predicate)
+            .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
+        {
+            ambiguous = true;
+            continue;
         }
         let Some(nil_test) = nil_test else {
             return GuardVerdict::unknown(REASON_UNRECOGNIZED_ERROR_TEST, DOMINANCE_FROM_RELATION);
