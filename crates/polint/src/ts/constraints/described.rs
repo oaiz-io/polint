@@ -2502,27 +2502,48 @@ impl<'a> Solve<'a> {
             return;
         }
         let writers: HashSet<_> = effects.iter().map(|&(node, _)| node).collect();
+        // A load can read many copies of the same source. Group the
+        // receivers so each (source, field, destination) is tested once,
+        // even when several paths through spreads reach that source.
+        let mut groups = Vec::<(Load, Vec<Tok>)>::new();
+        let mut by_read = HashMap::new();
+        for &Lookup { load, token, .. } in &self.lookups {
+            if self.snapshot_objects[token as usize] && !self.internal[load.field] {
+                let group = *by_read.entry((load.field, load.dst)).or_insert_with(|| {
+                    groups.push((load, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[group].1.push(token);
+            }
+        }
         let mut demanded = HashMap::new();
         let mut sources = HashMap::new();
-        for index in 0..self.lookups.len() {
-            let Lookup { load, token, .. } = self.lookups[index];
-            if !self.snapshot_objects[token as usize] || self.internal[load.field] {
-                continue;
+        let mut visited = vec![usize::MAX; self.tokens.len()];
+        for (group, (load, receivers)) in groups.into_iter().enumerate() {
+            // Each receiver's own slot was already linked by load().
+            for &receiver in &receivers {
+                visited[receiver as usize] = group;
             }
-            // Object rest and spread copy own data fields. A prototype
-            // method or an inherited getter is not one of those fields.
-            let holders = sources
-                .entry(token)
-                .or_insert_with(|| self.snapshot_sources(token));
-            for &source in holders.iter() {
-                if let Some(&slot) = self.slots.get(&(source, load.field))
-                    && !self.edges.contains(&(slot, load.dst))
-                    && (writers.contains(&slot)
-                        || *demanded
-                            .entry(load.dst)
-                            .or_insert_with(|| self.reaches_write(load.dst, targets)))
-                {
-                    self.edge(slot, load.dst);
+            for receiver in receivers {
+                // Object rest and spread copy own data fields. A prototype
+                // method or an inherited getter is not one of those fields.
+                let holders = sources
+                    .entry(receiver)
+                    .or_insert_with(|| self.snapshot_sources(receiver));
+                for &source in holders.iter() {
+                    if visited[source as usize] == group {
+                        continue;
+                    }
+                    visited[source as usize] = group;
+                    if let Some(&slot) = self.slots.get(&(source, load.field))
+                        && !self.edges.contains(&(slot, load.dst))
+                        && (writers.contains(&slot)
+                            || *demanded
+                                .entry(load.dst)
+                                .or_insert_with(|| self.reaches_write(load.dst, targets)))
+                    {
+                        self.edge(slot, load.dst);
+                    }
                 }
             }
         }

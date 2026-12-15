@@ -2433,10 +2433,13 @@ function own() {}
 function ownRest() {}
 function nested() {}
 function stored() {}
+function shared() {}
+function other() {}
+function untouched() {}
 function fresh() {}
 function spread(o) { const c={...o}; c.items?.fill(fresh); }
 function rest(o) { const {...c}=o; c.items?.fill(fresh); }
-export function App() { return <button onClick={()=>{
+export function App(flag) { return <button onClick={()=>{
     const a=[inherited]; spread(Object.create({items:a})); a[0]();
     const b=[inheritedRest]; rest(Object.create({items:b})); b[0]();
     const d=[own]; spread({items:d}); d[0]();
@@ -2445,16 +2448,21 @@ export function App() { return <button onClick={()=>{
     const first={...boxes[0]}; const next={...first}; next.items.fill(fresh); f[0]();
     const g=[stored], methods=[]; methods.push({deep:{write:Reflect.set}});
     const copy={...methods[0]}; copy.deep.write(g,0,fresh); g[0]();
+    const h=[shared], i=[other], j=[untouched], sources=[];
+    sources.push({items:h, extra:j}, {items:i, extra:j});
+    const left={...sources[0]}, right={...sources[1]};
+    const selected=flag ? left : right;
+    selected.items.fill(fresh); h[0](); i[0](); j[0]();
 }}/>; }"#,
         &[],
     );
-    for name in ["inherited", "inheritedRest"] {
+    for name in ["inherited", "inheritedRest", "untouched"] {
         assert!(
             calls.contains(&format!("{name} Exact PointsTo")),
             "{calls:?}"
         );
     }
-    for name in ["own", "ownRest", "nested", "stored"] {
+    for name in ["own", "ownRest", "nested", "stored", "shared", "other"] {
         assert!(
             calls.contains(&format!("{name} Conservative PointsTo")),
             "{calls:?}"
