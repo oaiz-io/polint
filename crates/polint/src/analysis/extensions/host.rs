@@ -388,6 +388,7 @@ const EXTENSION_ENV_ALLOWLIST: &[&str] = &[
     "CARGO_HOME",
     "CARGO_INCREMENTAL",
     "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_DEV_INCREMENTAL",
     "RUSTC",
     "RUSTFLAGS",
     "RUSTDOCFLAGS",
@@ -785,8 +786,8 @@ mod tests {
         assert_eq!(env_debug.working_dir.as_deref(), Some(temp.path()));
         assert!(
             !env_debug.args.iter().any(|arg| arg.contains("debug=")),
-            "CARGO_PROFILE_DEV_DEBUG override must suppress debug defaults: {:?}",
-            env_debug.args
+            "CARGO_PROFILE_DEV_DEBUG override must suppress debug defaults: {}",
+            env_debug.args.join(" ")
         );
         assert!(
             env_debug
@@ -798,8 +799,8 @@ mod tests {
         let env_inc = spec_for(&["CARGO_PROFILE_DEV_INCREMENTAL"]);
         assert!(
             !env_inc.args.iter().any(|arg| arg.contains("incremental=")),
-            "CARGO_PROFILE_DEV_INCREMENTAL override must suppress incremental defaults: {:?}",
-            env_inc.args
+            "CARGO_PROFILE_DEV_INCREMENTAL override must suppress incremental defaults: {}",
+            env_inc.args.join(" ")
         );
         assert!(
             env_inc
@@ -820,8 +821,8 @@ mod tests {
                 .args
                 .iter()
                 .any(|arg| arg.contains("incremental=")),
-            ".cargo/config.toml incremental override must suppress incremental defaults: {:?}",
-            config_inc.args
+            ".cargo/config.toml incremental override must suppress incremental defaults: {}",
+            config_inc.args.join(" ")
         );
         std::fs::remove_file(temp.path().join(".cargo/config.toml"))
             .expect("remove repo cargo config");
@@ -834,8 +835,8 @@ mod tests {
         let manifest_debug = spec_for(&[]);
         assert!(
             !manifest_debug.args.iter().any(|arg| arg.contains("debug=")),
-            "manifest [profile.dev] debug override must suppress debug defaults: {:?}",
-            manifest_debug.args
+            "manifest [profile.dev] debug override must suppress debug defaults: {}",
+            manifest_debug.args.join(" ")
         );
     }
 
@@ -857,8 +858,8 @@ mod tests {
         let env = resolved_child_env(&spec, |key| match key {
             "CARGO_INCREMENTAL" => Some("0".to_string()),
             "CARGO_PROFILE_DEV_DEBUG" => Some("2".to_string()),
-            "CARGO_BUILD_INCREMENTAL" => Some("true".to_string()),
             "CARGO_PROFILE_DEV_INCREMENTAL" => Some("true".to_string()),
+            "CARGO_BUILD_INCREMENTAL" => Some("true".to_string()),
             "CARGO_TARGET_DIR" => Some("/ambient-target".to_string()),
             "UNRELATED_SECRET" => Some("should-not-leak".to_string()),
             _ => None,
@@ -870,12 +871,15 @@ mod tests {
             Some("2")
         );
         assert_eq!(
+            env.get("CARGO_PROFILE_DEV_INCREMENTAL").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
             env.get("CARGO_TARGET_DIR").map(String::as_str),
             Some("/ext-target"),
             "spec env must override ambient values"
         );
         assert!(!env.contains_key("CARGO_BUILD_INCREMENTAL"));
-        assert!(!env.contains_key("CARGO_PROFILE_DEV_INCREMENTAL"));
         assert!(!env.contains_key("UNRELATED_SECRET"));
     }
 
