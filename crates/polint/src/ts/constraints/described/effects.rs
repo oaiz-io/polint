@@ -56,6 +56,27 @@ impl Aliases {
         empty && !self.delta.is_empty()
     }
 
+    /// Many paths reach the same dense receiver set. Most of the
+    /// incoming words then add nothing, so leave those words untouched.
+    fn forward(&mut self, delta: &[(usize, u64)], universe: usize) -> bool {
+        let empty = self.delta.is_empty();
+        if let TokenSet::Bits { words, len } = &mut self.values {
+            for &(word, bits) in delta {
+                let fresh = bits & !words[word];
+                if fresh != 0 {
+                    words[word] |= fresh;
+                    *len += fresh.count_ones() as usize;
+                    self.delta.push((word, fresh));
+                }
+            }
+        } else {
+            for &(word, bits) in delta {
+                self.add(word, bits, universe);
+            }
+        }
+        empty && !self.delta.is_empty()
+    }
+
     fn add(&mut self, word: usize, bits: u64, universe: usize) -> bool {
         let fresh = if let TokenSet::Bits { words, len } = &mut self.values {
             let fresh = bits & !words[word];
@@ -86,6 +107,20 @@ impl Aliases {
             self.delta.push((word, fresh));
         }
         enqueue
+    }
+}
+
+fn combine_delta(delta: &mut Vec<(usize, u64)>, combined: &mut Vec<u64>, words: usize) {
+    if delta.len() > words {
+        combined.resize(words, 0u64);
+        for (word, bits) in delta.drain(..) {
+            combined[word] |= bits;
+        }
+        for (word, bits) in combined.iter_mut().enumerate() {
+            if *bits != 0 {
+                delta.push((word, std::mem::take(bits)));
+            }
+        }
     }
 }
 
@@ -426,6 +461,7 @@ impl Solve<'_> {
         }
         let mut slots = Vec::new();
         let mut delta = Vec::new();
+        let mut combined = Vec::new();
         loop {
             while let Some(read) = reads.pop() {
                 let seen = visited
@@ -469,6 +505,9 @@ impl Solve<'_> {
             // pass through array slots, sometimes via an entry pair.
             delta.clear();
             std::mem::swap(&mut aliases.entry(node).or_default().delta, &mut delta);
+            // A word can gain bits from many inputs before the node
+            // runs. Merge repeated words once before a large fan-out.
+            combine_delta(&mut delta, &mut combined, self.tokens.len().div_ceil(64));
             for &next in self.successors[node]
                 .iter()
                 .chain(&dynamic[node])
@@ -478,10 +517,8 @@ impl Solve<'_> {
                     continue;
                 }
                 let values = aliases.entry(next).or_default();
-                for &(word, bits) in &delta {
-                    if values.add(word, bits, self.tokens.len()) {
-                        pending.push_back(next);
-                    }
+                if values.forward(&delta, self.tokens.len()) {
+                    pending.push_back(next);
                 }
             }
             for load in &self.loads_by_base[node] {
@@ -551,6 +588,25 @@ impl Solve<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_interleaved_updates_preserves_only_new_bits_across_replays() {
+        let mut combined = Vec::new();
+        let mut aliases = Aliases::default();
+        let mut delta = vec![(1, 1), (0, 0xfffc), (1, 2), (0, u64::MAX << 16)];
+        combine_delta(&mut delta, &mut combined, 2);
+        assert_eq!(delta, [(0, u64::MAX << 2), (1, 3)]);
+        assert!(aliases.forward(&delta, 128));
+        assert!(matches!(aliases.values, TokenSet::Bits { .. }));
+        aliases.delta.clear();
+        assert!(!aliases.forward(&delta, 128));
+        delta = vec![(1, 2), (0, 4), (1, 4)];
+        combine_delta(&mut delta, &mut combined, 2);
+        assert_eq!(delta, [(0, 4), (1, 6)]);
+        assert!(aliases.forward(&delta, 128));
+        assert_eq!(aliases.delta, [(1, 4)]);
+        assert!(aliases.values.iter().eq((2..64).chain(64..67)));
+    }
 
     #[test]
     fn replay_excludes_non_objects_and_records_only_new_values() {
