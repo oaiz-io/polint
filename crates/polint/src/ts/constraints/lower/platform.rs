@@ -737,7 +737,7 @@ impl Lowerer<'_> {
                 self.store(result, "$elements".into(), FlowVar::Open);
             }
             Some(Operation::ArrayFrom) => {
-                let elements = self.load(arg(0), "$elements".into());
+                let elements = self.iteration_values(arg(0));
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,
@@ -755,7 +755,11 @@ impl Lowerer<'_> {
             Some(Operation::Concat | Operation::Collection) => {
                 for &value in arguments {
                     self.store(result, "$elements".into(), value);
-                    let elements = self.load(value, "$elements".into());
+                    let elements = if matches!(method.operation, Some(Operation::Collection)) {
+                        self.iteration_values(value)
+                    } else {
+                        self.load(value, "$elements".into())
+                    };
                     self.store(result, "$elements".into(), elements);
                     if matches!(method.operation, Some(Operation::Collection)) {
                         let key = self.load(elements, "exact:0".into());
@@ -773,7 +777,7 @@ impl Lowerer<'_> {
                 });
                 self.store(array, "$array".into(), FlowVar::Prim);
                 self.store(array, "$spread".into(), FlowVar::Prim);
-                let elements = self.load(arg(0), "$elements".into());
+                let elements = self.iteration_values(arg(0));
                 let fulfilled = self.load(elements, "$fulfilled".into());
                 let value = self.join(elements, fulfilled);
                 if matches!(method.operation, Some(Operation::PromiseAllSettled)) {
@@ -1269,10 +1273,12 @@ impl Lowerer<'_> {
             if self.has_intrinsic(callee, Intrinsic::Call) {
                 self.invalidate_receiver(receiver, target, rest);
             }
-            if self.has_intrinsic(callee, Intrinsic::Apply)
-                && let Some(&args) = rest.first()
-            {
-                let values = self.applied_arguments(args);
+            if self.has_intrinsic(callee, Intrinsic::Apply) {
+                // apply accepts an omitted argument list. For a stored
+                // array the element union can also be the only value here.
+                let values = rest
+                    .first()
+                    .map_or_else(Vec::new, |&args| self.applied_arguments(args));
                 self.invalidate_receiver(receiver, target, &values);
             }
         }

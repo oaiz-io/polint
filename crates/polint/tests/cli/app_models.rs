@@ -966,6 +966,7 @@ export function Throws(other) { begin(); try { return <div key={release()} title
 function fresh() {}
 export function Alias() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,"\0symbol",{value:fresh});begin();o["\0symbol"]()}}/> }
 export function Distinct() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,Symbol.iterator,{value:fresh});begin();o["\0symbol"]()}}/> }
+export function Inherited() { return <button onClick={()=>{const a=[release,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();begin();a[0]()}}/> }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -985,7 +986,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         .into_iter()
         .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
         .collect();
-    assert_eq!(lines, [5, 6, 7, 9]);
+    assert_eq!(lines, [5, 6, 7, 9, 11]);
 }
 
 #[test]
@@ -3168,6 +3169,7 @@ export function separateCase(n){let e=guard(1);switch(n){default:if(e!=null)retu
 function fresh(){}
 export function replaced(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,"\0symbol",{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
 export function otherKey(){return <button onClick={()=>{const x=1,o={"\0symbol":guard};Object.defineProperty(o,Symbol.iterator,{value:fresh});const e=o["\0symbol"](x);op(x);if(e!=null)return;checked()}}/>}
+export function inherited(){return <button onClick={()=>{const x=1,a=[guard,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3233,6 +3235,8 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "41 Unknown",
             "42 Covered",
             "42 Covered",
+            "43 Unknown",
+            "43 Unknown",
         ]
     );
 }
@@ -3439,8 +3443,17 @@ fn copied_computed_properties_and_forwarded_mutators_keep_aliases() {
         "const p={};Object.defineProperty(p,k,{get:()=>a});p.a.reverse()",
         "const p={};Object.defineProperties(p,{[k]:{get:()=>a}});p.a.reverse()",
         "const p=Object.create(null,{[k]:{get:()=>a}});p.a.reverse()",
+        "const p={get [k](){return this.x}};const q=Object.create(p);q.x=a;q.a.reverse()",
+        "const p={get [k](){return this.x}};const q=Object.create(p);q.x=a;q[k].reverse()",
+        "const p={get a(){return this.x}};const q=Object.create(p);q.x=a;q.a.reverse()",
+        "class P{get a(){return this.x}}const q=new P();q.x=a;q.a.reverse()",
+        "const d={[k]:{value:a}};Object.create(null,{...d}).a.reverse()",
+        "const d={[k]:{value:a}};const {...r}=d;Object.create(null,r).a.reverse()",
+        "const d={[k]:{value:a}};Object.defineProperties({},{...d}).a.reverse()",
         "Reflect.apply(Function.prototype.call,Array.prototype.reverse,[a])",
         "Reflect.apply(Function.prototype.apply,Array.prototype.reverse,[a,[]])",
+        "Reflect.apply(Function.prototype.apply,Array.prototype.reverse,[a])",
+        "const args=[a,[]];Reflect.apply(Function.prototype.apply,Array.prototype.reverse,args)",
         "const c={v:Function.prototype.call};Reflect.apply(c.v, Array.prototype.reverse,[a])",
         "const apply=Reflect.apply,c=Function.prototype.call;apply(c,Array.prototype.reverse,[a])",
         r#"Reflect.get({"\0symbol":a},"\0symbol").reverse()"#,

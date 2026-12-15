@@ -2717,6 +2717,49 @@ impl<'a> Solve<'a> {
         (changed, dynamic)
     }
 
+    /// An inherited getter runs on the object being read, not the
+    /// prototype defining the getter. This also applies to computed reads
+    /// where only the mutation effects of the result are tracked. A copy
+    /// reads the getter on the source, so only follow prototype links.
+    fn link_getter_receivers(&mut self) {
+        if self.getter_slots.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        for (&owner, slots) in &self.getter_slots {
+            for &slot in slots {
+                for token in self.sets[slot].iter() {
+                    if let Token::Function(file, span) = self.tokens[token as usize]
+                        && let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span)))
+                    {
+                        pending.push((owner, this));
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let mut children = HashMap::<Tok, Vec<Tok>>::new();
+        for &(child, field) in &self.stored {
+            if field == self.proto {
+                let slot = self.slots[&(child, field)];
+                for parent in self.sets[slot].iter().filter(|&t| t > PRIM) {
+                    children.entry(parent).or_default().push(child);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some((receiver, this)) = pending.pop() {
+            if seen.insert((receiver, this)) {
+                self.add(this, receiver);
+                if let Some(derived) = children.get(&receiver) {
+                    pending.extend(derived.iter().map(|&child| (child, this)));
+                }
+            }
+        }
+    }
+
     /// An accessor can return a mutable object. The getter call is already
     /// recorded separately, but its result must also reach writes through
     /// the property, even if the getter was inherited.
@@ -2766,7 +2809,9 @@ impl<'a> Solve<'a> {
         let mut groups = Vec::<(Load, Vec<Tok>)>::new();
         let mut by_read = HashMap::new();
         for &Lookup { load, token, .. } in &self.lookups {
-            if self.snapshot_objects[token as usize] && !self.internal[load.field] {
+            if self.snapshot_objects[token as usize]
+                && (!self.internal[load.field] || load.field == self.keyed)
+            {
                 let group = *by_read.entry((load.field, load.dst)).or_insert_with(|| {
                     groups.push((load, Vec::new()));
                     groups.len() - 1
@@ -2806,7 +2851,9 @@ impl<'a> Solve<'a> {
                     }
                     if let Some(&slot) = self.slots.get(&(source, load.field))
                         && !self.edges.contains(&(slot, load.dst))
-                        && (writers.contains(&slot)
+                        // A computed descriptor map supplies its entries
+                        // through the keyed slot even after rest or spread.
+                        && (load.field == self.keyed || writers.contains(&slot)
                             || *demanded
                                 .entry(load.dst)
                                 .or_insert_with(|| self.reaches_write(load.dst, targets)))
@@ -2936,6 +2983,7 @@ impl<'a> Solve<'a> {
             // Imported names share an unknown token. A new identity link can
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
+            self.link_getter_receivers();
             let new_identity = self.package_calls();
             let (new_insertion, dynamic) = self.apply_intrinsic_writes();
             if self.queue.is_empty() && !new_identity && !new_insertion && !self.chains_changed {

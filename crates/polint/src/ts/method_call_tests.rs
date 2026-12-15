@@ -775,6 +775,28 @@ handlers[key]();
     }
 }
 
+#[test]
+fn iterator_overrides_do_not_erase_computed_index_candidates() {
+    for update in [
+        "handlers[Symbol.toStringTag]='handlers'",
+        "handlers[Symbol('tag')]=true",
+        "Object.defineProperty(handlers,Symbol(),{value:1})",
+        "Object.setPrototypeOf(handlers,Array.prototype)",
+        "handlers[Symbol.iterator]=function*(){yield high}",
+    ] {
+        let source = format!(
+            "function low(){{}} function high(){{}}
+             const handlers=[low,high]; {update};
+             export function pick(key){{return handlers[key]()}}"
+        );
+        assert_eq!(
+            served(&source, "handlers[key]()"),
+            candidates(&["low", "high"]),
+            "{update}"
+        );
+    }
+}
+
 const ARRAY_WITH_AN_UNKNOWN_ELEMENT: &str = r#"
 function low(value) { return value - 1; }
 function register(extra) {

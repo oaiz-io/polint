@@ -460,10 +460,17 @@ impl Lowerer<'_> {
     }
 
     fn open_iteration(&mut self, base: FlowVar) {
-        self.store(base, "$elements".into(), FlowVar::Open);
         // Keep this out of the literal index. An iterator override
         // does not imply that the receiver is an array.
         self.emit_store(base, "$array".into(), FlowVar::Open, StoreKind::Unindexed);
+    }
+
+    /// An iterator can yield unknown values without changing the array's
+    /// numeric contents. Only iterator consumers need the extra alternative.
+    fn iteration_values(&mut self, base: FlowVar) -> FlowVar {
+        let elements = self.load(base, "$elements".into());
+        let marker = self.load(base, "$array".into());
+        self.join(elements, marker)
     }
 
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
@@ -1087,7 +1094,7 @@ impl Lowerer<'_> {
             }
             Statement::ForOfStatement(statement) => {
                 let iterated = self.expression(&statement.right);
-                let mut elements = self.load(iterated, "$elements".into());
+                let mut elements = self.iteration_values(iterated);
                 if !self.known_fields(iterated).contains_key("$array") {
                     elements = self.join(elements, FlowVar::Open);
                 }
@@ -1912,7 +1919,7 @@ impl Lowerer<'_> {
                 if let Some(argument) = &expression.argument {
                     let mut value = self.expression(argument);
                     if expression.delegate {
-                        value = self.load(value, "$elements".into());
+                        value = self.iteration_values(value);
                     }
                     if let Some(frame) = self.frames.last() {
                         let ret = FlowVar::Return(frame.span);
@@ -2229,7 +2236,7 @@ impl Lowerer<'_> {
                     }
                     self.sink(value);
                     spread_from.get_or_insert(values.len());
-                    self.load(value, "$elements".into())
+                    self.iteration_values(value)
                 }
                 _ => argument
                     .as_expression()
@@ -2488,7 +2495,7 @@ impl Lowerer<'_> {
                 }
                 ArrayExpressionElement::SpreadElement(element) => {
                     let value = self.expression(&element.argument);
-                    let elements = self.load(value, "$elements".into());
+                    let elements = self.iteration_values(value);
                     self.store(instance, "$elements".into(), elements);
                     self.store(instance, "$spread".into(), FlowVar::Prim);
                     spread = true;

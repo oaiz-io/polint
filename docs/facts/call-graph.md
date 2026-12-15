@@ -357,7 +357,8 @@ This includes methods extracted from the `value` of an
 For `Object.getOwnPropertyDescriptors`, the analysis groups the map's
 entries together. A method taken from one entry can therefore have the
 mutation effects of another, even after copying or enumerating the map.
-At `handlers[key]()`, reordering the array preserves known candidates.
+At `handlers[key]()`, reordering the array, setting a symbol property or
+changing the iterator preserves known candidates from numeric slots.
 When the receiver may be several arrays, each can contribute candidates
 independently. An array with an unknown element or a value stored under
 an unknown key can still contribute none. The call remains open.
@@ -418,8 +419,12 @@ This includes aliases stored under unknown keys or passed through several
 computed reads. A computed method such as `a[k].call(a)` can also select
 an array mutator, even when the runtime key names a read-only method.
 A spread, rest binding or `Object.assign` can copy a computed own property,
-including the value returned by a getter. A prototype can supply a computed
-property without making it part of such a copy. A mutator can also be passed
+including the value returned by a getter. This also applies to descriptor
+maps passed to `Object.create` or `Object.defineProperties`. A prototype can
+supply a computed property without making it part of such a copy. An
+inherited getter can read fields on its receiver. The analysis considers
+all known objects inheriting that getter, so a mutation through one
+receiver can weaken calls on another. A mutator can also be passed
 as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
