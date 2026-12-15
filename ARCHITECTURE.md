@@ -368,14 +368,31 @@ and resets the journal in place. A killed writer releases its lease; missed
 accounting and abandoned temporaries are reconciled on the next sweep. The
 storage target is deliberately soft and does not participate in result keys.
 
-File cache keys include the normalized relative path, source content hash,
-loaded configuration, enabled rule/options digest, requested analysis-plan
-digest, provider/schema identity, and polint version. Layer keys additionally
-include provider version, parameter digest, lifecycle digest, tool invocation,
-configuration, and input digests. Provider output digests include declared
-schema/parameters and the output digests of consumed providers. Go lifecycle
-settings, sidecar/tool versions, budgets, model/extension inputs, and other
-behavior-affecting values are included in the corresponding digest inputs.
+Cache keys separate the generic key structure from the inputs each entry
+actually consumes. The generic file-cache key structure carries normalized
+relative path and source content hash, configuration, rule/options, and
+analysis-plan slots, plus schema, parser identity, and cache/engine version;
+the generic layer-cache key structure carries layer kind, provider ID and
+version, schema version, parameter, lifecycle, configuration, and toolchain
+digests, plus input, dependency-layer, and extension digests. Pure Go and TS/JS
+syntax keys populate only syntax-relevant inputs (paths, source content
+identities, language/parser parameters, schema, and parser/engine identity) and
+fill unrelated configuration, rule, plan, lifecycle, and extension slots with
+fixed absence sentinels so profile or rule changes do not invalidate pure
+syntax (while a configuration change that alters the selected source set still
+changes the complete syntax layer's input digests). Downstream file memos and
+layers populate the specific slots each provider consumes: for example, module,
+symbol, and topology layers fold configuration, lifecycle settings, upstream
+output digests, and provider parameters, summary closure memos fold
+configuration, rules/options, and analysis-plan digests, and narrower layers
+such as metrics depend only on their consumed source/function inputs and
+parameters. Rule-timing records in `analysis/` are scheduling hints keyed by
+configuration/scope, selected rules/options, timing schema, and cache version,
+with empty source and plan slots. Provider output digests include declared
+schema/parameters and the output digests of consumed providers, and
+behavior-affecting values such as Go lifecycle settings, sidecar/tool versions,
+budgets, and model/extension inputs enter the digests of the providers that
+consume them.
 
 Rule custom settings live in `RuleOptions::settings` and participate in the
 same deterministic rule/options digest as the built-in options. Adding a field
