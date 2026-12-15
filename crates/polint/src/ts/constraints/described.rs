@@ -2132,34 +2132,29 @@ impl<'a> Solve<'a> {
             .iter()
             .filter(|token| *token != UNKNOWN && *token != PRIM)
             .collect();
-        for _ in 0..16 {
-            let mut next = Vec::new();
-            for token in frontier {
-                if !seen.insert(token) {
-                    continue;
-                }
-                if let Some(&slot) = self.slots.get(&(token, getter)) {
-                    functions(slot, &mut getters);
-                    continue;
-                }
-                // A field the object holds itself hides a getter further up.
-                if !self.may_inherit(token, self.fields[field.as_ref()]) {
-                    continue;
-                }
-                for link in [self.proto, self.copied] {
-                    if let Some(&link) = self.slots.get(&(token, link)) {
-                        next.extend(
-                            self.sets[link]
-                                .iter()
-                                .filter(|parent| *parent != UNKNOWN && *parent != PRIM),
-                        );
-                    }
+        // A visited token already accounts for all of its parents, even
+        // on a cycle. A depth cutoff would silently lose inherited getters.
+        while let Some(token) = frontier.pop() {
+            if !seen.insert(token) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&(token, getter)) {
+                functions(slot, &mut getters);
+                continue;
+            }
+            // A field the object holds itself hides a getter further up.
+            if !self.may_inherit(token, self.fields[field.as_ref()]) {
+                continue;
+            }
+            for link in [self.proto, self.copied] {
+                if let Some(&link) = self.slots.get(&(token, link)) {
+                    frontier.extend(
+                        self.sets[link]
+                            .iter()
+                            .filter(|parent| *parent != UNKNOWN && *parent != PRIM),
+                    );
                 }
             }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
         }
         getters
     }
@@ -2518,6 +2513,14 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
+                    Intrinsic::ApplySource(list) => {
+                        let list = self.var(file, list);
+                        let dst = self.index[&(file, var)];
+                        for src in self.list_sources(list) {
+                            self.accessor_effects.insert((src, dst));
+                        }
+                        continue;
+                    }
                     Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
                         source: self.var(file, target),
                         plural,
@@ -2619,22 +2622,15 @@ impl<'a> Solve<'a> {
                             }
                         }
                     }
-                    let set = seen.contains(&(method, Intrinsic::Set));
-                    let writer = seen.contains(&(method, Intrinsic::PropertyWrite));
-                    for position in 0..=3 {
-                        if position == 0 && (writer || set)
-                            || position == 3 && set
-                            || seen.contains(&(method, Intrinsic::SetReceiver(position)))
-                        {
-                            if start > 0 {
-                                // The same list can supply a writer's target
-                                // or explicit receiver in the bound prefix.
-                                for &list in call.candidates(start) {
-                                    targets.extend(elements_of(list));
-                                }
+                    for position in forward::destinations(&seen, method) {
+                        if start > 0 {
+                            // The same list can supply a writer's target
+                            // or explicit receiver in the bound prefix.
+                            for &list in call.candidates(start) {
+                                targets.extend(elements_of(list));
                             }
-                            call.bind_destination(start, position, &mut targets, &mut pending);
                         }
+                        call.bind_destination(start, position, &mut targets, &mut pending);
                     }
                 }
                 bindings.truncate(direct);
@@ -2754,6 +2750,7 @@ impl<'a> Solve<'a> {
                                     });
                                 }
                             }
+                            Intrinsic::GetPrototype => pending.push((call.result, kind)),
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
                             Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                                 // A stored bound read can outlive the local
@@ -2877,6 +2874,9 @@ impl<'a> Solve<'a> {
                             accessor_reads.insert((receiver, call.result, slot, true));
                         }
                     }
+                    Intrinsic::GetPrototype => {
+                        pending.push((call.result, Intrinsic::ObjectPrototype));
+                    }
                     Intrinsic::ReflectGet => {
                         for &src in call.candidates(0).iter().chain(call.candidates(2)) {
                             reflective_reads.insert((src, call.result));
@@ -2993,13 +2993,31 @@ impl<'a> Solve<'a> {
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
-        if installers
-            .iter()
-            .chain(&writes.accessors)
-            .any(|&node| seen.contains(&(node, Intrinsic::ObjectPrototype)))
-        {
+        let mut intercepts = false;
+        let mut inherited = BTreeSet::new();
+        for &(node, kind) in &seen {
+            if kind != Intrinsic::ObjectPrototype {
+                continue;
+            }
+            intercepts |= installers.contains(&node)
+                || writes.accessors.contains(&node)
+                || self.computed_stores.contains(&node);
+            for store in &self.stores_by_base[node] {
+                if self.getter[store.field] {
+                    intercepts = true;
+                    inherited.insert((store.field, store.src));
+                } else if (!self.internal[store.field] && store.field != self.proto)
+                    || store.field == self.keyed
+                    || store.field == self.descriptor_entries
+                {
+                    inherited.insert((store.field, store.src));
+                }
+            }
+        }
+        if intercepts {
             self.open_inherited_assignments(open);
         }
+        self.link_implicit_properties(inherited);
         for slot in fields {
             self.edge(open, slot);
         }
@@ -3048,6 +3066,68 @@ impl<'a> Solve<'a> {
         }
         for slot in slots {
             self.edge(open, slot);
+        }
+    }
+
+    /// The implicit Object.prototype has no allocation token connecting
+    /// it to its descendants. Supply each possible read receiver to the
+    /// getter and propagate property values as mutation aliases only.
+    fn link_implicit_properties(&mut self, properties: BTreeSet<(usize, usize)>) {
+        if properties.is_empty() {
+            return;
+        }
+        let wildcard = self.accessors.get(&self.keyed).copied();
+        let reads = self
+            .indirect_reads
+            .iter()
+            .copied()
+            .filter(|(_, dst)| !self.enumerated.contains(dst))
+            .collect::<Vec<_>>();
+        for (field, src) in properties {
+            let getter = self.getter[field];
+            let computed =
+                Some(field) == wildcard || field == self.keyed || field == self.descriptor_entries;
+            let mut receivers = Vec::new();
+            for index in 0..self.lookups.len() {
+                let Lookup { load, token, .. } = self.lookups[index];
+                if getter && self.getter[load.field] && (computed || field == load.field) {
+                    // Reflect.get can supply its own receiver.
+                    self.edge(src, load.dst);
+                } else if !self.internal[load.field]
+                    && load.field != self.proto
+                    && (computed
+                        || field == load.field
+                        || self.accessors.get(&load.field) == Some(&field))
+                {
+                    receivers.push((token, load.dst));
+                }
+            }
+            receivers.extend(&reads);
+            if !getter {
+                self.accessor_effects
+                    .extend(receivers.iter().map(|&(_, dst)| (src, dst)));
+                continue;
+            }
+            let functions = self.sets[src]
+                .iter()
+                .filter_map(|token| {
+                    let Token::Function(file, span) = self.tokens[token as usize] else {
+                        return None;
+                    };
+                    Some((file as usize, span))
+                })
+                .collect::<Vec<_>>();
+            for (file, span) in functions {
+                if let Some(&this) = self.index.get(&(file, FlowVar::This(span))) {
+                    for &(token, _) in &receivers {
+                        self.add(this, token);
+                    }
+                }
+                if let Some(&result) = self.index.get(&(file, FlowVar::Return(span))) {
+                    self.accessor_effects
+                        .extend(receivers.iter().map(|&(_, dst)| (result, dst)));
+                }
+            }
         }
     }
 

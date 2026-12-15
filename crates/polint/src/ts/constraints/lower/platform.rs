@@ -77,6 +77,8 @@ impl Lowerer<'_> {
         }
         let kind = match Intrinsic::member(field, |kind| self.has_intrinsic(base, kind)) {
             Some(kind) => kind,
+            None if field == "exact:__proto__" => Intrinsic::ObjectPrototype,
+            None if field == "exact:constructor" => Intrinsic::InheritedConstructor,
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
             None if field == "exact:bind" => Intrinsic::Bind,
@@ -121,7 +123,9 @@ impl Lowerer<'_> {
         };
         if matches!(
             kind,
-            Intrinsic::Call
+            Intrinsic::ObjectPrototype
+                | Intrinsic::InheritedConstructor
+                | Intrinsic::Call
                 | Intrinsic::Apply
                 | Intrinsic::Bind
                 | Intrinsic::LookupGetter
@@ -580,13 +584,13 @@ impl Lowerer<'_> {
                     if matches!(method.operation, Some(Operation::ForwardApply)) {
                         if forwarded == Some(0) {
                             for value in &mut values {
-                                *value = self.load(*value, "$elements".into());
+                                *value = self.apply_elements(*value);
                             }
                         } else {
                             forwarded = None;
                             values = self.array_arguments(arg(1)).unwrap_or_else(|| {
                                 forwarded = Some(0);
-                                vec![self.load(arg(1), "$elements".into())]
+                                vec![self.apply_elements(arg(1))]
                             });
                         }
                     }
@@ -1221,6 +1225,15 @@ impl Lowerer<'_> {
         // Leave reads through any alias open, including iterator reads.
         if let Some((&target, values)) = arguments.split_first() {
             self.computed_write(target);
+            if let Some(&descriptor) = arguments.get(2) {
+                // A forwarded defineProperty can install an inherited
+                // getter even when forwarding has lost its property key.
+                self.keyed_descriptor(
+                    target,
+                    descriptor,
+                    crate::ts::constraints::DESCRIPTOR_ENTRIES,
+                );
+            }
             for &value in values {
                 self.sink(value);
             }
@@ -1249,7 +1262,7 @@ impl Lowerer<'_> {
         };
         let positional = self.array_arguments(*args);
         let spread = positional.is_none().then_some(0);
-        let values = positional.unwrap_or_else(|| vec![self.load(*args, "$elements".into())]);
+        let values = positional.unwrap_or_else(|| vec![self.apply_elements(*args)]);
         self.forward_write(*callee, *receiver, &values);
         Some(self.model_invoke(
             site,
@@ -1261,9 +1274,19 @@ impl Lowerer<'_> {
         ))
     }
 
+    fn apply_elements(&mut self, list: FlowVar) -> FlowVar {
+        let values = self.load(list, "$elements".into());
+        // The element union lacks computed properties and getters. Retain
+        // their possible effects without naming them as actual arguments.
+        self.flows
+            .intrinsic_roots
+            .push((values, Intrinsic::ApplySource(list)));
+        values
+    }
+
     fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {
         self.array_arguments(array)
-            .unwrap_or_else(|| vec![self.load(array, "$elements".into())])
+            .unwrap_or_else(|| vec![self.apply_elements(array)])
     }
 
     pub(super) fn install_accessor(

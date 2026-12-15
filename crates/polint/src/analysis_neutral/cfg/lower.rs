@@ -165,6 +165,10 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             matches!(
                 terminator.kind,
                 MirTerminatorKind::Throw { .. }
+                    | MirTerminatorKind::Jump {
+                        kind: JumpKind::ImplicitThrow,
+                        ..
+                    }
                     | MirTerminatorKind::Call {
                         unwind: Some(_),
                         ..
@@ -194,7 +198,12 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             .terminators_for_body(body)
             .filter_map(|terminator| match terminator.kind {
                 MirTerminatorKind::Throw { unwind, .. } => Some((unwind, CfgEdgeKind::Throw)),
-                MirTerminatorKind::Call {
+                MirTerminatorKind::Jump {
+                    kind: JumpKind::ImplicitThrow,
+                    target: unwind,
+                    ..
+                }
+                | MirTerminatorKind::Call {
                     unwind: Some(unwind),
                     ..
                 } => Some((unwind, CfgEdgeKind::ImplicitThrow)),

@@ -306,6 +306,11 @@ initializer can be skipped. Leaving a `for...of` or `for await...of` loop
 early can transfer control to an enclosing handler if closing the iterator
 fails. An uncaught failure exits the function before cleanup following the
 loop. A `continue` targeting that same loop keeps the iterator open.
+Advancing an iterator, resuming a suspended operation, reading a property
+or looking up the JSX factory can also fail without a local handler.
+A cleanup following one of these operations may therefore be reported
+as missing even when the particular property read cannot throw. A
+`finally` block can cover both normal and exceptional exits.
 Comparisons with `null` other than equality or inequality can throw during
 conversion, so an enclosing handler can bypass a later guard.
 A spread at or before a bound argument leaves its runtime position uncertain.

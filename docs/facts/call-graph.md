@@ -242,6 +242,8 @@ alias may look like a package. A call can remain open and have other targets.
 A path resolved to a local file keeps that identity even if the file
 contains syntax the value analysis cannot lower. Such imports remain open
 without acquiring framework models from the spelling of the path.
+In this case a direct re-export can retain a syntactic target while an
+intermediate module that re-exports a local constant alias can lose it.
 The graph does not traverse dependencies or verify their implementations.
 When the enabled rules request call facts, policies can match a direct
 import by its local binding (`start`) or its external label
@@ -429,10 +431,15 @@ The legacy `__defineGetter__` and `__defineSetter__` methods can replace
 an indexed property. Other assignments may retain extra inherited candidates.
 Installing an accessor on `Object.prototype` can intercept the first
 assignment to a fresh object. When the key is unknown this can weaken
-unrelated method assignments in the same package.
+unrelated method assignments in the same package. A call to
+`Object.getPrototypeOf`, `Reflect.getPrototypeOf` or a read of
+`__proto__` can expose the same prototype. An inherited getter runs with
+the object being read as its receiver, even on a long prototype chain.
 For example, writing a replacement method through `o.constructor.prototype`
 can leave only the original method as a conservative candidate, even when
 writing directly through the class prototype would include the replacement.
+The same recall limit applies to writes through an unknown key or a forwarded
+writer such as a bound `Object.assign`.
 
 A computed read, including a destructuring read, or `Reflect.get` can
 expose an array to a later mutation. A getter can read from the explicit
@@ -465,8 +472,9 @@ receiver or part of a property writer's argument list. Binding `call` or
 `apply` can capture a mutator before its receiver is available. A later
 invocation can supply the array, even through a second binding. In
 `apply.bind(call)(reverse, [a])`, the receiver comes from the argument
-list. The solver follows nested lists, including inherited elements and
-getters. Once a list loses positional information, any of its elements
+list. The solver follows nested lists, including inherited elements,
+computed numeric keys and getters on array-like objects. A forwarded
+`bind` can leave a writer's destination for a subsequent call. Once a list loses positional information, any of its elements
 can contribute a possible receiver.
 
 For descriptor maps returned by helpers, passed as parameters or

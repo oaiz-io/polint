@@ -51,6 +51,19 @@ pub(super) struct Effects {
     pub(super) insertions: BTreeSet<(usize, usize)>,
 }
 
+pub(super) fn destinations(
+    seen: &HashSet<(usize, Intrinsic)>,
+    method: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let set = seen.contains(&(method, Intrinsic::Set));
+    let writer = seen.contains(&(method, Intrinsic::PropertyWrite));
+    (0..=3).filter(move |&position| {
+        position == 0 && (writer || set)
+            || position == 3 && set
+            || seen.contains(&(method, Intrinsic::SetReceiver(position)))
+    })
+}
+
 impl Call {
     pub(super) fn bind_forwarder(
         &self,
@@ -82,7 +95,7 @@ impl Call {
 impl Solve<'_> {
     /// CreateListFromArrayLike uses ordinary property reads. Indexed
     /// values may come from a getter or an inherited property.
-    fn list_sources(&self, list: usize) -> Vec<usize> {
+    pub(super) fn list_sources(&self, list: usize) -> Vec<usize> {
         let mut sources = Vec::new();
         let mut visited = HashSet::new();
         let mut pending = vec![list];
@@ -91,7 +104,10 @@ impl Solve<'_> {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                sources.extend(self.slots.get(&(token, self.elements)));
+                // Even a numeric key may be stored as a computed property.
+                for field in [self.elements, self.keyed, self.descriptor_entries] {
+                    sources.extend(self.slots.get(&(token, field)));
+                }
                 for &getter in self.getter_slots.get(&token).into_iter().flatten() {
                     sources.extend(self.getter_results(getter));
                 }
@@ -100,6 +116,8 @@ impl Solve<'_> {
                 }
             }
         }
+        sources.sort_unstable();
+        sources.dedup();
         sources
     }
 
@@ -211,6 +229,9 @@ impl Solve<'_> {
                             }
                         }
                         Intrinsic::SetReceiver(position) => writes.properties.extend(arg(position)),
+                        Intrinsic::GetPrototype => {
+                            bindings.push((call.result, Intrinsic::ObjectPrototype));
+                        }
                         Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                             for &src in arg(0).iter().chain(arg(2)) {
                                 writes.reads.insert((src, call.result));
@@ -224,6 +245,26 @@ impl Solve<'_> {
                                 Intrinsic::BoundBind(captured) => captured,
                                 _ => receiver,
                             };
+                            // A later call can supply a writer's destination or
+                            // the optional fourth argument of Reflect.set.
+                            for position in destinations(seen, bound) {
+                                match &args {
+                                    Arguments::Direct(first) => call.bind_destination(
+                                        *first,
+                                        position,
+                                        &mut writes.properties,
+                                        bindings,
+                                    ),
+                                    Arguments::List(slots) => {
+                                        // Unknown prefix length. Any remaining
+                                        // position up to this one can be the target.
+                                        writes.properties.extend(slots.iter());
+                                        bindings.extend((0..=position).map(|index| {
+                                            (call.result, Intrinsic::SetReceiver(index))
+                                        }));
+                                    }
+                                }
+                            }
                             for &target in arg(0) {
                                 if seen.contains(&(bound, Intrinsic::Bind)) {
                                     bindings.push((call.result, Intrinsic::BoundBind(target)));

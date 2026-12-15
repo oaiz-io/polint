@@ -156,6 +156,18 @@ fn lower_control_flow(
             })
             .collect::<BTreeMap<_, _>>();
         let mut handler = None;
+        // An exception without a local handler still exits the function.
+        // Share one exceptional sink across all unhandled paths in the body.
+        let mut uncaught = None;
+        let mut unwind = |drafts: &mut Vec<BlockDraft>, handler: Option<usize>| {
+            handler.unwrap_or_else(|| {
+                *uncaught.get_or_insert_with(|| {
+                    let exit = push_block_draft(drafts, blocks.len(), body.id);
+                    drafts[exit].terminator = Some(MirTerminatorKind::Unreachable);
+                    exit
+                })
+            })
+        };
         let step_count = steps.len();
         let mut transitions = BTreeMap::<MirOpId, Vec<RegionTransition>>::new();
 
@@ -339,12 +351,18 @@ fn lower_control_flow(
                             None => MirTerminatorKind::Goto { target },
                         });
                     }
-                    ControlEffectKind::Throw { value } => {
-                        let unwind = handler.unwrap_or_else(|| {
-                            let unwind = push_block_draft(&mut drafts, blocks.len(), body.id);
-                            drafts[unwind].terminator = Some(MirTerminatorKind::Unreachable);
-                            unwind
+                    ControlEffectKind::Step(Step::MayThrow) => {
+                        let target = unwind(&mut drafts, handler);
+                        let next = push_block_draft(&mut drafts, blocks.len(), body.id);
+                        drafts[current].terminator = Some(MirTerminatorKind::Jump {
+                            target: drafts[target].id,
+                            kind: JumpKind::ImplicitThrow,
+                            fallthrough: Some(drafts[next].id),
                         });
+                        current = next;
+                    }
+                    ControlEffectKind::Throw { value } => {
+                        let unwind = unwind(&mut drafts, handler);
                         drafts[current].terminator = Some(MirTerminatorKind::Throw {
                             value: value.clone(),
                             unwind: drafts[unwind].id,
@@ -359,17 +377,14 @@ fn lower_control_flow(
                         });
                         // A rejected await or a throw into a suspended generator
                         // resumes exceptionally before the result is consumed.
-                        if let Some(target) = handler {
-                            let normal = push_block_draft(&mut drafts, blocks.len(), body.id);
-                            drafts[resume].terminator = Some(MirTerminatorKind::Jump {
-                                kind: JumpKind::ImplicitThrow,
-                                target: drafts[target].id,
-                                fallthrough: Some(drafts[normal].id),
-                            });
-                            current = normal;
-                        } else {
-                            current = resume;
-                        }
+                        let target = unwind(&mut drafts, handler);
+                        let normal = push_block_draft(&mut drafts, blocks.len(), body.id);
+                        drafts[resume].terminator = Some(MirTerminatorKind::Jump {
+                            kind: JumpKind::ImplicitThrow,
+                            target: drafts[target].id,
+                            fallthrough: Some(drafts[normal].id),
+                        });
+                        current = normal;
                     }
                 }
             }

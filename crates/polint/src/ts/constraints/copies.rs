@@ -296,6 +296,7 @@ fn copy_function(
         .iter()
         .map(|&(var, kind)| {
             let kind = match kind {
+                Intrinsic::ApplySource(list) => Intrinsic::ApplySource(renaming.var(list)),
                 Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {
                     target: renaming.var(target),
                     plural,

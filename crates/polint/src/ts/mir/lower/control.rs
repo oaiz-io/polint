@@ -13,6 +13,7 @@ pub(super) enum Step {
     Label(Label),
     Jump(Label, Option<JumpKind>),
     MayJump(Label, JumpKind),
+    MayThrow,
     Handler(Option<Label>),
 }
 
@@ -153,14 +154,7 @@ impl FunctionLowering<'_> {
         operations: &mut Vec<OperationDraft>,
         span: OxcSpan,
     ) {
-        if let Some(target) = self.control.handler {
-            self.step(
-                interner,
-                operations,
-                span,
-                Step::MayJump(target, JumpKind::ImplicitThrow),
-            );
-        }
+        self.step(interner, operations, span, Step::MayThrow);
     }
 
     /// The target of a loop or switch is allocated on entry. Only cleanups

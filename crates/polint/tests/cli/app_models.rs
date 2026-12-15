@@ -1127,6 +1127,23 @@ export function beforeClose(){for(const x of it()){try{begin()}finally{release()
 }
 
 #[test]
+fn uncaught_implicit_exceptions_can_bypass_cleanup() {
+    let lines = cleanup_lines(
+        r#"function begin() {} function release() {}
+function* it(){yield 1;throw Error("boom")}
+export function advance(){for(const x of it()){try{begin()}catch{}}release()}
+export function binary(){try{begin()}catch{}if(1 instanceof null){} release()}
+export async function reject(){try{begin()}catch{}await Promise.reject();release()}
+export function property(){try{begin()}catch{}const x=null;x.f;release()}
+export function direct(){try{begin()}catch{}release()}
+export async function protectedAwait(){try{begin();await Promise.reject()}finally{release()}}
+export function protectedNext(){try{for(const x of it()){begin()}}finally{release()}}
+"#,
+    );
+    assert_eq!(lines, [3, 4, 5, 6]);
+}
+
+#[test]
 fn jsx_cleanup_must_run_in_both_evaluation_orders() {
     let lines = cleanup_lines(
         r#"function begin() {}
@@ -1143,9 +1160,15 @@ export function Inherited() { return <button onClick={()=>{const a=[release,fres
 export function Copied() { return <button onClick={()=>{const a=[release,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();begin();a[0]()}}/> }
 export function Readonly() { return <button onClick={()=>{const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=release;begin();o.f()}}/> }
 export function InlineSpread() { return <div {...{a:1}} key={begin()} title={release()}/>; }
+export function BothOrders() { return <div title={begin()} key={release()}/>; }
+export function Captured() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,Symbol.iterator,{value:fresh});const done=o["\0symbol"];begin();done()}}/> }
+export function Protected() { begin(); try { return <div/> } finally {release()} }
 "#,
     );
-    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13, 14]);
+    // Even an intrinsic tag can fail during factory lookup before the
+    // first prop runs. A property read after acquisition can also throw.
+    // Capturing the method before acquisition avoids that exceptional path.
+    assert_eq!(lines, [3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]);
 }
 
 fn cleanup_lines(source: &str) -> Vec<u64> {
@@ -3667,8 +3690,75 @@ export function run(){Object.prototype.__defineGetter__('f',()=>fresh);Object.pr
 }
 
 #[test]
+fn implicit_prototype_aliases_and_descriptor_keys_can_intercept_assignments() {
+    for install in [
+        "Object.defineProperty(Object.prototype,key(),d)",
+        "Reflect.defineProperty(Object.prototype,key(),d)",
+        "Object.defineProperties(Object.prototype,{tag:{value:1},[key()]:d})",
+        "function set(p){Object.defineProperty(p,key(),d)}set(Object.prototype)",
+        "Function.prototype.call.bind(Function.prototype.call)(Object.defineProperty,null,Object.prototype,key(),d)",
+        "const p=Object.getPrototypeOf({});p.__defineGetter__('f',()=>fresh);p.__defineSetter__('f',()=>{})",
+        "const p=Reflect.getPrototypeOf({});p.__defineGetter__('f',()=>fresh);p.__defineSetter__('f',()=>{})",
+        "const p=({}).__proto__;p.__defineGetter__('f',()=>fresh);p.__defineSetter__('f',()=>{})",
+        "Object.defineProperty(({}).constructor.prototype,key(),d)",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}} function key() {{return "f"}}
+export function App() {{ return <button onClick={{()=>{{
+const d={{get(){{return fresh}},set(v){{}}}};{install};const o={{}};o.f=localGuard;o.f();save()
+}}}}/> }}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    let literal = r#"function stable(){} function fresh(){} function key(){return 'f'}
+export function run(){Object.defineProperty(Object.prototype,key(),{get(){return fresh}});
+const o={f:stable};o.f()}"#;
+    assert!(edges(literal, &[]).contains(&"stable Exact PointsTo".to_owned()));
+}
+
+#[test]
+fn getters_on_implicit_or_deep_prototypes_use_the_read_receiver() {
+    let deep = format!(
+        "const o={}{{get f(){{return this.l}}}}{};o.l=a",
+        "Object.create(".repeat(24),
+        ")".repeat(24)
+    );
+    for statement in [
+        "Object.defineProperty(Object.prototype,'f',{get(){return this.l}});const o={l:a}",
+        "Object.prototype.__defineGetter__('f',function(){return this.l});const o={l:a}",
+        "Object.defineProperty.call(null,Object.prototype,'f',{get(){return this.l}});const o={l:a}",
+        "const def=Object.defineProperty;def(Object.prototype,'f',{get(){return this.l}});const o={l:a}",
+        "Object.defineProperty(Object.prototype,'f',{value:a});const o={}",
+        "Object.prototype.f=a;const o={}",
+        "Object.defineProperties(Object.prototype,{[key()]:{get(){return this.l}}});const o={l:a}",
+        &deep,
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}} function key() {{return "f"}}
+export function App() {{ return <button onClick={{()=>{{
+const a=[localGuard,fresh];{statement};o.f.reverse();a[0]();save()
+}}}}/> }}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+}
+
+#[test]
 fn bound_forwarders_keep_receivers_inside_argument_lists() {
     for statement in [
+        "F.call.bind(F.call)(F.bind,Reflect.set,null)(a,0,fresh)",
+        "F.call.bind(F.call)(F.bind,Reflect.set,null,{},0,fresh)(a)",
+        "F.call.bind(F.call)(F.bind,Object.assign,null)(a,[fresh])",
+        "F.apply.bind(F.call)(F.bind,[Reflect.set,null])(a,0,fresh)",
+        "const k=0;Reflect.set.apply(null,{[k]:a,1:0,2:fresh,length:3})",
+        "let k=0;Reflect.apply(Reflect.set,null,{[k]:a,1:0,2:fresh,length:3})",
+        "const k=0;const args={1:0,2:fresh,length:3};args[k]=a;Reflect.set.apply(null,args)",
+        "const k=0;Reflect.set.apply(null,{get [k](){return a},1:0,2:fresh,length:3})",
+        "const k=0;Reflect.set.apply(null,{l:a,get [k](){return this.l},1:0,2:fresh,length:3})",
+        "const k=0;const {...q}={[k]:a,1:0,2:fresh,length:3};Reflect.set.apply(null,q)",
+        "const k=0;const l=Object.create({[k]:a});l[1]=0;l[2]=fresh;l.length=3;Reflect.set.apply(null,l)",
         "F.apply.bind(F.call)(Array.prototype.reverse,[a])",
         "const list=[a,[0,1,fresh]];F.apply.bind(F.apply)(Array.prototype.splice,list)",
         "const list=[a,0,1,fresh];F.apply.bind(F.call)(Array.prototype.splice,list)",
