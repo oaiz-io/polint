@@ -391,7 +391,13 @@ impl Renaming<'_, '_> {
                 base: self.var(*base),
                 field: field.clone(),
             },
-            FlowRow::Store { base, field, src } => FlowRow::Store {
+            FlowRow::Store {
+                base,
+                field,
+                src,
+                possible,
+            } => FlowRow::Store {
+                possible: *possible,
                 base: self.var(*base),
                 field: field.clone(),
                 src: self.var(*src),

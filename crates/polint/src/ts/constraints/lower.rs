@@ -259,6 +259,14 @@ fn flow_span(span: Span) -> FlowSpan {
     (span.start, span.end)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreKind {
+    Own,
+    Possible,
+    /// Synthetic slots and snapshot copies bypass the local field index.
+    Unindexed,
+}
+
 impl Lowerer<'_> {
     fn finish(mut self) -> TsValueFlows {
         let mut preamble = vec![
@@ -278,6 +286,7 @@ impl Lowerer<'_> {
         let replaces_exports = self.flows.rows.iter().any(|row| matches!(row, FlowRow::Store {base: FlowVar::Module, field, ..} if field.as_ref() == "exact:exports"));
         if self.flows.esm || !replaces_exports {
             preamble.push(FlowRow::Store {
+                possible: false,
                 base: FlowVar::Module,
                 field: "exact:exports".into(),
                 src: if self.flows.esm {
@@ -434,10 +443,14 @@ impl Lowerer<'_> {
         self.store(base, "$elements".into(), FlowVar::Open);
         // Keep this out of the literal index. An iterator override
         // does not imply that the receiver is an array.
-        self.emit_store(base, "$array".into(), FlowVar::Open, false);
+        self.emit_store(base, "$array".into(), FlowVar::Open, StoreKind::Unindexed);
     }
 
     fn store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar) {
+        self.store_value(base, field, src, StoreKind::Own);
+    }
+
+    fn store_value(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
         if !self.intrinsics.is_empty()
             && field.starts_with("exact:")
             && !self.intrinsic_fields.contains(&field)
@@ -457,11 +470,11 @@ impl Lowerer<'_> {
             self.open_iteration(base);
             self.sink(src);
         }
-        self.emit_store(base, field, src, true);
+        self.emit_store(base, field, src, kind);
     }
 
-    fn emit_store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, index: bool) {
-        if index {
+    fn emit_store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
+        if kind != StoreKind::Unindexed {
             self.field_sources
                 .entry(base)
                 .or_default()
@@ -472,9 +485,14 @@ impl Lowerer<'_> {
         let numeric = field
             .strip_prefix("exact:")
             .is_some_and(|key| key.parse::<usize>().is_ok());
-        self.flows.rows.push(FlowRow::Store { base, field, src });
+        self.flows.rows.push(FlowRow::Store {
+            base,
+            field,
+            src,
+            possible: kind == StoreKind::Possible,
+        });
         if numeric {
-            self.emit_store(base, "$elements".into(), src, index);
+            self.emit_store(base, "$elements".into(), src, kind);
         }
     }
 
@@ -1552,7 +1570,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar) {
+    fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar, kind: StoreKind) {
         // Reflect.set can invoke the inherited __proto__ setter, just
         // like assignment syntax. The new prototype can supply an iterator.
         if &*field == "exact:__proto__" {
@@ -1580,13 +1598,15 @@ impl Lowerer<'_> {
                 }
             }
         }
-        self.store(base, field, value);
+        self.store_value(base, field, value, kind);
     }
 
     fn write(&mut self, place: &Place, value: FlowVar) {
         match place {
             Place::Var(var) => self.copy(*var, value),
-            Place::Field { base, field } => self.write_field(*base, field.clone(), value),
+            Place::Field { base, field } => {
+                self.write_field(*base, field.clone(), value, StoreKind::Own)
+            }
             Place::UnknownField { base, computed } => {
                 // A function installed under a key the rows cannot name is
                 // still a method of the object: kept under a field no read
@@ -1596,6 +1616,7 @@ impl Lowerer<'_> {
                 // may copy or close.
                 if *computed && matches!(value, FlowVar::Function(_)) {
                     self.flows.rows.push(FlowRow::Store {
+                        possible: true,
                         base: *base,
                         field: KEYED_MEMBER.into(),
                         src: value,
@@ -1869,7 +1890,7 @@ impl Lowerer<'_> {
                             MemberExpression::PrivateFieldExpression(_) => None,
                         };
                         if let Some(field) = field {
-                            self.write_field(base, field, FlowVar::Open);
+                            self.write_field(base, field, FlowVar::Open, StoreKind::Possible);
                         } else {
                             self.rewrite(base);
                         }

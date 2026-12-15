@@ -140,6 +140,9 @@ pub(crate) enum FlowRow {
     },
     /// `field` of the objects of `base` holds every value of `src`.
     Store {
+        /// A later write can leave an inherited property visible at
+        /// an earlier read. An initializer establishes an own property.
+        possible: bool,
         base: FlowVar,
         field: Box<str>,
         src: FlowVar,

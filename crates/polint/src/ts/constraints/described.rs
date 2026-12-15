@@ -1192,7 +1192,12 @@ impl<'a> Solve<'a> {
                             require,
                         });
                     }
-                    FlowRow::Store { base, field, src } => {
+                    FlowRow::Store {
+                        base,
+                        field,
+                        src,
+                        possible,
+                    } => {
                         read.insert(*base);
                         read.insert(*src);
                         let direct = matches!(base, FlowVar::Temp(_));
@@ -1203,14 +1208,14 @@ impl<'a> Solve<'a> {
                         );
                         // Before propagation the allocating temporary holds
                         // its own token. Copies into aliases have not run.
-                        if direct && self.numeric[field] {
+                        if direct && !possible && self.numeric[field] {
                             self.initial_indices
                                 .extend(self.sets[base].iter().map(|token| (token, field)));
                         }
                         self.stores_by_base[base].push(Store {
                             src,
                             field,
-                            possible: (!direct || src == open) && !self.internal[field],
+                            possible: *possible && !self.internal[field],
                         });
                     }
                 }
@@ -2958,16 +2963,19 @@ mod tests {
                 object: FlowObject::Site(INNER_PROTO),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(3),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(2),
                 field: "$proto".into(),
                 src: FlowVar::Local(3),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:next".into(),
                 src: FlowVar::Local(2),
@@ -2977,6 +2985,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
@@ -3023,11 +3032,13 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:self".into(),
                 src: FlowVar::Local(1),
@@ -3038,6 +3049,7 @@ mod tests {
                 field: "exact:self".into(),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Temp(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -3080,16 +3092,19 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "$proto".into(),
                 src: FlowVar::Local(0),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -3192,6 +3207,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -3224,6 +3240,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(F),
@@ -3245,6 +3262,7 @@ mod tests {
                 object: FlowObject::Site(PROTO),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -3254,6 +3272,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
@@ -3296,11 +3315,13 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -3405,6 +3426,7 @@ mod tests {
                     object: FlowObject::Exports,
                 },
                 FlowRow::Store {
+                    possible: false,
                     base: FlowVar::Exports,
                     field: "exact:F".into(),
                     src: FlowVar::Function(F),
@@ -3415,6 +3437,7 @@ mod tests {
                     field: "exact:prototype".into(),
                 },
                 FlowRow::Store {
+                    possible: false,
                     base: FlowVar::Temp(1),
                     field: "exact:run".into(),
                     src: FlowVar::Function(G),

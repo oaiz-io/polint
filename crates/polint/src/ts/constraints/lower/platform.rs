@@ -610,7 +610,7 @@ impl Lowerer<'_> {
                     // A Reflect.set may run after a read, invoke a setter,
                     // or fail. Its candidate is not a definite own field.
                     self.rewrite(target);
-                    self.write_field(target, field, arg(2));
+                    self.write_field(target, field, arg(2), StoreKind::Possible);
                 } else {
                     self.rewrite(target);
                     self.sink(arg(2));
@@ -623,17 +623,24 @@ impl Lowerer<'_> {
                     } else {
                         format!("exact:{property}")
                     };
-                    self.define_descriptor(site, model, arg(0), &field, arg(2));
+                    self.define_descriptor(
+                        site,
+                        model,
+                        arg(0),
+                        &field,
+                        arg(2),
+                        StoreKind::Possible,
+                    );
                 } else {
                     self.rewrite(arg(0));
                     self.sink(arg(2));
                 }
             }
             Some(Operation::DefineProperties | Operation::Create) => {
-                let target = if matches!(method.operation, Some(Operation::Create)) {
-                    result
+                let (target, kind) = if matches!(method.operation, Some(Operation::Create)) {
+                    (result, StoreKind::Own)
                 } else {
-                    arg(0)
+                    (arg(0), StoreKind::Possible)
                 };
                 let descriptors = self.known_fields(arg(1));
                 if descriptors.is_empty() && arg(1) != FlowVar::Prim {
@@ -641,7 +648,7 @@ impl Lowerer<'_> {
                 }
                 for (field, values) in descriptors {
                     for value in values {
-                        self.define_descriptor(site, model, target, &field, value);
+                        self.define_descriptor(site, model, target, &field, value, kind);
                     }
                 }
             }
@@ -988,7 +995,7 @@ impl Lowerer<'_> {
             // Array insertion can create enumerable numeric keys with
             // unknown positions. A spread can copy those values too.
             let elements = self.load(source, "$elements".into());
-            self.emit_store(target, "$elements".into(), elements, false);
+            self.emit_store(target, "$elements".into(), elements, StoreKind::Unindexed);
         }
         for (field, values) in fields {
             if field.starts_with("exact:") {
@@ -999,9 +1006,9 @@ impl Lowerer<'_> {
                 for value in values {
                     if seen.insert(value) {
                         if snapshot {
-                            self.emit_store(target, field.clone(), value, false);
+                            self.emit_store(target, field.clone(), value, StoreKind::Unindexed);
                         } else {
-                            self.write_field(target, field.clone(), value);
+                            self.write_field(target, field.clone(), value, StoreKind::Possible);
                         }
                     }
                 }
@@ -1017,11 +1024,12 @@ impl Lowerer<'_> {
         target: FlowVar,
         field: &str,
         descriptor: FlowVar,
+        kind: StoreKind,
     ) {
         let fields = self.known_fields(descriptor);
         if let Some(values) = fields.get("exact:value") {
             for value in values {
-                self.write_field(target, field.into(), *value);
+                self.write_field(target, field.into(), *value, kind);
             }
         }
         if let Some(getters) = fields.get("exact:get") {

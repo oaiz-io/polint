@@ -677,7 +677,9 @@ impl FileProjection<'_, '_> {
                     base: self.var(*base, false),
                     field: field.to_string(),
                 },
-                FlowRow::Store { base, field, src } => ConstraintKind::FieldStore {
+                FlowRow::Store {
+                    base, field, src, ..
+                } => ConstraintKind::FieldStore {
                     base: self.var(*base, false),
                     field: field.to_string(),
                     src: self.var(*src, false),
