@@ -2654,3 +2654,74 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         ]
     );
 }
+
+#[test]
+fn deleting_an_own_method_can_expose_a_different_target() {
+    let calls = edges(
+        r#"function direct() {} function computed() {} function optional() {}
+function reflected() {} function stable() {} function inherited() {}
+export function App() { return <button onClick={()=>{
+    const a={run:direct}; delete a.run; Object.setPrototypeOf(a,{run:inherited}); a.run();
+    const b={run:computed}; delete b["run"]; b.run();
+    const c={run:optional}; delete c?.run; c.run();
+    const d={run:reflected}; const remove=Reflect.deleteProperty; remove(d,"run"); d.run();
+    const e={run:stable}; e.run();
+}}/>; }"#,
+        &[],
+    );
+    for name in ["direct", "computed", "optional", "reflected"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn named_default_declarations_keep_their_live_export_binding() {
+    let calls = edges(
+        r#"import fn, {swap} from "./functions";
+import C, {replace} from "./classes";
+import fixed from "./fixed";
+export function App() { return <button onClick={()=>{
+    swap(); fn(); replace(); new C(); fixed();
+}}/>; }"#,
+        &[
+            (
+                "functions.js",
+                "export default function original(){} function replacement(){} export function swap(){original=replacement;}",
+            ),
+            (
+                "classes.js",
+                "export default class Initial{} class Later{} export function replace(){Initial=Later;}",
+            ),
+            ("fixed.js", "export default function unchanged(){}"),
+        ],
+    );
+    for name in ["original", "replacement", "Initial", "Later"] {
+        assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+    assert!(
+        calls.contains(&"unchanged Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+}

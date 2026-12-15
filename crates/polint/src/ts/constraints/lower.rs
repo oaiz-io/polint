@@ -1255,11 +1255,19 @@ impl Lowerer<'_> {
             }
             ModuleDeclaration::TSNamespaceExportDeclaration(_) => {}
             ModuleDeclaration::ExportDefaultDeclaration(declaration) => {
+                // A named default declaration exports its live binding.
+                // Reassigning it can change what an importer calls.
                 let value = match &declaration.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
-                        self.function_declaration(function)
+                        let value = self.function_declaration(function);
+                        self.binding_local(function.id.as_ref().and_then(|id| id.symbol_id.get()))
+                            .unwrap_or(value)
                     }
-                    ExportDefaultDeclarationKind::ClassDeclaration(class) => self.class(class),
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        let value = self.class(class);
+                        self.binding_local(class.id.as_ref().and_then(|id| id.symbol_id.get()))
+                            .unwrap_or(value)
+                    }
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => FlowVar::Prim,
                     kind => kind
                         .as_expression()
@@ -1849,24 +1857,19 @@ impl Lowerer<'_> {
                     FlowVar::Prim
                 }
                 UnaryOperator::Delete => {
-                    match unary.argument.get_inner_expression() {
-                        Expression::ComputedMemberExpression(member) => {
-                            let base = self.expression(&member.object);
-                            self.sink(base);
+                    if let Some(member) = unary.argument.get_member_expr() {
+                        // Deleting an own field can expose an inherited one.
+                        // Evaluate its reference without reading the getter.
+                        let base = self.expression(member.object());
+                        self.rewrite(base);
+                        if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(member) =
+                            member
+                        {
                             let key = self.expression(&member.expression);
                             self.sink(key);
                         }
-                        Expression::StaticMemberExpression(member) => {
-                            let base = self.expression(&member.object);
-                            self.sink(base);
-                        }
-                        Expression::PrivateFieldExpression(member) => {
-                            let base = self.expression(&member.object);
-                            self.sink(base);
-                        }
-                        other => {
-                            self.expression(other);
-                        }
+                    } else {
+                        self.expression(&unary.argument);
                     }
                     FlowVar::Prim
                 }

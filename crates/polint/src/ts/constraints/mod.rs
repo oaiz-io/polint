@@ -108,6 +108,7 @@ impl Intrinsic {
             {
                 Intrinsic::PropertyWrite
             }
+            "exact:deleteProperty" if has(Intrinsic::Reflect) => Intrinsic::PropertyWrite,
             "exact:set" if has(Intrinsic::Reflect) => Intrinsic::Set,
             "exact:apply" if has(Intrinsic::Reflect) => Intrinsic::ReflectApply,
             _ => return None,

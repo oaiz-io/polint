@@ -221,7 +221,9 @@ only letters, numbers, `_`, `-`, `$` or single dots. Names with spaces,
 percent signs or consecutive dots do not receive package labels.
 The engine follows aliases and statically
 named properties through the value flows it can see. Relative files resolved within the
-analysis retain their local targets.
+analysis retain their local targets. A named default function or class
+declaration exports a live binding. If the defining module reassigns it,
+an imported call can have both the original and the replacement as candidates.
 
 These edges have `Conservative` precision and the `Syntactic` algorithm.
 The named external edge replaces the local import symbol at that site.
@@ -269,6 +271,9 @@ through `call` or `apply` can lose its model. A platform callback such as
 Passing query options directly can preserve a callback that spreading
 the same imported object loses. An alias of a timer or a qualified
 access such as `window.setTimeout` can miss the scheduling model.
+Promise handlers are recognized by method name. An unrelated `then`,
+`catch` or `finally` method can add a conservative callback candidate,
+including on the result of a locally defined `Promise.resolve`.
 For a recognized timer, a stored spread can supply both the delay and
 callback arguments. Binding its elements to possible parameter positions
 is heuristic, as with other calls through a spread.
@@ -367,6 +372,9 @@ from target selection. For example, binding the target and key of
 A possible write can occur after a read or fail against a non-writable
 property. A read on a rewritten object can therefore retain both the
 candidate own property and an inherited method.
+Deleting a property with `delete` or `Reflect.deleteProperty` can expose
+an inherited method. This can also make reads of unrelated properties on
+the same receiver conservative.
 
 An object spread copies each known field source once per snapshot,
 including preceding writes through local binding aliases. A function
