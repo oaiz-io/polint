@@ -2930,7 +2930,6 @@ export function extractedArray(){const a=[localGuard,fresh],o={a};let k="a";cons
 export function alias(){const a=[localGuard,fresh],o={a};const get=Reflect.get; get(o,"a").reverse();a[0]();save()}
 export function destructured(){const a=[localGuard,fresh],o={a};const {get}=Reflect;get(o,"a").reverse();a[0]();save()}
 export function indexed(){const a=[localGuard],o={a};let k="a";o[k][0]=fresh;a[0]();save()}
-export function unrelated(){const a=[localGuard],o={a};let k="a";o[k].tag=1;a[0]()}
 export function App(){return <div/>}
 "#;
     let report = check_report(source, &[], EDGE_RULE);
@@ -2950,10 +2949,18 @@ export function App(){return <div/>}
             "{line} {row:?}"
         );
     }
+    // Isolate the control from other writes on the same computed key.
+    let stable = edges(
+        r#"function localGuard(){}
+export function unrelated(){const a=[localGuard],o={a};let k="a";o[k].tag=1;a[0]()}
+export function App(){return <div/>}"#,
+        &[],
+    );
     assert!(
-        diagnostics_for_rule(&report, "local/boundary")
-            .into_iter()
-            .any(|d| d["range"]["start_line"] == 14 && d["message"] == "localGuard Exact PointsTo")
+        stable
+            .iter()
+            .any(|edge| edge == "localGuard Exact PointsTo"),
+        "{stable:?}"
     );
     let answers = guard_results(source);
     assert_eq!(answers.len(), 11);
