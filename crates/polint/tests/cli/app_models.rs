@@ -3589,6 +3589,13 @@ const a=[localGuard,fresh];{statement};a[0]();save()
         "const o={get w(){return Reflect.set}};const d=Object.getOwnPropertyDescriptors(o);const f=Reflect.apply;f(d.w.get,o,[])({},0,fresh,a)",
         "const o={get w(){return Reflect.set}};let k='x';const v=({x:o})[k];Object.getOwnPropertyDescriptors(v).w.get()({},0,fresh,a)",
         "const o={set w(v){return Reflect.set}};o.__lookupSetter__('w')()({},0,fresh,a)",
+        "const d=Object.getOwnPropertyDescriptors({get w(){return this.x}});let k='get';d.w[k].call({x:a}).reverse()",
+        "const d=Object.getOwnPropertyDescriptors({set w(v){v.reverse()}});let k='set';d.w[k](a)",
+        "const d=Object.getOwnPropertyDescriptors({get w(){return {s:Reflect.set}}});let k='get';d.w[k]().s({},0,fresh,a)",
+        "const d=Object.getOwnPropertyDescriptors({get w(){return a}});Object.create(null,d).w.reverse()",
+        "let k='d';const d=Object.getOwnPropertyDescriptors(Object.defineProperty({},'w',{get:Reflect.set}));({d})[k].w.get({},0,fresh,a)",
+        "let k='d';const d=Object.getOwnPropertyDescriptors(Object.defineProperty({},'w',{get:Array.prototype.reverse}));({d})[k].w.get.call(a)",
+        "let k='d';const d=Object.getOwnPropertyDescriptors({get w(){return Reflect.set}});({d})[k].w.get()({},0,fresh,a)",
     ] {
         let row = edges(&handler(statement), &[]);
         assert!(
@@ -3600,6 +3607,8 @@ const a=[localGuard,fresh];{statement};a[0]();save()
     for statement in [
         "const o={get w(){return Reflect.set}};Object.getOwnPropertyDescriptors(o).w.get()",
         "const o={get w(){return Reflect.set}};Object.getOwnPropertyDescriptors(o).w.get()({},0,fresh,[])",
+        "const d=Object.getOwnPropertyDescriptors({get w(){return this.x}});let k='get';d.w[k].call({x:[]}).reverse()",
+        "let k='d';const d=Object.getOwnPropertyDescriptors({get w(){return Reflect.set}});({d})[k].w.get()({},0,fresh,[])",
     ] {
         let row = edges(&handler(statement), &[]);
         assert!(

@@ -636,6 +636,9 @@ struct Solve<'a> {
     /// Reads that may pick a writer from the receiver's element union.
     indexed_reads: Vec<(Tok, usize, usize)>,
     indirect_reads: BTreeSet<(Tok, usize)>,
+    /// Computed extraction is a possible call, not evidence that an
+    /// accessor function belongs in every field the descriptor reaches.
+    accessor_effects: BTreeSet<(usize, usize)>,
     enumerated: HashSet<usize>,
     /// Source to destination of a shallow copy. Only subsequent reads
     /// through the copy can affect the original's nested objects.
@@ -773,6 +776,7 @@ impl<'a> Solve<'a> {
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
+            accessor_effects: BTreeSet::new(),
             enumerated: HashSet::new(),
             snapshot_copies: HashMap::new(),
             function_builtin: Vec::new(),
@@ -2511,14 +2515,11 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::DescriptorSource { target, plural } => {
-                        let source = self.var(file, target);
-                        if plural {
-                            Intrinsic::DescriptorMap(source)
-                        } else {
-                            Intrinsic::Descriptor(source)
-                        }
-                    }
+                    Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
+                        source: self.var(file, target),
+                        plural,
+                        projected: false,
+                    },
                     _ => kind,
                 };
                 pending.push((self.index[&(file, var)], kind));
@@ -2536,7 +2537,11 @@ impl<'a> Solve<'a> {
         let mut descriptor_copies = None;
         let mut accessor_reads = BTreeSet::new();
         let (dynamic, computed_receivers) = self.dynamic_sources();
+        let group = effects::read_groups(&dynamic);
+        let mut sent = HashSet::new();
         let reads_before = self.indirect_reads.len();
+        let effects_before = self.accessor_effects.len();
+        let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
         loop {
             let Some((node, kind)) = pending.pop() else {
                 if linked_binds {
@@ -2576,10 +2581,20 @@ impl<'a> Solve<'a> {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
-            if let Some(reads) = dynamic.get(node) {
-                pending.extend(reads.iter().map(|&dst| (dst, kind)));
+            if let Some(reads) = dynamic.get(node)
+                && (reads.len() < 2 || sent.insert((group[node], kind)))
+            {
+                let projected = match kind {
+                    Intrinsic::Descriptor { source, plural, .. } => Intrinsic::Descriptor {
+                        source,
+                        plural,
+                        projected: true,
+                    },
+                    _ => kind,
+                };
+                pending.extend(reads.iter().map(|&dst| (dst, projected)));
             }
-            if matches!(kind, Intrinsic::DescriptorMap(_) | Intrinsic::Descriptor(_)) {
+            if matches!(kind, Intrinsic::Descriptor { .. }) {
                 // A descriptor's fields can be read through a shallow copy
                 // or an inheriting object. Copy these field effects only:
                 // spreading a function does not copy its call behavior.
@@ -2606,28 +2621,47 @@ impl<'a> Solve<'a> {
                 // model. Their results can expose a mutator even when its
                 // source is a built-in prototype with no local heap slots.
                 let computed = matches!(field.as_ref(), DYNAMIC_VALUE | super::ENUMERATED_VALUE);
-                if let Intrinsic::DescriptorMap(source) = kind
-                    && (computed || !self.internal[load.field])
+                if let Intrinsic::Descriptor {
+                    source,
+                    plural,
+                    projected,
+                } = kind
                 {
-                    pending.push((load.dst, Intrinsic::Descriptor(source)));
-                }
-                if let Intrinsic::Descriptor(source) = kind {
-                    for (key, slot) in [
-                        ("exact:get", super::ANY_GETTER),
-                        ("exact:set", super::ANY_SETTER),
-                    ] {
-                        if computed || field.as_ref() == key {
+                    if plural {
+                        if computed || !self.internal[load.field] {
+                            pending.push((
+                                load.dst,
+                                Intrinsic::Descriptor {
+                                    source,
+                                    plural: false,
+                                    projected,
+                                },
+                            ));
+                        }
+                    } else {
+                        let accessor = match field.as_ref() {
+                            "exact:get" => Some(super::ANY_GETTER),
+                            "exact:set" => Some(super::ANY_SETTER),
+                            _ => None,
+                        };
+                        if computed || (projected && accessor.is_some()) {
+                            pending.push((load.dst, Intrinsic::ComputedAccessor(source)));
+                        } else if let Some(slot) = accessor {
                             accessor_reads.insert((source, load.dst, slot, false));
                         }
+                        // A built-in can itself be installed as a getter
+                        // or setter. It has no local body to follow when
+                        // the descriptor came through a computed read.
+                        if computed
+                            || field.as_ref() == "exact:value"
+                            || (projected && accessor.is_some())
+                        {
+                            pending.push((load.dst, Intrinsic::ArrayMutation));
+                            pending.push((load.dst, Intrinsic::PropertyWrite));
+                            // Reflect.set can write to its fourth argument instead.
+                            pending.push((load.dst, Intrinsic::Set));
+                        }
                     }
-                }
-                if matches!(kind, Intrinsic::Descriptor(_))
-                    && (computed || field.as_ref() == "exact:value")
-                {
-                    pending.push((load.dst, Intrinsic::ArrayMutation));
-                    pending.push((load.dst, Intrinsic::PropertyWrite));
-                    // Reflect.set can write to its fourth argument instead.
-                    pending.push((load.dst, Intrinsic::Set));
                 }
                 // A stored bound method can escape before invocation.
                 // Keep its possible destinations even when the intrinsic
@@ -2707,13 +2741,16 @@ impl<'a> Solve<'a> {
                     }
                     Intrinsic::GetDescriptor | Intrinsic::GetDescriptors => {
                         for &source in call.candidates(0) {
-                            let descriptor = if kind == Intrinsic::GetDescriptors {
-                                Intrinsic::DescriptorMap(source)
-                            } else {
-                                Intrinsic::Descriptor(source)
+                            let descriptor = Intrinsic::Descriptor {
+                                source,
+                                plural: kind == Intrinsic::GetDescriptors,
+                                projected: false,
                             };
                             pending.push((call.result, descriptor));
                         }
+                    }
+                    Intrinsic::ComputedAccessor(source) => {
+                        computed_calls.entry(source).or_default().push(call);
                     }
                     Intrinsic::LookupGetter | Intrinsic::LookupSetter => {
                         if let Some(receiver) = call.receiver {
@@ -2875,6 +2912,33 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        // The effect relation already tracks projections from a computed
+        // value. Forward the invocation's receiver and return there too,
+        // without assigning a concrete callee to an unknown property.
+        for (source, calls) in computed_calls {
+            let aliases = computed_receivers
+                .get(&source)
+                .into_iter()
+                .flat_map(|values| values.values.iter());
+            let receivers = self.sets[source].iter().chain(aliases);
+            for (file, span) in self.accessor_functions(receivers) {
+                let ret = self.index.get(&(file, FlowVar::Return(span)));
+                let this = self.index.get(&(file, FlowVar::This(span)));
+                let param = self.index.get(&(file, FlowVar::Param(span, 0)));
+                for call in &calls {
+                    if let Some(&ret) = ret {
+                        self.accessor_effects.insert((ret, call.result));
+                    }
+                    if let (Some(receiver), Some(&this)) = (call.receiver, this) {
+                        self.accessor_effects.insert((receiver, this));
+                    }
+                    if let Some(&param) = param {
+                        self.accessor_effects
+                            .extend(call.candidates(0).iter().map(|&arg| (arg, param)));
+                    }
+                }
+            }
+        }
         // An indirect Reflect.get loses its key. A getter can return
         // either a field value or the receiver itself. Keep both effects
         // without merging every field into the value of the call.
@@ -2935,7 +2999,9 @@ impl<'a> Solve<'a> {
         self.link_getter_writes(&targets);
         self.link_descriptor_entries();
         self.link_snapshot_writes(&targets, &seen);
-        let changed = self.edges.len() != before || self.indirect_reads.len() != reads_before;
+        let changed = self.edges.len() != before
+            || self.indirect_reads.len() != reads_before
+            || self.accessor_effects.len() != effects_before;
         for node in targets {
             self.edge(node, self.sink);
             let tokens = self.sets[node].iter().collect::<Vec<_>>();
@@ -2951,6 +3017,27 @@ impl<'a> Solve<'a> {
             }
         }
         (changed, dynamic)
+    }
+
+    fn accessor_functions(
+        &self,
+        receivers: impl Iterator<Item = Tok>,
+    ) -> BTreeSet<(usize, FlowSpan)> {
+        let mut functions = BTreeSet::new();
+        for token in receivers {
+            for key in [super::ANY_GETTER, super::ANY_SETTER] {
+                if let Some(&field) = self.fields.get(key)
+                    && let Some(&slot) = self.slots.get(&(token, field))
+                {
+                    for value in self.sets[slot].iter() {
+                        if let Token::Function(file, span) = self.tokens[value as usize] {
+                            functions.insert((file as usize, span));
+                        }
+                    }
+                }
+            }
+        }
+        functions
     }
 
     /// Reading a descriptor returns the accessor itself. Only a later

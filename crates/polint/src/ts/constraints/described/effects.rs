@@ -89,6 +89,24 @@ impl Aliases {
     }
 }
 
+/// Many fields on the same objects feed identical computed reads. Forward
+/// each intrinsic to that set once, even if it occurs on multiple fields.
+/// A single destination costs less to enqueue directly than to group.
+pub(super) fn read_groups(dynamic: &[Vec<usize>]) -> Vec<usize> {
+    let mut groups = HashMap::<&[usize], usize>::new();
+    dynamic
+        .iter()
+        .enumerate()
+        .map(|(node, reads)| {
+            if reads.len() < 2 {
+                node
+            } else {
+                *groups.entry(reads).or_insert(node)
+            }
+        })
+        .collect()
+}
+
 struct Read {
     field: usize,
     dst: usize,
@@ -266,7 +284,7 @@ impl Solve<'_> {
                 }
             }
         }
-        if reads.is_empty() {
+        if reads.is_empty() && self.accessor_effects.is_empty() {
             return (Vec::new(), HashMap::new());
         }
         let mut dynamic = vec![Vec::new(); self.sets.len()];
@@ -274,6 +292,16 @@ impl Solve<'_> {
         let mut links = Links::default();
         let mut aliases = HashMap::<usize, Aliases>::new();
         let mut pending = VecDeque::new();
+        for &(src, dst) in &self.accessor_effects {
+            dynamic[src].push(dst);
+            if aliases
+                .entry(dst)
+                .or_default()
+                .extend(&self.sets[src], self.tokens.len())
+            {
+                pending.push_back(dst);
+            }
+        }
         let mut slots = Vec::new();
         let mut delta = Vec::new();
         loop {
@@ -350,6 +378,10 @@ impl Solve<'_> {
                     receivers,
                 });
             }
+        }
+        for reads in &mut dynamic {
+            reads.sort_unstable();
+            reads.dedup();
         }
         (dynamic, aliases)
     }

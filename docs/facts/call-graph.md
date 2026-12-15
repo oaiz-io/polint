@@ -361,7 +361,10 @@ mutation effects of another, even after copying or enumerating the map.
 Reading `get` or `set` on a descriptor can retrieve an accessor. Calling it
 can return a writer such as `Reflect.set` or an array mutator. The analysis
 considers the source object's possible accessors together, so even a
-different key can weaken a call. The legacy `__lookupGetter__` and
+different key can weaken a call. When a computed read supplies the
+descriptor or selects its accessor, the analysis tracks possible writes
+through the receiver, argument and return value. The accessor itself can
+remain unnamed at that call. The legacy `__lookupGetter__` and
 `__lookupSetter__` methods can also retrieve inherited accessors.
 For an extracted `Reflect.set`, the fourth argument can supply the receiver.
 A local alias of `Reflect.apply` can forward an accessor call and its result.

@@ -114,8 +114,15 @@ pub(crate) enum Intrinsic {
         target: FlowVar,
         plural: bool,
     },
-    DescriptorMap(usize),
-    Descriptor(usize),
+    /// The map (plural) and its entries have different fields. Once a
+    /// computed read supplies the descriptor, only its effects propagate.
+    Descriptor {
+        source: usize,
+        plural: bool,
+        projected: bool,
+    },
+    /// A possible accessor from a computed read of a descriptor or its fields.
+    ComputedAccessor(usize),
     LookupGetter,
     LookupSetter,
     /// Node supplying the target or receiver captured by Reflect.get.bind.
