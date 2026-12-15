@@ -2615,20 +2615,36 @@ mod tests {
         for i in 0..64 {
             source.push_str(&format!("a = {{...a, k{i}: f}};"));
         }
-        // Each read sees the 65 keys once, plus one open element. The
-        // detached snapshot must also retain all of its copied fields.
+        // A detached snapshot must retain its copied fields. Count the
+        // open element and the enumeration effect separately so neither
+        // can mask a missing field or a replayed snapshot.
         source.push_str("const b = {...a}; Object.values(a); Object.values(b);");
         let flows = lower(&source);
         assert!(flows.lowered);
-        let elements = flows
-            .rows
-            .iter()
-            .filter(|row| {
-                matches!(row,
-            FlowRow::Store { field, .. } if field.as_ref() == "$elements")
-            })
-            .count();
-        assert_eq!(elements, 2 * 66);
+        let mut effects = BTreeSet::new();
+        let (mut fields, mut open, mut enumerated) = (0, 0, 0);
+        for row in &flows.rows {
+            match row {
+                FlowRow::Load { field, dst, .. }
+                    if field.as_ref() == crate::ts::constraints::ENUMERATED_VALUE =>
+                {
+                    effects.insert(*dst);
+                }
+                FlowRow::Store { field, src, .. } if field.as_ref() == "$elements" => {
+                    if *src == FlowVar::Open {
+                        open += 1;
+                    } else if effects.contains(src) {
+                        enumerated += 1;
+                    } else {
+                        fields += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(fields, 2 * 65);
+        assert_eq!(open, 2);
+        assert_eq!(enumerated, 2);
     }
 
     #[test]
