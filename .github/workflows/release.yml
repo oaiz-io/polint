@@ -170,8 +170,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Ensure cross target std is installed
-        run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep release artifact build caches isolated from dry-run caches.
+          key: release-${{ matrix.target }}-${{ runner.arch }}
 
       - name: Build polint
         run: cargo build --locked --release -p polint --target ${{ matrix.target }}

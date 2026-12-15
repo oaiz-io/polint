@@ -81,9 +81,8 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Ensure cross target std is installed
-        run: rustup target add ${{ matrix.target }}
+        with:
+          key: dry-run-${{ matrix.target }}-${{ runner.arch }}
 
       - name: Build polint
         run: cargo build --locked --release -p polint --target ${{ matrix.target }}
