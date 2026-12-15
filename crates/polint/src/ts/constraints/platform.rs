@@ -89,6 +89,7 @@ pub(crate) enum Operation {
     Assign,
     DefineProperty,
     OwnDescriptor,
+    OwnDescriptors,
     GetProperty,
     SetProperty,
     SetPrototype,

@@ -623,22 +623,37 @@ impl Lowerer<'_> {
                 // Own numeric slots still answer direct indexed reads.
                 self.open_iteration(arg(0));
             }
-            Some(Operation::OwnDescriptor) => {
+            Some(Operation::OwnDescriptor | Operation::OwnDescriptors) => {
                 // Reading a descriptor can extract a built-in method
                 // without invoking an accessor. Preserve its effects when
                 // the caller later supplies a receiver via call or apply.
                 let target = arg(0);
+                let (descriptor, property) =
+                    if matches!(method.operation, Some(Operation::OwnDescriptors)) {
+                        // The map includes non-enumerable properties such as
+                        // built-in methods. Any key can select a descriptor.
+                        // Keep the map and its contents as distinct objects.
+                        let entry = self.temp();
+                        self.flows.rows.push(FlowRow::Alloc {
+                            dst: entry,
+                            object: FlowObject::Site((site.0, site.0)),
+                        });
+                        self.keyed_member(result, entry);
+                        (entry, None)
+                    } else {
+                        (result, property)
+                    };
                 let data = match property {
                     Some(field) => {
                         for (getter, key) in [(true, "exact:get"), (false, "exact:set")] {
                             let accessor = self.load(target, accessor_field(getter, field));
-                            self.store(result, key.into(), accessor);
+                            self.store(descriptor, key.into(), accessor);
                         }
                         self.load(target, field.into())
                     }
                     None => self.dynamic_value(target),
                 };
-                self.store(result, "exact:value".into(), data);
+                self.store(descriptor, "exact:value".into(), data);
                 // A proxy can supply a descriptor of its own.
                 self.sink(target);
                 self.copy(result, FlowVar::Outside);

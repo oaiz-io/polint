@@ -354,6 +354,9 @@ mutators can also invalidate an indexed target when destructured, bound
 or invoked with an explicit receiver, including via `Reflect.apply`.
 This includes methods extracted from the `value` of an
 `Object.getOwnPropertyDescriptor` or `Reflect.getOwnPropertyDescriptor` result.
+For `Object.getOwnPropertyDescriptors`, the analysis groups the map's
+entries together. A method taken from one entry can therefore have the
+mutation effects of another, even after copying or enumerating the map.
 At `handlers[key]()`, reordering the array preserves known candidates.
 When the receiver may be several arrays, each can contribute candidates
 independently. An array with an unknown element or a value stored under
