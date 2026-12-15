@@ -2457,6 +2457,18 @@ impl<'a> Solve<'a> {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
+                // Aliased descriptor readers can bypass the direct platform
+                // model. Their results can expose a mutator even when its
+                // source is a built-in prototype with no local heap slots.
+                let computed = matches!(field.as_ref(), DYNAMIC_VALUE | super::ENUMERATED_VALUE);
+                if kind == Intrinsic::DescriptorMap && (computed || !self.internal[load.field]) {
+                    pending.push((load.dst, Intrinsic::Descriptor));
+                } else if kind == Intrinsic::Descriptor
+                    && (computed || field.as_ref() == "exact:value")
+                {
+                    pending.push((load.dst, Intrinsic::ArrayMutation));
+                    pending.push((load.dst, Intrinsic::PropertyWrite));
+                }
                 // A stored bound method can escape before invocation.
                 // Keep its possible destinations even when the intrinsic
                 // is discovered only through a heap load.
@@ -2524,6 +2536,10 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::ReflectApply => applied.push(call),
+                    Intrinsic::GetDescriptor => pending.push((call.result, Intrinsic::Descriptor)),
+                    Intrinsic::GetDescriptors => {
+                        pending.push((call.result, Intrinsic::DescriptorMap))
+                    }
                     Intrinsic::ReflectGet => {
                         for &src in call.candidates(0).iter().chain(call.candidates(2)) {
                             reflective_reads.insert((src, call.result));

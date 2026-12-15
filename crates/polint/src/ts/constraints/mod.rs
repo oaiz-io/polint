@@ -100,6 +100,10 @@ pub(crate) enum Intrinsic {
     SetReceiver(usize),
     ReflectApply,
     ReflectGet,
+    GetDescriptor,
+    GetDescriptors,
+    DescriptorMap,
+    Descriptor,
     /// Node supplying the target or receiver captured by Reflect.get.bind.
     BoundGet(usize),
     Call,
@@ -113,6 +117,14 @@ impl Intrinsic {
         Some(match field {
             "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
             "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
+            "exact:getOwnPropertyDescriptors" if has(Intrinsic::Object) => {
+                Intrinsic::GetDescriptors
+            }
+            "exact:getOwnPropertyDescriptor"
+                if has(Intrinsic::Object) || has(Intrinsic::Reflect) =>
+            {
+                Intrinsic::GetDescriptor
+            }
             "exact:assign" | "exact:defineProperties" if has(Intrinsic::Object) => {
                 Intrinsic::PropertyWrite
             }
