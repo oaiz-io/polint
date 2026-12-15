@@ -186,12 +186,50 @@ impl Solve<'_> {
                 Some((field, self.fields.get(key).copied()))
             })
             .collect::<HashMap<_, _>>();
+
+        // One computed descriptor can supply many functions. Join the
+        // assignments once per source before forwarding to each setter.
+        // Expanding every (owner, function, assignment) combination can
+        // make a single unknown property dominate the whole solve.
+        if self.setter_inputs.is_empty() {
+            let sources = self
+                .stores_by_base
+                .iter()
+                .flatten()
+                .filter(|store| keys.contains_key(&store.field))
+                .map(|store| store.src)
+                .collect::<BTreeSet<_>>();
+            for src in sources {
+                let inputs = (self.node(None), self.node(None));
+                self.setter_inputs.insert(src, inputs);
+            }
+        }
         let receivers = |base: usize| {
             self.sets[base]
                 .iter()
                 .chain(aliases.get(&base).into_iter().flat_map(|a| a.values.iter()))
                 .filter(|&token| token > PRIM)
         };
+        let mut active = HashSet::new();
+        for (&src, &(this, value)) in &self.setter_inputs {
+            for token in receivers(src) {
+                let Token::Function(file, span) = self.tokens[token as usize] else {
+                    continue;
+                };
+                for (input, param) in [
+                    (this, FlowVar::This(span)),
+                    (value, FlowVar::Param(span, 0)),
+                ] {
+                    if let Some(&dst) = self.index.get(&(file as usize, param)) {
+                        self.accessor_effects.insert((input, dst));
+                        active.insert(src);
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
         let mut implicit = BTreeSet::new();
         let mut pending = Vec::new();
         for (base, stores) in self.stores_by_base.iter().enumerate() {
@@ -199,14 +237,13 @@ impl Solve<'_> {
                 let Some(&key) = keys.get(&store.field) else {
                     continue;
                 };
-                for token in receivers(store.src) {
-                    let Token::Function(file, span) = self.tokens[token as usize] else {
-                        continue;
-                    };
-                    let setter = (key, file as usize, span);
-                    if prototypes.contains(&base) {
-                        implicit.insert(setter);
-                    }
+                if !active.contains(&store.src) {
+                    continue;
+                }
+                let setter = (key, self.setter_inputs[&store.src]);
+                if prototypes.contains(&base) {
+                    implicit.insert(setter);
+                } else {
                     pending.extend(receivers(base).map(|receiver| (receiver, setter)));
                 }
             }
@@ -235,21 +272,15 @@ impl Solve<'_> {
                 let local = receivers(base)
                     .filter_map(|token| inherited.get(&token))
                     .flatten();
-                for &(key, file, span) in implicit.iter().chain(local) {
+                for &(key, (this, value)) in implicit.iter().chain(local) {
                     if store.field != self.keyed
                         && key != Some(self.keyed)
                         && key != Some(store.field)
                     {
                         continue;
                     }
-                    for (src, input) in [
-                        (base, FlowVar::This(span)),
-                        (store.src, FlowVar::Param(span, 0)),
-                    ] {
-                        if let Some(&dst) = self.index.get(&(file, input)) {
-                            self.accessor_effects.insert((src, dst));
-                        }
-                    }
+                    self.accessor_effects.insert((base, this));
+                    self.accessor_effects.insert((store.src, value));
                 }
             }
         }

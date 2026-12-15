@@ -3865,6 +3865,8 @@ fn inherited_setters_receive_the_written_value_and_the_actual_receiver() {
         "const o=Object.create({set x(v){this.a.reverse()}});o.a=a;o.x=0",
         "let k='x';const o=Object.create({set [k](v){v.reverse()}});o.x=a",
         "const p={};p.__defineSetter__('x',v=>v.reverse());const o=Object.create(p);o.x=a",
+        "const set=flag=>flag?v=>v.reverse():()=>{};const p={};Object.defineProperty(p,'x',{set:set(true)});const o=Object.create(p);o.x=[];o.x=a",
+        "const set=function(){this.items.reverse()};const p={};Object.defineProperty(p,'x',{set});const o=Object.create(p);o.items=a;o.x=0",
         "class C{set x(v){v.reverse()}}const o=new C();o.x=a",
         "Object.defineProperty(Object.prototype,'x',{set(v){v.reverse()}});const o={};o.x=a",
         "let k='x';Object.defineProperty(Object.prototype,k,{set(v){v.reverse()}});const o={};o.x=a",

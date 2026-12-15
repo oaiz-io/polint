@@ -640,6 +640,8 @@ struct Solve<'a> {
     /// Computed extraction is a possible call, not evidence that an
     /// accessor function belongs in every field the descriptor reaches.
     accessor_effects: BTreeSet<(usize, usize)>,
+    /// Each possible setter source shares one pair of input nodes.
+    setter_inputs: BTreeMap<usize, (usize, usize)>,
     /// Shared receiver and result nodes for each key on implicit prototypes.
     implicit_properties: BTreeMap<usize, (usize, usize)>,
     enumerated: HashSet<usize>,
@@ -780,6 +782,7 @@ impl<'a> Solve<'a> {
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
             accessor_effects: BTreeSet::new(),
+            setter_inputs: BTreeMap::new(),
             implicit_properties: BTreeMap::new(),
             enumerated: HashSet::new(),
             snapshot_copies: HashMap::new(),
