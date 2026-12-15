@@ -774,6 +774,20 @@ export class Brand { #p; test() { try { #p in null; localGuard(1); } catch {} sa
 }
 
 #[test]
+fn computed_assignment_keys_follow_the_source_and_earlier_reads() {
+    let source = r#"import { save } from "pkg";
+function localGuard(x: unknown) {}
+export function key() { let x; ({[localGuard(1)]:x}={}); save(); }
+export function nullish() { let x; try { ({[localGuard(1)]:x}=null); } catch {} save(); }
+export function earlier() { let x; try { ({x,[localGuard(1)]:x}={get x(){throw 1}}); } catch {} save(); }
+"#;
+    assert_eq!(
+        guard_results(source),
+        ["03 Covered", "04 Violation", "05 Violation"]
+    );
+}
+
+#[test]
 fn argument_evaluation_can_throw_before_a_guard_starts() {
     let calls = guard_results(
         r#"import { save } from "pkg";
@@ -968,6 +982,7 @@ export function Alias() { return <button onClick={()=>{const o={"\0symbol":relea
 export function Distinct() { return <button onClick={()=>{const o={"\0symbol":release};Object.defineProperty(o,Symbol.iterator,{value:fresh});begin();o["\0symbol"]()}}/> }
 export function Inherited() { return <button onClick={()=>{const a=[release,fresh],k="a",q=Object.create({get [k](){return this.x}});q.x=a;q.a.reverse();begin();a[0]()}}/> }
 export function Copied() { return <button onClick={()=>{const a=[release,fresh],k="a",{...r}={[k]:{get(){return this.x}}},q=Object.create(Object.create(null,r));q.x=a;q.a.reverse();begin();a[0]()}}/> }
+export function Readonly() { return <button onClick={()=>{const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=release;begin();o.f()}}/> }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -987,7 +1002,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         .into_iter()
         .map(|hit| hit["range"]["start_line"].as_u64().unwrap())
         .collect();
-    assert_eq!(lines, [5, 6, 7, 9, 11, 12]);
+    assert_eq!(lines, [5, 6, 7, 9, 11, 12, 13]);
 }
 
 #[test]
@@ -2894,10 +2909,14 @@ export function method(){class C{run(){}} const o=new C(); o.run(); o.run=localG
 export function nested(){const o=Object.create({run:original});function install(){o.run=localGuard}o.run();install();save()}
 export function parameter(){const o=Object.create({run:original});function install(t){t.run=localGuard}o.run();install(o);save()}
 export function reader(){const o=Object.create({run:original});read(o);o.run=localGuard;function read(t){t.run()}}
+export function readonly(){return <button onClick={()=>{const o=Object.create(Object.create(null,{run:{value:original}}));o.run=localGuard;o.run();save()}}/>}
+export function frozen(){const o=Object.create(Object.freeze({run:original}));o.run=localGuard;o.run();save()}
+export function defined(){const o=Object.create(Object.defineProperty({},'run',{value:original}));o.run=localGuard;o.run();save()}
+export function writable(){const p={run:original};const o=Object.create(p);o.run=localGuard;o.run();save()}
 export function App(){return <div/>}
 "#;
     let report = check_report(source, &[], EDGE_RULE);
-    for line in 3..=10 {
+    for line in 3..=13 {
         let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
             .into_iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -2928,7 +2947,11 @@ export function App(){return <div/>}
             "06 Unknown",
             "07 Unknown",
             "08 Unknown",
-            "09 Unknown"
+            "09 Unknown",
+            "11 Unknown",
+            "12 Unknown",
+            "13 Unknown",
+            "14 Covered",
         ]
     );
 }
@@ -3176,6 +3199,10 @@ export function local(){const o={};o.e=guard(1);if(o.e!=null)return;checked()}
 export function setter(){const o={set e(v){}};o.e=guard(1);if(o.e!=null)return;checked()}
 export function alias(){const o={},p=o;o.e=guard(1);p.e=null;if(o.e!=null)return;checked()}
 export function ignored(){const o={};o.e=guard(1);if(o.other!=null)return;checked()}
+export function optionalTest(){const o={};o.e=guard(1);if(o?.e!=null)return;checked()}
+export function optionalKey(){const o={};o.e=guard(1);if(o?.["e"]!=null)return;checked()}
+export function optionalOther(){const o={};o.e=guard(1);if(o?.other!=null)return;checked()}
+export function readonly(){return <button onClick={()=>{const x=1;const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=guard;const e=o.f(x);op(x);if(e!=null)return;checked()}}/>}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3249,6 +3276,11 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "46 Unknown",
             "47 Unknown",
             "48 Violation",
+            "49 Unknown",
+            "50 Unknown",
+            "51 Violation",
+            "52 Unknown",
+            "52 Unknown",
         ]
     );
 }
@@ -3483,6 +3515,19 @@ fn copied_computed_properties_and_forwarded_mutators_keep_aliases() {
         "const mk=d=>Object.defineProperty({},'a',d);mk({value:a}).a.reverse()",
         "const mk=d=>Object.defineProperty({},'a',d);mk({get(){return a}}).a.reverse()",
         "const d={value:a};const {...r}=d;Object.defineProperty({},'a',r).a.reverse()",
+        "Object.create(null,{x:{get get(){return ()=>a}}}).x.reverse()",
+        "const {...d}={x:{get get(){return ()=>a}}};Object.create(null,d).x.reverse()",
+        "Object.create(null,{x:Object.create({get get(){return ()=>a}})}).x.reverse()",
+        "const q=Object.create(null,{link:{get get(){return function(){return this.x}}}});q.x=a;q.link.reverse()",
+        "Object.defineProperty({},'x',{get get(){return ()=>a}}).x.reverse()",
+        "Object.defineProperties({},{x:{get get(){return ()=>a}}}).x.reverse()",
+        "Function.prototype.bind.call(a.reverse,a)()",
+        "Function.prototype.bind.apply(a.reverse,[a])()",
+        "Reflect.apply(Function.prototype.bind,a.reverse,[a])()",
+        "const f=Function.prototype.call.bind(Function.prototype.bind);f(a.reverse,a)()",
+        "const f=Function.prototype.bind.call(Reflect.set,null,{},0,fresh);f(a)",
+        "const d=Object.getOwnPropertyDescriptors(Reflect);const f=Function.prototype.bind.call(d.set.value,null);const args=[{},0,fresh,a];f(...args)",
+        "const f=Function.prototype.bind.call(Object.assign,null);f(a,[fresh])",
         "Reflect.apply(Function.prototype.call,Array.prototype.reverse,[a])",
         "Reflect.apply(Function.prototype.apply,Array.prototype.reverse,[a,[]])",
         "Reflect.apply(Function.prototype.apply,Array.prototype.reverse,[a])",

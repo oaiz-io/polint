@@ -1985,48 +1985,6 @@ fn assignment_identifier<'a>(
     }
 }
 
-/// Destructuring can write enclosing bindings through the pattern itself,
-/// a computed key, or a conditional initializer. Record possible writes
-/// without treating a default expression as an unconditional call.
-fn assignment_bindings(
-    target: &oxc_ast::ast::AssignmentTarget<'_>,
-    visit: &mut impl FnMut(&IdentifierReference<'_>),
-) {
-    use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, SimpleAssignmentTarget};
-    use oxc_ast_visit::{Visit, walk};
-
-    struct Writes<F>(F);
-    impl<'a, F: FnMut(&IdentifierReference<'_>)> Visit<'a> for Writes<F> {
-        fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
-            if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
-                (self.0)(id);
-            } else {
-                let mut base = target
-                    .as_member_expression()
-                    .map(|member| member.object())
-                    .or_else(|| target.get_expression());
-                while let Some(expr) = base {
-                    if let Some(id) = expr.get_identifier_reference() {
-                        (self.0)(id);
-                    }
-                    base = expr.get_member_expr().map(|member| member.object());
-                }
-            }
-            walk::walk_simple_assignment_target(self, target);
-        }
-
-        fn visit_assignment_target_property_identifier(
-            &mut self,
-            property: &AssignmentTargetPropertyIdentifier<'a>,
-        ) {
-            (self.0)(&property.binding);
-            walk::walk_assignment_target_property_identifier(self, property);
-        }
-    }
-
-    Writes(visit).visit_assignment_target(target);
-}
-
 struct FunctionLowering<'source> {
     language: Language,
     file: FileId,
@@ -4267,6 +4225,63 @@ impl<'source> FunctionLowering<'source> {
         Some(shape)
     }
 
+    /// Destructuring can write enclosing bindings through the pattern itself,
+    /// a computed key, or a conditional initializer. Record possible writes
+    /// without treating a default expression as an unconditional call.
+    fn assignment_writes<'a, 'b>(
+        &'b self,
+        interner: &'b crate::internal_core::StableKeyInterner,
+        places: &'b mut PlaceTableBuilder,
+        operations: &'b mut Vec<OperationDraft>,
+    ) -> impl oxc_ast_visit::Visit<'a> + 'b {
+        use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, SimpleAssignmentTarget};
+        use oxc_ast_visit::{Visit, walk};
+
+        struct Writes<F>(F);
+        impl<'a, F: FnMut(&IdentifierReference<'_>)> Visit<'a> for Writes<F> {
+            fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                    (self.0)(id);
+                } else {
+                    let mut base = target
+                        .as_member_expression()
+                        .map(|member| member.object())
+                        .or_else(|| target.get_expression());
+                    while let Some(expr) = base {
+                        if let Some(id) = expr.get_identifier_reference() {
+                            (self.0)(id);
+                        }
+                        base = expr.get_member_expr().map(|member| member.object());
+                    }
+                }
+                walk::walk_simple_assignment_target(self, target);
+            }
+
+            fn visit_assignment_target_property_identifier(
+                &mut self,
+                property: &AssignmentTargetPropertyIdentifier<'a>,
+            ) {
+                (self.0)(&property.binding);
+                walk::walk_assignment_target_property_identifier(self, property);
+            }
+        }
+
+        Writes(move |id: &IdentifierReference<'_>| {
+            if let Some(place) = self.lower_identifier(id.name.as_str(), places, true) {
+                self.push_assign(
+                    interner,
+                    operations,
+                    id.span,
+                    place.key,
+                    ValueDraft::Unknown {
+                        evidence: "destructured value".into(),
+                    },
+                    AssignMode::UnknownWrite,
+                );
+            }
+        })
+    }
+
     fn assignment_target_shape(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -4325,20 +4340,38 @@ impl<'source> FunctionLowering<'source> {
             oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(_)
             | oxc_ast::ast::AssignmentTarget::ArrayAssignmentTarget(_) => {
                 self.implicit_throw(interner, operations, target.span());
-                assignment_bindings(target, &mut |id| {
-                    if let Some(place) = self.lower_identifier(id.name.as_str(), places, true) {
-                        self.push_assign(
-                            interner,
-                            operations,
-                            id.span,
-                            place.key,
-                            ValueDraft::Unknown {
-                                evidence: "destructured value".into(),
-                            },
-                            AssignMode::UnknownWrite,
-                        );
+                // Computed keys run after the nullish check, in property
+                // order. Reading or assigning each selected property can
+                // throw before the next key is evaluated.
+                if let oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(object) = target {
+                    use oxc_ast::ast::AssignmentTargetProperty;
+                    for property in &object.properties {
+                        if let AssignmentTargetProperty::AssignmentTargetPropertyProperty(field) =
+                            property
+                            && field.computed
+                            && let Some(key) = field.name.as_expression()
+                        {
+                            self.lower_expression(
+                                interner,
+                                key,
+                                places,
+                                operations,
+                                unsupported,
+                                false,
+                            );
+                        }
+                        self.implicit_throw(interner, operations, property.span());
+                        self.assignment_writes(interner, places, operations)
+                            .visit_assignment_target_property(property);
                     }
-                });
+                    if let Some(rest) = &object.rest {
+                        self.assignment_writes(interner, places, operations)
+                            .visit_assignment_target_rest(rest);
+                    }
+                } else {
+                    self.assignment_writes(interner, places, operations)
+                        .visit_assignment_target(target);
+                }
                 self.push_unsupported(
                     interner,
                     operations,

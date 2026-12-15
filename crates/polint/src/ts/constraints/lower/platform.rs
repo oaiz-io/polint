@@ -119,7 +119,7 @@ impl Lowerer<'_> {
         self.intrinsics.insert(dst, kind);
     }
 
-    fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
+    pub(super) fn global_path(&mut self, expression: &Expression<'_>) -> Option<String> {
         match expression.get_inner_expression() {
             Expression::Identifier(reference) if self.reference_local(reference).is_none() => {
                 Some(reference.name.to_string())
@@ -1413,7 +1413,7 @@ fn static_length(expression: &Expression<'_>) -> Option<usize> {
 
 /// A direct literal cannot receive additional properties before the builtin
 /// consumes it. Aliases and partial shapes must retain an escape guard.
-fn literal_data_object(expression: &Expression<'_>) -> bool {
+pub(super) fn literal_data_object(expression: &Expression<'_>) -> bool {
     let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
         return false;
     };

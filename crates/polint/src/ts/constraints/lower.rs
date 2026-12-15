@@ -1004,7 +1004,8 @@ impl Lowerer<'_> {
             if self.aborted {
                 return;
             }
-            if let Some(local) = fresh.take()
+            let previous = fresh.take();
+            if let Some((local, _)) = previous
                 && let Statement::ExpressionStatement(expr) = statement
                 && let Expression::AssignmentExpression(assignment) =
                     expr.expression.get_inner_expression()
@@ -1029,30 +1030,32 @@ impl Lowerer<'_> {
                 );
                 continue;
             }
-            let start = self.flows.rows.len();
             self.statement(statement);
             if let Statement::VariableDeclaration(declaration) = statement
                 && declaration.kind == VariableDeclarationKind::Const
                 && let Some(last) = declaration.declarations.last()
                 && let BindingPattern::BindingIdentifier(id) = &last.id
                 && let Some(local) = self.binding_local(id.symbol_id.get())
-                && let [init @ .., FlowRow::Copy { dst, src }] = &self.flows.rows[start..]
-                && *dst == local
-                && matches!(src, FlowVar::Temp(_))
+                && let Some(init) = &last.init
             {
-                // A platform allocation such as Object.create passes
-                // through a separate result temporary. A join with any
-                // other value cannot establish a fresh receiver.
-                let allocation = match self.copy_sources.get(src).map(Vec::as_slice) {
-                    None => src,
-                    Some([only]) => only,
-                    Some(_) => continue,
-                };
-                if init
-                    .iter()
-                    .any(|row| matches!(row, FlowRow::Alloc {dst,..} if dst == allocation))
+                // Allocation alone does not make an inherited property
+                // writable. In non-strict code a failed assignment silently
+                // leaves the prototype method in place. Only recognize an
+                // immediately preceding literal before it can be frozen.
+                if platform::literal_data_object(init) {
+                    fresh = Some((local, true));
+                } else if let Expression::CallExpression(call) = init.get_inner_expression()
+                    && self.global_path(&call.callee).as_deref() == Some("Object.create")
+                    && let [arg] = call.arguments.as_slice()
+                    && let Some(parent) = arg.as_expression()
+                    && (matches!(parent.get_inner_expression(), Expression::NullLiteral(_))
+                        || platform::literal_data_object(parent)
+                        || matches!((previous, parent.get_inner_expression()),
+                            (Some((binding, true)), Expression::Identifier(reference))
+                            if declaration.declarations.len() == 1
+                            && self.reference_local(reference) == Some(binding)))
                 {
-                    fresh = Some(local);
+                    fresh = Some((local, false));
                 }
             }
         }

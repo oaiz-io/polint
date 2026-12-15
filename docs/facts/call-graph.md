@@ -408,7 +408,11 @@ candidate own property and an inherited method. This includes numeric
 keys supplied to `Object.defineProperty` and `Reflect.defineProperty`.
 An ordinary assignment in a branch, in a helper or after a read can
 also leave the inherited method visible. A direct method assignment
-immediately after a local allocation can establish an own method.
+immediately after a plain object literal can establish an own method.
+This also works for `Object.create` with a null prototype or a fresh
+literal containing only named data properties. A frozen prototype or a
+non-writable inherited property can cause assignment to fail silently
+in non-strict code. In those cases the graph keeps inherited candidates.
 An assignment to `__proto__` can change the prototype even immediately
 after allocation. Other assignments may retain extra inherited candidates.
 
@@ -438,10 +442,12 @@ inherited getter can read fields on its receiver. The analysis considers
 all known objects inheriting that getter, so a mutation through one
 receiver can weaken calls on another. A mutator can also be passed
 as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
-Binding `call` or `apply` can capture a mutator before its receiver is
-available. A later invocation can supply the array, even through a second
+Invoking `bind` through `call` or `Reflect.apply` can capture a mutator
+receiver or part of a property writer's argument list. Binding `call` or
+`apply` can capture a mutator before its receiver is available. A later invocation can supply the array, even through a second
 binding. For descriptor maps returned by helpers, passed as parameters or
-copied through object rest, the solver groups possible entries. A write
+copied through object rest, the solver groups possible entries. An
+accessor on a descriptor can itself supply the getter. A write
 through one property can therefore affect the precision of other properties.
 An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.

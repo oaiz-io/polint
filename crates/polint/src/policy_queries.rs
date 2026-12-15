@@ -1313,6 +1313,7 @@ fn checked_error_verdict(
             DefinitionReach::Elsewhere => {
                 if index.ts_spans.contains_key(&candidate.body)
                     && stored_guard_result(
+                        db,
                         &operations[..branch_position],
                         predicate,
                         result_place,
@@ -1480,11 +1481,23 @@ fn definition_reaching(
 /// writes that temporary through the reference. The test can observe
 /// the result, but a setter, conversion or alias can change the read.
 fn stored_guard_result(
+    db: &AnalysisDb,
     window: &[&MirOperation],
     predicate: PlaceId,
     result_place: PlaceId,
     site: CallSiteId,
 ) -> bool {
+    // An optional chain assigns either the property or undefined to
+    // the branch temporary. A possible match only prevents a false
+    // violation. It cannot prove the property still holds the result.
+    let reads = std::iter::once(predicate)
+        .chain(window.iter().filter_map(|op| {
+            let (dst, Some(MirValue::Place(source))) = assigned_place_and_value(op)? else {
+                return None;
+            };
+            (dst == predicate).then_some(*source)
+        }))
+        .collect::<Vec<_>>();
     // Both operations have the assignment span. Their stable IDs can
     // order either one first, so follow the temporary in either order.
     window.iter().any(|write| {
@@ -1496,13 +1509,33 @@ fn stored_guard_result(
         else {
             return false;
         };
-        place == predicate
+        reads.iter().any(|&read| same_js_property(db, read, place))
             && window.iter().any(|definition| {
                 definition.span == write.span
                     && writes_place(definition, temporary)
                     && classify_write(definition, result_place, site) == DefinitionReach::FromGuard
             })
     })
+}
+
+// A static string index and a dotted property select the same JS key.
+fn same_js_property(db: &AnalysisDb, read: PlaceId, written: PlaceId) -> bool {
+    if read == written {
+        return true;
+    }
+    let (Some(a), Some(b)) = (place_by_id(db, read), place_by_id(db, written)) else {
+        return false;
+    };
+    a.root == b.root
+        && a.projections.len() == b.projections.len()
+        && a.projections
+            .iter()
+            .zip(&b.projections)
+            .all(|(a, b)| match (a, b) {
+                (PlaceProjection::Property(x), PlaceProjection::IndexKnown(y))
+                | (PlaceProjection::IndexKnown(x), PlaceProjection::Property(y)) => x == y,
+                _ => a == b,
+            })
 }
 
 fn writes_place(operation: &MirOperation, place: PlaceId) -> bool {

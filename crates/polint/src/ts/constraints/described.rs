@@ -574,6 +574,32 @@ impl Call {
             _ => self.arguments.get(position..=position).unwrap_or_default(),
         }
     }
+
+    /// The first argument to bind supplies this. A destination supplied
+    /// after the bound prefix may instead come from a later invocation.
+    fn bind_destination(
+        &self,
+        start: usize,
+        position: usize,
+        targets: &mut BTreeSet<usize>,
+        pending: &mut Vec<(usize, Intrinsic)>,
+    ) {
+        targets.extend(self.candidates(start + 1 + position));
+        let prefix = self
+            .spread_from
+            .unwrap_or(self.arguments.len())
+            .saturating_sub(start + 1);
+        if let Some(remaining) = position.checked_sub(prefix) {
+            let first = if self.spread_from.is_some() {
+                0
+            } else {
+                remaining
+            };
+            for index in first..=remaining {
+                pending.push((self.result, Intrinsic::SetReceiver(index)));
+            }
+        }
+    }
 }
 
 struct Solve<'a> {
@@ -666,6 +692,8 @@ struct Solve<'a> {
     enumerated_value: usize,
     descriptor_entries: usize,
     descriptor_maps: Vec<(Tok, usize)>,
+    /// A descriptor's get and value fields can themselves be accessors.
+    descriptor_inputs: HashSet<usize>,
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
@@ -779,6 +807,7 @@ impl<'a> Solve<'a> {
             enumerated_value: 0,
             descriptor_entries: 0,
             descriptor_maps: Vec::new(),
+            descriptor_inputs: HashSet::new(),
             elements: 0,
             rewritten: 0,
             rewritten_objects: Vec::new(),
@@ -1281,6 +1310,12 @@ impl<'a> Solve<'a> {
                         }
                         if field == self.snapshot {
                             self.snapshot_copies.entry(src).or_default().push(base);
+                        }
+                        if self.getter[field]
+                            || field == self.descriptor_entries
+                            || field == self.keyed
+                        {
+                            self.descriptor_inputs.insert(src);
                         }
                         self.stores_by_base[base].push(Store {
                             src,
@@ -2494,13 +2529,49 @@ impl<'a> Solve<'a> {
         let mut array_targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
-        let mut forwarded = Vec::new();
+        let mut forwarded: Vec<(usize, &Call, usize)> = Vec::new();
+        let mut linked_binds = false;
+        let mut bindings = Vec::new();
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
         let mut accessor_reads = BTreeSet::new();
         let (dynamic, computed_receivers) = self.dynamic_sources();
         let reads_before = self.indirect_reads.len();
-        while let Some((node, kind)) = pending.pop() {
+        loop {
+            let Some((node, kind)) = pending.pop() else {
+                if linked_binds {
+                    break;
+                }
+                // A bound call can itself forward bind. Wait until both
+                // the forwarder and its method have reached the call.
+                linked_binds = true;
+                for &(forwarder, call, start) in &forwarded {
+                    if seen.contains(&(forwarder, Intrinsic::Bind)) {
+                        for &method in call.candidates(start) {
+                            bindings.push((method, call, start + 1));
+                        }
+                    }
+                }
+                // An indirect bind receives the method as this. It can
+                // capture a mutator receiver or part of a writer's prefix.
+                // Propagate only the remaining destination positions.
+                for (method, call, start) in bindings.drain(..) {
+                    if seen.contains(&(method, Intrinsic::ArrayMutation)) {
+                        array_targets.extend(call.candidates(start));
+                    }
+                    let set = seen.contains(&(method, Intrinsic::Set));
+                    let writer = seen.contains(&(method, Intrinsic::PropertyWrite));
+                    for position in 0..=3 {
+                        if position == 0 && (writer || set)
+                            || position == 3 && set
+                            || seen.contains(&(method, Intrinsic::SetReceiver(position)))
+                        {
+                            call.bind_destination(start, position, &mut targets, &mut pending);
+                        }
+                    }
+                }
+                continue;
+            };
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
             }
@@ -2589,25 +2660,7 @@ impl<'a> Solve<'a> {
                                         3
                                     }
                                 };
-                                // bind's first argument is thisArg. A later
-                                // invocation can supply the receiver after
-                                // any prefix bound here, even via a heap slot.
-                                targets.extend(call.candidates(position + 1));
-                                let prefix = call
-                                    .spread_from
-                                    .unwrap_or(call.arguments.len())
-                                    .saturating_sub(1);
-                                if prefix <= position {
-                                    let remaining = position - prefix;
-                                    let first = if call.spread_from.is_some() {
-                                        0
-                                    } else {
-                                        remaining
-                                    };
-                                    for offset in first..=remaining {
-                                        pending.push((call.result, Intrinsic::SetReceiver(offset)));
-                                    }
-                                }
+                                call.bind_destination(0, position, &mut targets, &mut pending);
                             }
                             _ => {}
                         }
@@ -2640,6 +2693,11 @@ impl<'a> Solve<'a> {
                     // bind can itself be invoked through call or Reflect.apply.
                     // Its first argument can become the method of a forwarder.
                     Intrinsic::Bind | Intrinsic::BoundBind => {
+                        if kind == Intrinsic::Bind
+                            && let Some(method) = call.receiver
+                        {
+                            bindings.push((method, call, 0));
+                        }
                         for &method in call.candidates(0) {
                             pending.push((call.result, Intrinsic::BoundForward(method)));
                         }
@@ -2967,6 +3025,7 @@ impl<'a> Solve<'a> {
                 || !self.accessors.contains_key(&load.field)
                 || !checked.insert((load.file, load.row))
                 || (self.calls_by_callee[load.dst].is_empty()
+                    && !self.descriptor_inputs.contains(&load.dst)
                     && !self.reaches_write(load.dst, targets))
             {
                 continue;

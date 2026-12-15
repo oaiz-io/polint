@@ -221,7 +221,8 @@ may read an old value. The query can also return `Unknown` when a closure
 or direct `eval` can replace the result before the test. This includes
 writes in case tests that appear after a default arm but run before it.
 For `o.e = guard(); if (o.e != null) return`, the query recognizes a
-possible test and answers `Unknown`. A property read can differ from the
+possible test and answers `Unknown`. This includes optional reads such as
+`o?.e` and `o?.["e"]`. A property read can differ from the
 assigned value because of a setter, conversion or write through an alias.
 This also applies to a local object initialized with `{}` because the
 analysis does not prove that the write creates an own data property.
