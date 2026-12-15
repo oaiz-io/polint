@@ -199,6 +199,12 @@ operation = "assign"
 returns = ["$param0"]
 
 [[methods]]
+names = ["global:Object.getOwnPropertyDescriptor", "global:Reflect.getOwnPropertyDescriptor"]
+allocate = "object"
+operation = "own_descriptor"
+returns = ["$result"]
+
+[[methods]]
 names = ["global:Reflect.get", "global:globalThis.Reflect.get"]
 operation = "get_property"
 returns = ["$result"]

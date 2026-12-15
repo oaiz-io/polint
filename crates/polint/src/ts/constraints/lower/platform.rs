@@ -623,6 +623,26 @@ impl Lowerer<'_> {
                 // Own numeric slots still answer direct indexed reads.
                 self.open_iteration(arg(0));
             }
+            Some(Operation::OwnDescriptor) => {
+                // Reading a descriptor can extract a built-in method
+                // without invoking an accessor. Preserve its effects when
+                // the caller later supplies a receiver via call or apply.
+                let target = arg(0);
+                let data = match property {
+                    Some(field) => {
+                        for (getter, key) in [(true, "exact:get"), (false, "exact:set")] {
+                            let accessor = self.load(target, accessor_field(getter, field));
+                            self.store(result, key.into(), accessor);
+                        }
+                        self.load(target, field.into())
+                    }
+                    None => self.dynamic_value(target),
+                };
+                self.store(result, "exact:value".into(), data);
+                // A proxy can supply a descriptor of its own.
+                self.sink(target);
+                self.copy(result, FlowVar::Outside);
+            }
             Some(Operation::GetProperty) => {
                 let read = self.property_read(site, arguments, property);
                 self.copy(result, read);
@@ -969,7 +989,10 @@ impl Lowerer<'_> {
                         .strip_prefix("exact:")
                         .is_some_and(|k| k.parse::<usize>().is_ok())
                 {
-                    self.store(receiver, key, elements);
+                    // This moves existing elements. Feeding the open
+                    // position back into the union would make a reorder
+                    // indistinguishable from inserting an unknown value.
+                    self.store_slot(receiver, key, elements, StoreKind::Own);
                 }
             }
         }

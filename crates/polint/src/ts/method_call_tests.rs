@@ -745,6 +745,36 @@ fn a_callee_read_from_an_array_of_known_functions_has_its_elements_as_candidates
     );
 }
 
+#[test]
+fn computed_calls_keep_known_handlers_after_reordering_or_a_join() {
+    let joined = r#"
+const source = { group: {} };
+for (const [, group] of Object.entries(source)) {
+  for (const [key] of Object.entries(group)) group[key] = source[key];
+}
+function low() {} function high() {}
+function choose(custom, name) {
+  const group = source[name];
+  if (custom) return [group.handler];
+  return [low, high];
+}
+const handlers = choose(Math.random() > 0.5, 'group');
+export function pick(key) { return handlers[key](); }
+"#;
+    let reordered = r#"
+function low() {} function high() {}
+const handlers = [low, high];
+const key = { toString() { handlers.reverse(); return "0"; } };
+handlers[key]();
+"#;
+    for source in [joined, reordered] {
+        assert_eq!(
+            served(source, "handlers[key]()"),
+            candidates(&["low", "high"])
+        );
+    }
+}
+
 const ARRAY_WITH_AN_UNKNOWN_ELEMENT: &str = r#"
 function low(value) { return value - 1; }
 function register(extra) {

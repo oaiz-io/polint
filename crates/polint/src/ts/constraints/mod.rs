@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// The field a call reads its callee `o[k]` through when the rows cannot
-/// fold `k`. It stands for the elements of `o` when `o` is an array the
-/// package alone holds and writes by name; it reads nothing otherwise.
+/// fold `k`. Known array elements remain candidates even if their order
+/// can change. The call stays open.
 pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 
 /// A computed value read used only to follow possible mutation effects.

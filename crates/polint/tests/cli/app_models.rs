@@ -3255,6 +3255,8 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
         "const b=mystery(a);b.fill(fresh)",
         "Array.prototype.reverse.call(mystery(a))",
         "Reflect.apply(Array.prototype.reverse,mystery(a),[])",
+        r#"Object.getOwnPropertyDescriptor(Array.prototype,"reverse").value.call(a)"#,
+        r#"const {value:move}=Reflect.getOwnPropertyDescriptor(Array.prototype,"reverse");Reflect.apply(move,a,[])"#,
         r#"Object.getOwnPropertyDescriptor(o,"a").value.reverse()"#,
         r#"let v="value";Object.getOwnPropertyDescriptor(o,"a")[v].reverse()"#,
         r#"let v="value";Object.getOwnPropertyDescriptor(o,"a")[v].length=0;a.push(fresh)"#,

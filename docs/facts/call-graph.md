@@ -352,6 +352,12 @@ can change the target of an indexed read through an alias. Writing to
 these reads open even when the new position is unknown. Recognized array
 mutators can also invalidate an indexed target when destructured, bound
 or invoked with an explicit receiver, including via `Reflect.apply`.
+This includes methods extracted from the `value` of an
+`Object.getOwnPropertyDescriptor` or `Reflect.getOwnPropertyDescriptor` result.
+At `handlers[key]()`, reordering the array preserves known candidates.
+When the receiver may be several arrays, each can contribute candidates
+independently. An array with an unknown element or a value stored under
+an unknown key can still contribute none. The call remains open.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
 destructuring. Changing an array's prototype through `Object.setPrototypeOf`

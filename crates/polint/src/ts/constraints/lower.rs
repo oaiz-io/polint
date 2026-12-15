@@ -497,6 +497,16 @@ impl Lowerer<'_> {
     }
 
     fn emit_store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
+        let numeric = field
+            .strip_prefix("exact:")
+            .is_some_and(|key| key.parse::<usize>().is_ok());
+        self.store_slot(base, field, src, kind);
+        if numeric {
+            self.store_slot(base, "$elements".into(), src, kind);
+        }
+    }
+
+    fn store_slot(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
         if kind != StoreKind::Unindexed {
             self.field_sources
                 .entry(base)
@@ -505,18 +515,12 @@ impl Lowerer<'_> {
                 .or_default()
                 .push(src);
         }
-        let numeric = field
-            .strip_prefix("exact:")
-            .is_some_and(|key| key.parse::<usize>().is_ok());
         self.flows.rows.push(FlowRow::Store {
             base,
             field,
             src,
             possible: kind == StoreKind::Possible,
         });
-        if numeric {
-            self.emit_store(base, "$elements".into(), src, kind);
-        }
     }
 
     fn local(&mut self, symbol: oxc_semantic::SymbolId) -> FlowVar {

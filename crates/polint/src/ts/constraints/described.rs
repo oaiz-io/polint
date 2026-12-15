@@ -82,9 +82,8 @@ pub(crate) struct Described {
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
     pub(crate) lookups: BTreeSet<(usize, Token)>,
-    /// Loads (by row) of a callee `o[k]` with an unfolded key, and each array
-    /// `o` may be that the package alone holds and writes by name: the load
-    /// reads its elements.
+    /// Loads (by row) of a callee `o[k]` with an unfolded key and each
+    /// possible array that contributes known candidates to the call.
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
     pub(crate) external: BTreeMap<usize, BTreeSet<(String, ExternalOrigin)>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
@@ -2911,11 +2910,9 @@ impl<'a> Solve<'a> {
         };
         let plain = self.plain_unknown_nodes(&dynamic);
         drop(dynamic);
-        // The elements are candidates of the callee when the package put
-        // only values the rows know into the array, by name. An array that
-        // holds an unknown value, or that the package writes under a key the
-        // rows cannot fold, may hold anything: its elements are no narrower
-        // than the unknown value the read already gives.
+        // Moving elements invalidates their positions, not the set of
+        // candidates of a computed call. Check the contents of each array
+        // independently, including stores through an unknown key.
         for file in 0..self.descriptions.len() {
             let reads = std::mem::take(&mut self.descriptions[file].element_reads);
             self.descriptions[file].element_reads = reads
@@ -2925,7 +2922,7 @@ impl<'a> Solve<'a> {
                     self.slots
                         .get(&(token, self.elements))
                         .is_some_and(|&slot| !self.sets[slot].contains(UNKNOWN))
-                        && !self.reads_rewritten(token)
+                        && !self.stored.contains(&(token, self.keyed))
                 })
                 .collect();
         }
