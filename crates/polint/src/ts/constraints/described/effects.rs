@@ -164,6 +164,97 @@ impl Links {
 }
 
 impl Solve<'_> {
+    /// An assignment can invoke a setter on the receiver or one of its
+    /// prototypes. Propagate both inputs for mutation effects only. A
+    /// setter on an implicit prototype has no allocation token, so it
+    /// can receive any assignment that matches its key.
+    pub(super) fn link_setter_writes(
+        &mut self,
+        prototypes: &BTreeSet<usize>,
+        aliases: &HashMap<usize, Aliases>,
+    ) {
+        use super::super::{ANY_SETTER, SETTER_PREFIX};
+        use super::{FlowVar, Token};
+        if !self.fields.contains_key(ANY_SETTER) {
+            return;
+        }
+        let keys = self
+            .fields
+            .iter()
+            .filter_map(|(name, &field)| {
+                let key = name.strip_prefix(SETTER_PREFIX)?;
+                Some((field, self.fields.get(key).copied()))
+            })
+            .collect::<HashMap<_, _>>();
+        let receivers = |base: usize| {
+            self.sets[base]
+                .iter()
+                .chain(aliases.get(&base).into_iter().flat_map(|a| a.values.iter()))
+                .filter(|&token| token > PRIM)
+        };
+        let mut implicit = BTreeSet::new();
+        let mut pending = Vec::new();
+        for (base, stores) in self.stores_by_base.iter().enumerate() {
+            for store in stores {
+                let Some(&key) = keys.get(&store.field) else {
+                    continue;
+                };
+                for token in receivers(store.src) {
+                    let Token::Function(file, span) = self.tokens[token as usize] else {
+                        continue;
+                    };
+                    let setter = (key, file as usize, span);
+                    if prototypes.contains(&base) {
+                        implicit.insert(setter);
+                    }
+                    pending.extend(receivers(base).map(|receiver| (receiver, setter)));
+                }
+            }
+        }
+        let mut inherited = HashMap::<_, BTreeSet<_>>::new();
+        while let Some((receiver, setter)) = pending.pop() {
+            if inherited.entry(receiver).or_default().insert(setter)
+                && let Some(children) = self.prototype_children.get(&receiver)
+            {
+                pending.extend(children.iter().map(|&child| (child, setter)));
+            }
+        }
+        if implicit.is_empty() && inherited.is_empty() {
+            return;
+        }
+        for (base, stores) in self.stores_by_base.iter().enumerate() {
+            for store in stores {
+                if store.field != self.keyed
+                    && (self.internal[store.field]
+                        || store.field == self.proto
+                        || (!store.possible
+                            && matches!(self.vars[base], Some((_, FlowVar::Temp(_))))))
+                {
+                    continue;
+                }
+                let local = receivers(base)
+                    .filter_map(|token| inherited.get(&token))
+                    .flatten();
+                for &(key, file, span) in implicit.iter().chain(local) {
+                    if store.field != self.keyed
+                        && key != Some(self.keyed)
+                        && key != Some(store.field)
+                    {
+                        continue;
+                    }
+                    for (src, input) in [
+                        (base, FlowVar::This(span)),
+                        (store.src, FlowVar::Param(span, 0)),
+                    ] {
+                        if let Some(&dst) = self.index.get(&(file, input)) {
+                            self.accessor_effects.insert((src, dst));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// An unknown key can name any own field, or an inherited field for
     /// ordinary property reads. Subsequent reads use their own keys.
     pub(super) fn effect_slots(&self, receiver: Tok, field: usize, slots: &mut Vec<usize>) {

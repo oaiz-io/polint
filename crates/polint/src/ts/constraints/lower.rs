@@ -2240,12 +2240,9 @@ impl Lowerer<'_> {
             let value = match argument {
                 Argument::SpreadElement(spread) => {
                     let value = self.expression(&spread.argument);
-                    if spread_from.is_none()
-                        && let Some(elements) = self.array_arguments(value)
-                    {
-                        values.extend(elements);
-                        continue;
-                    }
+                    // Even a fresh array uses its inherited iterator. A
+                    // replacement can change both the values and the
+                    // positions of every argument following the spread.
                     self.sink(value);
                     spread_from.get_or_insert(values.len());
                     self.iteration_values(value)

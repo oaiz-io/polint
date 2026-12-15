@@ -2,7 +2,10 @@
 //! other functions. A stored argument list retains elements, but loses
 //! positions. Keep its effects separate from ordinary call targets.
 
-use super::{BTreeSet, Call, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve};
+use super::{
+    BTreeSet, Call, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve,
+    effects::Aliases,
+};
 
 #[derive(Clone)]
 enum Arguments {
@@ -95,12 +98,19 @@ impl Call {
 impl Solve<'_> {
     /// CreateListFromArrayLike uses ordinary property reads. Indexed
     /// values may come from a getter or an inherited property.
-    pub(super) fn list_sources(&self, list: usize) -> Vec<usize> {
+    pub(super) fn list_sources(
+        &self,
+        list: usize,
+        aliases: &HashMap<usize, Aliases>,
+    ) -> Vec<usize> {
         let mut sources = Vec::new();
         let mut visited = HashSet::new();
         let mut pending = vec![list];
         while let Some(node) = pending.pop() {
-            for token in self.sets[node].iter() {
+            // A computed read may only identify the list for mutation
+            // effects. Keep these alternatives out of ordinary calls.
+            let extra = aliases.get(&node).into_iter().flat_map(|a| a.values.iter());
+            for token in self.sets[node].iter().chain(extra) {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
@@ -127,6 +137,7 @@ impl Solve<'_> {
     pub(super) fn forwarded_effects(
         &self,
         seen: &HashSet<(usize, Intrinsic)>,
+        aliases: &HashMap<usize, Aliases>,
         forwarded: &mut [Invocation<'_>],
         bindings: &mut Vec<(usize, Intrinsic)>,
     ) -> Effects {
@@ -183,7 +194,7 @@ impl Solve<'_> {
                             for &list in rest.at(call, 0) {
                                 let slots = lists
                                     .entry(list)
-                                    .or_insert_with(|| self.list_sources(list).into());
+                                    .or_insert_with(|| self.list_sources(list, aliases).into());
                                 if !slots.is_empty() {
                                     pending.push((
                                         target,

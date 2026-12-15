@@ -1164,9 +1164,12 @@ export function direct(){begin();release()}
 export function nullable(flag){const done=flag?release:null;begin();done()}
 export function construct(){begin();new (class{constructor(){throw 1}})();release()}
 export function localClass(){const T=class{constructor(){throw 1}};begin();new T();release()}
+export function inCatch(){begin();try{throw 1}catch{fail()}release()}
+export function inFinally(){try{begin()}finally{fail();release()}}
+export function factory(){const el=<div x={begin()} key={Symbol()} onClick={()=>{}}/>;release()}
 "#,
     );
-    assert_eq!(lines, [2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18]);
+    assert_eq!(lines, [2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18, 19, 20, 21]);
 }
 
 #[test]
@@ -3465,6 +3468,8 @@ export function optionalTest(){const o={};o.e=guard(1);if(o?.e!=null)return;chec
 export function optionalKey(){const o={};o.e=guard(1);if(o?.["e"]!=null)return;checked()}
 export function optionalOther(){const o={};o.e=guard(1);if(o?.other!=null)return;checked()}
 export function readonly(){return <button onClick={()=>{const x=1;const o=Object.create(Object.create(null,{f:{value:fresh}}));o.f=guard;const e=o.f(x);op(x);if(e!=null)return;checked()}}/>}
+export function setterArg(){return <button onClick={()=>{const x=1,a=[guard,fresh],o=Object.create({set p(v){v.reverse()}});o.p=a;const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
+export function setterThis(){return <button onClick={()=>{const x=1,a=[guard,fresh],o=Object.create({set p(v){this.a.reverse()}});o.a=a;o.p=1;const e=a[0](x);op(x);if(e!=null)return;checked()}}/>}
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -3475,7 +3480,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
     let mut checked = GuardQuery::new(EventPattern::call("checked"), GuardPattern::call_any(["guard"]));
     checked.require_checked_error = true;
     for mut query in [bound, checked] {
-        query.max_paths = 32;
+        query.max_paths = 64;
         for hit in control.guard_outcomes(query) {
             ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
                 format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
@@ -3543,6 +3548,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "51 Violation",
             "52 Unknown",
             "52 Unknown",
+            "53 Unknown",
+            "53 Unknown",
+            "54 Unknown",
+            "54 Unknown",
         ]
     );
 }
@@ -3850,6 +3859,58 @@ const a=[localGuard,fresh];{statement};o.f.reverse();a[0]();save()
 }
 
 #[test]
+fn inherited_setters_receive_the_written_value_and_the_actual_receiver() {
+    for statement in [
+        "const o=Object.create({set x(v){v.reverse()}});o.x=a",
+        "const o=Object.create({set x(v){this.a.reverse()}});o.a=a;o.x=0",
+        "let k='x';const o=Object.create({set [k](v){v.reverse()}});o.x=a",
+        "const p={};p.__defineSetter__('x',v=>v.reverse());const o=Object.create(p);o.x=a",
+        "class C{set x(v){v.reverse()}}const o=new C();o.x=a",
+        "Object.defineProperty(Object.prototype,'x',{set(v){v.reverse()}});const o={};o.x=a",
+        "let k='x';Object.defineProperty(Object.prototype,k,{set(v){v.reverse()}});const o={};o.x=a",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+export function App() {{return <button onClick={{()=>{{
+const a=[localGuard,fresh];{statement};a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    let control = r#"function stable(){} function fresh(){}
+export function run(){const a=[stable,fresh],o=Object.create({set x(v){v.reverse()}});o.y=a;a[0]()}"#;
+    assert!(edges(control, &[]).contains(&"stable Exact PointsTo".to_owned()));
+}
+
+#[test]
+fn a_literal_argument_spread_still_uses_the_array_iterator() {
+    for body in [
+        "function invoke(fn){fn(1)}invoke(...[guard])",
+        "function invoke(fn=guard){fn(1)}invoke(...[])",
+        "function invoke(x,fn){fn(1)}invoke(...[],fresh,guard)",
+    ] {
+        let source = format!(
+            r#"function guard(){{}}function fresh(){{}}
+export function App(){{return <button onClick={{()=>{{
+const saved=Array.prototype[Symbol.iterator];
+Array.prototype[Symbol.iterator]=function*(){{yield fresh}};
+try{{{body}}}finally{{Array.prototype[Symbol.iterator]=saved}}
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            !calls.iter().any(|call| call.starts_with("guard Exact")),
+            "{body}: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.starts_with("invoke ")),
+            "{body}: {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn bound_forwarders_keep_receivers_inside_argument_lists() {
     for statement in [
         "F.call.bind(F.call)(F.bind,Reflect.set,null)(a,0,fresh)",
@@ -3864,6 +3925,10 @@ fn bound_forwarders_keep_receivers_inside_argument_lists() {
         "const k=0;const {...q}={[k]:a,1:0,2:fresh,length:3};Reflect.set.apply(null,q)",
         "const k=0;const l=Object.create({[k]:a});l[1]=0;l[2]=fresh;l.length=3;Reflect.set.apply(null,l)",
         "F.apply.bind(F.call)(Array.prototype.reverse,[a])",
+        "let k='args';const o={args:[a]};F.apply.bind(F.call)(Array.prototype.reverse,o[k])",
+        "let k='args';const o={get args(){return [a]}};F.apply.bind(F.call)(Array.prototype.reverse,o[k])",
+        "let k='args';const o={args:[null,a,0,fresh]};F.apply.bind(F.call)(Reflect.set,o[k])",
+        "let k='args';const o={args:[a,0,fresh]};F.apply.bind(Reflect.apply)(null,[Reflect.set,null,o[k]])",
         "const list=[a,[0,1,fresh]];F.apply.bind(F.apply)(Array.prototype.splice,list)",
         "const list=[a,0,1,fresh];F.apply.bind(F.call)(Array.prototype.splice,list)",
         "const list=[a,'0',()=>fresh];F.apply.bind(F.call)(Object.prototype.__defineGetter__,list)",

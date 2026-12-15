@@ -437,6 +437,9 @@ assignments in the same package. A call to
 `Object.getPrototypeOf`, `Reflect.getPrototypeOf` or a read of
 `__proto__` can expose the same prototype. An inherited getter runs with
 the object being read as its receiver, even on a long prototype chain.
+An inherited setter can mutate the assigned value or a field on the
+receiver. The solver follows both inputs for possible mutations. A computed
+key can make more than one setter relevant.
 For example, writing a replacement method through `o.constructor.prototype`
 can leave only the original method as a conservative candidate, even when
 writing directly through the class prototype would include the replacement.
@@ -475,7 +478,8 @@ receiver or part of a property writer's argument list. Binding `call` or
 invocation can supply the array, even through a second binding. In
 `apply.bind(call)(reverse, [a])`, the receiver comes from the argument
 list. The solver follows nested lists, including inherited elements,
-computed numeric keys and getters on array-like objects. A forwarded
+computed numeric keys and getters on array-like objects. The argument
+list itself can also come from a computed property or getter. A forwarded
 `bind` can leave a writer's destination for a subsequent call. Once a list loses positional information, any of its elements
 can contribute a possible receiver.
 
@@ -528,6 +532,11 @@ caller, so the answer is a list of possibilities and claims nothing.
 Such a heuristic input weakens only the calls it brings a function to: the
 solve settles without its heuristic inputs first, and a callee set they
 leave as it was keeps the precision it had without them.
+
+A spread argument reads the iterator, even for a fresh array literal.
+An inherited iterator can change how many arguments the spread supplies,
+so later arguments can shift position. By contrast, `apply` reads indexed
+properties and can use the positions of a fresh literal.
 
 A member under a symbol key (`Symbol.iterator`, `Symbol.hasInstance`, or a
 symbol from `Symbol(...)` / `Symbol.for(...)`) is no field a string key

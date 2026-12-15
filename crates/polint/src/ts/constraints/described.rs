@@ -2513,15 +2513,14 @@ impl<'a> Solve<'a> {
     /// and helpers. An effect opens reads, never establishes a call target.
     fn apply_intrinsic_writes(&mut self) -> (bool, Vec<Vec<usize>>) {
         let mut pending = Vec::new();
+        let mut applied = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
                     Intrinsic::ApplySource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
-                        for src in self.list_sources(list) {
-                            self.accessor_effects.insert((src, dst));
-                        }
+                        applied.push((list, dst));
                         continue;
                     }
                     Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
@@ -2539,11 +2538,6 @@ impl<'a> Solve<'a> {
         let mut array_targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut forwarded = Vec::<forward::Invocation<'_>>::new();
-        let elements_of = |node: usize| {
-            self.sets[node]
-                .iter()
-                .filter_map(|token| self.slots.get(&(token, self.elements)).copied())
-        };
         let mut linked_binds = 0;
         let mut bindings = Vec::new();
         let mut reflective_reads = BTreeSet::new();
@@ -2556,13 +2550,23 @@ impl<'a> Solve<'a> {
         let mut sent = HashSet::new();
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
+        for (list, dst) in applied {
+            for src in self.list_sources(list, &computed_receivers) {
+                self.accessor_effects.insert((src, dst));
+            }
+        }
         let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
         let writes = loop {
             let Some((node, kind)) = pending.pop() else {
                 if linked_binds == seen.len() {
                     // A nested invocation can itself return a bound method.
                     // Propagate these results before finalizing its effects.
-                    let writes = self.forwarded_effects(&seen, &mut forwarded, &mut pending);
+                    let writes = self.forwarded_effects(
+                        &seen,
+                        &computed_receivers,
+                        &mut forwarded,
+                        &mut pending,
+                    );
                     pending.retain(|pair| {
                         pair.0 != self.sink && pair.0 != self.export && !seen.contains(pair)
                     });
@@ -2622,7 +2626,8 @@ impl<'a> Solve<'a> {
                             // A bound apply supplies the receiver inside
                             // its argument list, which may be stored.
                             if start > 0 {
-                                array_targets.extend(elements_of(receiver));
+                                array_targets
+                                    .extend(self.list_sources(receiver, &computed_receivers));
                             }
                         }
                     }
@@ -2631,7 +2636,7 @@ impl<'a> Solve<'a> {
                             // The same list can supply a writer's target
                             // or explicit receiver in the bound prefix.
                             for &list in call.candidates(start) {
-                                targets.extend(elements_of(list));
+                                targets.extend(self.list_sources(list, &computed_receivers));
                             }
                         }
                         call.bind_destination(start, position, &mut targets, &mut pending);
@@ -2974,6 +2979,7 @@ impl<'a> Solve<'a> {
                 self.link_extracted_accessors(receivers, dst, field, inherited);
             }
         }
+        self.link_setter_writes(&prototypes, &computed_receivers);
         drop(computed_receivers);
         for (receiver, src) in insertions {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();

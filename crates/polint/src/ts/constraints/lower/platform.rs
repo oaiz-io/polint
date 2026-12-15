@@ -1173,6 +1173,8 @@ impl Lowerer<'_> {
         self.emit_store(target, slot.into(), value, StoreKind::Unindexed);
         let getter = self.load(descriptor, "exact:get".into());
         self.store(target, accessor_field(true, KEYED_MEMBER), getter);
+        let setter = self.load(descriptor, "exact:set".into());
+        self.store(target, accessor_field(false, KEYED_MEMBER), setter);
     }
 
     fn define_descriptor(
