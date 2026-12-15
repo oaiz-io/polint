@@ -145,6 +145,7 @@ fn repo_root() -> PathBuf {
 
 fn polint_cmd() -> Command {
     let mut command = Command::cargo_bin("polint").unwrap();
+    command.env("CARGO_INCREMENTAL", "0");
     command.env(
         "CARGO_TARGET_DIR",
         repo_root().join("target/polint-cli-test-cargo"),
@@ -256,7 +257,9 @@ fn point_rule_pack_at_local_polint(root: &Path) {
         .join("crates/polint")
         .to_string_lossy()
         .replace('\\', "/");
-    let dep_line = format!(r#"polint = {{ path = "{polint_path}" }}"#);
+    let dep_line = format!(
+        r#"polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}"#
+    );
     let rewritten = manifest
         .lines()
         .map(|line| {
@@ -780,7 +783,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-polint = {{ path = "{polint_path}" }}
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
 
 [workspace]
 "#

@@ -200,8 +200,129 @@ pub(crate) fn shared_rules_target_dir() -> PathBuf {
     repo_root().join("target/polint-cli-test-rules")
 }
 
+/// Remove only the root-package binaries, build scripts, deps, fingerprints,
+/// and incremental directories for `target_names` inside `target_dir`, leaving
+/// compiled third-party and `polint` dependency crates intact for reuse.
+pub(crate) fn remove_rule_host_root_artifacts(target_dir: &Path, target_names: &[&str]) {
+    let crate_names: Vec<String> = target_names
+        .iter()
+        .map(|name| name.replace('-', "_"))
+        .collect();
+    // Long crate names produce truncated-prefix `.rcgu.o` object files in
+    // `deps/` whose full crate name appears as `.{crate_name}.`.
+    let dotted_crate_names: Vec<String> = crate_names
+        .iter()
+        .map(|crate_name| format!(".{crate_name}."))
+        .collect();
+    // Cargo names per-unit directories and dependency artifacts `<name>-<hex hash>`
+    // (with an optional extension). Requiring the hex hash prevents matching a
+    // sibling package whose name merely shares a prefix.
+    let has_unit_hash = |entry_name: &str, prefix: &str| {
+        entry_name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .map(|rest| rest.split('.').next().unwrap_or_default())
+            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let Ok(profiles) = fs::read_dir(target_dir) else {
+        return;
+    };
+    for profile_entry in profiles.flatten() {
+        let profile_dir = profile_entry.path();
+        if !profile_dir.join(".fingerprint").is_dir() {
+            continue;
+        }
+        for (subdir, use_crate_name) in [
+            (".fingerprint", false),
+            ("build", false),
+            ("deps", true),
+            ("incremental", true),
+        ] {
+            let dir = profile_dir.join(subdir);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let library = name.strip_prefix("lib").unwrap_or(&name);
+                let matches = if use_crate_name {
+                    crate_names.iter().any(|prefix| {
+                        has_unit_hash(&name, prefix)
+                            || (subdir == "deps" && has_unit_hash(library, prefix))
+                    }) || (subdir == "deps"
+                        && dotted_crate_names
+                            .iter()
+                            .any(|marker| name.contains(marker.as_str())))
+                } else {
+                    target_names
+                        .iter()
+                        .any(|prefix| has_unit_hash(&name, prefix))
+                        || crate_names
+                            .iter()
+                            .any(|prefix| has_unit_hash(&name, prefix))
+                };
+                if matches {
+                    remove_path_best_effort(&entry.path());
+                }
+            }
+        }
+        let Ok(entries) = fs::read_dir(&profile_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let stem = name.split('.').next().unwrap_or_default();
+            if target_names.contains(&stem)
+                || crate_names.iter().any(|crate_name| crate_name == stem)
+            {
+                remove_path_best_effort(&entry.path());
+            }
+        }
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Clears a test's root rule-host artifacts from a shared target directory
+/// before building and again when dropped so stale root executables, helpers,
+/// or fingerprints never leak across runs while compiled dependencies stay warm.
+pub(crate) struct RuleHostRootArtifactGuard {
+    target_dir: PathBuf,
+    target_names: Vec<String>,
+}
+
+impl RuleHostRootArtifactGuard {
+    pub(crate) fn new(target_dir: PathBuf, target_names: Vec<String>) -> Self {
+        let refs: Vec<&str> = target_names.iter().map(String::as_str).collect();
+        remove_rule_host_root_artifacts(&target_dir, &refs);
+        Self {
+            target_dir,
+            target_names,
+        }
+    }
+}
+
+impl Drop for RuleHostRootArtifactGuard {
+    fn drop(&mut self) {
+        let refs: Vec<&str> = self.target_names.iter().map(String::as_str).collect();
+        remove_rule_host_root_artifacts(&self.target_dir, &refs);
+    }
+}
+
 pub(crate) fn cargo_cmd() -> Command {
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()));
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
@@ -212,6 +333,7 @@ pub(crate) fn cargo_cmd() -> Command {
 
 pub(crate) fn polint_cmd() -> Command {
     let mut command = Command::cargo_bin("polint").unwrap();
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
     command.env("POLINT_RULES_PROFILE", "dev");
@@ -330,6 +452,7 @@ fn example_rule_cmd(package: &'static str) -> Command {
         .join("debug")
         .join(format!("{package}{}", std::env::consts::EXE_SUFFIX));
     let mut command = Command::new(executable);
+    command.env("CARGO_INCREMENTAL", "0");
     command.env("POLINT_ENGINE_BIN", env!("CARGO_BIN_EXE_polint"));
     command.env("CARGO_TARGET_DIR", shared_cargo_target_dir());
     command.env("POLINT_RULES_TARGET_DIR", shared_rules_target_dir());
