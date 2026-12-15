@@ -2989,65 +2989,7 @@ impl<'source> FunctionLowering<'source> {
                 Some(self.temporary_shape(places, unary.span))
             }
             Expression::ConditionalExpression(conditional) => {
-                let lowered = self.lower_expression(
-                    interner,
-                    &conditional.test,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                let branch = self.push_branch(
-                    interner,
-                    operations,
-                    conditional.span,
-                    ControlShape::Conditional,
-                );
-                self.bind_branch_predicate(
-                    interner,
-                    places,
-                    operations,
-                    branch,
-                    &conditional.test,
-                    lowered,
-                );
-                let result = self.temporary_shape(places, conditional.span);
-                let then_start = operations.len();
-                let consequent = self.lower_expression(
-                    interner,
-                    &conditional.consequent,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                self.write_choice(
-                    interner,
-                    operations,
-                    conditional.consequent.span(),
-                    &result,
-                    consequent.as_ref(),
-                );
-                let then_end = operations[then_start..].last().map(|op| op.id);
-                let else_start = operations.len();
-                let alternate = self.lower_expression(
-                    interner,
-                    &conditional.alternate,
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-                self.write_choice(
-                    interner,
-                    operations,
-                    conditional.alternate.span(),
-                    &result,
-                    alternate.as_ref(),
-                );
-                let else_end = operations[else_start..].last().map(|op| op.id);
-                set_branch_region(operations, branch, BranchRegion { then_end, else_end });
-                Some(result)
+                self.lower_conditional(interner, conditional, places, operations, unsupported)
             }
             Expression::LogicalExpression(logical) => {
                 let lowered = self.lower_expression(
@@ -3509,6 +3451,81 @@ impl<'source> FunctionLowering<'source> {
             AssignMode::Overwrite,
         );
         Some(constructor)
+    }
+
+    /// A chain of ternaries nests in the alternate operand. Keep its
+    /// unfinished joins on the heap so a long chain does not retain one
+    /// expression-lowering stack frame per test.
+    fn lower_conditional(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        mut conditional: &oxc_ast::ast::ConditionalExpression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        let mut joins = Vec::new();
+        let mut alternate = loop {
+            let lowered = self.lower_expression(
+                interner,
+                &conditional.test,
+                places,
+                operations,
+                unsupported,
+                false,
+            );
+            let branch = self.push_branch(
+                interner,
+                operations,
+                conditional.span,
+                ControlShape::Conditional,
+            );
+            self.bind_branch_predicate(
+                interner,
+                places,
+                operations,
+                branch,
+                &conditional.test,
+                lowered,
+            );
+            let result = self.temporary_shape(places, conditional.span);
+            let consequent = self.lower_expression(
+                interner,
+                &conditional.consequent,
+                places,
+                operations,
+                unsupported,
+                false,
+            );
+            self.write_choice(
+                interner,
+                operations,
+                conditional.consequent.span(),
+                &result,
+                consequent.as_ref(),
+            );
+            let then_end = operations.last().map(|op| op.id);
+            joins.push((branch, then_end, conditional.alternate.span(), result));
+            if let Expression::ConditionalExpression(next) = &conditional.alternate {
+                conditional = next;
+            } else {
+                break self.lower_expression(
+                    interner,
+                    &conditional.alternate,
+                    places,
+                    operations,
+                    unsupported,
+                    false,
+                );
+            }
+        };
+        for (branch, then_end, span, result) in joins.into_iter().rev() {
+            self.write_choice(interner, operations, span, &result, alternate.as_ref());
+            let else_end = operations.last().map(|op| op.id);
+            set_branch_region(operations, branch, BranchRegion { then_end, else_end });
+            alternate = Some(result);
+        }
+        alternate
     }
 
     /// Each possible value flows into a common temporary. Using the last
