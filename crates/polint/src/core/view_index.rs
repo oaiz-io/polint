@@ -633,7 +633,7 @@ mod tests {
             ts_file,
             FileId::from_raw(999),
         ];
-        for file in queried_files {
+        for (idx, file) in queried_files.into_iter().enumerate() {
             let expected = linear_related_go_tests(&db, file)
                 .into_iter()
                 .map(|fact| fact.name.as_str())
@@ -643,7 +643,7 @@ mod tests {
                 .into_iter()
                 .map(|fact| fact.name.as_str())
                 .collect::<Vec<_>>();
-            assert_eq!(actual, expected, "mismatch for file {file:?}");
+            assert_eq!(actual, expected, "mismatch for queried file index {idx}");
         }
 
         assert_eq!(

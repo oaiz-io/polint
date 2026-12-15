@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references, max_dense_id};
+use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references};
 use super::go_semantic_facts::{
     GoSemanticFieldFact, GoSemanticFunctionFact, GoSemanticImplementsFact,
     GoSemanticInstantiationFact, GoSemanticMethodSetFact, GoSemanticParamFact, GoSemanticRouteFact,
@@ -300,13 +300,7 @@ impl AnalysisDb {
         self.indexes
             .function_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
-                    self.functions.len(),
-                    self.function_metrics
-                        .iter()
-                        .map(|metric| metric.function.raw()),
-                );
-                DenseIdIndex::build(count, &self.function_metrics, |metric| {
+                DenseIdIndex::build_sparse(self.functions.len(), &self.function_metrics, |metric| {
                     Some(metric.function.raw())
                 })
             })
@@ -338,15 +332,11 @@ impl AnalysisDb {
         self.indexes
             .complexity_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
+                DenseIdIndex::build_sparse(
                     self.functions.len(),
-                    self.complexity_metrics
-                        .iter()
-                        .map(|metric| metric.function.raw()),
-                );
-                DenseIdIndex::build(count, &self.complexity_metrics, |metric| {
-                    Some(metric.function.raw())
-                })
+                    &self.complexity_metrics,
+                    |metric| Some(metric.function.raw()),
+                )
             })
             .get(function.raw(), &self.complexity_metrics)
     }

@@ -108,7 +108,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references, max_dense_id};
+use super::fact_index::{DenseFileIndex, DenseIdIndex, compare_references};
 use super::fact_store::{
     ACCESS_PATH_STORE_FAMILY, ADAPTATION_STORE_FAMILY, ALIAS_STORE_FAMILY, AdaptationFactStore,
     CALL_STORE_FAMILY, CFG_STORE_FAMILY, CfgFactStore, DATA_FLOW_STORE_FAMILY, DOMAIN_STORE_FAMILY,
@@ -4116,11 +4116,9 @@ impl AnalysisDb {
         self.fact_view_indexes()
             .function_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
-                    self.functions().len(),
-                    function_metrics.iter().map(|fact| fact.function.raw()),
-                );
-                DenseIdIndex::build(count, function_metrics, |fact| Some(fact.function.raw()))
+                DenseIdIndex::build_sparse(self.functions().len(), function_metrics, |fact| {
+                    Some(fact.function.raw())
+                })
             })
             .get(function.raw(), function_metrics)
     }
@@ -4152,11 +4150,9 @@ impl AnalysisDb {
         self.fact_view_indexes()
             .complexity_metric_by_function
             .get_or_init(|| {
-                let count = max_dense_id(
-                    self.functions().len(),
-                    complexity_metrics.iter().map(|fact| fact.function.raw()),
-                );
-                DenseIdIndex::build(count, complexity_metrics, |fact| Some(fact.function.raw()))
+                DenseIdIndex::build_sparse(self.functions().len(), complexity_metrics, |fact| {
+                    Some(fact.function.raw())
+                })
             })
             .get(function.raw(), complexity_metrics)
     }
@@ -6954,8 +6950,23 @@ mod lazy_index_tests {
             )],
         );
 
+        let function_key = db
+            .metadata_for(FactRef::new(FactFamily::Function, 0))
+            .expect("function metadata recorded")
+            .stable_key;
+        assert!(
+            db.fact_meta
+                .stable_key_owner(FactFamily::Function, function_key)
+                .is_some()
+        );
+
         db.finish_all_fact_meta_insertions();
 
+        assert!(
+            db.fact_meta
+                .stable_key_owner(FactFamily::Function, function_key)
+                .is_none()
+        );
         assert!(db.missing_fact_metadata().is_empty());
         assert!(db.fact_view_indexes.get().is_none());
     }

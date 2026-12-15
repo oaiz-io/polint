@@ -2473,7 +2473,7 @@ mod tests {
         );
         assert_eq!(GoTypeDecls::build(&empty).for_file(missing_file).count(), 0);
 
-        // Sparse function IDs above `functions().len()` and overflowing IDs.
+        // Sparse function IDs above `functions().len()` plus extreme outliers.
         let mut db = AnalysisDb::new();
         let file = db.add_file(
             PathBuf::from("src/sparse.go"),
@@ -2482,7 +2482,9 @@ mod tests {
         );
         let span = Span::point(file, 2, 1);
         let sparse_fn = FunctionId::from_raw(17);
-        let invalid_fn = FunctionId::from_raw(u64::MAX);
+        let huge_fn = FunctionId::from_raw(1u64 << 40);
+        let near_max_fn = FunctionId::from_raw(u64::MAX - 1);
+        let absent_fn = FunctionId::from_raw(u64::MAX);
         let invalid_file = FileId::from_raw(u32::MAX);
         db.replace_metric_facts(
             vec![
@@ -2500,13 +2502,22 @@ mod tests {
                     16,
                 ),
                 FunctionMetricFact::new(
-                    invalid_fn,
+                    huge_fn,
                     file,
-                    "invalid".to_string(),
+                    "huge".to_string(),
                     span.clone(),
                     Language::Go,
-                    1,
-                    1,
+                    2,
+                    20,
+                ),
+                FunctionMetricFact::new(
+                    near_max_fn,
+                    file,
+                    "near_max".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    3,
+                    30,
                 ),
             ],
             vec![
@@ -2519,12 +2530,20 @@ mod tests {
                     5,
                 ),
                 ComplexityMetricFact::new(
-                    invalid_fn,
+                    huge_fn,
                     file,
-                    "invalid".to_string(),
+                    "huge".to_string(),
                     span.clone(),
                     Language::Go,
-                    1,
+                    8,
+                ),
+                ComplexityMetricFact::new(
+                    near_max_fn,
+                    file,
+                    "near_max".to_string(),
+                    span.clone(),
+                    Language::Go,
+                    13,
                 ),
             ],
         );
@@ -2599,14 +2618,38 @@ mod tests {
                 .map(|m| m.name.as_str()),
             Some("sparse")
         );
-        assert!(FunctionMetrics::build(&db).get(invalid_fn).is_none());
+        assert_eq!(
+            FunctionMetrics::build(&db)
+                .get(huge_fn)
+                .map(|m| m.name.as_str()),
+            Some("huge")
+        );
+        assert_eq!(
+            FunctionMetrics::build(&db)
+                .get(near_max_fn)
+                .map(|m| m.name.as_str()),
+            Some("near_max")
+        );
+        assert!(FunctionMetrics::build(&db).get(absent_fn).is_none());
         assert_eq!(
             ComplexityMetrics::build(&db)
                 .get(sparse_fn)
                 .map(|m| m.cyclomatic_complexity),
             Some(5)
         );
-        assert!(ComplexityMetrics::build(&db).get(invalid_fn).is_none());
+        assert_eq!(
+            ComplexityMetrics::build(&db)
+                .get(huge_fn)
+                .map(|m| m.cyclomatic_complexity),
+            Some(8)
+        );
+        assert_eq!(
+            ComplexityMetrics::build(&db)
+                .get(near_max_fn)
+                .map(|m| m.cyclomatic_complexity),
+            Some(13)
+        );
+        assert!(ComplexityMetrics::build(&db).get(absent_fn).is_none());
         assert_eq!(
             References::build(&db)
                 .for_file(file)
