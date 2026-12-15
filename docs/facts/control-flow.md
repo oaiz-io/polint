@@ -288,12 +288,15 @@ call. The same applies to a write to an unrelated property. When a key is
 unknown, two indexed reads cannot establish identity just because their
 places share the same unknown index. For a projected argument, the
 analysis looks for a single known data property on a local object or array
-literal, such as `items[0]`. A call since initialization can install an
-accessor. Repeated getter reads can return different values. A path through
+literal, such as `items[0]`. Its initialization must dominate the guard.
+A conditional assignment can leave a getter in place. A call since
+initialization can install an accessor. Repeated getter reads can return different values. A path through
 `await` or `yield` between reads also leaves identity unknown because the
 object can change during suspension. Getters and coercion can run code
-implicitly. A possible write in a body that never runs can therefore cost
-a proof. For a nonlocal name the check considers writes in the same file.
+implicitly. Even a nested call such as `items.reverse()` in an unused
+getter can therefore cost a proof. A catch parameter remains distinct
+from an outer variable of the same name when a `var` initializer writes
+to it. Block functions and classes also hide outer bindings. For a nonlocal name the check considers writes in the same file.
 An imported live binding can change inside another module. In non-strict
 CommonJS, writing to `arguments[0]` can change the first parameter. The
 identity check can miss both changes and report `Covered`.

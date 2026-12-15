@@ -373,8 +373,15 @@ A possible write can occur after a read or fail against a non-writable
 property. A read on a rewritten object can therefore retain both the
 candidate own property and an inherited method. This includes numeric
 keys supplied to `Object.defineProperty` and `Reflect.defineProperty`.
-A getter can return a writer that the caller invokes immediately. A
-dynamic method lookup can also select a writer from the prototype.
+An ordinary assignment in a branch or after a read of the same key
+can also leave the inherited method visible. An earlier read on an
+unrelated object can keep extra candidates because this check uses
+the key across the file.
+
+A computed read or `Reflect.get` can expose an array to a later mutation.
+The writer itself can come from an inherited getter, an object rest
+copy or a method extracted into a local variable. Following a possible
+write can weaken an edge even when the new target remains unknown.
 Deleting a property with `delete` or `Reflect.deleteProperty` can expose
 an inherited method. A known key in a `delete` expression opens that field.
 A dynamic key or `Reflect.deleteProperty` can also make reads of unrelated

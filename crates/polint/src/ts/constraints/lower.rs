@@ -90,6 +90,7 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
+        read_fields: BTreeSet::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
@@ -157,7 +158,7 @@ pub(crate) fn lower_ts_program_value_flows(
             lowerer.rewrite(local);
         }
     }
-    lowerer.statements(&program.body);
+    lowerer.body_statements(&program.body);
     lowerer.finish()
 }
 
@@ -216,6 +217,7 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
+    read_fields: BTreeSet<Box<str>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
@@ -435,6 +437,9 @@ impl Lowerer<'_> {
     fn load(&mut self, base: FlowVar, field: Box<str>) -> FlowVar {
         let dst = self.temp();
         self.track_intrinsic_read(dst, base, &field);
+        if field.starts_with("exact:") && !self.read_fields.contains(&field) {
+            self.read_fields.insert(field.clone());
+        }
         self.flows.rows.push(FlowRow::Load { dst, base, field });
         dst
     }
@@ -667,7 +672,7 @@ impl Lowerer<'_> {
         self.suspended_return(span, function.r#async || function.generator);
         self.bind_params(span, &function.params);
         self.require(&function.params, &body.statements);
-        self.statements(&body.statements);
+        self.body_statements(&body.statements);
         self.frames.pop();
         let invocable = Invocable {
             construct: invocable.construct && !function.r#async && !function.generator,
@@ -709,7 +714,7 @@ impl Lowerer<'_> {
                 self.return_value(value);
             }
         } else {
-            self.statements(&arrow.body.statements);
+            self.body_statements(&arrow.body.statements);
         }
         self.frames.pop();
         self.flows.functions.push(LoweredFunction {
@@ -961,6 +966,35 @@ impl Lowerer<'_> {
     }
 
     // Statements.
+
+    // A standalone assignment at body level can initialize an own
+    // method. A conditional assignment, or one after a read of that
+    // key (possibly through an alias), cannot hide inherited methods.
+    fn body_statements(&mut self, statements: &[Statement<'_>]) {
+        for statement in statements {
+            if self.aborted {
+                return;
+            }
+            if let Statement::ExpressionStatement(expr) = statement
+                && let Expression::AssignmentExpression(assignment) =
+                    expr.expression.get_inner_expression()
+                && assignment.operator.is_assign()
+                && let Some(target) = assignment.left.as_simple_assignment_target()
+            {
+                let value = self.expression(&assignment.right);
+                let place = self.place(target);
+                if let Place::Field { base, field } = &place
+                    && !self.read_fields.contains(field)
+                {
+                    self.write_field(*base, field.clone(), value, StoreKind::Own);
+                } else {
+                    self.write(&place, value);
+                }
+            } else {
+                self.statement(statement);
+            }
+        }
+    }
 
     fn statements(&mut self, statements: &[Statement<'_>]) {
         for statement in statements {
@@ -1605,7 +1639,7 @@ impl Lowerer<'_> {
         match place {
             Place::Var(var) => self.copy(*var, value),
             Place::Field { base, field } => {
-                self.write_field(*base, field.clone(), value, StoreKind::Own)
+                self.write_field(*base, field.clone(), value, StoreKind::Possible)
             }
             Place::UnknownField { base, computed } => {
                 // A function installed under a key the rows cannot name is
@@ -1962,16 +1996,14 @@ impl Lowerer<'_> {
             Some(field) => self.load(base, field),
             None => {
                 self.sink(base);
-                FlowVar::Open
+                self.unknown_field_read(base)
             }
         }
     }
 
-    /// The callee `o[k]` of a call, with a key the rows cannot fold. It is
-    /// one of the elements when `o` is an array and any field otherwise, so
-    /// the elements are candidates beside an unknown value (see
-    /// [`CALLEE_ELEMENTS`]). Reading `o` lets nothing escape: the call passes
-    /// `o` as the receiver, and an unknown callee lets it escape there.
+    /// An unknown key can select an array element or a stored writer,
+    /// even if the caller extracts the value before calling it. Retain
+    /// the unknown alternative for fields the rows cannot name.
     fn unknown_field_read(&mut self, base: FlowVar) -> FlowVar {
         let elements = self.load(base, CALLEE_ELEMENTS.into());
         self.join(elements, FlowVar::Open)

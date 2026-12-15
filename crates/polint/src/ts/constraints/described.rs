@@ -596,6 +596,8 @@ struct Solve<'a> {
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     numeric: Vec<bool>,
+    getter: Vec<bool>,
+    getter_slots: HashMap<Tok, Vec<usize>>,
     /// Numeric stores on the allocating expression itself. A later
     /// assignment through a binding need not precede the read.
     initial_indices: HashSet<(Tok, usize)>,
@@ -711,6 +713,8 @@ impl<'a> Solve<'a> {
             fields: HashMap::new(),
             internal: Vec::new(),
             numeric: Vec::new(),
+            getter: Vec::new(),
+            getter_slots: HashMap::new(),
             initial_indices: HashSet::new(),
             indexed_reads: Vec::new(),
             function_builtin: Vec::new(),
@@ -803,6 +807,7 @@ impl<'a> Solve<'a> {
         }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
+        self.getter.push(field.starts_with(super::GETTER_PREFIX));
         self.numeric.push(
             field
                 .strip_prefix("exact:")
@@ -1055,6 +1060,9 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
+        if self.getter[field] {
+            self.getter_slots.entry(token).or_default().push(node);
+        }
         self.chain_link[node] =
             field == self.proto || field == self.copied || field == self.snapshot;
         if self.escaped[token as usize] {
@@ -2280,6 +2288,69 @@ impl<'a> Solve<'a> {
         true
     }
 
+    /// Unknown keys can select a writer or an object a later call
+    /// mutates. A copied getter supplies its result. Only the original
+    /// receiver can contribute inherited properties to the read.
+    fn dynamic_sources(&mut self) -> HashMap<usize, Vec<usize>> {
+        let mut dynamic = HashMap::<usize, Vec<usize>>::new();
+        for index in 0..self.indexed_reads.len() {
+            let (token, field, dst) = self.indexed_reads[index];
+            if field != self.callee_elements {
+                continue;
+            }
+            let mut pending = vec![(token, true)];
+            let mut visited = HashSet::new();
+            while let Some((receiver, inherit)) = pending.pop() {
+                if !visited.insert((receiver, inherit)) {
+                    continue;
+                }
+                for &slot in &self.slots_of[receiver as usize] {
+                    if !self.chain_link[slot] {
+                        dynamic.entry(slot).or_default().push(dst);
+                    }
+                }
+                if let Some(slots) = self.getter_slots.get(&receiver) {
+                    for slot in slots.clone() {
+                        for result in self.getter_results(slot) {
+                            dynamic.entry(result).or_default().push(dst);
+                        }
+                    }
+                }
+                for field in [self.proto, self.copied, self.snapshot] {
+                    if field == self.proto && !inherit {
+                        continue;
+                    }
+                    if let Some(&slot) = self.slots.get(&(receiver, field)) {
+                        pending.extend(
+                            self.sets[slot]
+                                .iter()
+                                .filter(|&t| t != UNKNOWN && t != PRIM)
+                                .map(|t| (t, field == self.proto)),
+                        );
+                    }
+                }
+            }
+        }
+        dynamic
+    }
+
+    fn getter_results(&mut self, slot: usize) -> Vec<usize> {
+        let functions = self.sets[slot]
+            .iter()
+            .filter_map(|v| {
+                if let Token::Function(file, span) = self.tokens[v as usize] {
+                    Some((file, span))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        functions
+            .into_iter()
+            .map(|(file, span)| self.var(file as usize, FlowVar::Return(span)))
+            .collect()
+    }
+
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
@@ -2294,33 +2365,7 @@ impl<'a> Solve<'a> {
         let mut targets = BTreeSet::new();
         let mut insertions = BTreeSet::new();
         let mut applied = Vec::new();
-        // An unknown key can select any stored writer on this receiver.
-        // Transfer effects alone, without turning every method on the
-        // object into a reported target of the dynamic call.
-        let mut dynamic = HashMap::<usize, Vec<usize>>::new();
-        for &(token, field, dst) in &self.indexed_reads {
-            if field == self.callee_elements {
-                let mut pending = vec![token];
-                let mut visited = HashSet::new();
-                while let Some(receiver) = pending.pop() {
-                    if !visited.insert(receiver) {
-                        continue;
-                    }
-                    for &slot in &self.slots_of[receiver as usize] {
-                        dynamic.entry(slot).or_default().push(dst);
-                    }
-                    for field in [self.proto, self.copied] {
-                        if let Some(&slot) = self.slots.get(&(receiver, field)) {
-                            pending.extend(
-                                self.sets[slot]
-                                    .iter()
-                                    .filter(|&t| t != UNKNOWN && t != PRIM),
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let dynamic = self.dynamic_sources();
         while let Some((node, kind)) = pending.pop() {
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
@@ -2468,6 +2513,26 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        // A dynamic call needs only writer effects. Pass object aliases
+        // through a computed read when it feeds a write, without naming
+        // every unrelated method as a target of a dynamic call.
+        let mut demanded = HashMap::new();
+        let mut links = Vec::new();
+        for (src, reads) in dynamic {
+            for dst in reads {
+                if !self.edges.contains(&(src, dst))
+                    && *demanded
+                        .entry(dst)
+                        .or_insert_with(|| self.reaches_effect(dst, &targets, false))
+                {
+                    links.push((src, dst));
+                }
+            }
+        }
+        links.sort_unstable();
+        for (src, dst) in links {
+            self.edge(src, dst);
+        }
         self.link_getter_writes(&targets);
         self.link_snapshot_writes(&targets, &seen);
         let changed = self.edges.len() != before;
@@ -2588,18 +2653,7 @@ impl<'a> Solve<'a> {
                     if let Some(&getter) = getters.get(&load.field)
                         && let Some(&slot) = self.slots.get(&(source, getter))
                     {
-                        let functions = self.sets[slot]
-                            .iter()
-                            .filter_map(|v| {
-                                if let Token::Function(file, span) = self.tokens[v as usize] {
-                                    Some((file, span))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        for (file, span) in functions {
-                            let result = self.var(file as usize, FlowVar::Return(span));
+                        for result in self.getter_results(slot) {
                             self.edge(result, load.dst);
                         }
                     }
@@ -2634,6 +2688,10 @@ impl<'a> Solve<'a> {
     }
 
     fn reaches_write(&self, dst: usize, targets: &BTreeSet<usize>) -> bool {
+        self.reaches_effect(dst, targets, true)
+    }
+
+    fn reaches_effect(&self, dst: usize, targets: &BTreeSet<usize>, include_calls: bool) -> bool {
         let mut pending = vec![dst];
         let mut seen = HashSet::default();
         while let Some(node) = pending.pop() {
@@ -2645,7 +2703,7 @@ impl<'a> Solve<'a> {
             // pass the container to the load.
             if targets.contains(&node)
                 || !self.stores_by_base[node].is_empty()
-                || (node != dst && !self.calls_by_callee[node].is_empty())
+                || (include_calls && node != dst && !self.calls_by_callee[node].is_empty())
             {
                 return true;
             }

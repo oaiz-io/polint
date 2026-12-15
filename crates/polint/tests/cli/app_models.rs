@@ -2863,3 +2863,134 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
         ]
     );
 }
+
+#[test]
+fn assignments_after_a_read_or_in_a_branch_preserve_inherited_methods() {
+    let source = r#"import { save } from "pkg";
+function localGuard() {} function original() {}
+export function later(){const o=Object.create({run:original}); o.run(); o.run=localGuard; save()}
+export function alias(){const o=Object.create({run:original}), b=o; o.run(); b.run=localGuard; save()}
+export function conditional(flag){const o=Object.create({run:original}); if(flag)o.run=localGuard; o.run(); save()}
+export function numeric(){const o=Object.create({[1e20]:original}); o[1e20](); o[1e20]=localGuard; save()}
+export function method(){class C{run(){}} const o=new C(); o.run(); o.run=localGuard; save()}
+export function App(){return <div/>}
+"#;
+    let report = check_report(source, &[], EDGE_RULE);
+    for line in 3..=7 {
+        let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            row.contains(&"localGuard Conservative PointsTo"),
+            "{line} {row:?}"
+        );
+        assert!(
+            !row.iter()
+                .any(|message| message.starts_with("localGuard Exact")),
+            "{line} {row:?}"
+        );
+        if line != 7 {
+            assert!(
+                row.contains(&"original Conservative PointsTo"),
+                "{line} {row:?}"
+            );
+        }
+    }
+    assert_eq!(
+        guard_results(source),
+        [
+            "03 Unknown",
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown"
+        ]
+    );
+}
+
+#[test]
+fn dynamic_reads_forward_writers_and_the_objects_they_mutate() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function fresh(){}
+export function reflect(){const a=[localGuard,fresh],o={a}; Reflect.get(o,"a").reverse(); a[0](); save()}
+export function keys(){const a=[localGuard,fresh],o={a}; for(const k of Object.keys(o))o[k].reverse(); a[0](); save()}
+export function getter(){const a=[localGuard],o={get write(){return Reflect.set}};let k="write";o[k](a,0,fresh);a[0]();save()}
+export function inherited(){const a=[localGuard],o=Object.create({get write(){return Reflect.set}});let k="write";o[k](a,0,fresh);a[0]();save()}
+export function rest(){const a=[localGuard],o={write:Reflect.set};let k="write";const {...c}=o;c[k](a,0,fresh);a[0]();save()}
+export function extracted(){const a=[localGuard],o={write:Reflect.set};let k="write";const set=o[k];set(a,0,fresh);a[0]();save()}
+export function reflectedWriter(){const a=[localGuard],o={write:Reflect.set};let k="write";const set=Reflect.get(o,k);set(a,0,fresh);a[0]();save()}
+export function extractedArray(){const a=[localGuard,fresh],o={a};let k="a";const b=o[k];b.reverse();a[0]();save()}
+export function App(){return <div/>}
+"#;
+    let report = check_report(source, &[], EDGE_RULE);
+    for line in 3..=10 {
+        let row: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+            .into_iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            row.contains(&"localGuard Conservative PointsTo"),
+            "{line} {row:?}"
+        );
+        assert!(
+            !row.iter()
+                .any(|message| message.starts_with("localGuard Exact")),
+            "{line} {row:?}"
+        );
+    }
+    let answers = guard_results(source);
+    assert_eq!(answers.len(), 8);
+    assert!(
+        answers.iter().all(|answer| answer.ends_with("Unknown")),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn argument_identity_checks_declarations_dominating_values_and_implicit_calls() {
+    let calls = check_rule(
+        r#"function guard(x){} function op(x){}
+export function redeclare(){var x=1; try{throw 0}catch(x){var x=2;guard(x)}op(x)}
+export function inner(){let x=1;guard(x);try{throw 0}catch{function x(){};op(x)}}
+export function hoisted(){let x=1;guard(x);try{throw 0}catch{op(x);function x(){}}}
+export function constructor(){let x=1;guard(x);try{throw 0}catch{class x{};op(x)}}
+export function conditional(){let n=0,x={get p(){return ++n}};if(n)x={p:1};try{throw 0}catch{guard(x.p)}op(x.p)}
+export function accessor(){const a=[1,2],y={get change(){a.reverse()}};try{throw 0}catch{guard(a[0])}y.change;op(a[0])}
+export function assign(){const a=[1,2],y={get change(){Object.assign(a,{0:2})}};try{throw 0}catch{guard(a[0])}y.change;op(a[0])}
+export function coerce(){const a=[1,2],y={valueOf(){Reflect.set(a,0,2);return 1}};try{throw 0}catch{guard(a[0])}+y;op(a[0])}
+export function stable(){const x={p:1};try{throw 0}catch{guard(x.p)}op(x.p)}
+export function restored(){let x=1;guard(x);try{throw 0}catch{class x{}}op(x)}
+"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check identity across lexical scopes", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("op"), GuardPattern::call_any(["guard"]));
+    query.argument_binding = Some(ArgumentBinding::new(0,0));
+    for hit in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), hit.file(), hit.range(),
+            format!("{:02} {:?}", hit.range().start_line, hit.outcome())));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(
+        calls,
+        [
+            "02 Unknown",
+            "03 Unknown",
+            "04 Unknown",
+            "05 Unknown",
+            "06 Unknown",
+            "07 Unknown",
+            "08 Unknown",
+            "09 Unknown",
+            "10 Covered",
+            "11 Covered"
+        ]
+    );
+}

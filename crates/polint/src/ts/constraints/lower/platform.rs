@@ -238,6 +238,16 @@ impl Lowerer<'_> {
             key.as_deref(),
             property.as_deref(),
         );
+        // A Reflect alias can match the collection get selector. Keep
+        // the possible property value beside that open collection result.
+        if member_name.as_deref() == Some("get")
+            && !matches!(selector.operation, Some(Operation::GetProperty))
+            && self.has_intrinsic(receiver, Intrinsic::Reflect)
+            && let Some(&target) = arguments.first()
+        {
+            let read = self.property_read(target, property.as_deref());
+            self.copy(value, read);
+        }
         if spread.is_some() {
             self.rewrite(value);
         }
@@ -599,6 +609,10 @@ impl Lowerer<'_> {
                 // Own numeric slots still answer direct indexed reads.
                 self.open_iteration(arg(0));
             }
+            Some(Operation::GetProperty) => {
+                let read = self.property_read(arg(0), property);
+                self.copy(result, read);
+            }
             Some(Operation::SetProperty) => {
                 let target = arguments.get(3).copied().unwrap_or(arg(0));
                 if let Some(property) = property {
@@ -804,6 +818,14 @@ impl Lowerer<'_> {
             self.copy(value, FlowVar::Open);
         }
         value
+    }
+
+    fn property_read(&mut self, target: FlowVar, property: Option<&str>) -> FlowVar {
+        match property {
+            Some(SYMBOL_PROPERTY) => self.load(target, SYMBOL_KEY.into()),
+            Some(key) => self.load(target, format!("exact:{key}").into()),
+            None => self.unknown_field_read(target),
+        }
     }
 
     fn entry_pair(&mut self, site: FlowSpan, result: FlowVar, key: FlowVar, value: FlowVar) {

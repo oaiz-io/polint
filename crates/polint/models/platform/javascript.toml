@@ -199,6 +199,11 @@ operation = "assign"
 returns = ["$param0"]
 
 [[methods]]
+names = ["global:Reflect.get", "global:globalThis.Reflect.get"]
+operation = "get_property"
+returns = ["$result"]
+
+[[methods]]
 names = ["global:Reflect.set"]
 operation = "set_property"
 returns = ["$prim"]

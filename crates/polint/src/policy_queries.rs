@@ -991,7 +991,14 @@ enum Reassignment {
 
 // Repeated reads can invoke a getter twice. Only a known own data
 // property of a local aggregate can support projected identity here.
-fn known_data_property(db: &AnalysisDb, place: &PlaceFact, before: &[&MirOperation]) -> bool {
+fn known_data_property(
+    db: &AnalysisDb,
+    place: &PlaceFact,
+    before: &[&MirOperation],
+    guard: &ControlCallEvent,
+    index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
+) -> bool {
     let [PlaceProjection::Property(key) | PlaceProjection::IndexKnown(key)] =
         place.projections.as_slice()
     else {
@@ -1010,6 +1017,19 @@ fn known_data_property(db: &AnalysisDb, place: &PlaceFact, before: &[&MirOperati
         };
         if dest.root != place.root || !dest.projections.is_empty() {
             continue;
+        }
+        // The last aggregate in the lowering stream may be installed
+        // on only one arm. It must reach every execution of the guard.
+        let (Some(&definition), Some(read)) =
+            (index.blocks.get(&(step.body, step.id)), guard.block)
+        else {
+            return false;
+        };
+        if !matches!(
+            dominators.answer_for_blocks(definition, read),
+            DominanceAnswer::Holds
+        ) {
+            return false;
         }
         let Some(MirValue::Aggregate { fields, .. }) = value else {
             return false;
@@ -1072,7 +1092,15 @@ fn reassignment_between(
             .any(|place| !place.projections.is_empty());
     if projected {
         if arguments.iter().flatten().any(|place| {
-            !place.projections.is_empty() && !known_data_property(db, place, &operations[..start])
+            !place.projections.is_empty()
+                && !known_data_property(
+                    db,
+                    place,
+                    &operations[..start],
+                    candidate,
+                    index,
+                    dominators,
+                )
         }) {
             return Reassignment::Unknown;
         }
@@ -1445,6 +1473,15 @@ impl<'a> GuardOutcomeIndex<'a> {
                     steps.sort_by_key(|operation| operation.id);
                     ts_spans.insert(body.id, &body.span);
                     for step in steps {
+                        // An implicit getter or coercion can run a nested
+                        // call that mutates a captured object without a
+                        // property assignment in either body.
+                        if matches!(step.kind, MirOperationKind::Call { .. }) {
+                            property_writes
+                                .entry(body.file)
+                                .or_default()
+                                .push((body.id, step.span.start_byte));
+                        }
                         // A free destination is a global for a binding write.
                         // A member write reads its base first, so that same
                         // free name can also appear as an unresolved root.
@@ -1484,6 +1521,9 @@ impl<'a> GuardOutcomeIndex<'a> {
             }
         }
 
+        for writes in property_writes.values_mut() {
+            writes.sort_unstable_by_key(|&(_, offset)| offset);
+        }
         let mut successors = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
         let mut condition_edges = BTreeMap::<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>::new();
         let mut suspensions = BTreeMap::<_, Vec<_>>::new();
@@ -1539,14 +1579,16 @@ impl<'a> GuardOutcomeIndex<'a> {
         }
     }
 
-    /// A nested function can write a projected argument through an alias
-    /// with a different name. Its assignment is absent from the outer MIR.
+    /// Nested assignments and calls can change a property through an
+    /// alias. Implicit invocation need not appear in the outer MIR.
     fn has_nested_property_write(&self, body: MirBodyId) -> bool {
         let span = self.ts_spans[&body];
         self.property_writes.get(&span.file).is_some_and(|writes| {
-            writes.iter().any(|&(owner, offset)| {
-                owner != body && (span.start_byte..span.end_byte).contains(&offset)
-            })
+            let start = writes.partition_point(|&(_, offset)| offset < span.start_byte);
+            writes[start..]
+                .iter()
+                .take_while(|&&(_, offset)| offset < span.end_byte)
+                .any(|&(owner, _)| owner != body)
         })
     }
 

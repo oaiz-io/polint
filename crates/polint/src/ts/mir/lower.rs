@@ -2079,6 +2079,20 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
+        // A block function is available even before its declaration.
+        // A class also hides outer names throughout its lexical scope.
+        for statement in statements {
+            let id = match statement {
+                Statement::FunctionDeclaration(function) if function.body.is_some() => {
+                    function.id.as_ref()
+                }
+                Statement::ClassDeclaration(class) if !class.declare => class.id.as_ref(),
+                _ => None,
+            };
+            if let Some(id) = id {
+                self.insert_local(places, &id.name, Some(id.span), None);
+            }
+        }
         for statement in statements {
             self.lower_statement(interner, statement, places, operations, unsupported);
         }
@@ -4397,6 +4411,19 @@ impl<'source> FunctionLowering<'source> {
         lexical: Option<oxc_span::Span>,
         ty: Option<TypeShape>,
     ) -> String {
+        // In catch (x) { var x = value }, the initializer writes the
+        // active catch binding. The outer var becomes visible on exit.
+        if lexical.is_none()
+            && let Some(root) = self.locals.get(name).or_else(|| self.parameters.get(name))
+        {
+            return self.insert_typed_place(
+                places,
+                root.clone(),
+                Vec::new(),
+                ty,
+                PlaceStatus::Resolved,
+            );
+        }
         // A spelling alone cannot distinguish a shadowing declaration
         // from the binding it hides. Give the inner place its own identity.
         let root = if let Some(span) = lexical
