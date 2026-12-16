@@ -99,12 +99,13 @@ const UNSET: &str = "<unset>";
 ///
 /// Cargo reads all of them from the environment polint spawns it in, and none of
 /// them leaves a trace in any file the fingerprint hashes.
-const CARGO_FLAG_VARIABLES: [(&str, &str); 9] = [
+const CARGO_FLAG_VARIABLES: [(&str, &str); 10] = [
     ("rustflags", "RUSTFLAGS"),
     ("cargo_encoded_rustflags", "CARGO_ENCODED_RUSTFLAGS"),
     ("cargo_build_rustflags", "CARGO_BUILD_RUSTFLAGS"),
     ("cargo_build_target", "CARGO_BUILD_TARGET"),
     ("cargo_incremental", "CARGO_INCREMENTAL"),
+    ("cargo_build_incremental", "CARGO_BUILD_INCREMENTAL"),
     ("rustc", "RUSTC"),
     ("rustc_bootstrap", "RUSTC_BOOTSTRAP"),
     ("rustc_wrapper", "RUSTC_WRAPPER"),
@@ -690,7 +691,7 @@ pub(crate) struct BuildEnvironment {
     /// Cargo's user-wide configuration/source root for this build.
     cargo_home: Option<PathBuf>,
     /// The `--config` settings polint adds to this build, from
-    /// [`dev_profile_settings`].
+    /// [`LocalRuleHostProfile::cargo_config_settings`].
     profile_settings: Vec<&'static str>,
 }
 
@@ -813,6 +814,35 @@ pub(crate) fn build_fingerprint(
     rule_pkg_dir: &Path,
     environment: &BuildEnvironment,
 ) -> Option<BuildFingerprint> {
+    let effective_cargo_home = environment.cargo_home.as_ref().map(|home| {
+        if home.is_relative() {
+            repo_root.join(home)
+        } else {
+            home.clone()
+        }
+    });
+    // Validate every Cargo config and governing manifest before trusting a
+    // fingerprint: an unreadable, malformed, or `include`-bearing config leaves
+    // the effective build surface unknown, so no stamp or store entry may answer
+    // for it.
+    let config_files = cargo_config_files(rule_pkg_dir, repo_root, effective_cargo_home.clone());
+    let config_tables = read_cargo_config_tables(&config_files)?;
+    for table in &config_tables {
+        if config_release_incremental_choice(table) == IncrementalChoice::Malformed
+            || dev_profile_is_malformed(table)
+        {
+            return None;
+        }
+    }
+    let governing_manifests = read_governing_manifests(rule_pkg_dir)?;
+    for table in &governing_manifests.tables {
+        if release_profile_incremental_choice(table) == IncrementalChoice::Malformed
+            || dev_profile_is_malformed(table)
+        {
+            return None;
+        }
+    }
+
     let mut digest = FingerprintDigest::new();
     digest.line("polint", env!("CARGO_PKG_VERSION"));
     digest.line("profile", &environment.profile);
@@ -870,7 +900,7 @@ pub(crate) fn build_fingerprint(
         );
     }
     for name in CARGO_CONFIG_NAMES {
-        let value = match &environment.cargo_home {
+        let value = match &effective_cargo_home {
             Some(home) => optional_file_digest(&home.join(name))?,
             None => ABSENT.to_string(),
         };
@@ -892,6 +922,16 @@ pub(crate) fn build_fingerprint(
         digest.lockfile_line(
             &format!("ancestor_lockfile_{index:03}"),
             &file_digest(lockfile).ok()?,
+        );
+    }
+    if let Some(workspace_dir) = &governing_manifests.explicit_workspace_dir {
+        digest.line(
+            "explicit_workspace_cargo_toml",
+            &file_digest(&workspace_dir.join("Cargo.toml")).ok()?,
+        );
+        digest.lockfile_line(
+            "explicit_workspace_cargo_lock",
+            &optional_file_digest(&workspace_dir.join("Cargo.lock"))?,
         );
     }
     digest.line("package", &package_label(repo_root, rule_pkg_dir));
@@ -1225,7 +1265,7 @@ pub(crate) fn inputs_are_the_same_from_every_checkout(
     rule_pkg_dir: &Path,
     repo_root: &Path,
 ) -> bool {
-    shareable_with_cargo_home(rule_pkg_dir, repo_root, cargo_home())
+    shareable_with_cargo_home(rule_pkg_dir, repo_root, cargo_home_for(repo_root))
 }
 
 /// [`inputs_are_the_same_from_every_checkout`] with cargo's home directory given
@@ -1386,12 +1426,141 @@ fn cargo_config_files(
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    std::iter::once(rule_pkg_dir)
-        .chain(repo_root.ancestors())
-        .map(|dir| dir.join(".cargo"))
-        .chain(cargo_home)
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    push_unique(rule_pkg_dir.join(".cargo"));
+    for ancestor in repo_root.ancestors() {
+        push_unique(ancestor.join(".cargo"));
+    }
+    if let Some(home) = cargo_home {
+        push_unique(home);
+    }
+    dirs.into_iter()
         .flat_map(|dir| CARGO_CONFIG_NAMES.map(|name| dir.join(name)))
         .collect()
+}
+
+/// Every cargo config file that can apply to a newly scaffolded standalone rule
+/// pack in `rules_dir` under `repo_root`, whether built from `repo_root` or
+/// directly from `rules_dir`.
+fn scaffold_cargo_config_files(
+    rules_dir: &Path,
+    repo_root: &Path,
+    cargo_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    for ancestor in rules_dir.ancestors() {
+        push_unique(ancestor.join(".cargo"));
+    }
+    for ancestor in repo_root.ancestors() {
+        push_unique(ancestor.join(".cargo"));
+    }
+    if let Some(home) = cargo_home {
+        push_unique(home);
+    }
+    dirs.into_iter()
+        .flat_map(|dir| CARGO_CONFIG_NAMES.map(|name| dir.join(name)))
+        .collect()
+}
+
+/// Environment variable selecting the Cargo profile used to compile repo-local
+/// rule hosts.
+pub(crate) const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
+
+/// Resolved Cargo profile for compiling and running repo-local rule hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalRuleHostProfile {
+    Dev,
+    Release,
+    Custom(String),
+}
+
+impl LocalRuleHostProfile {
+    pub(crate) fn from_env() -> Self {
+        Self::from_env_value(std::env::var(POLINT_RULES_PROFILE_ENV).ok())
+    }
+
+    /// The profile's cargo name, as it appears in a build fingerprint.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Dev => "dev".to_string(),
+            Self::Release => "release".to_string(),
+            Self::Custom(profile) => profile.clone(),
+        }
+    }
+
+    /// The directory cargo puts this profile's output in, under the target
+    /// directory. Every profile uses its own name except `dev`, whose output
+    /// cargo has always written to `debug`.
+    pub(crate) fn target_subdirectory(&self) -> String {
+        match self {
+            Self::Dev => "debug".to_string(),
+            other => other.name(),
+        }
+    }
+
+    pub(crate) fn from_env_value(value: Option<String>) -> Self {
+        let Some(value) = value else {
+            return Self::Release;
+        };
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "dev" | "debug" => Self::Dev,
+            "release" => Self::Release,
+            _ => Self::Custom(trimmed.to_string()),
+        }
+    }
+
+    /// The ordered Cargo `--config` overrides polint adds for this profile when
+    /// spawning Cargo in `cargo_cwd` to build `manifest`.
+    pub(crate) fn cargo_config_settings(
+        &self,
+        cargo_cwd: &Path,
+        manifest: &Path,
+    ) -> Vec<&'static str> {
+        let Some(rule_pkg_dir) = manifest.parent() else {
+            return Vec::new();
+        };
+        profile_settings_with(
+            self,
+            rule_pkg_dir,
+            cargo_cwd,
+            cargo_home_for(cargo_cwd),
+            |name| std::env::var_os(name).is_some(),
+        )
+    }
+
+    /// Apply this profile's `--config` defaults and Cargo profile flags
+    /// (`--release` or `--profile <name>`) to a Cargo command spawned in
+    /// `cargo_cwd` for `manifest`.
+    pub(crate) fn apply_to_cargo_command(
+        &self,
+        command: &mut std::process::Command,
+        cargo_cwd: &Path,
+        manifest: &Path,
+    ) {
+        for setting in self.cargo_config_settings(cargo_cwd, manifest) {
+            command.args(["--config", setting]);
+        }
+        match self {
+            Self::Dev => {}
+            Self::Release => {
+                command.arg("--release");
+            }
+            Self::Custom(profile) => {
+                command.args(["--profile", profile]);
+            }
+        }
+    }
 }
 
 /// The cargo `--config` settings polint adds to a `dev` rule-host or extension
@@ -1413,16 +1582,51 @@ const DEV_PROFILE_DEFAULTS: [(&str, &str); 3] = [
     ),
 ];
 
+/// The cargo `--config` settings polint adds as a pair to a `release` rule-host
+/// build when no environment variable, Cargo config, or governing manifest
+/// already chooses release incremental behavior.
+///
+/// Enabling incremental compilation for the local rule package while keeping
+/// `"*"` dependencies non-incremental speeds up repeated edits to rule code
+/// without rebuilding third-party crates compiled under plain `--release` or
+/// retaining incremental state for dependencies. Cargo's `"*"` wildcard
+/// excludes workspace members, so in a multi-member workspace all workspace
+/// crates inherit `profile.release.incremental=true`.
+const RELEASE_PROFILE_DEFAULTS: [&str; 2] = [
+    r#"profile.release.incremental=true"#,
+    r#"profile.release.package."*".incremental=false"#,
+];
+
+/// Environment variables that express an explicit Cargo incremental choice for
+/// release builds.
+const RELEASE_INCREMENTAL_ENV_VARS: [&str; 3] = [
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_PROFILE_RELEASE_INCREMENTAL",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalChoice {
+    Absent,
+    Chosen,
+    Malformed,
+}
+
+struct GoverningManifests {
+    tables: Vec<toml::Table>,
+    explicit_workspace_dir: Option<PathBuf>,
+}
+
 /// The [`DEV_PROFILE_DEFAULTS`] a `dev` build of the package in `rule_pkg_dir`,
 /// spawned in `repo_root`, should pass to cargo as `--config`.
 ///
 /// A default is left out whenever its key is already chosen by the user: in a
 /// `CARGO_PROFILE_DEV_*` variable, in any cargo config file cargo would merge, or
 /// in a manifest that governs this package's workspace. A file that exists but
-/// cannot be read or parsed leaves every default out, because its choices are
-/// unknown.
+/// cannot be read, cannot be parsed, or includes another config leaves every
+/// default out, because its choices are unknown.
 pub(crate) fn dev_profile_settings(rule_pkg_dir: &Path, repo_root: &Path) -> Vec<&'static str> {
-    dev_profile_settings_with(rule_pkg_dir, repo_root, cargo_home(), |name| {
+    dev_profile_settings_with(rule_pkg_dir, repo_root, cargo_home_for(repo_root), |name| {
         std::env::var_os(name).is_some()
     })
 }
@@ -1437,59 +1641,90 @@ pub(crate) fn dev_profile_settings_with_env(
     dev_profile_settings_with(rule_pkg_dir, repo_root, cargo_home, env_is_set)
 }
 
+/// Whether newly scaffolded standalone rule-pack manifests should include the
+/// release incremental profile tables.
+///
+/// Returns `false` when an environment variable or any applicable Cargo config
+/// (under the pack, repository, ancestors, or Cargo home) already makes an
+/// incremental choice for release builds or cannot be read/parsed cleanly, so
+/// scaffolding never overrides an existing configuration choice. Outer
+/// workspace `Cargo.toml` manifests are ignored because newly generated packs
+/// declare their own `[workspace]`.
+pub(crate) fn should_scaffold_release_profile_defaults(rules_dir: &Path, repo_root: &Path) -> bool {
+    should_scaffold_release_profile_defaults_with(
+        rules_dir,
+        repo_root,
+        cargo_home_for(repo_root),
+        |name| std::env::var_os(name).is_some(),
+    )
+}
+
+fn should_scaffold_release_profile_defaults_with(
+    rules_dir: &Path,
+    repo_root: &Path,
+    cargo_home: Option<PathBuf>,
+    env_is_set: impl Fn(&str) -> bool,
+) -> bool {
+    if RELEASE_INCREMENTAL_ENV_VARS
+        .iter()
+        .any(|name| env_is_set(name))
+    {
+        return false;
+    }
+    let config_files = scaffold_cargo_config_files(rules_dir, repo_root, cargo_home);
+    let Some(config_tables) = read_cargo_config_tables(&config_files) else {
+        return false;
+    };
+    config_tables
+        .iter()
+        .all(|document| config_release_incremental_choice(document) == IncrementalChoice::Absent)
+}
+
+fn profile_settings_with(
+    profile: &LocalRuleHostProfile,
+    rule_pkg_dir: &Path,
+    cargo_cwd: &Path,
+    cargo_home: Option<PathBuf>,
+    env_is_set: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    match profile {
+        LocalRuleHostProfile::Dev => {
+            dev_profile_settings_with(rule_pkg_dir, cargo_cwd, cargo_home, env_is_set)
+        }
+        LocalRuleHostProfile::Release => {
+            release_profile_settings_with(rule_pkg_dir, cargo_cwd, cargo_home, env_is_set)
+        }
+        LocalRuleHostProfile::Custom(_) => Vec::new(),
+    }
+}
+
 fn dev_profile_settings_with(
     rule_pkg_dir: &Path,
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
     env_is_set: impl Fn(&str) -> bool,
 ) -> Vec<&'static str> {
-    let mut documents = Vec::new();
-    for file in cargo_config_files(rule_pkg_dir, repo_root, cargo_home) {
-        let Some(document) = read_optional_toml_table(&file) else {
-            return Vec::new();
-        };
-        if let Some(document) = document {
-            documents.push(document);
-        }
+    let config_files = cargo_config_files(rule_pkg_dir, repo_root, cargo_home);
+    let Some(config_tables) = read_cargo_config_tables(&config_files) else {
+        return Vec::new();
+    };
+    if config_tables.iter().any(|document| {
+        config_release_incremental_choice(document) == IncrementalChoice::Malformed
+            || dev_profile_is_malformed(document)
+    }) {
+        return Vec::new();
     }
-    // Cargo resolves a package's workspace upward only until it reaches the
-    // nearest `[workspace]` (or an explicit `package.workspace` root). Stopping
-    // there ensures a standalone rule/extension package does not inherit
-    // `[profile.dev]` settings from an unrelated outer workspace manifest.
-    for dir in rule_pkg_dir.ancestors() {
-        let manifest = dir.join("Cargo.toml");
-        let Some(document) = read_optional_toml_table(&manifest) else {
-            return Vec::new();
-        };
-        let Some(document) = document else {
-            continue;
-        };
-        let is_workspace = document.contains_key("workspace");
-        let explicit_workspace = (dir == rule_pkg_dir)
-            .then(|| {
-                document
-                    .get("package")
-                    .and_then(|package| package.get("workspace"))
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string)
-            })
-            .flatten();
-        documents.push(document);
-        if let Some(workspace_rel) = explicit_workspace {
-            let workspace_manifest =
-                resolved_lexically(dir, Path::new(&workspace_rel)).join("Cargo.toml");
-            let Some(workspace_doc) = read_optional_toml_table(&workspace_manifest) else {
-                return Vec::new();
-            };
-            if let Some(workspace_doc) = workspace_doc {
-                documents.push(workspace_doc);
-            }
-            break;
-        }
-        if is_workspace {
-            break;
-        }
+    let Some(manifests) = read_governing_manifests(rule_pkg_dir) else {
+        return Vec::new();
+    };
+    if manifests.tables.iter().any(|document| {
+        release_profile_incremental_choice(document) == IncrementalChoice::Malformed
+            || dev_profile_is_malformed(document)
+    }) {
+        return Vec::new();
     }
+    let mut documents = config_tables;
+    documents.extend(manifests.tables);
     DEV_PROFILE_DEFAULTS
         .iter()
         .filter(|(key, _)| {
@@ -1500,6 +1735,127 @@ fn dev_profile_settings_with(
         })
         .map(|(_, setting)| *setting)
         .collect()
+}
+
+fn release_profile_settings_with(
+    rule_pkg_dir: &Path,
+    repo_root: &Path,
+    cargo_home: Option<PathBuf>,
+    env_is_set: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    if RELEASE_INCREMENTAL_ENV_VARS
+        .iter()
+        .any(|name| env_is_set(name))
+    {
+        return Vec::new();
+    }
+    let config_files = cargo_config_files(rule_pkg_dir, repo_root, cargo_home);
+    let Some(config_tables) = read_cargo_config_tables(&config_files) else {
+        return Vec::new();
+    };
+    if config_tables
+        .iter()
+        .any(|document| config_release_incremental_choice(document) != IncrementalChoice::Absent)
+    {
+        return Vec::new();
+    }
+    let Some(manifests) = read_governing_manifests(rule_pkg_dir) else {
+        return Vec::new();
+    };
+    if manifests
+        .tables
+        .iter()
+        .any(|document| release_profile_incremental_choice(document) != IncrementalChoice::Absent)
+    {
+        return Vec::new();
+    }
+    RELEASE_PROFILE_DEFAULTS.to_vec()
+}
+
+/// Read and parse every Cargo config file in `files`.
+///
+/// Returns `None` if any existing file cannot be read, cannot be parsed as a
+/// TOML table, or declares `include` (whose referenced config files are not
+/// followed here).
+fn read_cargo_config_tables(files: &[PathBuf]) -> Option<Vec<toml::Table>> {
+    let mut documents = Vec::new();
+    for file in files {
+        let document = read_optional_toml_table(file)?;
+        if let Some(document) = document {
+            if document.contains_key("include") {
+                return None;
+            }
+            documents.push(document);
+        }
+    }
+    Some(documents)
+}
+
+/// Read the package manifest at `rule_pkg_dir` and its governing workspace
+/// manifest, stopping at the nearest `[workspace]` or explicit
+/// `package.workspace` root.
+///
+/// Returns `None` if an applicable manifest cannot be read or parsed, if
+/// `package.workspace` is malformed or points to a missing/non-workspace
+/// manifest, or if a manifest declares both `[workspace]` and
+/// `package.workspace`.
+fn read_governing_manifests(rule_pkg_dir: &Path) -> Option<GoverningManifests> {
+    let mut tables = Vec::new();
+    let mut explicit_workspace_dir = None;
+
+    // Cargo resolves a package's workspace upward only until it reaches the
+    // nearest `[workspace]` (or an explicit `package.workspace` root). Stopping
+    // there ensures a standalone rule/extension package or nested workspace does
+    // not inherit profile settings from an unrelated outer workspace manifest.
+    for dir in rule_pkg_dir.ancestors() {
+        let manifest = dir.join("Cargo.toml");
+        let document = read_optional_toml_table(&manifest)?;
+        let Some(document) = document else {
+            continue;
+        };
+        let is_workspace = match document.get("workspace") {
+            None => false,
+            Some(value) if value.is_table() => true,
+            Some(_) => return None,
+        };
+        let explicit_workspace = if dir == rule_pkg_dir {
+            match document.get("package").and_then(|pkg| pkg.get("workspace")) {
+                None => None,
+                Some(value) => match value.as_str() {
+                    Some(path) if !path.is_empty() => Some(path.to_string()),
+                    _ => return None,
+                },
+            }
+        } else {
+            None
+        };
+        if is_workspace && explicit_workspace.is_some() {
+            return None;
+        }
+        tables.push(document);
+        if let Some(workspace_rel) = explicit_workspace {
+            let workspace_dir = resolved_lexically(dir, Path::new(&workspace_rel));
+            let workspace_manifest = workspace_dir.join("Cargo.toml");
+            let workspace_doc = read_optional_toml_table(&workspace_manifest)??;
+            if !workspace_doc
+                .get("workspace")
+                .is_some_and(toml::Value::is_table)
+            {
+                return None;
+            }
+            tables.push(workspace_doc);
+            explicit_workspace_dir = Some(workspace_dir);
+            break;
+        }
+        if is_workspace {
+            break;
+        }
+    }
+
+    Some(GoverningManifests {
+        tables,
+        explicit_workspace_dir,
+    })
 }
 
 /// Read and parse a TOML file that may legitimately be absent.
@@ -1519,6 +1875,87 @@ fn read_optional_toml_table(path: &Path) -> Option<Option<toml::Table>> {
         }
         Err(_) => None,
     }
+}
+
+/// Whether one Cargo config file chooses an incremental setting in `[build]` or
+/// `[profile.release]`, or has malformed structure in those tables.
+fn config_release_incremental_choice(document: &toml::Table) -> IncrementalChoice {
+    if let Some(build) = document.get("build") {
+        let Some(build_table) = build.as_table() else {
+            return IncrementalChoice::Malformed;
+        };
+        if build_table.contains_key("incremental") {
+            return IncrementalChoice::Chosen;
+        }
+    }
+    release_profile_incremental_choice(document)
+}
+
+/// Whether one Cargo config or manifest chooses an incremental setting under
+/// `[profile.release]` (for the profile itself, `"*"` wildcard, any specific
+/// package override, or `build-override`), or has malformed table structure.
+fn release_profile_incremental_choice(document: &toml::Table) -> IncrementalChoice {
+    let Some(profile) = document.get("profile") else {
+        return IncrementalChoice::Absent;
+    };
+    let Some(profile_table) = profile.as_table() else {
+        return IncrementalChoice::Malformed;
+    };
+    let Some(release) = profile_table.get("release") else {
+        return IncrementalChoice::Absent;
+    };
+    let Some(release_table) = release.as_table() else {
+        return IncrementalChoice::Malformed;
+    };
+    if release_table.contains_key("incremental") {
+        return IncrementalChoice::Chosen;
+    }
+    if let Some(packages) = release_table.get("package") {
+        let Some(packages_table) = packages.as_table() else {
+            return IncrementalChoice::Malformed;
+        };
+        for package in packages_table.values() {
+            let Some(package_table) = package.as_table() else {
+                return IncrementalChoice::Malformed;
+            };
+            if package_table.contains_key("incremental") {
+                return IncrementalChoice::Chosen;
+            }
+        }
+    }
+    if let Some(build_override) = release_table.get("build-override") {
+        let Some(build_override_table) = build_override.as_table() else {
+            return IncrementalChoice::Malformed;
+        };
+        if build_override_table.contains_key("incremental") {
+            return IncrementalChoice::Chosen;
+        }
+    }
+    IncrementalChoice::Absent
+}
+
+fn dev_profile_is_malformed(document: &toml::Table) -> bool {
+    let Some(profile) = document.get("profile") else {
+        return false;
+    };
+    let Some(profile_table) = profile.as_table() else {
+        return true;
+    };
+    let Some(dev) = profile_table.get("dev") else {
+        return false;
+    };
+    let Some(dev_table) = dev.as_table() else {
+        return true;
+    };
+    if let Some(packages) = dev_table.get("package") {
+        let Some(packages_table) = packages.as_table() else {
+            return true;
+        };
+        if packages_table.values().any(|package| !package.is_table()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether one manifest or cargo config chooses `key` for the `dev` profile, for
@@ -1550,6 +1987,18 @@ fn cargo_home() -> Option<PathBuf> {
         .map(|home| home.join(".cargo"))
 }
 
+/// [`cargo_home`] resolved against `cwd` when `$CARGO_HOME` is relative,
+/// matching how Cargo resolves it when spawned with `cwd`.
+fn cargo_home_for(cwd: &Path) -> Option<PathBuf> {
+    cargo_home().map(|home| {
+        if home.is_relative() {
+            cwd.join(home)
+        } else {
+            home
+        }
+    })
+}
+
 /// One environment variable read as a directory, treating an empty value as the
 /// absence it means.
 fn env_path(variable: &str) -> Option<PathBuf> {
@@ -1574,7 +2023,7 @@ pub(crate) fn cargo_config_shapes_runtime(rule_pkg_dir: &Path, repo_root: &Path)
     std::env::vars_os().any(|(name, _)| {
         name.to_str()
             .is_some_and(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"))
-    }) || cargo_config_files(rule_pkg_dir, repo_root, cargo_home())
+    }) || cargo_config_files(rule_pkg_dir, repo_root, cargo_home_for(repo_root))
         .iter()
         .any(|path| cargo_config_sets_runtime(path))
 }
@@ -2736,5 +3185,458 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700, "the store root must be user-private");
+    }
+
+    fn release_settings_in(
+        rule_pkg_dir: &Path,
+        repo_root: &Path,
+        cargo_home: Option<PathBuf>,
+        env: &[&str],
+    ) -> Vec<&'static str> {
+        release_profile_settings_with(rule_pkg_dir, repo_root, cargo_home, |name| {
+            env.contains(&name)
+        })
+    }
+
+    #[test]
+    fn a_release_build_gets_incremental_defaults_when_nothing_else_chose() {
+        let temp = temp_dir("release-defaults");
+        let root = temp.path();
+        let package = rule_package(root);
+        assert_eq!(
+            release_settings_in(&package, root, None, &[]),
+            vec![
+                r#"profile.release.incremental=true"#,
+                r#"profile.release.package."*".incremental=false"#,
+            ]
+        );
+        assert!(
+            profile_settings_with(
+                &LocalRuleHostProfile::Custom("fast".to_string()),
+                &package,
+                root,
+                None,
+                |_| false,
+            )
+            .is_empty(),
+            "custom profiles do not receive dev or release profile defaults"
+        );
+    }
+
+    #[test]
+    fn release_profile_defaults_respect_env_overrides_and_allow_unrelated_keys() {
+        let temp = temp_dir("release-env");
+        let root = temp.path();
+        let package = rule_package(root);
+
+        for env_var in [
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_INCREMENTAL",
+            "CARGO_PROFILE_RELEASE_INCREMENTAL",
+        ] {
+            assert!(
+                release_settings_in(&package, root, None, &[env_var]).is_empty(),
+                "{env_var} must suppress release incremental defaults"
+            );
+        }
+
+        for unrelated in [
+            "CARGO_PROFILE_RELEASE_LTO",
+            "CARGO_PROFILE_RELEASE_DEBUG",
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+            "CARGO_PROFILE_DEV_INCREMENTAL",
+        ] {
+            assert_eq!(
+                release_settings_in(&package, root, None, &[unrelated]),
+                RELEASE_PROFILE_DEFAULTS.to_vec(),
+                "{unrelated} is unrelated and must still allow release incremental defaults"
+            );
+        }
+    }
+
+    #[test]
+    fn release_profile_defaults_respect_cargo_configs_at_every_level() {
+        for choice in [
+            "[build]\nincremental = false\n",
+            "[build]\nincremental = true\n",
+            "build.incremental = false\n",
+            "[profile.release]\nincremental = false\n",
+            "[profile.release]\nincremental = true\n",
+            "[profile.release.package.\"*\"]\nincremental = false\n",
+            "[profile.release.package.\"*\"]\nincremental = true\n",
+            "[profile.release.package.polint]\nincremental = false\n",
+            "[profile.release.package.\"polint:0.6.2\"]\nincremental = true\n",
+            "[profile.release.build-override]\nincremental = false\n",
+        ] {
+            for location in ["package", "repo", "parent", "home"] {
+                let temp = temp_dir("release-config-choice");
+                let parent = temp.path().join("parent");
+                let root = parent.join("repo");
+                let home = temp.path().join("cargo-home");
+                let package = rule_package(&root);
+                let config_path = match location {
+                    "package" => package.join(".cargo/config.toml"),
+                    "repo" => root.join(".cargo/config.toml"),
+                    "parent" => parent.join(".cargo/config"),
+                    "home" => home.join("config.toml"),
+                    _ => unreachable!(),
+                };
+                write(&config_path, choice);
+                assert!(
+                    release_settings_in(&package, &root, Some(home), &[]).is_empty(),
+                    "config at {location} with choice must suppress release defaults: {choice}"
+                );
+            }
+        }
+
+        // Empty configs and unrelated profile fields still allow injecting the pair.
+        for benign in [
+            "",
+            "# comment only\n",
+            "[build]\njobs = 4\n",
+            "[profile.release]\n",
+            "[profile.release]\ndebug = 1\nlto = \"thin\"\nopt-level = 2\ndebug-assertions = true\n",
+            "[profile.release.package.\"*\"]\nopt-level = 3\n",
+            "[profile.release.package.polint]\nopt-level = 2\n",
+            "[profile.dev]\nincremental = false\n",
+        ] {
+            let temp = temp_dir("release-config-benign");
+            let root = temp.path().join("repo");
+            let home = temp.path().join("cargo-home");
+            let package = rule_package(&root);
+            write(&root.join(".cargo/config.toml"), benign);
+            write(&home.join("config.toml"), benign);
+            assert_eq!(
+                release_settings_in(&package, &root, Some(home), &[]),
+                RELEASE_PROFILE_DEFAULTS.to_vec(),
+                "unrelated or empty config must allow release defaults: {benign}"
+            );
+        }
+
+        // Conflicting explicit choices across layers leave Cargo authoritative.
+        let temp = temp_dir("release-config-conflict");
+        let root = temp.path().join("repo");
+        let home = temp.path().join("cargo-home");
+        let package = rule_package(&root);
+        write(&home.join("config.toml"), "[build]\nincremental = true\n");
+        write(
+            &root.join(".cargo/config.toml"),
+            "[profile.release]\nincremental = false\n",
+        );
+        assert!(
+            release_settings_in(&package, &root, Some(home), &[]).is_empty(),
+            "conflicting incremental choices across config layers must suppress injection"
+        );
+    }
+
+    #[test]
+    fn release_profile_defaults_respect_workspace_boundaries_and_explicit_workspace() {
+        // Standalone [workspace] pack ignores an unrelated outer workspace.
+        let temp = temp_dir("release-standalone-outer");
+        let root = temp.path();
+        write(
+            &root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[profile.release]\nincremental = false\n",
+        );
+        let standalone = rule_package(root);
+        assert_eq!(
+            release_settings_in(&standalone, root, None, &[]),
+            RELEASE_PROFILE_DEFAULTS.to_vec(),
+            "a standalone [workspace] pack ignores an unrelated outer workspace manifest"
+        );
+
+        // A member inside a nested workspace stops at its governing workspace and
+        // ignores a higher unrelated outer workspace.
+        let nested_ws = root.join("subws");
+        write(
+            &nested_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"rules\", \"helper\"]\n\n[profile.release]\nlto = \"thin\"\n",
+        );
+        let rules = nested_ws.join("rules");
+        write(
+            &rules.join("Cargo.toml"),
+            "[package]\nname = \"ws-rules\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(&rules.join("src/main.rs"), "fn main() {}\n");
+        let helper = nested_ws.join("helper");
+        write(
+            &helper.join("Cargo.toml"),
+            "[package]\nname = \"ws-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(&helper.join("src/lib.rs"), "pub fn help() {}\n");
+        assert_eq!(
+            release_settings_in(&rules, &nested_ws, None, &[]),
+            RELEASE_PROFILE_DEFAULTS.to_vec(),
+            "governing workspace with only unrelated [profile.release] keys allows defaults"
+        );
+
+        // Specific package override in the governing workspace suppresses the pair.
+        write(
+            &nested_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"rules\", \"helper\"]\n\n\
+             [profile.release.package.ws-helper]\nincremental = false\n",
+        );
+        assert!(
+            release_settings_in(&rules, &nested_ws, None, &[]).is_empty(),
+            "a specific package incremental override in the governing workspace suppresses defaults"
+        );
+
+        // Explicit package.workspace honors that workspace and ignores an unrelated outer workspace.
+        let explicit_ws = root.join("explicit-ws");
+        write(
+            &explicit_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../explicit-pack\"]\n\n[profile.release]\ndebug = 1\n",
+        );
+        let explicit_pack = root.join("explicit-pack");
+        write(
+            &explicit_pack.join("Cargo.toml"),
+            "[package]\nname = \"explicit-rules\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             workspace = \"../explicit-ws\"\n",
+        );
+        write(&explicit_pack.join("src/main.rs"), "fn main() {}\n");
+        assert_eq!(
+            release_settings_in(&explicit_pack, root, None, &[]),
+            RELEASE_PROFILE_DEFAULTS.to_vec(),
+            "explicit package.workspace ignores outer workspace incremental settings"
+        );
+        let env = release_environment();
+        let fp_before = build_fingerprint(root, &explicit_pack, &env)
+            .expect("valid explicit workspace produces a fingerprint");
+
+        write(
+            &explicit_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../explicit-pack\"]\n\n\
+             [profile.release]\nincremental = false\n",
+        );
+        assert!(
+            release_settings_in(&explicit_pack, root, None, &[]).is_empty(),
+            "explicit package.workspace incremental choice suppresses release defaults"
+        );
+        let fp_after = build_fingerprint(root, &explicit_pack, &env)
+            .expect("updated explicit workspace produces a fingerprint");
+        assert_ne!(
+            fp_before, fp_after,
+            "changes to an explicit package.workspace manifest must invalidate the fingerprint"
+        );
+
+        // Missing explicit workspace fails closed for both settings and fingerprint.
+        std::fs::remove_file(explicit_ws.join("Cargo.toml")).expect("remove explicit workspace");
+        assert!(
+            release_settings_in(&explicit_pack, root, None, &[]).is_empty(),
+            "missing explicit workspace suppresses defaults"
+        );
+        assert_eq!(
+            build_fingerprint(root, &explicit_pack, &env),
+            None,
+            "missing explicit workspace refuses to produce a fingerprint"
+        );
+    }
+
+    #[test]
+    fn malformed_included_and_unreadable_configs_suppress_defaults_and_fingerprints() {
+        for bad_config in [
+            "[profile.release\n",
+            "include = \"extra.toml\"\n",
+            "include = [{ path = \"extra.toml\", optional = true }]\n",
+            "build = \"not-a-table\"\n",
+            "profile = 123\n",
+            "[profile]\nrelease = false\n",
+            "[profile.release]\npackage = \"not-a-table\"\n",
+            "[profile.release.package]\npolint = false\n",
+        ] {
+            let temp = temp_dir("release-bad-config");
+            let root = temp.path().join("repo");
+            let package = rule_package(&root);
+            write(&root.join(".cargo/config.toml"), bad_config);
+            assert!(
+                release_settings_in(&package, &root, None, &[]).is_empty(),
+                "bad or included config must suppress release defaults: {bad_config}"
+            );
+            assert!(
+                dev_profile_settings_with(&package, &root, None, |_| false).is_empty(),
+                "bad or included config must suppress dev defaults: {bad_config}"
+            );
+            assert_eq!(
+                build_fingerprint(&root, &package, &release_environment()),
+                None,
+                "bad or included config must refuse to produce a fingerprint: {bad_config}"
+            );
+        }
+
+        // Malformed governing manifest suppresses defaults and refuses a fingerprint.
+        let temp = temp_dir("release-bad-manifest");
+        let root = temp.path();
+        let package = rule_package(root);
+        write(
+            &package.join("Cargo.toml"),
+            "[package]\nname = \"polint-local-rules\"\nversion = \"0.1.0\"\n\
+             workspace = 42\n",
+        );
+        assert!(release_settings_in(&package, root, None, &[]).is_empty());
+        assert_eq!(
+            build_fingerprint(root, &package, &release_environment()),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = temp_dir("release-unreadable-config");
+            let root = temp.path().join("repo");
+            let package = rule_package(&root);
+            let config = root.join(".cargo/config.toml");
+            write(&config, "[build]\njobs = 2\n");
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000))
+                .expect("drop read permission");
+            let denied = std::fs::read_to_string(&config).is_err();
+            let settings = release_settings_in(&package, &root, None, &[]);
+            let fp = build_fingerprint(&root, &package, &release_environment());
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))
+                .expect("restore read permission");
+            if denied {
+                assert!(
+                    settings.is_empty(),
+                    "unreadable config must suppress release defaults"
+                );
+                assert_eq!(
+                    fp, None,
+                    "unreadable config must refuse to produce a fingerprint"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_includes_cargo_build_incremental_and_release_defaults() {
+        let temp = temp_dir("fingerprint-build-inc");
+        let root = temp.path();
+        let package = rule_package(root);
+        let baseline_env = release_environment();
+        let baseline = build_fingerprint(root, &package, &baseline_env).expect("baseline fp");
+
+        let with_build_inc = build_fingerprint(
+            root,
+            &package,
+            &environment_with("cargo_build_incremental", "false"),
+        )
+        .expect("fp with CARGO_BUILD_INCREMENTAL");
+        assert_ne!(
+            baseline, with_build_inc,
+            "CARGO_BUILD_INCREMENTAL must participate in the build fingerprint"
+        );
+
+        let mut with_release_defaults = baseline_env.clone();
+        with_release_defaults.profile_settings = RELEASE_PROFILE_DEFAULTS.to_vec();
+        let defaults_fp =
+            build_fingerprint(root, &package, &with_release_defaults).expect("defaults fp");
+        assert_ne!(
+            baseline, defaults_fp,
+            "injected release profile settings must participate in the build fingerprint"
+        );
+
+        let mut with_profile_release_inc = baseline_env;
+        with_profile_release_inc.cargo_overrides.push((
+            "CARGO_PROFILE_RELEASE_INCREMENTAL".to_string(),
+            "false".to_string(),
+        ));
+        let override_fp =
+            build_fingerprint(root, &package, &with_profile_release_inc).expect("override fp");
+        assert_ne!(
+            baseline, override_fp,
+            "CARGO_PROFILE_RELEASE_INCREMENTAL must participate in the build fingerprint"
+        );
+    }
+
+    #[test]
+    fn scaffold_release_profile_defaults_honors_configs_and_env() {
+        let temp = temp_dir("scaffold-defaults");
+        let parent = temp.path().join("parent");
+        let root = parent.join("repo");
+        let rules_dir = root.join(".polint/rules");
+        let home = temp.path().join("cargo-home");
+        std::fs::create_dir_all(&root).expect("create repo root");
+
+        // An outer workspace Cargo.toml does not block standalone scaffold defaults.
+        write(
+            &root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[profile.release]\nincremental = false\n",
+        );
+        assert!(should_scaffold_release_profile_defaults_with(
+            &rules_dir,
+            &root,
+            Some(home.clone()),
+            |_| false,
+        ));
+
+        for env_var in [
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_INCREMENTAL",
+            "CARGO_PROFILE_RELEASE_INCREMENTAL",
+        ] {
+            assert!(
+                !should_scaffold_release_profile_defaults_with(
+                    &rules_dir,
+                    &root,
+                    Some(home.clone()),
+                    |name| name == env_var,
+                ),
+                "{env_var} must suppress scaffolding release profile tables"
+            );
+        }
+
+        // Unrelated release config still allows scaffolding the pair.
+        write(
+            &root.join(".cargo/config.toml"),
+            "[profile.release]\nlto = \"thin\"\n",
+        );
+        assert!(should_scaffold_release_profile_defaults_with(
+            &rules_dir,
+            &root,
+            Some(home.clone()),
+            |_| false,
+        ));
+
+        // Conflicting, included, or malformed configs suppress scaffolding the pair.
+        for blocking in [
+            "[build]\nincremental = false\n",
+            "[profile.release]\nincremental = false\n",
+            "[profile.release.package.\"*\"]\nincremental = true\n",
+            "include = \"extra.toml\"\n",
+            "[profile.release\n",
+        ] {
+            write(&root.join(".cargo/config.toml"), blocking);
+            assert!(
+                !should_scaffold_release_profile_defaults_with(
+                    &rules_dir,
+                    &root,
+                    Some(home.clone()),
+                    |_| false,
+                ),
+                "blocking config must suppress scaffolding release profile tables: {blocking}"
+            );
+        }
+        std::fs::remove_file(root.join(".cargo/config.toml")).expect("remove repo config");
+
+        // Parent or Cargo home config also suppresses scaffolding the pair.
+        write(&home.join("config.toml"), "[build]\nincremental = false\n");
+        assert!(!should_scaffold_release_profile_defaults_with(
+            &rules_dir,
+            &root,
+            Some(home.clone()),
+            |_| false,
+        ));
+        std::fs::remove_file(home.join("config.toml")).expect("remove home config");
+
+        write(
+            &parent.join(".cargo/config"),
+            "[profile.release]\nincremental = false\n",
+        );
+        assert!(!should_scaffold_release_profile_defaults_with(
+            &rules_dir,
+            &root,
+            Some(home),
+            |_| false,
+        ));
     }
 }
