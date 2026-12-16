@@ -431,6 +431,7 @@ fn rule_host_run_arguments_in(
         .env_remove("CARGO_PROFILE_DEV_DEBUG")
         .env_remove("CARGO_PROFILE_DEV_INCREMENTAL")
         .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL")
         .env_remove("CARGO_PROFILE_RELEASE_LTO")
         .env_remove("CARGO_PROFILE_RELEASE_DEBUG");
     match profile {
@@ -781,7 +782,11 @@ fn release_profile_defaults_cover_configs_workspaces_and_malformed_inputs() {
     fs::remove_file(home.path().join("config.toml")).unwrap();
 
     // Malformed config and unresolved include suppress injection.
-    for bad in ["[profile.release\n", "include = \"extra.toml\"\n"] {
+    write_file(
+        &repo.join(".cargo/extra.toml"),
+        "[build]\nincremental = false\n",
+    );
+    for bad in ["[profile.release\n", "include = [\"extra.toml\"]\n"] {
         write_file(&repo.join(".cargo/config.toml"), bad);
         assert_no_config(
             &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
@@ -789,6 +794,7 @@ fn release_profile_defaults_cover_configs_workspaces_and_malformed_inputs() {
         );
     }
     fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+    fs::remove_file(repo.join(".cargo/extra.toml")).unwrap();
 
     // Unrelated outer workspace Cargo.toml does not affect a standalone [workspace] pack.
     write_file(
@@ -851,7 +857,8 @@ fn polint_test_uses_unified_release_profile_defaults() {
             .env_remove("POLINT_RULES_PROFILE")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_BUILD_INCREMENTAL")
-            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL");
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
         for (name, value) in extra_env {
             command.env(name, value);
         }
@@ -898,7 +905,8 @@ fn release_stamp_and_store_invalidate_on_incremental_env_config_and_malformed_fi
             .env_remove("POLINT_RULES_PROFILE")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_BUILD_INCREMENTAL")
-            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL");
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
         command
     };
 
@@ -947,7 +955,11 @@ fn release_stamp_and_store_invalidate_on_incremental_env_config_and_malformed_fi
     }
 
     // Adding an unresolved include or malformed config must never hit an existing stamp or inject defaults.
-    for bad in ["include = \"other.toml\"\n", "[profile.release\n"] {
+    write_file(
+        &root.join(".cargo/extra.toml"),
+        "[build]\nincremental = false\n",
+    );
+    for bad in ["include = [\"extra.toml\"]\n", "[profile.release\n"] {
         let _ = fs::remove_file(&invocations);
         write_file(&root.join(".cargo/config.toml"), bad);
         base_cmd(target.path())

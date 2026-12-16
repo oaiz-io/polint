@@ -814,13 +814,7 @@ pub(crate) fn build_fingerprint(
     rule_pkg_dir: &Path,
     environment: &BuildEnvironment,
 ) -> Option<BuildFingerprint> {
-    let effective_cargo_home = environment.cargo_home.as_ref().map(|home| {
-        if home.is_relative() {
-            repo_root.join(home)
-        } else {
-            home.clone()
-        }
-    });
+    let effective_cargo_home = resolve_cargo_home_for(environment.cargo_home.clone(), repo_root);
     // Validate every Cargo config and governing manifest before trusting a
     // fingerprint: an unreadable, malformed, or `include`-bearing config leaves
     // the effective build surface unknown, so no stamp or store entry may answer
@@ -1413,6 +1407,21 @@ fn a_cargo_config_prevents_direct_reuse(
         .any(|path| cargo_config_prevents_direct_reuse(path))
 }
 
+fn cargo_config_files_in_dirs(
+    config_dirs: impl IntoIterator<Item = PathBuf>,
+    cargo_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in config_dirs.into_iter().chain(cargo_home) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.into_iter()
+        .flat_map(|dir| CARGO_CONFIG_NAMES.map(|name| dir.join(name)))
+        .collect()
+}
+
 /// Every cargo config file that can apply to a rule-host build.
 ///
 /// polint spawns cargo with the repository root as its working directory, and
@@ -1426,22 +1435,12 @@ fn cargo_config_files(
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    };
-    push_unique(rule_pkg_dir.join(".cargo"));
-    for ancestor in repo_root.ancestors() {
-        push_unique(ancestor.join(".cargo"));
-    }
-    if let Some(home) = cargo_home {
-        push_unique(home);
-    }
-    dirs.into_iter()
-        .flat_map(|dir| CARGO_CONFIG_NAMES.map(|name| dir.join(name)))
-        .collect()
+    cargo_config_files_in_dirs(
+        std::iter::once(rule_pkg_dir)
+            .chain(repo_root.ancestors())
+            .map(|dir| dir.join(".cargo")),
+        cargo_home,
+    )
 }
 
 /// Every cargo config file that can apply to a newly scaffolded standalone rule
@@ -1452,29 +1451,18 @@ fn scaffold_cargo_config_files(
     repo_root: &Path,
     cargo_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    };
-    for ancestor in rules_dir.ancestors() {
-        push_unique(ancestor.join(".cargo"));
-    }
-    for ancestor in repo_root.ancestors() {
-        push_unique(ancestor.join(".cargo"));
-    }
-    if let Some(home) = cargo_home {
-        push_unique(home);
-    }
-    dirs.into_iter()
-        .flat_map(|dir| CARGO_CONFIG_NAMES.map(|name| dir.join(name)))
-        .collect()
+    cargo_config_files_in_dirs(
+        rules_dir
+            .ancestors()
+            .chain(repo_root.ancestors())
+            .map(|dir| dir.join(".cargo")),
+        cargo_home,
+    )
 }
 
 /// Environment variable selecting the Cargo profile used to compile repo-local
 /// rule hosts.
-pub(crate) const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
+const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
 
 /// Resolved Cargo profile for compiling and running repo-local rule hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1599,10 +1587,23 @@ const RELEASE_PROFILE_DEFAULTS: [&str; 2] = [
 
 /// Environment variables that express an explicit Cargo incremental choice for
 /// release builds.
-const RELEASE_INCREMENTAL_ENV_VARS: [&str; 3] = [
+const RELEASE_INCREMENTAL_ENV_VARS: [&str; 4] = [
     "CARGO_INCREMENTAL",
     "CARGO_BUILD_INCREMENTAL",
     "CARGO_PROFILE_RELEASE_INCREMENTAL",
+    "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL",
+];
+
+/// Profile-specific environment variables that suppress emitting
+/// `[profile.release]` incremental tables into newly scaffolded manifests.
+///
+/// Global build overrides (`CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`)
+/// always take precedence over manifest profile tables at build time, so a
+/// transient shell or CI setting should not strip the default tables from a
+/// committed scaffolded pack.
+const SCAFFOLD_RELEASE_INCREMENTAL_ENV_VARS: [&str; 2] = [
+    "CARGO_PROFILE_RELEASE_INCREMENTAL",
+    "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1644,12 +1645,14 @@ pub(crate) fn dev_profile_settings_with_env(
 /// Whether newly scaffolded standalone rule-pack manifests should include the
 /// release incremental profile tables.
 ///
-/// Returns `false` when an environment variable or any applicable Cargo config
-/// (under the pack, repository, ancestors, or Cargo home) already makes an
-/// incremental choice for release builds or cannot be read/parsed cleanly, so
-/// scaffolding never overrides an existing configuration choice. Outer
-/// workspace `Cargo.toml` manifests are ignored because newly generated packs
-/// declare their own `[workspace]`.
+/// Returns `false` when a release profile environment variable or any
+/// applicable Cargo config (under the pack, repository, ancestors, or Cargo
+/// home) already makes an incremental choice for release builds or cannot be
+/// read/parsed cleanly, so scaffolding never overrides an existing
+/// configuration choice. Transient global overrides (`CARGO_INCREMENTAL`,
+/// `CARGO_BUILD_INCREMENTAL`) still take precedence at build time and do not
+/// suppress scaffolding. Outer workspace `Cargo.toml` manifests are ignored
+/// because newly generated packs declare their own `[workspace]`.
 pub(crate) fn should_scaffold_release_profile_defaults(rules_dir: &Path, repo_root: &Path) -> bool {
     should_scaffold_release_profile_defaults_with(
         rules_dir,
@@ -1665,7 +1668,7 @@ fn should_scaffold_release_profile_defaults_with(
     cargo_home: Option<PathBuf>,
     env_is_set: impl Fn(&str) -> bool,
 ) -> bool {
-    if RELEASE_INCREMENTAL_ENV_VARS
+    if SCAFFOLD_RELEASE_INCREMENTAL_ENV_VARS
         .iter()
         .any(|name| env_is_set(name))
     {
@@ -1982,21 +1985,29 @@ fn cargo_home() -> Option<PathBuf> {
     if let Some(home) = env_path("CARGO_HOME") {
         return Some(home);
     }
-    env_path("HOME")
-        .or_else(|| env_path("USERPROFILE"))
-        .map(|home| home.join(".cargo"))
+    #[cfg(windows)]
+    let home = env_path("USERPROFILE").or_else(|| env_path("HOME"));
+    #[cfg(not(windows))]
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    home.map(|home| home.join(".cargo"))
 }
 
-/// [`cargo_home`] resolved against `cwd` when `$CARGO_HOME` is relative,
-/// matching how Cargo resolves it when spawned with `cwd`.
-fn cargo_home_for(cwd: &Path) -> Option<PathBuf> {
-    cargo_home().map(|home| {
+/// Resolve a Cargo home path against `cwd` when it is relative, matching how
+/// Cargo resolves `$CARGO_HOME` when spawned with `cwd`.
+fn resolve_cargo_home_for(home: Option<PathBuf>, cwd: &Path) -> Option<PathBuf> {
+    home.map(|home| {
         if home.is_relative() {
             cwd.join(home)
         } else {
             home
         }
     })
+}
+
+/// [`cargo_home`] resolved against `cwd` when `$CARGO_HOME` is relative,
+/// matching how Cargo resolves it when spawned with `cwd`.
+fn cargo_home_for(cwd: &Path) -> Option<PathBuf> {
+    resolve_cargo_home_for(cargo_home(), cwd)
 }
 
 /// One environment variable read as a directory, treating an empty value as the
@@ -3233,6 +3244,7 @@ mod tests {
             "CARGO_INCREMENTAL",
             "CARGO_BUILD_INCREMENTAL",
             "CARGO_PROFILE_RELEASE_INCREMENTAL",
+            "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL",
         ] {
             assert!(
                 release_settings_in(&package, root, None, &[env_var]).is_empty(),
@@ -3436,7 +3448,7 @@ mod tests {
     fn malformed_included_and_unreadable_configs_suppress_defaults_and_fingerprints() {
         for bad_config in [
             "[profile.release\n",
-            "include = \"extra.toml\"\n",
+            "include = [\"extra.toml\"]\n",
             "include = [{ path = \"extra.toml\", optional = true }]\n",
             "build = \"not-a-table\"\n",
             "profile = 123\n",
@@ -3447,6 +3459,10 @@ mod tests {
             let temp = temp_dir("release-bad-config");
             let root = temp.path().join("repo");
             let package = rule_package(&root);
+            write(
+                &root.join(".cargo/extra.toml"),
+                "[build]\nincremental = false\n",
+            );
             write(&root.join(".cargo/config.toml"), bad_config);
             assert!(
                 release_settings_in(&package, &root, None, &[]).is_empty(),
@@ -3569,19 +3585,32 @@ mod tests {
             |_| false,
         ));
 
-        for env_var in [
-            "CARGO_INCREMENTAL",
-            "CARGO_BUILD_INCREMENTAL",
+        // Global build env vars override Cargo.toml at build time and must not
+        // strip release profile defaults from committed scaffolded manifests.
+        for global_env in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+            assert!(
+                should_scaffold_release_profile_defaults_with(
+                    &rules_dir,
+                    &root,
+                    Some(home.clone()),
+                    |name| name == global_env,
+                ),
+                "{global_env} must not suppress scaffolding release profile tables"
+            );
+        }
+
+        for profile_env in [
             "CARGO_PROFILE_RELEASE_INCREMENTAL",
+            "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL",
         ] {
             assert!(
                 !should_scaffold_release_profile_defaults_with(
                     &rules_dir,
                     &root,
                     Some(home.clone()),
-                    |name| name == env_var,
+                    |name| name == profile_env,
                 ),
-                "{env_var} must suppress scaffolding release profile tables"
+                "{profile_env} must suppress scaffolding release profile tables"
             );
         }
 
@@ -3598,11 +3627,15 @@ mod tests {
         ));
 
         // Conflicting, included, or malformed configs suppress scaffolding the pair.
+        write(
+            &root.join(".cargo/extra.toml"),
+            "[build]\nincremental = false\n",
+        );
         for blocking in [
             "[build]\nincremental = false\n",
             "[profile.release]\nincremental = false\n",
             "[profile.release.package.\"*\"]\nincremental = true\n",
-            "include = \"extra.toml\"\n",
+            "include = [\"extra.toml\"]\n",
             "[profile.release\n",
         ] {
             write(&root.join(".cargo/config.toml"), blocking);

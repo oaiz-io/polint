@@ -15351,7 +15351,8 @@ fn new_rule_scaffolds_release_incremental_defaults_unless_config_or_env_conflict
             .env("CARGO_HOME", cargo_home)
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_BUILD_INCREMENTAL")
-            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL");
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
         for (name, value) in extra_env {
             command.env(name, value);
         }
@@ -15402,11 +15403,25 @@ fn new_rule_scaffolds_release_incremental_defaults_unless_config_or_env_conflict
         "adding a rule to an existing pack must never rewrite its Cargo.toml"
     );
 
-    // Conflicting environment overrides suppress emitting the release tables.
+    // Transient global incremental env vars override Cargo.toml at build time
+    // and must not strip the release tables from committed scaffolded manifests.
     for (var, value) in [
         ("CARGO_INCREMENTAL", "0"),
         ("CARGO_BUILD_INCREMENTAL", "false"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = run_new_rule(dir.path(), home.path(), &[(var, value)]);
+        assert!(
+            manifest.contains("[profile.release]\nincremental = true\n")
+                && manifest.contains("[profile.release.package.\"*\"]\nincremental = false\n"),
+            "{var}={value} must not suppress release profile tables in scaffold:\n{manifest}"
+        );
+    }
+
+    // Release-profile-specific env overrides suppress emitting the release tables.
+    for (var, value) in [
         ("CARGO_PROFILE_RELEASE_INCREMENTAL", "false"),
+        ("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL", "false"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let manifest = run_new_rule(dir.path(), home.path(), &[(var, value)]);
@@ -15421,10 +15436,14 @@ fn new_rule_scaffolds_release_incremental_defaults_unless_config_or_env_conflict
         "[build]\nincremental = false\n",
         "[profile.release]\nincremental = false\n",
         "[profile.release.package.\"*\"]\nincremental = true\n",
-        "include = \"extra.toml\"\n",
+        "include = [\"extra.toml\"]\n",
         "[profile.release\n",
     ] {
         let dir = tempfile::tempdir().unwrap();
+        write_file(
+            &dir.path().join(".cargo/extra.toml"),
+            "[build]\nincremental = false\n",
+        );
         write_file(&dir.path().join(".cargo/config.toml"), config);
         let manifest = run_new_rule(dir.path(), home.path(), &[]);
         assert!(
@@ -15466,6 +15485,7 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let home = tempfile::tempdir().unwrap();
+    let mut offline_ready = false;
     #[cfg(unix)]
     {
         let real_home = std::env::var_os("CARGO_HOME")
@@ -15476,12 +15496,19 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
                     .filter(|v| !v.is_empty())
                     .map(|h| PathBuf::from(h).join(".cargo"))
             });
+        // Reuse read-only index and `.crate` tarballs from the host registry
+        // while keeping `registry/src` and `.package-cache` inside the temp
+        // `CARGO_HOME` so Cargo never writes into the developer's `~/.cargo`.
         if let Some(real_home) = real_home {
-            for subdir in ["registry", "git"] {
-                let src = real_home.join(subdir);
-                if src.exists() {
-                    let _ = std::os::unix::fs::symlink(&src, home.path().join(subdir));
-                }
+            let real_registry = real_home.join("registry");
+            let temp_registry = home.path().join("registry");
+            let index = real_registry.join("index");
+            let cache = real_registry.join("cache");
+            if index.exists() && cache.exists() {
+                fs::create_dir_all(&temp_registry).unwrap();
+                let _ = std::os::unix::fs::symlink(&index, temp_registry.join("index"));
+                let _ = std::os::unix::fs::symlink(&cache, temp_registry.join("cache"));
+                offline_ready = true;
             }
         }
     }
@@ -15493,6 +15520,7 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
         .env_remove("CARGO_INCREMENTAL")
         .env_remove("CARGO_BUILD_INCREMENTAL")
         .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL")
         .arg("init")
         .assert()
         .success();
@@ -15502,6 +15530,7 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
         .env_remove("CARGO_INCREMENTAL")
         .env_remove("CARGO_BUILD_INCREMENTAL")
         .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL")
         .args(["new-rule", "ts", "no-raw-colors"])
         .assert()
         .success();
@@ -15514,6 +15543,14 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
         "scaffolded manifest must contain release incremental tables:\n{generated}"
     );
     point_generated_rule_pack_at_local_polint(root);
+    // Seed the workspace lockfile so offline resolution matches cached `.crate` tarballs.
+    if offline_ready {
+        fs::copy(
+            repo_root().join("Cargo.lock"),
+            root.join(".polint/rules/Cargo.lock"),
+        )
+        .unwrap();
+    }
     let pointed = fs::read_to_string(&manifest_path).unwrap();
     let pack_name = pointed
         .lines()
@@ -15540,7 +15577,8 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
     // Direct `cargo test --release` (no manual `--config`) uses the scaffolded
     // release tables: incremental for the pack, non-incremental for dependencies.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let test_output = std::process::Command::new(&cargo)
+    let mut test_cmd = std::process::Command::new(&cargo);
+    test_cmd
         .current_dir(root.join(".polint/rules"))
         .args(["test", "--release"])
         .env("CARGO_TARGET_DIR", release_target.path())
@@ -15548,8 +15586,11 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
         .env_remove("CARGO_INCREMENTAL")
         .env_remove("CARGO_BUILD_INCREMENTAL")
         .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
-        .output()
-        .expect("run direct cargo test --release");
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
+    if offline_ready {
+        test_cmd.arg("--offline").env("CARGO_NET_OFFLINE", "true");
+    }
+    let test_output = test_cmd.output().expect("run direct cargo test --release");
     assert!(
         test_output.status.success(),
         "direct cargo test --release failed:\nstdout:\n{}\nstderr:\n{}",
@@ -15575,15 +15616,22 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
 
     // Running `polint check --format json` in default release mode runs the
     // generated public-SDK rule and emits its real diagnostic.
+    let mut check_cmd = polint_cmd();
+    check_cmd
+        .current_dir(root)
+        .env("POLINT_CACHE_STORE", "off")
+        .env("POLINT_RULES_TARGET_DIR", release_target.path())
+        .env("CARGO_HOME", home.path())
+        .env_remove("POLINT_RULES_PROFILE")
+        .env_remove("CARGO_INCREMENTAL")
+        .env_remove("CARGO_BUILD_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
+    if offline_ready {
+        check_cmd.env("CARGO_NET_OFFLINE", "true");
+    }
     let report = stdout_json(
-        polint_cmd()
-            .current_dir(root)
-            .env("POLINT_RULES_TARGET_DIR", release_target.path())
-            .env("CARGO_HOME", home.path())
-            .env_remove("POLINT_RULES_PROFILE")
-            .env_remove("CARGO_INCREMENTAL")
-            .env_remove("CARGO_BUILD_INCREMENTAL")
-            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        check_cmd
             .args([
                 "check",
                 "--format",

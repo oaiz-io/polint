@@ -113,7 +113,8 @@ The build env digest covers:
 - runner OS and architecture
 - the resolved Cargo profile for rule hosts (`POLINT_RULES_PROFILE`)
 - `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`
-- `CARGO_BUILD_TARGET`, `CARGO_INCREMENTAL`
+- `CARGO_BUILD_TARGET`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`,
+  `CARGO_PROFILE_RELEASE_INCREMENTAL`
 - `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTUP_TOOLCHAIN`
 - the resolved `rustc -vV` and `cargo -V`, read from the working directory so a
   checked-in `rust-toolchain.toml`, a pinned action toolchain, or a floating
