@@ -17,7 +17,9 @@ updates:
       default-days: 3
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     patterns: ["*"]
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
