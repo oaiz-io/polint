@@ -171,6 +171,16 @@ struct FactViewIndexes {
     go_types: OnceLock<GoTypesIndex>,
 }
 
+/// Projected deferred `SourceFile` metadata fields used for fallback source
+/// summary digests without exposing throwaway interned key handles.
+pub(crate) struct DeferredSourceFileMetadataRow {
+    pub(crate) reference: FactRef,
+    pub(crate) stable_key: String,
+    pub(crate) payload_digest: String,
+    pub(crate) precision: FactPrecision,
+    pub(crate) validation: ValidationStatus,
+}
+
 #[derive(Debug)]
 pub struct AnalysisDb {
     pub(crate) files: Vec<SourceFile>,
@@ -4706,8 +4716,9 @@ impl AnalysisDb {
 
     /// Projects deferred `SourceFile` metadata rows without mutating this
     /// database's `FactMetaStore` or `StableKeyInterner`, preserving original
-    /// allocation order for fallback source digests on validated runs.
-    pub(crate) fn deferred_source_file_metadata_rows(&self) -> Vec<(FactRef, String, FactMeta)> {
+    /// allocation order for fallback source digests on validated runs without
+    /// exposing throwaway interned key handles.
+    pub(crate) fn deferred_source_file_metadata_rows(&self) -> Vec<DeferredSourceFileMetadataRow> {
         let interner = StableKeyInterner::default();
         self.deferred_syntax_metadata
             .iter()
@@ -4722,7 +4733,13 @@ impl AnalysisDb {
                     &file.content_hash,
                 );
                 let stable_key = interner.resolve(metadata.stable_key).to_string();
-                (reference, stable_key, metadata)
+                DeferredSourceFileMetadataRow {
+                    reference,
+                    stable_key,
+                    payload_digest: metadata.payload_digest,
+                    precision: metadata.precision,
+                    validation: metadata.validation,
+                }
             })
             .collect()
     }
@@ -7534,7 +7551,7 @@ mod lazy_index_tests {
         let deferred_source_rows: Vec<(FactRef, String, String)> = deferred
             .deferred_source_file_metadata_rows()
             .into_iter()
-            .map(|(reference, key, meta)| (reference, key, meta.payload_digest))
+            .map(|row| (row.reference, row.stable_key, row.payload_digest))
             .collect();
         let eager_source_rows: Vec<(FactRef, String, String)> = eager
             .fact_meta()

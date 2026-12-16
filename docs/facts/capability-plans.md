@@ -60,7 +60,10 @@ Because unused language parsers do not execute, source-only runs (including
 load errors, oversized-file capability diagnostics, and parse diagnostics for
 every parser actually requested by active rules are preserved. Running
 `polint check` with no rule pack continues to run both language syntax parsers
-so syntax diagnostics remain visible.
+so syntax diagnostics remain visible. Conversely, when a rule pack is loaded
+with zero active rules (for example, after profile filtering, `--only-rule`,
+or when every selected rule is blocked by an unsupported hard capability), no
+analysis providers run.
 
 Runtime blockers and `ctx.completeness()` are also evaluated against each
 rule's own requested fact views, so a Go parser failure blocks rules that depend

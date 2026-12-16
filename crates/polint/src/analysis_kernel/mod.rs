@@ -253,7 +253,10 @@ struct ScheduledProviderResults {
 /// within source, syntax, and metrics. `disposable_shallow_check` additionally
 /// guarantees that neither validation nor the semantic store reads input
 /// snapshots, synthetic skipped-summary digests, or fallback source projections.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider scheduling passes run inputs, demand gates, and mutable diagnostic sink separately"
+)]
 fn run_scheduled_providers<'a>(
     db: &'a mut AnalysisDb,
     input: &KernelInput<'a>,
@@ -437,14 +440,18 @@ fn run_scheduled_providers<'a>(
         if succeeded {
             // Compute any fallback summary projection at most once and reuse
             // it for both provider_outputs and tracker/upstream identity.
-            let native_digest = match output_digest.clone() {
-                Some(digest) => digest,
-                None if disposable_shallow_check => {
-                    incremental::Digest::skipped_in_memory_output(provider_id)
-                }
-                None => incremental::provider_output_digest_from_manifest(
-                    manifest,
-                    &provider_output_summary_parts(db, manifest),
+            let (native_digest, skipped_in_memory_digest) = match output_digest.clone() {
+                Some(digest) => (digest, false),
+                None if disposable_shallow_check => (
+                    incremental::Digest::skipped_in_memory_output(provider_id),
+                    true,
+                ),
+                None => (
+                    incremental::provider_output_digest_from_manifest(
+                        manifest,
+                        &provider_output_summary_parts(db, manifest),
+                    ),
+                    false,
                 ),
             };
             provider_outputs.push(AnalysisKernel::provider_output_for_with_optional_digest(
@@ -486,7 +493,9 @@ fn run_scheduled_providers<'a>(
             tracker
                 .record_success(provider_id, identity)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            upstream_digests.insert(provider_id, recorded_digest);
+            if !skipped_in_memory_digest {
+                upstream_digests.insert(provider_id, recorded_digest);
+            }
         } else {
             if let Some(digest) = output_digest.clone() {
                 upstream_digests.insert(provider_id, digest);
@@ -880,11 +889,10 @@ impl AnalysisKernel {
         } else {
             Self::rule_scope_globset(input.plan)
         };
-        let enabled_providers = if !rule_check && input.plan.rules().is_empty() {
-            providers_enabled_for_empty_plan()
-        } else {
-            providers_enabled_by_demand(&active_demand)
-        };
+        let mut enabled_providers = providers_enabled_by_demand(&active_demand);
+        if !rule_check {
+            enabled_providers.extend(providers_enabled_for_empty_plan());
+        }
         let shallow_enabled = enabled_providers.iter().all(|id| is_shallow_provider(id));
         let syntax_level_rule_check = rule_check && shallow_enabled;
         let validate_fact_metadata =
@@ -1362,12 +1370,18 @@ fn typed_go_frontend_unloaded_diagnostic(rule_id: &str, capability: &str) -> Dia
 }
 
 fn provider_output_summary_parts(db: &AnalysisDb, manifest: &ProviderManifest) -> Vec<String> {
+    struct SummaryRowMeta<'a> {
+        payload_digest: &'a str,
+        precision: crate::analysis_api::FactPrecision,
+        validation: crate::analysis_api::ValidationStatus,
+    }
+
     #[cfg(test)]
     if manifest.id == "polint.source" {
         SOURCE_SUMMARY_PROJECTION_CALLS.with(|count| count.set(count.get() + 1));
     }
     let mut parts = Vec::new();
-    let mut push_row = |reference: FactRef, stable_key: &str, metadata: &FactMeta| {
+    let mut push_row = |reference: FactRef, stable_key: &str, metadata: SummaryRowMeta<'_>| {
         parts.extend([
             format!("fact_family={}", reference.family.label()),
             format!("run_id={}", reference.run_id),
@@ -1383,12 +1397,24 @@ fn provider_output_summary_parts(db: &AnalysisDb, manifest: &ProviderManifest) -
         push_row(
             reference,
             &db.resolve_stable_key(metadata.stable_key),
-            metadata,
+            SummaryRowMeta {
+                payload_digest: &metadata.payload_digest,
+                precision: metadata.precision,
+                validation: metadata.validation,
+            },
         );
     }
     if manifest.id == "polint.source" && db.has_deferred_source_file_metadata() {
-        for (reference, stable_key, metadata) in db.deferred_source_file_metadata_rows() {
-            push_row(reference, &stable_key, &metadata);
+        for row in db.deferred_source_file_metadata_rows() {
+            push_row(
+                row.reference,
+                &row.stable_key,
+                SummaryRowMeta {
+                    payload_digest: &row.payload_digest,
+                    precision: row.precision,
+                    validation: row.validation,
+                },
+            );
         }
     }
 
@@ -1776,22 +1802,52 @@ mod tests {
                 assert_eq!(deferred_facts, eager_facts, "{label}: {family}");
             }
             assert!(!eager.db.function_metrics().is_empty(), "{label}");
-            // Every provider outcome except `polint.go.syntax` (kept native)
-            // and `polint.metrics` (derived directly in memory without
-            // persisting a layer or canonical digest on syntax-level checks).
+            // Rule checks schedule only the providers demanded by active rule
+            // views (`polint.module_graph` and `polint.symbol_graph` remain
+            // `PlannedAbsent`), whereas `AnalysisKernel::run` preserves legacy
+            // baseline seeds. Every other provider outcome except
+            // `polint.go.syntax` (kept native) and `polint.metrics` (derived
+            // directly in memory on syntax-level checks) must match exactly.
             let outcomes = |output: &KernelOutput| {
                 output
                     .run_report
                     .provider_outcomes
                     .iter()
                     .filter(|outcome| {
-                        outcome.provider_id != "polint.go.syntax"
-                            && outcome.provider_id != "polint.metrics"
+                        !matches!(
+                            outcome.provider_id.as_str(),
+                            "polint.go.syntax"
+                                | "polint.metrics"
+                                | "polint.module_graph"
+                                | "polint.symbol_graph"
+                        )
                     })
                     .cloned()
                     .collect::<Vec<_>>()
             };
             assert_eq!(outcomes(&deferred), outcomes(&eager), "{label}");
+            for baseline_only in ["polint.module_graph", "polint.symbol_graph"] {
+                assert_eq!(
+                    deferred
+                        .run_report
+                        .provider_outcomes
+                        .iter()
+                        .find(|outcome| outcome.provider_id == baseline_only)
+                        .map(|outcome| outcome.status),
+                    Some(ProviderOutcomeStatus::PlannedAbsent),
+                    "{label}: rule check leaves unrequested {baseline_only} planned-absent"
+                );
+                assert_eq!(
+                    eager
+                        .run_report
+                        .provider_outcomes
+                        .iter()
+                        .find(|outcome| outcome.provider_id == baseline_only)
+                        .map(|outcome| outcome.status),
+                    Some(ProviderOutcomeStatus::Succeeded),
+                    "{label}: AnalysisKernel::run preserves baseline {baseline_only}"
+                );
+            }
             assert_eq!(
                 deferred
                     .run_report
@@ -1802,13 +1858,20 @@ mod tests {
                 Some(ProviderOutcomeStatus::Succeeded),
                 "{label}"
             );
-            // The rows the report prints, less the wall time two runs never share.
+            // The rows the report prints for demanded providers, less the wall
+            // time two runs never share.
             let report_rows = |output: &KernelOutput| {
                 provider_outcome_rows(
                     &output.run_report.provider_outcomes,
                     &output.run_report.provider_telemetry,
                 )
                 .into_iter()
+                .filter(|row| {
+                    !matches!(
+                        row.provider_id.as_str(),
+                        "polint.module_graph" | "polint.symbol_graph"
+                    )
+                })
                 .map(|mut row| {
                     row.elapsed_ms = None;
                     if row.provider_id == "polint.metrics" {
@@ -5474,11 +5537,36 @@ function setup() {
             crate::core::Capabilities::new().cfg().calls(),
             &[("Cfg", "cfg"), ("Calls", "calls")],
         );
-        let mixed_output = run_rules(&[source_rule, unsupported_hard_rule]);
+        let mixed_output = run_rules(&[source_rule.clone(), unsupported_hard_rule]);
         assert_eq!(
             succeeded_providers(&mixed_output),
             vec!["polint.source"],
             "a rule with an unsupported hard capability must not pull deep or syntax providers"
+        );
+
+        let full_run_plan =
+            AnalysisPlan::from_rules(&[source_rule], None, &std::collections::BTreeMap::new());
+        let full_run_cache = Cache::default_for_repo(temp.path(), false);
+        let full_run = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &full_run_cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &full_run_plan,
+            parallel: false,
+        })
+        .expect("non-rule-check AnalysisKernel::run should succeed");
+        assert_eq!(
+            succeeded_providers(&full_run),
+            vec![
+                "polint.source",
+                "polint.go.syntax",
+                "polint.ts.syntax",
+                "polint.module_graph",
+                "polint.symbol_graph",
+                "polint.metrics",
+            ],
+            "non-rule-check AnalysisKernel::run preserves baseline providers for non-empty plans"
         );
     }
 

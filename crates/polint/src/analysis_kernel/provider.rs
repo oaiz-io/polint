@@ -67,6 +67,9 @@ impl<'a> CtxHandle<'a> {
         }
     }
 
+    /// Returns the shared [`InputSnapshot`], building and caching it once via
+    /// the host session. Acts as a defensive fallback if a provider reads the
+    /// snapshot on an unexpected path after lazy initialization.
     fn ensure_input_snapshot(&mut self) -> Arc<InputSnapshot> {
         if let Some(snapshot) = &self.input_snapshot {
             return Arc::clone(snapshot);
@@ -82,10 +85,17 @@ impl<'a> CtxHandle<'a> {
     }
 
     fn dependency_digest(&self, provider_id: &'static str) -> Digest {
-        self.upstream_digests
+        let digest = self
+            .upstream_digests
             .get(provider_id)
             .cloned()
-            .unwrap_or_else(|| Digest::absent(DigestKind::ProviderOutput, provider_id))
+            .unwrap_or_else(|| Digest::absent(DigestKind::ProviderOutput, provider_id));
+        debug_assert!(
+            self.db.skip_in_memory_digests()
+                || digest != Digest::skipped_in_memory_output(provider_id),
+            "persisted cache consumer must never key on a skipped in-memory sentinel digest"
+        );
+        digest
     }
 }
 

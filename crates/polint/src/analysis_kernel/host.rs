@@ -48,7 +48,9 @@ pub(crate) struct KernelHostSession {
 
 impl KernelHostSession {
     /// Returns the shared [`InputSnapshot`], constructing and caching it once
-    /// before the first genuine consumer reads it.
+    /// before the first genuine consumer reads it. On runs that intentionally
+    /// defer snapshot creation, this also acts as a defensive fallback if a
+    /// provider reads the snapshot on an unexpected path.
     pub(crate) fn get_or_build_input_snapshot(
         &mut self,
         db: &AnalysisDb,
