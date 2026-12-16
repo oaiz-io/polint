@@ -49,8 +49,11 @@ impl Lowerer<'_> {
             _ => None,
         };
         let modeled = crate::ts::jsx::is_callsite(opening);
-        // Classic JSX can call a factory defined in this package. It
-        // can mutate props and children even for an intrinsic tag.
+        // A local JSX factory receives the tag itself before props and
+        // children. It can replace methods on any of those inputs.
+        if let Some(component) = component {
+            self.consume(component);
+        }
         let mut props = None;
         for attr in &opening.attributes {
             let (name, value) = match attr {

@@ -131,6 +131,32 @@ pub(crate) use adapter::{analyze, analyze_with_cache};
 #[cfg(feature = "lang-typescript")]
 pub(crate) use adapter::{class_method_function_span, object_method_function_span};
 
+/// Enum member expressions run in declaration order, including in an
+/// exported enum. Ambient declarations have no runtime initialization.
+#[cfg(feature = "lang-typescript")]
+fn enum_initializers<'a, 'ast>(
+    statement: &'a oxc_ast::ast::Statement<'ast>,
+) -> Option<impl Iterator<Item = &'a oxc_ast::ast::Expression<'ast>>> {
+    use oxc_ast::ast::{Declaration, Statement};
+
+    let declaration = match statement {
+        Statement::TSEnumDeclaration(declaration) => declaration,
+        Statement::ExportNamedDeclaration(export) => match &export.declaration {
+            Some(Declaration::TSEnumDeclaration(declaration)) => declaration,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(
+        declaration
+            .body
+            .members
+            .iter()
+            .filter(move |_| !declaration.declare)
+            .filter_map(|member| member.initializer.as_ref()),
+    )
+}
+
 /// Legacy TypeScript evaluates parameter decorators when defining the class,
 /// including decorators on rest parameters. Defaults run at invocation.
 #[cfg(feature = "lang-typescript")]

@@ -4252,6 +4252,47 @@ export function* nested(){try{begin();try{yield 1}catch{}}finally{release()}}
 }
 
 #[test]
+fn jsx_factories_can_replace_methods_on_the_tag_itself() {
+    let source = r#"/** @jsx h */
+import {save} from "pkg";
+function localGuard() {} function fresh() {}
+function h(tag) { tag.run = fresh; return null }
+export function named() { function C() {return null} C.run=localGuard; <C/>; C.run(); save() }
+export function member() { const ns={C:{run:localGuard}}; <ns.C/>; ns.C.run(); save() }
+export function object() { const C={run:localGuard}; <C/>; C.run(); save() }
+"#;
+    assert_uncertain_handler_guards(source, 5..=7);
+}
+
+#[test]
+fn enum_initializers_expose_callbacks_and_their_calls() {
+    let calls = edges(
+        r#"function release(){return 1}
+function run(f){return f()}
+enum Plain { A = run(() => release()) }
+export enum Exported { A = ((f) => f())(release) }
+export function inner(){ enum Nested { A = (function(f){return f()})(release) } }"#,
+        &[],
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| *c == "release Exact PointsTo")
+            .count(),
+        3,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("<polint:anonymous:"))
+            .count(),
+        3,
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn iterator_and_jsx_factory_inputs_can_be_mutated_before_indexed_calls() {
     for statement in [
         "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={{a}}/>;",

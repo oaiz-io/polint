@@ -1135,34 +1135,11 @@ fn property_init_function_span(property: &oxc_ast::ast::PropertyDefinition<'_>) 
     oxc_span::Span::new(property.key.span().start, property.span.end)
 }
 
-/// Enum member expressions run in declaration order, including in an
-/// exported enum. Ambient declarations have no runtime initialization.
-fn enum_initializers<'a>(
-    statement: &'a Statement<'a>,
-) -> Option<impl Iterator<Item = &'a Expression<'a>>> {
-    let declaration = match statement {
-        Statement::TSEnumDeclaration(declaration) => declaration,
-        Statement::ExportNamedDeclaration(export) => match &export.declaration {
-            Some(Declaration::TSEnumDeclaration(declaration)) => declaration,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    Some(
-        declaration
-            .body
-            .members
-            .iter()
-            .filter(move |_| !declaration.declare)
-            .filter_map(|member| member.initializer.as_ref()),
-    )
-}
-
 fn collect_anonymous_functions_from_statement<'ast>(
     statement: &'ast Statement<'ast>,
     functions: &mut Vec<TsFunctionCandidate<'ast>>,
 ) {
-    if let Some(initializers) = enum_initializers(statement) {
+    if let Some(initializers) = crate::ts::enum_initializers(statement) {
         for expression in initializers {
             collect_anonymous_functions_from_expression(expression, true, functions);
         }
@@ -2125,7 +2102,7 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
-        if let Some(initializers) = enum_initializers(statement) {
+        if let Some(initializers) = crate::ts::enum_initializers(statement) {
             for expression in initializers {
                 self.lower_expression(interner, expression, places, operations, unsupported, false);
             }

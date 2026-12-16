@@ -279,9 +279,10 @@ Literal `require` and dynamic imports inside JSX handlers use the same
 module resolution as other calls. A local file selected by a path mapping
 takes precedence over a package model with the same name.
 Type-only re-exports do not select runtime models or shadow runtime
-exports from another module. A JSX factory can mutate its input, even
-on an intrinsic tag. Passing an object as a prop or child can therefore
-weaken later calls through that object even with a read-only factory.
+exports from another module. A JSX factory can mutate the component
+itself, its props or its children. For example, the factory for `<C/>`
+can replace `C.run`. Later calls through those inputs can lose exact
+precision even with a read-only factory.
 
 | Model | What a rule can see |
 |---|---|
