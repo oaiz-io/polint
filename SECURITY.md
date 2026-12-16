@@ -30,9 +30,11 @@ polint compiles and runs the rule pack in `.polint/rules/` from your repository,
 the privileges of the user who invokes it. Executing repository-owned rule code is the
 documented model, not a flaw.
 
-The machine-global rule-host store keeps compiled binaries keyed by their complete build
-input, and polint re-hashes a restored binary against the recorded digest before running
-it. See the store section in [docs/CACHE.md](docs/CACHE.md).
+The machine-global rule-host store keeps compiled binaries keyed by their recorded build
+inputs (such as polint version, toolchain, profile, selected build environment, Cargo
+configuration, manifests, lockfiles, and package sources), and polint re-hashes a
+restored binary against the recorded digest before running it. See the store section in
+[docs/CACHE.md](docs/CACHE.md).
 
 Reports worth sending:
 
