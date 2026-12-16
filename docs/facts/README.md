@@ -8,6 +8,11 @@ Rule authors should treat these facts as the supported building blocks for
 repo-local policies. The examples are only consumers of these facts, not special
 internal entry points.
 
+polint runs only the providers required by the active rules' fact views; in
+particular, `SourceFiles<'_>`-only and `ChangedFiles<'_>`-only runs do not run
+language parsers or emit unrelated syntax parse diagnostics (see
+[Capability support](capability-plans.md#provider-scheduling-and-parser-diagnostics)).
+
 Promotion is explicit. Stable public rule-author views and preview policy,
 call-graph and Go type views are listed below. Raw CFG, semantic graph,
 solver/provider internals, evidence stores, effects/summaries, type/value/alias

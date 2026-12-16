@@ -25,14 +25,19 @@ use crate::core::{AnalysisDb, CapabilitySupportView, StableKeyInterner};
 use crate::internal_core::{BranchId, FileId, FunctionId, ImportId, Language, PackageId};
 
 thread_local! {
-    static PROVIDER_HOST_SESSION: RefCell<Option<ProviderHostSession>> = const { RefCell::new(None) };
+    static PROVIDER_HOST_SESSION: RefCell<Option<KernelHostSession>> = const { RefCell::new(None) };
 }
 
-/// Owned host state cloned into each provider handle (cache is path metadata only).
-pub(crate) struct ProviderHostSession {
+/// Owned host state shared by providers during a scheduled kernel run.
+///
+/// `input_snapshot` uses an explicit uncomputed state (`None`) so proven
+/// disposable shallow checks skip lifecycle probes and file-row snapshotting,
+/// and `Arc<InputSnapshot>` avoids cloning every file row when providers read
+/// host context.
+pub(crate) struct KernelHostSession {
     pub(crate) cache: Cache,
     pub(crate) loaded: LoadedConfig,
-    pub(crate) input_snapshot: InputSnapshot,
+    pub(crate) input_snapshot: Option<Arc<InputSnapshot>>,
     pub(crate) plan: AnalysisPlan,
     pub(crate) capability_support: CapabilitySupportView,
     pub(crate) scc_closure: Option<SccClosureProviderOutput>,
@@ -41,15 +46,75 @@ pub(crate) struct ProviderHostSession {
     pub(crate) go_semantic_prefetch: Option<crate::go::semantic::prefetch::GoSemanticPrefetch>,
 }
 
+impl KernelHostSession {
+    /// Returns the shared [`InputSnapshot`], constructing and caching it once
+    /// before the first genuine consumer reads it.
+    pub(crate) fn get_or_build_input_snapshot(
+        &mut self,
+        db: &AnalysisDb,
+        config_digest: &str,
+        rule_digest: &str,
+    ) -> Arc<InputSnapshot> {
+        if let Some(snapshot) = &self.input_snapshot {
+            return Arc::clone(snapshot);
+        }
+        let snapshot = Arc::new(
+            crate::analysis_kernel::incremental::input_snapshot_from_run_inputs(
+                &self.loaded,
+                db,
+                config_digest,
+                rule_digest,
+                self.plan.digest(),
+                crate::analysis_kernel::AnalysisKernel::provider_manifests(),
+            ),
+        );
+        self.input_snapshot = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+}
+
+/// Owned host state with an eager [`InputSnapshot`] for unit tests that
+/// invoke frontends directly outside the kernel schedule.
+#[cfg(test)]
+pub(crate) struct ProviderHostSession {
+    pub(crate) cache: Cache,
+    pub(crate) loaded: LoadedConfig,
+    pub(crate) input_snapshot: InputSnapshot,
+    pub(crate) plan: AnalysisPlan,
+    pub(crate) capability_support: CapabilitySupportView,
+    pub(crate) scc_closure: Option<SccClosureProviderOutput>,
+    pub(crate) go_semantic_prefetch: Option<crate::go::semantic::prefetch::GoSemanticPrefetch>,
+}
+
+#[cfg(test)]
+impl From<ProviderHostSession> for KernelHostSession {
+    fn from(session: ProviderHostSession) -> Self {
+        Self {
+            cache: session.cache,
+            loaded: session.loaded,
+            input_snapshot: Some(Arc::new(session.input_snapshot)),
+            plan: session.plan,
+            capability_support: session.capability_support,
+            scc_closure: session.scc_closure,
+            go_semantic_prefetch: session.go_semantic_prefetch,
+        }
+    }
+}
+
 /// Installs a provider host session for the current thread and restores the previous
 /// value (if any) when the scope ends — including on panic.
 pub(crate) struct ProviderHostSessionScope {
-    previous: Option<ProviderHostSession>,
+    previous: Option<KernelHostSession>,
     active: bool,
 }
 
 impl ProviderHostSessionScope {
+    #[cfg(test)]
     pub(crate) fn install(session: ProviderHostSession) -> Self {
+        Self::install_lazy(session.into())
+    }
+
+    pub(crate) fn install_lazy(session: KernelHostSession) -> Self {
         let previous = PROVIDER_HOST_SESSION.with(|slot| slot.borrow_mut().replace(session));
         Self {
             previous,
@@ -58,7 +123,7 @@ impl ProviderHostSessionScope {
     }
 
     /// Take the active session and restore any previous session. Disarms [`Drop`].
-    pub(crate) fn take(mut self) -> ProviderHostSession {
+    pub(crate) fn take(mut self) -> KernelHostSession {
         self.active = false;
         let current = PROVIDER_HOST_SESSION
             .with(|slot| slot.borrow_mut().take())
@@ -86,9 +151,7 @@ impl Drop for ProviderHostSessionScope {
     }
 }
 
-pub(crate) fn with_provider_host_session_mut<R>(
-    f: impl FnOnce(&mut ProviderHostSession) -> R,
-) -> R {
+pub(crate) fn with_provider_host_session_mut<R>(f: impl FnOnce(&mut KernelHostSession) -> R) -> R {
     PROVIDER_HOST_SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         let session = slot

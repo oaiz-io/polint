@@ -2,13 +2,14 @@ use super::host;
 use super::incremental::{CacheStats, Digest, DigestKind, InputSnapshot};
 use crate::analysis::summaries::provider::SccClosureProviderOutput;
 use crate::analysis_api::ProviderExecution;
-use crate::analysis_plan::AnalysisPlan;
+use crate::analysis_plan::{AnalysisPlan, FactDemand};
 use crate::cache::Cache;
 use crate::config::LoadedConfig;
 use crate::core::{AnalysisDb, CapabilitySupportView};
 use crate::diagnostics::{Diagnostic, TextRange};
 use crate::frontend::{LanguageIdRegistryExt, LanguageRegistryExt};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) use crate::analysis_api::{
     CachePolicy, PrecisionCeiling, Provider, ProviderCtx, ProviderKind, ProviderManifest,
@@ -20,7 +21,7 @@ struct CtxHandle<'a> {
     db: &'a mut AnalysisDb,
     cache: Cache,
     loaded: LoadedConfig,
-    input_snapshot: InputSnapshot,
+    input_snapshot: Option<Arc<InputSnapshot>>,
     config_digest: &'a str,
     rule_digest: &'a str,
     plan: AnalysisPlan,
@@ -45,7 +46,7 @@ impl<'a> CtxHandle<'a> {
                 (
                     session.cache.clone(),
                     session.loaded.clone(),
-                    session.input_snapshot.clone(),
+                    session.input_snapshot.as_ref().map(Arc::clone),
                     session.plan.clone(),
                     session.capability_support.clone(),
                     session.scc_closure.take(),
@@ -64,6 +65,20 @@ impl<'a> CtxHandle<'a> {
             capability_support,
             scc_closure,
         }
+    }
+
+    fn ensure_input_snapshot(&mut self) -> Arc<InputSnapshot> {
+        if let Some(snapshot) = &self.input_snapshot {
+            return Arc::clone(snapshot);
+        }
+        let db: &AnalysisDb = self.db;
+        let config_digest = self.config_digest;
+        let rule_digest = self.rule_digest;
+        let snapshot = host::with_provider_host_session_mut(|session| {
+            session.get_or_build_input_snapshot(db, config_digest, rule_digest)
+        });
+        self.input_snapshot = Some(Arc::clone(&snapshot));
+        snapshot
     }
 
     fn dependency_digest(&self, provider_id: &'static str) -> Digest {
@@ -98,7 +113,6 @@ impl Provider for SourceProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
         // Source discovery has no provider-output dependencies; the map is empty here.
         debug_assert!(ctx.upstream_digests.is_empty());
         // Source files are already loaded into the db before providers run;
@@ -193,12 +207,13 @@ impl Provider for ModuleGraphProvider {
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
         let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::module_graph::derive_requested_module_graph_with_cache_stats(
             ctx.db,
             &ctx.loaded,
             &ctx.plan,
             &ctx.cache,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             vec![
                 ctx.dependency_digest("polint.go.syntax"),
@@ -226,12 +241,13 @@ impl Provider for SymbolGraphProvider {
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
         let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::symbol_graph::derive_requested_symbols_with_cache_stats(
             ctx.db,
             &ctx.loaded,
             &ctx.plan,
             &ctx.cache,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.module_graph"),
             vec![
@@ -259,11 +275,12 @@ impl Provider for ModuleTopologyProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::module_graph::derive_module_topology_with_cache_stats(
             ctx.db,
             &ctx.cache,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.module_graph"),
             ctx.dependency_digest("polint.symbol_graph"),
@@ -286,10 +303,11 @@ impl Provider for SemanticMirProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::analysis::provider::derive_semantic_mir_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.module_topology"),
             ctx.dependency_digest("polint.symbol_graph"),
@@ -316,13 +334,14 @@ impl Provider for CfgProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derived_relations = control_or_data_flow_requested(&ctx.plan, ctx.db);
         let lower_go = go_control_flow_requested(&ctx.plan, ctx.db);
         let lower_ts = derived_relations || ctx.plan.requests_per_point_domain_facts();
         let derivation = crate::analysis::cfg::provider::derive_cfg_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.semantic_mir"),
             vec![
@@ -351,7 +370,8 @@ impl Provider for CallsProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         // The Go semantic sidecar runs first so its per-site callees can resolve Go
         // call sites; when it did not run, the inputs are empty and every site keeps
         // the name-based resolution.
@@ -370,7 +390,7 @@ impl Provider for CallsProvider {
         // SEMANTIC/CFG/FULL triggers are identical, so the call-sites-only path is gone.
         let derivation = crate::analysis::calls::provider::derive_calls_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.semantic_mir"),
             ctx.dependency_digest("polint.cfg"),
@@ -480,10 +500,11 @@ impl Provider for IdentityProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::analysis::identity::provider::derive_identity_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.calls"),
             ctx.dependency_digest("polint.go.semantic"),
@@ -506,7 +527,8 @@ impl Provider for AbstractDomainsProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         // The summaries are the only shipped reader of domain facts, and they read
         // function-entry and block-entry reachability, so control flow and data
         // flow get that compact materialization. A plan that stops at call
@@ -516,7 +538,7 @@ impl Provider for AbstractDomainsProvider {
         let derivation = if ctx.plan.requests_per_point_domain_facts() {
             crate::analysis::domains::provider::derive_abstract_domains_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -531,7 +553,7 @@ impl Provider for AbstractDomainsProvider {
         } else if !control_or_data_flow_requested(&ctx.plan, ctx.db) {
             crate::analysis::domains::provider::derive_skipped_abstract_domains_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -545,7 +567,7 @@ impl Provider for AbstractDomainsProvider {
             )
         } else {
             crate::analysis::domains::provider::derive_summary_input_abstract_domains_with_cache_stats(ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -580,10 +602,11 @@ impl Provider for DirectSummariesProvider {
         if !control_or_data_flow_requested(&ctx.plan, ctx.db) {
             return skipped_summaries(&mut ctx, self.manifest());
         }
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation =
             crate::analysis::summaries::provider::derive_direct_summaries_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -626,7 +649,7 @@ impl Provider for DirectSummariesProvider {
             let interner = ctx.db.stable_key_interner();
             crate::analysis::summaries::provider::direct_summaries_output_digest(
                 self.manifest(),
-                &ctx.input_snapshot,
+                &input_snapshot,
                 &ctx.dependency_digest("polint.semantic_mir"),
                 &ctx.dependency_digest("polint.cfg"),
                 &ctx.dependency_digest("polint.calls"),
@@ -657,11 +680,12 @@ impl Provider for EntrypointsProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation =
             crate::analysis::entrypoints::provider::derive_entrypoints_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -691,11 +715,12 @@ impl Provider for ReachabilityProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation =
             crate::analysis::reachability::provider::derive_reachability_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 &ctx.loaded.config.reachability.roots,
                 ctx.dependency_digest("polint.calls"),
@@ -722,11 +747,12 @@ impl Provider for ExtensionsProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::analysis::extensions::provider::derive_extension_provider_outputs_with_cache_stats(
             ctx.db,
             &ctx.loaded.root,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
         );
         ProviderRunResult {
@@ -752,6 +778,7 @@ fn skipped_summaries(
     let output_digest = if ctx.db.skip_in_memory_digests() {
         Digest::skipped_in_memory_output(manifest.id)
     } else {
+        let input_snapshot = ctx.ensure_input_snapshot();
         let go_ts = [
             ctx.dependency_digest("polint.go.syntax"),
             ctx.dependency_digest("polint.ts.syntax"),
@@ -759,7 +786,7 @@ fn skipped_summaries(
         let interner = ctx.db.stable_key_interner();
         crate::analysis::summaries::provider::direct_summaries_output_digest(
             manifest,
-            &ctx.input_snapshot,
+            &input_snapshot,
             &ctx.dependency_digest("polint.semantic_mir"),
             &ctx.dependency_digest("polint.cfg"),
             &ctx.dependency_digest("polint.calls"),
@@ -798,7 +825,8 @@ impl Provider for TypeValueAliasProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let go_points_to = go_points_to_requested(&ctx.plan, ctx.db);
         let copies_only = ctx.plan.requests_capability("call_graph")
             && !control_or_data_flow_requested(&ctx.plan, ctx.db)
@@ -812,7 +840,7 @@ impl Provider for TypeValueAliasProvider {
         let derivation =
             crate::analysis::types::provider::derive_type_value_alias_with_go_points_to(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.cfg"),
@@ -848,7 +876,8 @@ impl Provider for SemanticGraphProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let solver_budget = solver_budget_from_loaded(&ctx.loaded);
         let go_points_to = go_points_to_requested(&ctx.plan, ctx.db);
         let derivation =
@@ -856,7 +885,7 @@ impl Provider for SemanticGraphProvider {
                 ctx.db,
                 &ctx.loaded,
                 solver_budget.adaptation,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.calls"),
                 ctx.dependency_digest("polint.identity"),
@@ -890,11 +919,12 @@ impl Provider for SolverProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let go_points_to = go_points_to_requested(&ctx.plan, ctx.db);
         let derivation = crate::analysis::solver::provider::derive_solver_with_go_points_to(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             solver_budget_from_loaded(&ctx.loaded),
             ctx.dependency_digest("polint.semantic_graph"),
@@ -920,11 +950,12 @@ impl Provider for RefinedCallsProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation =
             crate::analysis::refined_calls::provider::derive_refined_calls_with_cache_stats(
                 ctx.db,
-                &ctx.input_snapshot,
+                &input_snapshot,
                 self.manifest(),
                 ctx.dependency_digest("polint.calls"),
                 ctx.dependency_digest("polint.entrypoints"),
@@ -951,11 +982,12 @@ impl Provider for DataFlowProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let graph = graph_data_flow_requested(&ctx.plan, ctx.db);
         let derivation = crate::analysis::data_flow::provider::derive_data_flow_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.semantic_mir"),
             ctx.dependency_digest("polint.cfg"),
@@ -985,10 +1017,11 @@ impl Provider for EvidenceProvider {
     }
 
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
-        let ctx = CtxHandle::from_ctx(ctx);
+        let mut ctx = CtxHandle::from_ctx(ctx);
+        let input_snapshot = ctx.ensure_input_snapshot();
         let derivation = crate::analysis::evidence::provider::derive_evidence_with_cache_stats(
             ctx.db,
-            &ctx.input_snapshot,
+            &input_snapshot,
             self.manifest(),
             ctx.dependency_digest("polint.semantic_mir"),
             ctx.dependency_digest("polint.cfg"),
@@ -1281,8 +1314,9 @@ pub(crate) fn go_types_unloaded(db: &AnalysisDb) -> bool {
             .any(|file| file.language == crate::core::Language::Go)
 }
 
-/// Providers always present in today's `run()` schedule (graphs + metrics).
-const BASELINE_PROVIDER_SEEDS: &[&str] = &[
+/// Providers enabled for an empty non-rule-check kernel run (for example,
+/// diagnostic-only workspace checks with no configured rule pack).
+const EMPTY_PLAN_BASELINE_SEEDS: &[&str] = &[
     "polint.module_graph",
     "polint.symbol_graph",
     "polint.metrics",
@@ -1297,116 +1331,84 @@ const DEEP_PROVIDER_SEEDS: &[&str] = &[
     "polint.solver",
 ];
 
-const DEEP_TRIGGER_CAPABILITIES: &[&str] = &[
-    "calls",
-    "control_flow",
-    "dataflow",
-    "evidence",
-    "call_graph",
+const DATAFLOW_PROVIDER_SEEDS: &[&str] = &[
+    "polint.calls",
+    "polint.direct_summaries",
+    "polint.reachability",
+    "polint.refined_calls",
+    "polint.solver",
+    "polint.data_flow",
 ];
 
-/// Provider set enabled by the historical boolean pipeline gates for `requested`.
-pub(crate) fn providers_enabled_by_boolean_gates(
-    requested: &std::collections::BTreeSet<&str>,
-) -> std::collections::BTreeSet<&'static str> {
-    let mut enabled = std::collections::BTreeSet::from([
-        "polint.source",
-        "polint.go.syntax",
-        "polint.ts.syntax",
-        "polint.module_graph",
-        "polint.symbol_graph",
-        "polint.metrics",
-    ]);
-    let deep = DEEP_TRIGGER_CAPABILITIES
-        .iter()
-        .any(|capability| requested.contains(capability));
-    if deep {
-        enabled.extend([
-            "polint.module_topology",
-            "polint.semantic_mir",
-            "polint.cfg",
-            "polint.calls",
-            "polint.go.semantic",
-            "polint.ts.types",
-            "polint.identity",
-            "polint.abstract_domains",
-            "polint.direct_summaries",
-            "polint.entrypoints",
-            "polint.reachability",
-            "polint.extensions",
-            "polint.type_value_alias",
-            "polint.semantic_graph",
-            "polint.solver",
-            "polint.refined_calls",
-        ]);
-    }
-    if requested.contains("dataflow") {
-        enabled.insert("polint.data_flow");
-    }
-    if requested.contains("evidence") {
-        enabled.extend(["polint.data_flow", "polint.evidence"]);
-    }
-    if requested.contains("go_types") || requested.contains("routes") {
-        enabled.insert("polint.go.semantic");
-    }
-    enabled
-}
+const EVIDENCE_PROVIDER_SEEDS: &[&str] = &[
+    "polint.calls",
+    "polint.direct_summaries",
+    "polint.reachability",
+    "polint.refined_calls",
+    "polint.solver",
+    "polint.data_flow",
+    "polint.evidence",
+];
 
-fn seed_providers_for_capability(capability: &str) -> &'static [&'static str] {
-    match capability {
-        "resolved_imports" | "module_graph" => &["polint.module_graph"],
-        "symbols" | "references" => &["polint.symbol_graph"],
-        "calls" | "control_flow" | "call_graph" => DEEP_PROVIDER_SEEDS,
-        "dataflow" => {
-            const DATAFLOW_SEEDS: &[&str] = &[
-                "polint.calls",
-                "polint.direct_summaries",
-                "polint.reachability",
-                "polint.refined_calls",
-                "polint.solver",
-                "polint.data_flow",
-            ];
-            DATAFLOW_SEEDS
+pub(crate) fn seed_providers_for_demand(demand: FactDemand) -> &'static [&'static str] {
+    match demand {
+        FactDemand::SourceFiles | FactDemand::ChangedFiles => &["polint.source"],
+        FactDemand::Packages
+        | FactDemand::GoTypeDecls
+        | FactDemand::GoTests
+        | FactDemand::BranchObligations => &["polint.go.syntax"],
+        FactDemand::TsComponents | FactDemand::TsClasses | FactDemand::JsxAttributes => {
+            &["polint.ts.syntax"]
         }
-        "evidence" => {
-            const EVIDENCE_SEEDS: &[&str] = &[
-                "polint.calls",
-                "polint.direct_summaries",
-                "polint.reachability",
-                "polint.refined_calls",
-                "polint.solver",
-                "polint.data_flow",
-                "polint.evidence",
-            ];
-            EVIDENCE_SEEDS
+        FactDemand::Functions
+        | FactDemand::Imports
+        | FactDemand::StringLiterals
+        | FactDemand::Events => &["polint.go.syntax", "polint.ts.syntax"],
+        FactDemand::CoarseSyntax => &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+        FactDemand::FileMetrics | FactDemand::FunctionMetrics | FactDemand::ComplexityMetrics => {
+            &["polint.metrics"]
         }
-        "file_metrics" | "function_metrics" | "complexity_metrics" => &["polint.metrics"],
-        "go_types" | "routes" => &["polint.go.semantic"],
-        _ => &[],
+        FactDemand::ResolvedImports | FactDemand::ModuleGraph => &["polint.module_graph"],
+        FactDemand::Symbols | FactDemand::References => &["polint.symbol_graph"],
+        FactDemand::Calls | FactDemand::ControlFlow | FactDemand::CallGraph => DEEP_PROVIDER_SEEDS,
+        FactDemand::GoTypes | FactDemand::Routes => &["polint.go.semantic"],
+        FactDemand::DataFlow => DATAFLOW_PROVIDER_SEEDS,
+        FactDemand::Evidence => EVIDENCE_PROVIDER_SEEDS,
     }
 }
 
-/// Provider set derived by seeding from requested capabilities and closing over
+/// Provider set derived by seeding from canonical fact demands and closing over
 /// manifest dependency edges (input fact produced by provider).
-pub(crate) fn providers_enabled_by_capability_closure(
-    requested: &std::collections::BTreeSet<&str>,
-) -> std::collections::BTreeSet<&'static str> {
-    providers_closure(requested, true)
+pub(crate) fn providers_enabled_by_demand(
+    demands: &BTreeSet<FactDemand>,
+) -> BTreeSet<&'static str> {
+    let mut seeds = BTreeSet::new();
+    for &demand in demands {
+        seeds.extend(seed_providers_for_demand(demand).iter().copied());
+    }
+    providers_closure_from_seeds(seeds)
 }
 
-/// The providers `requested` actually reads: their seeds and everything those
-/// depend on, without the baseline providers every run schedules regardless.
+/// Provider set for an empty non-rule-check kernel run, preserving the
+/// diagnostic-only baseline when no rule pack is configured.
+pub(crate) fn providers_enabled_for_empty_plan() -> BTreeSet<&'static str> {
+    providers_closure_from_seeds(EMPTY_PLAN_BASELINE_SEEDS.iter().copied().collect())
+}
+
+/// The providers `requested` capability names require: their canonical seeds
+/// and transitive manifest dependencies, without any unconditional baseline.
 pub(crate) fn providers_required_by_capabilities(
-    requested: &std::collections::BTreeSet<&str>,
-) -> std::collections::BTreeSet<&'static str> {
-    providers_closure(requested, false)
+    requested: &BTreeSet<&str>,
+) -> BTreeSet<&'static str> {
+    let demands = requested
+        .iter()
+        .filter_map(|capability| crate::analysis_plan::fact_demand_for_capability_name(capability))
+        .collect::<BTreeSet<_>>();
+    providers_enabled_by_demand(&demands)
 }
 
-fn providers_closure(
-    requested: &std::collections::BTreeSet<&str>,
-    with_baseline: bool,
-) -> std::collections::BTreeSet<&'static str> {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+fn providers_closure_from_seeds(seeds: BTreeSet<&'static str>) -> BTreeSet<&'static str> {
+    use std::collections::VecDeque;
 
     let manifests = provider_manifests();
     let mut producers: BTreeMap<&str, Vec<&'static str>> = BTreeMap::new();
@@ -1414,15 +1416,6 @@ fn providers_closure(
         for &output in manifest.outputs {
             producers.entry(output).or_default().push(manifest.id);
         }
-    }
-
-    let mut seeds: BTreeSet<&'static str> = if with_baseline {
-        BASELINE_PROVIDER_SEEDS.iter().copied().collect()
-    } else {
-        BTreeSet::new()
-    };
-    for &capability in requested {
-        seeds.extend(seed_providers_for_capability(capability).iter().copied());
     }
 
     let mut enabled = seeds.clone();
@@ -1445,15 +1438,19 @@ fn providers_closure(
     enabled
 }
 
-/// Topological provider order restricted to the capability-closure set for `requested`.
-pub(crate) fn scheduled_order_for(
-    requested: &std::collections::BTreeSet<&str>,
-) -> Vec<&'static str> {
-    let enabled = providers_enabled_by_capability_closure(requested);
+/// Topological provider order restricted to `enabled`.
+pub(crate) fn scheduled_order_for_enabled(enabled: &BTreeSet<&'static str>) -> Vec<&'static str> {
     scheduled_order()
         .into_iter()
         .filter(|id| enabled.contains(id))
         .collect()
+}
+
+/// Topological provider order restricted to the closure for `demands`.
+#[cfg(test)]
+pub(crate) fn scheduled_order_for_demand(demands: &BTreeSet<FactDemand>) -> Vec<&'static str> {
+    let enabled = providers_enabled_by_demand(demands);
+    scheduled_order_for_enabled(&enabled)
 }
 
 pub(crate) fn provider_manifests() -> &'static [ProviderManifest] {
@@ -2361,33 +2358,246 @@ mod tests {
     }
 
     #[test]
-    fn capability_closure_matches_boolean_pipeline_gates() {
-        let capabilities = [
-            "resolved_imports",
-            "module_graph",
-            "symbols",
-            "references",
-            "call_graph",
-            "go_types",
-            "routes",
-            "calls",
-            "control_flow",
-            "dataflow",
+    fn demand_closure_is_exact_self_contained_and_topologically_ordered() {
+        let full_order = scheduled_order();
+        let rank_by_id: BTreeMap<&str, usize> = full_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
+        let manifests_by_id: BTreeMap<&str, &ProviderManifest> = provider_manifests()
+            .iter()
+            .map(|manifest| (manifest.id, manifest))
+            .collect();
+        let mut producers_by_fact: BTreeMap<&str, Vec<&'static str>> = BTreeMap::new();
+        for manifest in provider_manifests() {
+            for &output in manifest.outputs {
+                producers_by_fact
+                    .entry(output)
+                    .or_default()
+                    .push(manifest.id);
+            }
+        }
+
+        let assert_valid_demand_set = |label: &str, demands: &BTreeSet<FactDemand>| {
+            let enabled = providers_enabled_by_demand(demands);
+            let ordered = scheduled_order_for_demand(demands);
+            let ordered_set: BTreeSet<&str> = ordered.iter().copied().collect();
+            assert_eq!(ordered_set, enabled, "scheduled set mismatch for {label}");
+            assert_eq!(
+                ordered.len(),
+                enabled.len(),
+                "duplicate provider in schedule for {label}"
+            );
+            for window in ordered.windows(2) {
+                assert!(
+                    rank_by_id[window[0]] < rank_by_id[window[1]],
+                    "manifest order violated for {label}"
+                );
+            }
+            for &provider_id in &enabled {
+                for &dep in crate::analysis_kernel::outcome::hard_dependencies(provider_id) {
+                    assert!(
+                        enabled.contains(dep),
+                        "hard dependency {dep} missing for {provider_id} in {label}"
+                    );
+                    assert!(
+                        rank_by_id[dep] < rank_by_id[provider_id],
+                        "hard dependency {dep} scheduled after {provider_id} in {label}"
+                    );
+                }
+                let manifest = manifests_by_id[provider_id];
+                for &input in manifest.inputs {
+                    if let Some(producers) = producers_by_fact.get(input) {
+                        for &producer in producers {
+                            if producer != provider_id {
+                                assert!(
+                                    enabled.contains(producer),
+                                    "manifest producer {producer} for {input} missing for {provider_id} in {label}"
+                                );
+                                assert!(
+                                    rank_by_id[producer] < rank_by_id[provider_id],
+                                    "manifest producer {producer} scheduled after {provider_id} in {label}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        assert!(providers_enabled_by_demand(&BTreeSet::new()).is_empty());
+
+        for &demand in &FactDemand::ALL {
+            let single = BTreeSet::from([demand]);
+            assert_valid_demand_set(demand.label(), &single);
+        }
+
+        let expected_single: &[(FactDemand, &[&str])] = &[
+            (FactDemand::SourceFiles, &["polint.source"]),
+            (FactDemand::ChangedFiles, &["polint.source"]),
+            (FactDemand::Packages, &["polint.source", "polint.go.syntax"]),
+            (
+                FactDemand::GoTypeDecls,
+                &["polint.source", "polint.go.syntax"],
+            ),
+            (FactDemand::GoTests, &["polint.source", "polint.go.syntax"]),
+            (
+                FactDemand::BranchObligations,
+                &["polint.source", "polint.go.syntax"],
+            ),
+            (
+                FactDemand::TsComponents,
+                &["polint.source", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::TsClasses,
+                &["polint.source", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::JsxAttributes,
+                &["polint.source", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::Functions,
+                &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::Imports,
+                &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::StringLiterals,
+                &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::Events,
+                &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::CoarseSyntax,
+                &["polint.source", "polint.go.syntax", "polint.ts.syntax"],
+            ),
+            (
+                FactDemand::FileMetrics,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.metrics",
+                ],
+            ),
+            (
+                FactDemand::FunctionMetrics,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.metrics",
+                ],
+            ),
+            (
+                FactDemand::ComplexityMetrics,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.metrics",
+                ],
+            ),
+            (
+                FactDemand::ResolvedImports,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.module_graph",
+                ],
+            ),
+            (
+                FactDemand::ModuleGraph,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.module_graph",
+                ],
+            ),
+            (
+                FactDemand::Symbols,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.module_graph",
+                    "polint.symbol_graph",
+                ],
+            ),
+            (
+                FactDemand::References,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.module_graph",
+                    "polint.symbol_graph",
+                ],
+            ),
+            (
+                FactDemand::GoTypes,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.go.semantic",
+                ],
+            ),
+            (
+                FactDemand::Routes,
+                &[
+                    "polint.source",
+                    "polint.go.syntax",
+                    "polint.ts.syntax",
+                    "polint.go.semantic",
+                ],
+            ),
         ];
-        let n = capabilities.len();
-        for mask in 0..(1usize << n) {
-            let requested: BTreeSet<&str> = capabilities
+        for (demand, expected) in expected_single {
+            let actual = scheduled_order_for_demand(&BTreeSet::from([*demand]));
+            assert_eq!(actual, *expected, "exact schedule for {}", demand.label());
+        }
+
+        // Exhaustive subset sweep over representative demands across all tiers.
+        let sample = [
+            FactDemand::SourceFiles,
+            FactDemand::Packages,
+            FactDemand::TsComponents,
+            FactDemand::Imports,
+            FactDemand::FileMetrics,
+            FactDemand::ModuleGraph,
+            FactDemand::Symbols,
+            FactDemand::GoTypes,
+            FactDemand::Calls,
+            FactDemand::DataFlow,
+            FactDemand::Evidence,
+        ];
+        for mask in 0..(1usize << sample.len()) {
+            let subset: BTreeSet<FactDemand> = sample
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| mask & (1usize << index) != 0)
-                .map(|(_, capability)| *capability)
+                .map(|(_, demand)| *demand)
                 .collect();
-            let via_booleans = providers_enabled_by_boolean_gates(&requested);
-            let via_closure = providers_enabled_by_capability_closure(&requested);
-            assert_eq!(via_closure, via_booleans, "{requested:?}");
-            let scheduled = scheduled_order_for(&requested);
-            let scheduled_set: BTreeSet<&str> = scheduled.iter().copied().collect();
-            assert_eq!(scheduled_set, via_closure, "order filter {requested:?}");
+            let union_of_singles: BTreeSet<&'static str> = subset
+                .iter()
+                .flat_map(|demand| providers_enabled_by_demand(&BTreeSet::from([*demand])))
+                .collect();
+            assert_eq!(
+                providers_enabled_by_demand(&subset),
+                union_of_singles,
+                "closure must distribute over demand union"
+            );
+            assert_valid_demand_set("subset", &subset);
         }
     }
 

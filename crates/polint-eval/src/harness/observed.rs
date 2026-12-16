@@ -605,7 +605,9 @@ fn provider_order_invariants() -> Vec<ObservedItem> {
 
 #[cfg(test)]
 fn snapshot_invariants(run_report: &KernelRunReport) -> Vec<ObservedItem> {
-    let snapshot = &run_report.input_snapshot;
+    let snapshot = run_report
+        .input_snapshot()
+        .expect("eval runs always materialize an InputSnapshot");
 
     vec![
         observed_invariant(
@@ -678,9 +680,12 @@ fn layer_key_invariants(run_report: &KernelRunReport) -> Vec<ObservedItem> {
         outcome.provider_id == "polint.ts.syntax"
             && outcome.status == crate::analysis_kernel::ProviderOutcomeStatus::Succeeded
     });
+    let config_present = run_report
+        .input_snapshot()
+        .is_some_and(|snapshot| component_present(&snapshot.config));
     vec![observed_invariant(
         "layer_key.polint.ts.syntax.has_config_digest",
-        bool_string(has_ts_output && component_present(&run_report.input_snapshot.config)),
+        bool_string(has_ts_output && config_present),
         "kernel.run_report.layer_key_inputs",
     )]
 }
