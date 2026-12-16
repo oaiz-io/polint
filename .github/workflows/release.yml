@@ -35,6 +35,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   bump-and-tag:
     name: Bump version, push main, create tag

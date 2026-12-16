@@ -101,9 +101,10 @@ needless_collect = "warn"
 large_enum_variant = "warn"
 
 # Keep local dev builds fast and compact: disable debug info by default so
-# workspace incremental rebuilds avoid large DWARF tables, and keep
-# third-party dependencies non-incremental so their artifacts stay compact and
-# avoid per-worktree incremental state. Opt in to file/line backtraces with
+# workspace incremental rebuilds avoid large DWARF tables. Cargo already builds
+# registry and git dependencies non-incrementally; `[profile.dev.package."*"]`
+# extends `incremental = false` to non-member path dependencies (unless
+# overridden by `CARGO_INCREMENTAL=1`). Opt in to file/line backtraces with
 # `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, or disable incremental builds
 # with `CARGO_INCREMENTAL=0` for sccache or disk-constrained worktrees.
 [profile.dev]

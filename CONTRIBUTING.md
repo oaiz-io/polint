@@ -46,17 +46,19 @@ Bare `cargo check`, `cargo build`, and `cargo test` commands select only the
 default workspace members (`crates/polint` and `crates/polint-macros`). Pass
 `--workspace` (or `-p <crate>`) when building or testing the example rule packs
 under `examples/`, `crates/polint-bench`, `crates/polint-eval`, or
-`tests/js-analysis-bench/rule-pack`. `make check`, `make lint`, `make test`,
-`make doc`, and CI pass `--workspace` to cover every member.
+`tests/js-analysis-bench/rule-pack`. CI, `make lint`, and `make doc` pass
+`--workspace` to check, lint, and document every member. `make test` runs
+tests across `--workspace`, while CI test jobs run `-p polint`.
 
 Local `dev` builds prioritize repeated edits in workspace crates:
 
 - `[profile.dev]` sets `debug = 0` and uses Cargo's default incremental
   compilation for workspace crates. `RUST_BACKTRACE=1` still prints demangled
   function names without DWARF tables.
-- `[profile.dev.package."*"]` sets `debug = 0` and `incremental = false`, so
-  third-party dependencies stay non-incremental and write no `incremental/`
-  state.
+- `[profile.dev.package."*"]` sets `debug = 0` and `incremental = false`. Cargo
+  already builds registry and git dependencies non-incrementally; this extends
+  that setting to non-member path dependencies so dependencies write no
+  `incremental/` state (setting `CARGO_INCREMENTAL=1` overrides it).
 
 Workspace incremental artifacts live in `target/debug/incremental` and can use
 several gigabytes per worktree across check and test sessions. Explicit
