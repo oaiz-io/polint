@@ -649,6 +649,7 @@ fn exclusive_gate_during_file_batch_allows_layer_publication_and_recovers_after_
         provider_id: "go_syntax".into(),
         provider_version: "1".into(),
         schema_version: "1".into(),
+        shard: Some(crate::analysis_api::LayerShard::syntax(0)),
         parameter_digest: digest(DigestKind::ProviderParameters, "params"),
         lifecycle_digest: digest(DigestKind::GoLifecycle, "lifecycle"),
         config_digest: digest(DigestKind::Config, "config"),
@@ -672,12 +673,15 @@ fn exclusive_gate_during_file_batch_allows_layer_publication_and_recovers_after_
 
     // After contention clears, layer publication succeeds while the per-file
     // directory remains empty.
-    assert_eq!(
-        cache.write_layer(&layer_key, &output_digest, b"layer-payload"),
-        LayerCacheWriteStatus::Written
-    );
-    let layer_hit = cache.read_layer(&layer_key, &mut |bytes, _| bytes == b"layer-payload");
-    assert_eq!(layer_hit.status, LayerCacheReadStatus::Hit);
+    {
+        let layers = cache.layer_batch();
+        assert_eq!(
+            layers.write_layer(&layer_key, &output_digest, b"layer-payload"),
+            LayerCacheWriteStatus::Written
+        );
+        let layer_hit = layers.read_layer(&layer_key, &mut |bytes, _| bytes == b"layer-payload");
+        assert_eq!(layer_hit.status, LayerCacheReadStatus::Hit);
+    }
 
     let family_dir = cache.location.root.join(&cache.location.family);
     let layers_dir = family_dir.join("layers");
@@ -692,7 +696,10 @@ fn exclusive_gate_during_file_batch_allows_layer_publication_and_recovers_after_
     // Removing the layer triggers normal per-file publication and layer rebuild.
     fs::remove_file(&layer_entries[0]).unwrap();
     assert_eq!(
-        cache.read_layer(&layer_key, &mut |_, _| true).status,
+        cache
+            .layer_batch()
+            .read_layer(&layer_key, &mut |_, _| true)
+            .status,
         LayerCacheReadStatus::Miss
     );
     {
@@ -705,7 +712,9 @@ fn exclusive_gate_during_file_batch_allows_layer_publication_and_recovers_after_
         assert_eq!(hit.value.as_deref(), Some(b"PLF1payload".as_slice()));
     }
     assert_eq!(
-        cache.write_layer(&layer_key, &output_digest, b"layer-payload"),
+        cache
+            .layer_batch()
+            .write_layer(&layer_key, &output_digest, b"layer-payload"),
         LayerCacheWriteStatus::Written
     );
     assert_eq!(fs::read_dir(&analysis_dir).unwrap().count(), 1);

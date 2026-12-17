@@ -5,13 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::digest::{Digest, DigestKind};
-use crate::analysis_api::TS_MODULE_RESOLVER;
+use crate::analysis_api::{LayerShard, TS_MODULE_RESOLVER};
 use crate::analysis_kernel::ProviderManifest;
 use crate::cache::{CACHE_VERSION, CacheKey};
 use crate::core::AnalysisDb;
@@ -48,12 +49,16 @@ pub(crate) use crate::analysis_api::LayerKind;
 
 pub(crate) use crate::analysis_api::PrecisionTier;
 
+const LAYER_KEY_HASH_DOMAIN: &str = "polint-layer-key-sha256-v1";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LayerKey {
     pub(crate) layer_kind: LayerKind,
     pub(crate) provider_id: String,
     pub(crate) provider_version: String,
     pub(crate) schema_version: String,
+    #[serde(default)]
+    pub(crate) shard: Option<LayerShard>,
     pub(crate) parameter_digest: Digest,
     pub(crate) lifecycle_digest: Digest,
     pub(crate) config_digest: Digest,
@@ -77,6 +82,7 @@ impl Ord for LayerKey {
             .then_with(|| self.provider_id.cmp(&other.provider_id))
             .then_with(|| self.provider_version.cmp(&other.provider_version))
             .then_with(|| self.schema_version.cmp(&other.schema_version))
+            .then_with(|| self.shard.cmp(&other.shard))
             .then_with(|| self.parameter_digest.cmp(&other.parameter_digest))
             .then_with(|| self.lifecycle_digest.cmp(&other.lifecycle_digest))
             .then_with(|| self.config_digest.cmp(&other.config_digest))
@@ -103,6 +109,26 @@ fn shared_digests_cmp(left: &Arc<Vec<Digest>>, right: &Arc<Vec<Digest>>) -> std:
         std::cmp::Ordering::Equal
     } else {
         left.cmp(right)
+    }
+}
+
+fn layer_kind_label(kind: LayerKind) -> &'static str {
+    match kind {
+        LayerKind::SourceFiles => "source_files",
+        LayerKind::GoSyntax => "go_syntax",
+        LayerKind::TsSyntax => "ts_syntax",
+        LayerKind::ModuleGraph => "module_graph",
+        LayerKind::SymbolGraph => "symbol_graph",
+        LayerKind::ModuleTopology => "module_topology",
+        LayerKind::SemanticMir => "semantic_mir",
+        LayerKind::Cfg => "cfg",
+        LayerKind::Calls => "calls",
+        LayerKind::AbstractDomains => "abstract_domains",
+        LayerKind::DirectSummaries => "direct_summaries",
+        LayerKind::TypeValueAlias => "type_value_alias",
+        LayerKind::DemandQuery => "demand_query",
+        LayerKind::Metrics => "metrics",
+        LayerKind::Extension => "extension",
     }
 }
 
@@ -152,6 +178,7 @@ impl LayerKey {
             provider_id: provider_id.into(),
             provider_version: provider_version.into(),
             schema_version: schema_version.into(),
+            shard: None,
             parameter_digest,
             lifecycle_digest,
             config_digest,
@@ -160,6 +187,66 @@ impl LayerKey {
             dependency_layer_digests: Arc::new(sorted_digests(dependency_layer_digests)),
             extension_digests: Arc::new(sorted_digests(extension_digests)),
         }
+    }
+
+    pub(crate) fn with_shard(mut self, shard: Option<LayerShard>) -> Self {
+        self.shard = shard;
+        self
+    }
+
+    /// Computes a domain-separated streaming SHA-256 hex digest over every
+    /// field of this layer key without intermediate JSON or binary buffering.
+    pub(crate) fn streaming_sha256_hex(&self) -> String {
+        fn update_str(hasher: &mut Sha256, value: &str) {
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+        fn update_tag_str(hasher: &mut Sha256, tag: &str, value: &str) {
+            update_str(hasher, tag);
+            update_str(hasher, value);
+        }
+        fn update_digest(hasher: &mut Sha256, tag: &str, digest: &Digest) {
+            update_str(hasher, tag);
+            update_str(hasher, digest.kind.as_str());
+            update_str(hasher, &digest.value);
+        }
+        fn update_digest_list(hasher: &mut Sha256, tag: &str, digests: &[Digest]) {
+            update_str(hasher, tag);
+            hasher.update((digests.len() as u64).to_le_bytes());
+            for digest in digests {
+                update_str(hasher, digest.kind.as_str());
+                update_str(hasher, &digest.value);
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        update_str(&mut hasher, LAYER_KEY_HASH_DOMAIN);
+        update_tag_str(&mut hasher, "layer_kind", layer_kind_label(self.layer_kind));
+        update_tag_str(&mut hasher, "provider_id", &self.provider_id);
+        update_tag_str(&mut hasher, "provider_version", &self.provider_version);
+        update_tag_str(&mut hasher, "schema_version", &self.schema_version);
+        update_str(&mut hasher, "shard");
+        match &self.shard {
+            None => hasher.update([0u8]),
+            Some(shard) => {
+                hasher.update([1u8]);
+                update_str(&mut hasher, &shard.layout);
+                hasher.update([shard.bucket]);
+            }
+        }
+        update_digest(&mut hasher, "parameter_digest", &self.parameter_digest);
+        update_digest(&mut hasher, "lifecycle_digest", &self.lifecycle_digest);
+        update_digest(&mut hasher, "config_digest", &self.config_digest);
+        update_digest(&mut hasher, "toolchain_digest", &self.toolchain_digest);
+        update_digest_list(&mut hasher, "input_digests", &self.input_digests);
+        update_digest_list(
+            &mut hasher,
+            "dependency_layer_digests",
+            &self.dependency_layer_digests,
+        );
+        update_digest_list(&mut hasher, "extension_digests", &self.extension_digests);
+
+        format!("{:x}", hasher.finalize())
     }
 
     pub(crate) fn from_existing_file_cache(
@@ -223,6 +310,7 @@ impl LayerKey {
         provider_id: impl Into<String>,
         provider_version: impl Into<String>,
         schema_version: impl Into<String>,
+        shard: Option<LayerShard>,
         source_text_digests: Vec<Digest>,
         config_digest: Digest,
         lifecycle_digest: Digest,
@@ -255,6 +343,7 @@ impl LayerKey {
                 "extension_digest_absent",
             )],
         )
+        .with_shard(shard)
     }
 
     #[expect(
@@ -1222,6 +1311,7 @@ mod tests {
             "polint.go.syntax",
             "1",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             source_text_digests,
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
@@ -2297,11 +2387,36 @@ mod tests {
         let base = syntax_key(vec![source.clone()]);
 
         let changed_source = syntax_key(vec![digest("file", "src/other.go")]);
+        let changed_shard = LayerKey::syntax_layer_key(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            "1",
+            "go-facts-v2",
+            Some(LayerShard::syntax(1)),
+            vec![source.clone()],
+            Digest::from_parts(DigestKind::Config, "config", &["base"]),
+            Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
+            Digest::from_parts(DigestKind::ToolInvocation, "toolchain", &["base"]),
+            Digest::from_parts(DigestKind::ProviderParameters, "parser", &["base"]),
+        );
+        let unsharded = LayerKey::syntax_layer_key(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            "1",
+            "go-facts-v2",
+            None,
+            vec![source.clone()],
+            Digest::from_parts(DigestKind::Config, "config", &["base"]),
+            Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
+            Digest::from_parts(DigestKind::ToolInvocation, "toolchain", &["base"]),
+            Digest::from_parts(DigestKind::ProviderParameters, "parser", &["base"]),
+        );
         let changed_config = LayerKey::syntax_layer_key(
             LayerKind::GoSyntax,
             "polint.go.syntax",
             "1",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             vec![source.clone()],
             Digest::from_parts(DigestKind::Config, "config", &["changed"]),
             Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
@@ -2313,6 +2428,7 @@ mod tests {
             "polint.go.syntax",
             "1",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             vec![source.clone()],
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["changed"]),
@@ -2324,6 +2440,7 @@ mod tests {
             "polint.go.syntax",
             "1",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             vec![source.clone()],
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
@@ -2335,6 +2452,7 @@ mod tests {
             "polint.go.syntax",
             "1",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             vec![source],
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::GoLifecycle, "lifecycle", &["base"]),
@@ -2346,6 +2464,7 @@ mod tests {
             "polint.go.syntax",
             "2",
             "go-facts-v2",
+            Some(LayerShard::syntax(0)),
             base.input_digests.as_ref().clone(),
             base.config_digest.clone(),
             base.lifecycle_digest.clone(),
@@ -2357,6 +2476,7 @@ mod tests {
             "polint.go.syntax",
             "1",
             "go-facts-v3",
+            Some(LayerShard::syntax(0)),
             base.input_digests.as_ref().clone(),
             base.config_digest.clone(),
             base.lifecycle_digest.clone(),
@@ -2366,6 +2486,8 @@ mod tests {
 
         for changed in [
             changed_source,
+            changed_shard,
+            unsharded,
             changed_config,
             changed_lifecycle,
             changed_toolchain,
@@ -2374,6 +2496,7 @@ mod tests {
             changed_schema_version,
         ] {
             assert_ne!(base, changed);
+            assert_ne!(base.streaming_sha256_hex(), changed.streaming_sha256_hex());
         }
     }
 
@@ -2387,6 +2510,7 @@ mod tests {
             "polint.ts.syntax",
             "1",
             "ts-facts-v1",
+            Some(LayerShard::syntax(3)),
             vec![b.clone(), a.clone()],
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::TsJsLifecycle, "lifecycle", &["base"]),
@@ -2398,6 +2522,7 @@ mod tests {
             "polint.ts.syntax",
             "1",
             "ts-facts-v1",
+            Some(LayerShard::syntax(3)),
             vec![a, b],
             Digest::from_parts(DigestKind::Config, "config", &["base"]),
             Digest::from_parts(DigestKind::TsJsLifecycle, "lifecycle", &["base"]),
@@ -2406,10 +2531,69 @@ mod tests {
         );
 
         assert_eq!(left, right);
+        assert_eq!(left.streaming_sha256_hex(), right.streaming_sha256_hex());
         assert!(left.extension_digests.contains(&Digest::absent(
             DigestKind::ExtensionCode,
             "extension_digest_absent"
         )));
+    }
+
+    #[test]
+    fn streaming_layer_key_hash_is_length_prefixed_and_preserves_unsharded_providers() {
+        let left = LayerKey::new(
+            LayerKind::Metrics,
+            "ab",
+            "c",
+            "schema",
+            Digest::absent(DigestKind::ProviderParameters, "p"),
+            Digest::absent(DigestKind::ProviderParameters, "l"),
+            Digest::absent(DigestKind::Config, "c"),
+            Digest::absent(DigestKind::ToolInvocation, "t"),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let right = LayerKey::new(
+            LayerKind::Metrics,
+            "a",
+            "bc",
+            "schema",
+            Digest::absent(DigestKind::ProviderParameters, "p"),
+            Digest::absent(DigestKind::ProviderParameters, "l"),
+            Digest::absent(DigestKind::Config, "c"),
+            Digest::absent(DigestKind::ToolInvocation, "t"),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(left.shard.is_none());
+        assert_eq!(left.streaming_sha256_hex().len(), 64);
+        assert_ne!(left.streaming_sha256_hex(), right.streaming_sha256_hex());
+
+        let with_layout_a = left.clone().with_shard(Some(LayerShard {
+            layout: "layout-a".to_string(),
+            bucket: 4,
+        }));
+        let with_layout_b = left.clone().with_shard(Some(LayerShard {
+            layout: "layout-b".to_string(),
+            bucket: 4,
+        }));
+        let with_bucket_5 = left.clone().with_shard(Some(LayerShard {
+            layout: "layout-a".to_string(),
+            bucket: 5,
+        }));
+        assert_ne!(
+            left.streaming_sha256_hex(),
+            with_layout_a.streaming_sha256_hex()
+        );
+        assert_ne!(
+            with_layout_a.streaming_sha256_hex(),
+            with_layout_b.streaming_sha256_hex()
+        );
+        assert_ne!(
+            with_layout_a.streaming_sha256_hex(),
+            with_bucket_5.streaming_sha256_hex()
+        );
     }
 
     #[test]

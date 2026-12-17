@@ -316,4 +316,39 @@ mod tests {
 
         assert_eq!(nodes.len(), 7);
     }
+
+    #[test]
+    fn sibling_syntax_shards_keep_independent_edges() {
+        use crate::analysis_api::LayerShard;
+
+        let source_a = CacheNode::Input("src/a.ts".to_string());
+        let source_b = CacheNode::Input("src/b.ts".to_string());
+        let shard_0 = CacheNode::Layer(
+            layer("polint.ts.syntax", "same").with_shard(Some(LayerShard::syntax(0))),
+        );
+        let shard_1 = CacheNode::Layer(
+            layer("polint.ts.syntax", "same").with_shard(Some(LayerShard::syntax(1))),
+        );
+        let edge_0 = edge(shard_0.clone(), source_a.clone(), ShapeKind::Content);
+        let edge_1 = edge(shard_1.clone(), source_b.clone(), ShapeKind::Content);
+
+        let index = DependencyIndex::from_edges(vec![edge_1.clone(), edge_0.clone()]);
+
+        assert_eq!(
+            index.forward_edges(&shard_0),
+            Some(std::slice::from_ref(&edge_0))
+        );
+        assert_eq!(
+            index.forward_edges(&shard_1),
+            Some(std::slice::from_ref(&edge_1))
+        );
+        assert_eq!(
+            index.reverse_edges(&source_a),
+            Some(std::slice::from_ref(&edge_0))
+        );
+        assert_eq!(
+            index.reverse_edges(&source_b),
+            Some(std::slice::from_ref(&edge_1))
+        );
+    }
 }

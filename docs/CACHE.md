@@ -37,12 +37,22 @@ Cache keys depend on what each entry actually computes:
   switches, rule or option changes, rule-implementation edits, and
   capability-plan changes do not invalidate pure syntax entries while the source
   inputs remain unchanged.
-- **Complete syntax layers:** the selected source file set and its content
-  identities, parser and language parameters (including inferred TS/JS source
-  types), provider and schema identity, and engine/parser identity. Unrelated
-  configuration, rule, and plan changes do not invalidate the layer directly,
-  though a configuration or scope change that alters which files are selected
-  changes the source set and produces a different layer key.
+- **Sharded syntax layers:** each language partitions its selected source files
+  into up to 32 deterministic path-based shards keyed by normalized relative
+  path (empty buckets are skipped). Each shard key covers that bucket's file
+  set and content identities, shard layout and bucket identity, parser and
+  language parameters (including inferred TS/JS source types), provider and
+  schema identity, and engine/parser identity. Editing, adding, or deleting a
+  file invalidates only the affected bucket while untouched sibling shards stay
+  warm. Unrelated configuration, rule, and plan changes do not invalidate
+  syntax shards directly, though a configuration or scope change that alters
+  which files belong to a bucket changes that bucket's key. In checkout-local
+  `layers/`, replacement is scoped per `(provider, layer kind, shard)`, so
+  updating one shard keeps sibling shards on disk; if deleting or excluding the
+  last file in a bucket leaves it empty, its previous local manifest and blob
+  remain until `polint cache prune` or a later write to that bucket. Syntax
+  layer cache telemetry (`hits`, `misses`, `writes`, `verified_reuse`) counts
+  per populated shard (up to 32 per language).
 - **Downstream analysis entries and layers:** the inputs actually consumed by
   the producing provider, alongside provider, schema, and engine identity.
   Depending on the provider, those inputs may include upstream output digests,
@@ -140,12 +150,14 @@ bypasses both syntax locations, including shared maintenance.
 
 Shared entries are binary; both shared and checkout-local syntax caches key
 entries by syntax-relevant inputs: source bytes, normalized relative paths,
-language and parser parameters, schema, and parser/engine identity. Unrelated
-repository configuration, rule selections, rule options, and capability plans
-do not directly invalidate pure syntax entries. In the shared store, each
-complete syntax snapshot occupies one file. Different branches can coexist; a
-miss on one branch does not delete another's snapshot. If the snapshot is gone,
-polint can rebuild it from per-file entries and reparse only missing files.
+shard layout and bucket identity for syntax shards, language and parser
+parameters, schema, and parser/engine identity. Unrelated repository
+configuration, rule selections, rule options, and capability plans do not
+directly invalidate pure syntax entries. In the shared store, each populated
+syntax shard occupies one flat `.bin` record (up to 32 per language). Different
+branches can coexist; a miss on one branch or bucket does not delete another
+branch's or sibling bucket's shard. If a shard record is gone, polint rebuilds
+only that shard from per-file entries and reparses only missing files.
 
 The shared store has a **soft** target of 2,048 MiB across all projects, not
 per worktree. No space is preallocated. Usage is estimated in 4 KiB units
@@ -153,13 +165,13 @@ per data file, not exact filesystem allocation. Runs track new writes and
 check for cleanup on exit. At most hourly per read entry, polint refreshes
 its modification time. A daily sweep on use removes abandoned temporary files
 and entries idle for 14 days plus one hour of grace. Size pressure requests
-an earlier sweep. Above the target, the sweep trims toward 80%, oldest whole
-snapshots first, then oldest individual files. Readers and writers hold shared
-leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
-maintenance or causes cache misses, never a wait for an eviction. Complete
-snapshots and per-file entries are published independently, so either can
-require reconstruction after contention or eviction. Usage can temporarily
-exceed the target. An oversized entry is not stored.
+an earlier sweep. Above the target, the sweep trims toward 80%, oldest syntax
+shard records first, then oldest individual files. Readers and writers hold
+shared leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
+maintenance or causes cache misses, never a wait for an eviction. Syntax shard
+records and per-file entries are published independently, so either can require
+reconstruction after contention or eviction. Usage can temporarily exceed the
+target. An oversized entry is not stored.
 
 `polint cache status` reports the shared syntax target, total charged bytes, and
 this project's share (`shared_syntax` in JSON), the checkout's self-bounded

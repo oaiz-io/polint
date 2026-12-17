@@ -4,15 +4,16 @@ use std::sync::Arc;
 
 use crate::analysis_api::{
     AnalysisCache, Digest, FileCacheBatch, FileCacheKeyParts, FileCacheReadOutcome,
-    FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
-    LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
+    FileCacheReadStatus, LayerCacheBatch, LayerCacheEntryDigests, LayerCacheKeyParts,
+    LayerCacheKind, LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus,
+    LayerCacheWriteStatus,
 };
 
-use super::shared_syntax::SharedSyntax;
+use super::shared_syntax::{SharedLayers, SharedSyntax};
 use crate::analysis_kernel::incremental::{
     CacheNode, DependencyEdge, DependencyKind, LayerCacheManifest,
-    LayerCacheReadStatus as FacadeLayerReadStatus, LayerCacheWriteStatus as FacadeLayerWriteStatus,
-    LayerKey, LayerKind, PrecisionTier, ShapeKind,
+    LayerCacheReadStatus as FacadeLayerReadStatus, LayerCacheStoreBatch,
+    LayerCacheWriteStatus as FacadeLayerWriteStatus, LayerKey, LayerKind, PrecisionTier, ShapeKind,
 };
 use crate::cache::{BinaryFileCacheBatch, Cache, CacheKey, CacheReadStatus};
 
@@ -41,9 +42,18 @@ impl CacheAnalysisCache {
             shared: None,
         })
     }
+
+    #[cfg(all(test, any(feature = "lang-go", feature = "lang-typescript")))]
+    pub(crate) fn layer_key_for_test(key: &LayerCacheKeyParts) -> LayerKey {
+        to_layer_key(key)
+    }
 }
 
 impl AnalysisCache for CacheAnalysisCache {
+    fn is_enabled(&self) -> bool {
+        self.cache.is_enabled()
+    }
+
     fn shares_syntax(&self) -> bool {
         self.shared.is_some()
     }
@@ -94,87 +104,13 @@ impl AnalysisCache for CacheAnalysisCache {
         Box::new(CacheBinaryFileBatch(self.cache.open_binary_batch()))
     }
 
-    fn read_layer_json(
-        &self,
-        key: &LayerCacheKeyParts,
-        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-    ) -> LayerCacheReadOutcome {
-        let layer_key = to_layer_key(key);
+    fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
         if let Some(shared) = &self.shared {
-            return shared.read_layer(&layer_key, validate);
+            return Box::new(SharedLayerCacheBatch(shared.layer_batch()));
         }
-        let store = self.cache.layer_cache_store();
-        let read = store.read_json_bytes_validated(&layer_key, |bytes, manifest| {
-            validate(
-                bytes,
-                LayerCacheEntryDigests {
-                    output: Some(&manifest.output_digest),
-                    payload: Some(&manifest.payload_digest),
-                },
-            )
-        });
-        let status = match read.status {
-            FacadeLayerReadStatus::Hit => LayerCacheReadStatus::Hit,
-            FacadeLayerReadStatus::Miss => LayerCacheReadStatus::Miss,
-            FacadeLayerReadStatus::InvalidEvicted => LayerCacheReadStatus::InvalidEvicted,
-            FacadeLayerReadStatus::BypassedDisabled => LayerCacheReadStatus::BypassedDisabled,
-        };
-        LayerCacheReadOutcome {
-            status,
-            output_digest: read.output_digest,
-            payload_digest: read.payload_digest,
-            value: read.value,
-        }
-    }
-
-    fn write_layer_json(
-        &self,
-        key: &LayerCacheKeyParts,
-        output_digest: &Digest,
-        payload_digest: &Digest,
-        precision: LayerCachePrecision,
-        validation: &str,
-        payload: &[u8],
-    ) -> Result<LayerCacheWriteStatus, String> {
-        let layer_key = to_layer_key(key);
-        if let Some(shared) = &self.shared {
-            if precision != LayerCachePrecision::Syntax || validation != "native_trusted" {
-                return Ok(LayerCacheWriteStatus::BypassedDisabled);
-            }
-            return Ok(shared.write_layer(&layer_key, output_digest, payload));
-        }
-        let precision = match precision {
-            LayerCachePrecision::Syntax => PrecisionTier::Syntax,
-            LayerCachePrecision::SetupAware => PrecisionTier::SetupAware,
-            LayerCachePrecision::Exact => PrecisionTier::Exact,
-        };
-        let dependencies = layer_key
-            .input_digests
-            .iter()
-            .map(|digest| DependencyEdge {
-                from: CacheNode::Input("syntax-layer".to_string()),
-                to: CacheNode::Input(format!("syntax-input:{digest}")),
-                kind: DependencyKind::SourceText,
-                required_shape: ShapeKind::Content,
-            })
-            .collect();
-        let manifest = LayerCacheManifest::new(
-            layer_key,
-            output_digest.clone(),
-            payload_digest.clone(),
-            dependencies,
-            precision,
-            validation,
-            Vec::new(),
-        );
-        let store = self.cache.layer_cache_store();
-        match store.write_json_bytes(&manifest, payload) {
-            Ok(FacadeLayerWriteStatus::Written) => Ok(LayerCacheWriteStatus::Written),
-            Ok(FacadeLayerWriteStatus::BypassedDisabled) => {
-                Ok(LayerCacheWriteStatus::BypassedDisabled)
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        Box::new(LocalLayerCacheBatch(
+            self.cache.layer_cache_store().into_batch(),
+        ))
     }
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
@@ -226,6 +162,136 @@ impl FileCacheBatch for CacheBinaryFileBatch {
     }
 }
 
+fn build_local_layer_manifest(
+    layer_key: LayerKey,
+    output_digest: &Digest,
+    payload_digest: &Digest,
+    precision: LayerCachePrecision,
+    validation: &str,
+) -> LayerCacheManifest {
+    let precision = match precision {
+        LayerCachePrecision::Syntax => PrecisionTier::Syntax,
+        LayerCachePrecision::SetupAware => PrecisionTier::SetupAware,
+        LayerCachePrecision::Exact => PrecisionTier::Exact,
+    };
+    let dependencies = layer_key
+        .input_digests
+        .iter()
+        .map(|digest| DependencyEdge {
+            from: CacheNode::Input("syntax-layer".to_string()),
+            to: CacheNode::Input(format!("syntax-input:{digest}")),
+            kind: DependencyKind::SourceText,
+            required_shape: ShapeKind::Content,
+        })
+        .collect();
+    LayerCacheManifest::new(
+        layer_key,
+        output_digest.clone(),
+        payload_digest.clone(),
+        dependencies,
+        precision,
+        validation,
+        Vec::new(),
+    )
+}
+
+fn map_layer_read_status(status: FacadeLayerReadStatus) -> LayerCacheReadStatus {
+    match status {
+        FacadeLayerReadStatus::Hit => LayerCacheReadStatus::Hit,
+        FacadeLayerReadStatus::Miss => LayerCacheReadStatus::Miss,
+        FacadeLayerReadStatus::InvalidEvicted => LayerCacheReadStatus::InvalidEvicted,
+        FacadeLayerReadStatus::BypassedDisabled => LayerCacheReadStatus::BypassedDisabled,
+    }
+}
+
+struct SharedLayerCacheBatch<'a>(SharedLayers<'a>);
+
+impl LayerCacheBatch for SharedLayerCacheBatch<'_> {
+    fn read_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+    ) -> LayerCacheReadOutcome {
+        let layer_key = to_layer_key(key);
+        self.0.read_layer(&layer_key, validate)
+    }
+
+    fn write_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        output_digest: &Digest,
+        _payload_digest: &Digest,
+        precision: LayerCachePrecision,
+        validation: &str,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus, String> {
+        if precision != LayerCachePrecision::Syntax || validation != "native_trusted" {
+            return Ok(LayerCacheWriteStatus::BypassedDisabled);
+        }
+        let layer_key = to_layer_key(key);
+        Ok(self.0.write_layer(&layer_key, output_digest, payload))
+    }
+}
+
+struct LocalLayerCacheBatch(LayerCacheStoreBatch);
+
+impl LayerCacheBatch for LocalLayerCacheBatch {
+    fn read_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+    ) -> LayerCacheReadOutcome {
+        let layer_key = to_layer_key(key);
+        let read = self
+            .0
+            .read_json_bytes_validated(&layer_key, |bytes, manifest| {
+                validate(
+                    bytes,
+                    LayerCacheEntryDigests {
+                        output: Some(&manifest.output_digest),
+                        payload: Some(&manifest.payload_digest),
+                    },
+                )
+            });
+        LayerCacheReadOutcome {
+            status: map_layer_read_status(read.status),
+            output_digest: read.output_digest,
+            payload_digest: read.payload_digest,
+            value: read.value,
+        }
+    }
+
+    fn write_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        output_digest: &Digest,
+        payload_digest: &Digest,
+        precision: LayerCachePrecision,
+        validation: &str,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus, String> {
+        let layer_key = to_layer_key(key);
+        let manifest = build_local_layer_manifest(
+            layer_key,
+            output_digest,
+            payload_digest,
+            precision,
+            validation,
+        );
+        match self.0.write_json_bytes(&manifest, payload) {
+            Ok(FacadeLayerWriteStatus::Written) => Ok(LayerCacheWriteStatus::Written),
+            Ok(FacadeLayerWriteStatus::BypassedDisabled) => {
+                Ok(LayerCacheWriteStatus::BypassedDisabled)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn finish(self: Box<Self>) {
+        self.0.finish();
+    }
+}
+
 fn to_layer_key(key: &LayerCacheKeyParts) -> LayerKey {
     let layer_kind = match key.layer_kind {
         LayerCacheKind::GoSyntax => LayerKind::GoSyntax,
@@ -236,6 +302,7 @@ fn to_layer_key(key: &LayerCacheKeyParts) -> LayerKey {
         key.provider_id.clone(),
         key.provider_version.clone(),
         key.schema_version.clone(),
+        key.shard.clone(),
         key.input_digests.clone(),
         key.config_digest.clone(),
         key.lifecycle_digest.clone(),

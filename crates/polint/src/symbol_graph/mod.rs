@@ -992,12 +992,11 @@ fn symbol_graph_output_digest_for_payload(
 }
 
 fn symbol_graph_output_digest(layer_key: &LayerKey, payload_digest: &Digest) -> Digest {
-    let layer_key_json =
-        serde_json::to_string(layer_key).unwrap_or_else(|_| "unserializable_layer_key".to_string());
+    let layer_key_hash = layer_key.streaming_sha256_hex();
     Digest::from_parts(
         DigestKind::ProviderOutput,
         "symbol_graph_layer_output",
-        &[&payload_digest.to_string(), &layer_key_json],
+        &[&payload_digest.to_string(), &layer_key_hash],
     )
 }
 
@@ -2004,6 +2003,11 @@ export function answer() {{
             assert_eq!(first.output_digest, second.output_digest);
             assert_eq!(symbol_rows(&first_db), symbol_rows(&second_db));
             assert_eq!(reference_rows(&first_db), reference_rows(&second_db));
+            let manifest_path = first_layer_file(temp.path().join("cache").as_path(), "manifests");
+            let manifest: crate::analysis_kernel::incremental::LayerCacheManifest =
+                crate::bin_codec::from_slice(&fs::read(manifest_path).expect("read manifest"))
+                    .expect("decode symbol manifest");
+            assert_eq!(manifest.key.shard, None);
         }
 
         #[test]

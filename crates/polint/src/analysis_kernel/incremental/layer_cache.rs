@@ -8,7 +8,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -20,9 +21,9 @@ use super::dependency_index::{
 use super::digest::{Digest, DigestKind};
 use super::invalidation::{InvalidationAction, InvalidationPlan};
 use super::keys::{LayerKey, LayerKind, PrecisionTier};
-use crate::cache::stable_hash;
+use crate::analysis_api::LayerShard;
 
-pub(crate) const LAYER_CACHE_MANIFEST_SCHEMA: &str = "polint-layer-cache-manifest-3";
+pub(crate) const LAYER_CACHE_MANIFEST_SCHEMA: &str = "polint-layer-cache-manifest-4";
 // A manifest lists one dependency edge per tracked input, so on a large repo it
 // is naturally large. The ceiling only bounds how much is read from disk; a
 // manifest above it is treated as unreadable and evicted, which silently makes
@@ -175,6 +176,18 @@ pub(crate) struct LayerCacheStore {
     root: PathBuf,
     repo_root: Option<PathBuf>,
     enabled: bool,
+    #[cfg(test)]
+    stale_eviction_scans: std::sync::Arc<AtomicU64>,
+}
+
+/// Batched handle over [`LayerCacheStore`] that verifies cache directories once
+/// and reconciles stale manifests for all missed keys in a single directory scan.
+pub(crate) struct LayerCacheStoreBatch {
+    store: LayerCacheStore,
+    had_existing_manifests: bool,
+    dirs_ready: AtomicBool,
+    missed_keys: Mutex<Vec<LayerKey>>,
+    finished: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +219,8 @@ impl LayerCacheStore {
             root: root.as_ref().to_path_buf(),
             repo_root: None,
             enabled,
+            #[cfg(test)]
+            stale_eviction_scans: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -222,6 +237,19 @@ impl LayerCacheStore {
             root: root.as_ref().to_path_buf(),
             repo_root,
             enabled,
+            #[cfg(test)]
+            stale_eviction_scans: std::sync::Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn into_batch(self) -> LayerCacheStoreBatch {
+        let had_existing_manifests = self.enabled && !self.path_is_missing(&self.manifests_dir());
+        LayerCacheStoreBatch {
+            store: self,
+            had_existing_manifests,
+            dirs_ready: AtomicBool::new(false),
+            missed_keys: Mutex::new(Vec::new()),
+            finished: AtomicBool::new(false),
         }
     }
 
@@ -242,17 +270,6 @@ impl LayerCacheStore {
         T: for<'de> Deserialize<'de>,
     {
         self.read_json_validated(key, |_, _| true)
-    }
-
-    pub(crate) fn read_json_bytes_validated<F>(
-        &self,
-        key: &LayerKey,
-        validator: F,
-    ) -> LayerCacheReadOutcome<Vec<u8>>
-    where
-        F: FnOnce(&[u8], &LayerCacheManifest) -> bool,
-    {
-        self.read_payload_bytes_validated(key, validator)
     }
 
     pub(crate) fn read_json_validated<T, F>(
@@ -307,6 +324,18 @@ impl LayerCacheStore {
     where
         F: FnOnce(&[u8], &LayerCacheManifest) -> bool,
     {
+        self.read_payload_bytes_validated_inner(key, validator, true)
+    }
+
+    fn read_payload_bytes_validated_inner<F>(
+        &self,
+        key: &LayerKey,
+        validator: F,
+        evict_stale_on_miss: bool,
+    ) -> LayerCacheReadOutcome<Vec<u8>>
+    where
+        F: FnOnce(&[u8], &LayerCacheManifest) -> bool,
+    {
         if !self.enabled {
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::BypassedDisabled);
         }
@@ -316,7 +345,9 @@ impl LayerCacheStore {
         };
         let manifests_dir = self.manifests_dir();
         if self.path_is_missing(&manifest_path) {
-            self.evict_stale_manifests_for_key(key);
+            if evict_stale_on_miss {
+                self.evict_stale_manifests_for_keys(std::slice::from_ref(key));
+            }
             return LayerCacheReadOutcome::without_value(LayerCacheReadStatus::Miss);
         }
 
@@ -381,33 +412,11 @@ impl LayerCacheStore {
         }
     }
 
-    pub(crate) fn write_json<T>(
-        &self,
-        manifest: &LayerCacheManifest,
-        value: &T,
-    ) -> Result<LayerCacheWriteStatus>
-    where
-        T: Serialize,
-    {
-        if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
-            return Err(anyhow!("unsupported layer cache manifest schema"));
-        }
-        let payload = crate::bin_codec::to_vec(value)?;
-        let payload_digest = payload_digest_for_bytes(&payload)?;
-        if payload_digest != manifest.payload_digest {
-            return Err(anyhow!("layer cache payload digest mismatch"));
-        }
-        if !self.manifest_metadata_is_supported(manifest, &manifest.key) {
-            return Err(anyhow!("unsupported layer cache manifest metadata"));
-        }
-        self.write_json_bytes_inner(&manifest.key, manifest, &payload)
-    }
-
-    pub(crate) fn write_json_bytes(
+    fn validate_manifest_and_payload(
         &self,
         manifest: &LayerCacheManifest,
         payload: &[u8],
-    ) -> Result<LayerCacheWriteStatus> {
+    ) -> Result<()> {
         if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
             return Err(anyhow!("unsupported layer cache manifest schema"));
         }
@@ -418,6 +427,28 @@ impl LayerCacheStore {
         if !self.manifest_metadata_is_supported(manifest, &manifest.key) {
             return Err(anyhow!("unsupported layer cache manifest metadata"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn write_json<T>(
+        &self,
+        manifest: &LayerCacheManifest,
+        value: &T,
+    ) -> Result<LayerCacheWriteStatus>
+    where
+        T: Serialize,
+    {
+        let payload = crate::bin_codec::to_vec(value)?;
+        self.validate_manifest_and_payload(manifest, &payload)?;
+        self.write_json_bytes_inner(&manifest.key, manifest, &payload)
+    }
+
+    pub(crate) fn write_json_bytes(
+        &self,
+        manifest: &LayerCacheManifest,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus> {
+        self.validate_manifest_and_payload(manifest, payload)?;
         self.write_json_bytes_inner(&manifest.key, manifest, payload)
     }
 
@@ -431,10 +462,11 @@ impl LayerCacheStore {
             return Ok(LayerCacheWriteStatus::BypassedDisabled);
         }
 
-        let payload_path = self
-            .blob_path(&manifest.payload_digest)
-            .ok_or_else(|| anyhow!("invalid layer cache payload digest path"))?;
-        let manifest_path = self.manifest_path(key)?;
+        self.prepare_storage_dirs()?;
+        self.write_json_bytes_to_prepared_dirs(key, manifest, payload)
+    }
+
+    fn prepare_storage_dirs(&self) -> Result<()> {
         self.create_managed_dir(&self.blobs_dir())
             .with_context(|| {
                 format!(
@@ -451,6 +483,19 @@ impl LayerCacheStore {
             })?;
         self.ensure_managed_dir(&self.blobs_dir())?;
         self.ensure_managed_dir(&self.manifests_dir())?;
+        Ok(())
+    }
+
+    fn write_json_bytes_to_prepared_dirs(
+        &self,
+        key: &LayerKey,
+        manifest: &LayerCacheManifest,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus> {
+        let payload_path = self
+            .blob_path(&manifest.payload_digest)
+            .ok_or_else(|| anyhow!("invalid layer cache payload digest path"))?;
+        let manifest_path = self.manifest_path(key)?;
 
         self.write_layer_file_atomic(&payload_path, payload)
             .with_context(|| format!("failed to write layer payload {}", payload_path.display()))?;
@@ -488,10 +533,9 @@ impl LayerCacheStore {
     }
 
     fn manifest_path(&self, key: &LayerKey) -> Result<PathBuf> {
-        let key_json = serde_json::to_string(key)?;
         Ok(self
             .manifests_dir()
-            .join(format!("{}.bin", stable_hash(&[&key_json]))))
+            .join(format!("{}.bin", key.streaming_sha256_hex())))
     }
 
     fn manifest_metadata_is_supported(
@@ -501,6 +545,8 @@ impl LayerCacheStore {
     ) -> bool {
         manifest.manifest_schema == LAYER_CACHE_MANIFEST_SCHEMA
             && manifest.dependency_index_schema == DEPENDENCY_INDEX_SCHEMA
+            && manifest.key.shard.as_ref().is_none_or(LayerShard::is_valid)
+            && key.shard.as_ref().is_none_or(LayerShard::is_valid)
             && manifest.output_digest.kind == DigestKind::ProviderOutput
             && is_safe_digest_file_component(&manifest.output_digest.value)
             && manifest.payload_digest.kind == DigestKind::LayerOutput
@@ -603,7 +649,10 @@ impl LayerCacheStore {
         crate::repo_fs::normalize_repo_relative_input(relative_path)
     }
 
-    fn evict_stale_manifests_for_key(&self, key: &LayerKey) {
+    fn evict_stale_manifests_for_keys(&self, keys: &[LayerKey]) {
+        if keys.is_empty() {
+            return;
+        }
         let manifests_dir = self.manifests_dir();
         if self.ensure_managed_dir(&manifests_dir).is_err() {
             return;
@@ -611,6 +660,20 @@ impl LayerCacheStore {
         let Ok(entries) = fs::read_dir(&manifests_dir) else {
             return;
         };
+        #[cfg(test)]
+        self.stale_eviction_scans.fetch_add(1, Ordering::Relaxed);
+
+        let mut requested_by_identity: foldhash::HashMap<
+            (LayerKind, &str, Option<&LayerShard>),
+            Vec<&LayerKey>,
+        > = foldhash::HashMap::default();
+        for key in keys {
+            requested_by_identity
+                .entry((key.layer_kind, key.provider_id.as_str(), key.shard.as_ref()))
+                .or_default()
+                .push(key);
+        }
+
         let mut evicted_blobs = foldhash::HashSet::<Digest>::default();
         let mut retained_blobs = foldhash::HashSet::<Digest>::default();
         let mut saw_unreadable_manifest = false;
@@ -641,10 +704,24 @@ impl LayerCacheStore {
                 saw_unreadable_manifest = true;
                 continue;
             };
-            if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA
-                || (layer_keys_share_identity(&manifest.key, key)
-                    && !invalidation_allows_manifest_reuse(&manifest, key))
-            {
+            let stale_schema = manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA
+                || manifest
+                    .key
+                    .shard
+                    .as_ref()
+                    .is_some_and(|shard| !shard.is_valid());
+            let replaced = requested_by_identity
+                .get(&(
+                    manifest.key.layer_kind,
+                    manifest.key.provider_id.as_str(),
+                    manifest.key.shard.as_ref(),
+                ))
+                .is_some_and(|requested_keys| {
+                    requested_keys
+                        .iter()
+                        .all(|requested| !invalidation_allows_manifest_reuse(&manifest, requested))
+                });
+            if stale_schema || replaced {
                 evicted_blobs.insert(manifest.payload_digest);
                 evict_file(&managed_path);
             } else {
@@ -690,6 +767,11 @@ impl LayerCacheStore {
     }
 
     #[cfg(test)]
+    fn stale_eviction_scans_for_test(&self) -> u64 {
+        self.stale_eviction_scans.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     fn blobs_dir_for_test(&self) -> PathBuf {
         self.blobs_dir()
     }
@@ -724,6 +806,107 @@ impl LayerCacheStore {
     {
         let bytes = crate::bin_codec::to_vec(value)?;
         self.write_json_bytes_inner(&manifest.key, manifest, &bytes)
+    }
+}
+
+impl LayerCacheStoreBatch {
+    pub(crate) fn read_json_bytes_validated<F>(
+        &self,
+        key: &LayerKey,
+        validator: F,
+    ) -> LayerCacheReadOutcome<Vec<u8>>
+    where
+        F: FnOnce(&[u8], &LayerCacheManifest) -> bool,
+    {
+        let outcome = self
+            .store
+            .read_payload_bytes_validated_inner(key, validator, false);
+        if self.had_existing_manifests
+            && matches!(
+                outcome.status,
+                LayerCacheReadStatus::Miss | LayerCacheReadStatus::InvalidEvicted
+            )
+        {
+            let mut missed = self
+                .missed_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            missed.push(key.clone());
+        }
+        outcome
+    }
+
+    pub(crate) fn write_json_bytes(
+        &self,
+        manifest: &LayerCacheManifest,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus> {
+        self.store
+            .validate_manifest_and_payload(manifest, payload)?;
+        if !self.store.enabled {
+            return Ok(LayerCacheWriteStatus::BypassedDisabled);
+        }
+        if !self.dirs_ready.load(Ordering::Acquire) {
+            self.store.prepare_storage_dirs()?;
+            self.dirs_ready.store(true, Ordering::Release);
+        }
+        match self
+            .store
+            .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
+        {
+            Ok(status) => Ok(status),
+            Err(first_error) if is_missing_dir_error(&first_error) => {
+                // Retry directory creation once in case `layers/` was removed
+                // concurrently after the initial setup check succeeded.
+                self.dirs_ready.store(false, Ordering::Release);
+                self.store.prepare_storage_dirs()?;
+                self.dirs_ready.store(true, Ordering::Release);
+                self.store
+                    .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
+                    .or(Err(first_error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn finish(&self) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !self.store.enabled || !self.had_existing_manifests {
+            return;
+        }
+        let missed = {
+            let mut guard = self
+                .missed_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if !missed.is_empty() {
+            self.store.evict_stale_manifests_for_keys(&missed);
+        }
+    }
+}
+
+fn is_missing_dir_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+            || matches!(
+                cause.downcast_ref::<crate::repo_fs::RepoFileReadError>(),
+                Some(crate::repo_fs::RepoFileReadError::NotFound)
+            )
+    })
+}
+
+impl Drop for LayerCacheStoreBatch {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        self.finish();
     }
 }
 
@@ -824,6 +1007,7 @@ fn manifest_change_set(manifest: &LayerCacheManifest, key: &LayerKey) -> ChangeS
         || manifest.key.provider_id != key.provider_id
         || manifest.key.provider_version != key.provider_version
         || manifest.key.schema_version != key.schema_version
+        || manifest.key.shard != key.shard
     {
         rows.push(layer_key_change_row(
             manifest,
@@ -1010,6 +1194,8 @@ fn layer_key_change_digest(cached: &LayerKey, requested: &LayerKey) -> Digest {
     {
         digest.clone()
     } else {
+        let cached_shard = shard_identity_label(cached.shard.as_ref());
+        let requested_shard = shard_identity_label(requested.shard.as_ref());
         Digest::from_parts(
             DigestKind::ProviderParameters,
             "layer_key_identity",
@@ -1017,16 +1203,28 @@ fn layer_key_change_digest(cached: &LayerKey, requested: &LayerKey) -> Digest {
                 cached.provider_id.as_str(),
                 cached.provider_version.as_str(),
                 cached.schema_version.as_str(),
+                cached_shard.as_str(),
                 requested.provider_id.as_str(),
                 requested.provider_version.as_str(),
                 requested.schema_version.as_str(),
+                requested_shard.as_str(),
             ],
         )
     }
 }
 
+fn shard_identity_label(shard: Option<&LayerShard>) -> String {
+    match shard {
+        None => "unsharded".to_string(),
+        Some(shard) => format!("{}:{}", shard.layout, shard.bucket),
+    }
+}
+
+#[cfg(test)]
 fn layer_keys_share_identity(cached: &LayerKey, requested: &LayerKey) -> bool {
-    cached.layer_kind == requested.layer_kind && cached.provider_id == requested.provider_id
+    cached.layer_kind == requested.layer_kind
+        && cached.provider_id == requested.provider_id
+        && cached.shard == requested.shard
 }
 
 fn temp_path_for(final_path: &Path) -> PathBuf {
@@ -1575,16 +1773,29 @@ mod tests {
 
         let mut changed_provider = base.clone();
         changed_provider.provider_id = "polint.module_graph.b".to_string();
+        let mut changed_shard_a = base.clone();
+        changed_shard_a.shard = Some(LayerShard::syntax(0));
+        let mut changed_shard_b = base.clone();
+        changed_shard_b.shard = Some(LayerShard::syntax(1));
         let mut changed_extensions = base.clone();
         changed_extensions.extension_digests =
             std::sync::Arc::new(vec![digest(DigestKind::ExtensionCode, "extension")]);
-        let keys = [base, edited, changed_provider, changed_extensions, separate];
+        let keys = [
+            base,
+            edited,
+            changed_provider,
+            changed_shard_a,
+            changed_shard_b,
+            changed_extensions,
+            separate,
+        ];
         let content = |key: &LayerKey| {
             (
                 key.layer_kind,
                 key.provider_id.clone(),
                 key.provider_version.clone(),
                 key.schema_version.clone(),
+                key.shard.clone(),
                 key.parameter_digest.clone(),
                 key.lifecycle_digest.clone(),
                 key.config_digest.clone(),
@@ -1924,5 +2135,370 @@ mod tests {
             shared_blob.exists(),
             "shared blob still referenced by another manifest must stay"
         );
+    }
+
+    fn sharded_syntax_key(
+        layer_kind: LayerKind,
+        provider_id: &str,
+        bucket: u8,
+        revision: &str,
+    ) -> LayerKey {
+        LayerKey::syntax_layer_key(
+            layer_kind,
+            provider_id,
+            "0.6.2",
+            "syntax-v1",
+            Some(LayerShard::syntax(bucket)),
+            vec![digest(
+                DigestKind::SourceText,
+                &format!("{provider_id}-bucket-{bucket}-{revision}"),
+            )],
+            Digest::absent(DigestKind::Config, "none"),
+            Digest::absent(DigestKind::GoLifecycle, "none"),
+            Digest::absent(DigestKind::ToolInvocation, "none"),
+            digest(
+                DigestKind::ProviderParameters,
+                &format!("params-{provider_id}-{bucket}"),
+            ),
+        )
+    }
+
+    #[test]
+    fn shard_replacement_identity_retains_thirty_one_siblings_and_batches_eviction_scans() {
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+
+        let shard_0_v1 = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 0, "v1");
+        let shard_0_v2 = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 0, "v2");
+        let shard_1_v1 = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 1, "v1");
+        assert!(layer_keys_share_identity(&shard_0_v1, &shard_0_v2));
+        assert!(!layer_keys_share_identity(&shard_0_v1, &shard_1_v1));
+
+        // Cold populate all 32 buckets through one batch: zero stale-eviction scans on a fresh dir.
+        let mut initial_keys = Vec::with_capacity(32);
+        let mut initial_manifests = Vec::with_capacity(32);
+        let mut initial_blobs = Vec::with_capacity(32);
+        {
+            let batch = store.clone().into_batch();
+            for bucket in 0..32u8 {
+                let shard_key =
+                    sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", bucket, "v1");
+                let payload = Payload {
+                    items: vec![format!("bucket-{bucket}-v1")],
+                };
+                let bytes = crate::bin_codec::to_vec(&payload).expect("encode payload");
+                let manifest = manifest_for_payload(shard_key.clone(), &payload);
+                assert_eq!(
+                    batch
+                        .read_json_bytes_validated(&shard_key, |_, _| true)
+                        .status,
+                    LayerCacheReadStatus::Miss
+                );
+                assert_eq!(
+                    batch.write_json_bytes(&manifest, &bytes).unwrap(),
+                    LayerCacheWriteStatus::Written
+                );
+                initial_manifests.push(store.manifest_path_for_test(&shard_key));
+                initial_blobs.push(
+                    store
+                        .blobs_dir_for_test()
+                        .join(format!("{}.bin", manifest.payload_digest.value)),
+                );
+                initial_keys.push(shard_key);
+            }
+            batch.finish();
+        }
+        assert_eq!(store.stale_eviction_scans_for_test(), 0);
+        assert_eq!(fs::read_dir(store.manifests_dir()).unwrap().count(), 32);
+        assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 32);
+
+        // Warm read all 32 buckets: 32 hits and zero directory scans.
+        {
+            let batch = store.clone().into_batch();
+            for shard_key in &initial_keys {
+                assert_eq!(
+                    batch
+                        .read_json_bytes_validated(shard_key, |_, _| true)
+                        .status,
+                    LayerCacheReadStatus::Hit
+                );
+            }
+            batch.finish();
+        }
+        assert_eq!(store.stale_eviction_scans_for_test(), 0);
+
+        // Also store an unsharded sibling provider to prove sharded updates never evict it.
+        let unsharded_key = derived_key();
+        let unsharded_payload = Payload {
+            items: vec!["module-graph".to_string()],
+        };
+        let unsharded_manifest = manifest_for_payload(unsharded_key.clone(), &unsharded_payload);
+        store
+            .write_json(&unsharded_manifest, &unsharded_payload)
+            .unwrap();
+        let unsharded_manifest_path = store.manifest_path_for_test(&unsharded_key);
+        let unsharded_blob_path = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", unsharded_manifest.payload_digest.value));
+
+        // Edit only bucket 7: 31 hits + 1 miss, exactly ONE eviction scan, and all 31 sibling
+        // manifests + blobs survive untouched on disk while bucket 7's old manifest + blob vanish.
+        let edited_bucket = 7usize;
+        let edited_key = sharded_syntax_key(
+            LayerKind::GoSyntax,
+            "polint.go.syntax",
+            edited_bucket as u8,
+            "v2",
+        );
+        let edited_payload = Payload {
+            items: vec!["bucket-7-v2".to_string()],
+        };
+        let edited_bytes = crate::bin_codec::to_vec(&edited_payload).expect("encode edited");
+        let edited_manifest = manifest_for_payload(edited_key.clone(), &edited_payload);
+        {
+            let batch = store.clone().into_batch();
+            let mut hits = 0usize;
+            let mut misses = 0usize;
+            for (bucket, initial_key) in initial_keys.iter().enumerate() {
+                let query_key = if bucket == edited_bucket {
+                    &edited_key
+                } else {
+                    initial_key
+                };
+                match batch
+                    .read_json_bytes_validated(query_key, |_, _| true)
+                    .status
+                {
+                    LayerCacheReadStatus::Hit => hits += 1,
+                    LayerCacheReadStatus::Miss => {
+                        misses += 1;
+                        assert_eq!(bucket, edited_bucket);
+                        assert_eq!(
+                            batch
+                                .write_json_bytes(&edited_manifest, &edited_bytes)
+                                .unwrap(),
+                            LayerCacheWriteStatus::Written
+                        );
+                    }
+                    other => panic!("unexpected shard status {}", other as u8),
+                }
+            }
+            assert_eq!(hits, 31);
+            assert_eq!(misses, 1);
+            batch.finish();
+        }
+        assert_eq!(store.stale_eviction_scans_for_test(), 1);
+        assert!(!initial_manifests[edited_bucket].exists());
+        assert!(!initial_blobs[edited_bucket].exists());
+        assert!(store.manifest_path_for_test(&edited_key).exists());
+        assert!(
+            store
+                .blobs_dir_for_test()
+                .join(format!("{}.bin", edited_manifest.payload_digest.value))
+                .exists()
+        );
+        for bucket in 0..32usize {
+            if bucket == edited_bucket {
+                continue;
+            }
+            assert!(
+                initial_manifests[bucket].exists(),
+                "sibling shard manifest {bucket} must survive"
+            );
+            assert!(
+                initial_blobs[bucket].exists(),
+                "sibling shard blob {bucket} must survive"
+            );
+        }
+        assert!(unsharded_manifest_path.exists());
+        assert!(unsharded_blob_path.exists());
+
+        // Subsequent warm read hits all 32 buckets again with zero directory scans.
+        {
+            let batch = store.clone().into_batch();
+            for (bucket, initial_key) in initial_keys.iter().enumerate() {
+                let query_key = if bucket == edited_bucket {
+                    &edited_key
+                } else {
+                    initial_key
+                };
+                assert_eq!(
+                    batch
+                        .read_json_bytes_validated(query_key, |_, _| true)
+                        .status,
+                    LayerCacheReadStatus::Hit
+                );
+            }
+            batch.finish();
+        }
+        assert_eq!(store.stale_eviction_scans_for_test(), 1);
+    }
+
+    #[test]
+    fn batched_rollover_from_v3_unsharded_manifest_evicts_legacy_entry_in_one_scan() {
+        /// Exact pre-sharding manifest key shape without the `shard` field.
+        #[derive(Serialize)]
+        struct LegacyV3LayerKey {
+            layer_kind: LayerKind,
+            provider_id: String,
+            provider_version: String,
+            schema_version: String,
+            parameter_digest: Digest,
+            lifecycle_digest: Digest,
+            config_digest: Digest,
+            toolchain_digest: Digest,
+            input_digests: Vec<Digest>,
+            dependency_layer_digests: Vec<Digest>,
+            extension_digests: Vec<Digest>,
+        }
+
+        /// Exact pre-sharding v3 manifest shape (`polint-layer-cache-manifest-3`).
+        #[derive(Serialize)]
+        struct LegacyV3LayerCacheManifest {
+            manifest_schema: String,
+            dependency_index_schema: String,
+            key: LegacyV3LayerKey,
+            output_digest: Digest,
+            payload_digest: Digest,
+            created_by_polint: String,
+            #[serde(with = "manifest_dependencies")]
+            dependencies: Vec<DependencyEdge>,
+            precision: PrecisionTier,
+            validation: String,
+            warnings: Vec<String>,
+        }
+
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+
+        let legacy_key = LegacyV3LayerKey {
+            layer_kind: LayerKind::GoSyntax,
+            provider_id: "polint.go.syntax".to_string(),
+            provider_version: "0.6.2".to_string(),
+            schema_version: "go-facts-v3".to_string(),
+            parameter_digest: digest(DigestKind::ProviderParameters, "legacy"),
+            lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "none"),
+            config_digest: Digest::absent(DigestKind::Config, "none"),
+            toolchain_digest: Digest::absent(DigestKind::ToolInvocation, "none"),
+            input_digests: vec![digest(DigestKind::SourceText, "legacy-all-files")],
+            dependency_layer_digests: Vec::new(),
+            extension_digests: Vec::new(),
+        };
+        let legacy_payload = Payload {
+            items: vec!["legacy-unsharded".to_string()],
+        };
+        let legacy_payload_bytes = crate::bin_codec::to_vec(&legacy_payload).unwrap();
+        let legacy_payload_digest =
+            LayerCacheStore::payload_digest_for_json_bytes(&legacy_payload_bytes).unwrap();
+        let legacy_manifest = LegacyV3LayerCacheManifest {
+            manifest_schema: "polint-layer-cache-manifest-3".to_string(),
+            dependency_index_schema: DEPENDENCY_INDEX_SCHEMA.to_string(),
+            key: legacy_key,
+            output_digest: digest(DigestKind::ProviderOutput, "legacy-output"),
+            payload_digest: legacy_payload_digest.clone(),
+            created_by_polint: "0.6.2".to_string(),
+            dependencies: vec![DependencyEdge {
+                from: relative_manifest_dependency_source(),
+                to: CacheNode::Input("syntax-input:legacy".to_string()),
+                kind: DependencyKind::SourceText,
+                required_shape: ShapeKind::Content,
+            }],
+            precision: PrecisionTier::Syntax,
+            validation: "native_trusted".to_string(),
+            warnings: Vec::new(),
+        };
+        let legacy_manifest_bytes = crate::bin_codec::to_vec(&legacy_manifest).unwrap();
+        // Verify the real v3 bytes (encoded without a `shard` field) decode cleanly
+        // into the current `LayerCacheManifest` with `shard == None`.
+        let decoded_v3: LayerCacheManifest =
+            crate::bin_codec::from_slice(&legacy_manifest_bytes).expect("v3 manifest decodes");
+        assert_eq!(decoded_v3.manifest_schema, "polint-layer-cache-manifest-3");
+        assert_eq!(decoded_v3.key.shard, None);
+
+        // Store at the legacy `stable_hash(&[&serde_json::to_string(&key)])` filename.
+        let legacy_key_json = serde_json::to_string(&legacy_manifest.key).unwrap();
+        let legacy_filename = format!("{}.bin", crate::cache::stable_hash(&[&legacy_key_json]));
+        fs::create_dir_all(store.manifests_dir()).unwrap();
+        fs::create_dir_all(store.blobs_dir()).unwrap();
+        let legacy_manifest_path = store.manifests_dir().join(legacy_filename);
+        let legacy_blob_path = store
+            .blobs_dir_for_test()
+            .join(format!("{}.bin", legacy_payload_digest.value));
+        fs::write(&legacy_manifest_path, &legacy_manifest_bytes).unwrap();
+        fs::write(&legacy_blob_path, &legacy_payload_bytes).unwrap();
+        assert!(legacy_manifest_path.exists());
+        assert!(legacy_blob_path.exists());
+
+        // Cold 32-shard batch rollout performs exactly ONE directory scan and cleans up the old v3 layer.
+        {
+            let batch = store.clone().into_batch();
+            for bucket in 0..32u8 {
+                let shard_key =
+                    sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", bucket, "v1");
+                let payload = Payload {
+                    items: vec![format!("v4-bucket-{bucket}")],
+                };
+                let bytes = crate::bin_codec::to_vec(&payload).expect("encode payload");
+                let manifest = manifest_for_payload(shard_key.clone(), &payload);
+                assert_eq!(
+                    batch
+                        .read_json_bytes_validated(&shard_key, |_, _| true)
+                        .status,
+                    LayerCacheReadStatus::Miss
+                );
+                assert_eq!(
+                    batch.write_json_bytes(&manifest, &bytes).unwrap(),
+                    LayerCacheWriteStatus::Written
+                );
+            }
+            batch.finish();
+        }
+
+        assert_eq!(store.stale_eviction_scans_for_test(), 1);
+        assert!(
+            !legacy_manifest_path.exists(),
+            "obsolete v3 unsharded manifest must be evicted"
+        );
+        assert!(
+            !legacy_blob_path.exists(),
+            "obsolete v3 unsharded blob must be evicted"
+        );
+        assert_eq!(fs::read_dir(store.manifests_dir()).unwrap().count(), 32);
+        assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 32);
+    }
+
+    #[test]
+    fn batch_write_recovers_when_storage_dirs_vanish_mid_batch() {
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+        let batch = store.clone().into_batch();
+
+        let key_zero = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 0, "v1");
+        let payload_zero = Payload {
+            items: vec!["bucket-0".to_string()],
+        };
+        let bytes_zero = crate::bin_codec::to_vec(&payload_zero).unwrap();
+        let manifest_zero = manifest_for_payload(key_zero, &payload_zero);
+        assert_eq!(
+            batch.write_json_bytes(&manifest_zero, &bytes_zero).unwrap(),
+            LayerCacheWriteStatus::Written
+        );
+
+        // Simulate concurrent external deletion of the layer cache directory mid-batch.
+        fs::remove_dir_all(scratch.path().join("layers")).unwrap();
+
+        let key_one = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 1, "v1");
+        let payload_one = Payload {
+            items: vec!["bucket-1".to_string()],
+        };
+        let bytes_one = crate::bin_codec::to_vec(&payload_one).unwrap();
+        let manifest_one = manifest_for_payload(key_one.clone(), &payload_one);
+        assert_eq!(
+            batch.write_json_bytes(&manifest_one, &bytes_one).unwrap(),
+            LayerCacheWriteStatus::Written
+        );
+        batch.finish();
+
+        assert!(store.manifest_path_for_test(&key_one).exists());
     }
 }

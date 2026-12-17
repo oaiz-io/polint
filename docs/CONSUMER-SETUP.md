@@ -377,12 +377,13 @@ directory in this table is a `--category` value for `polint cache clean` and
 
 Cache keys depend on what each entry computes:
 
-- **Go and TS/JS pure-syntax entries and layers** key on normalized relative
-  source path, source content identity, language and parser identity, schema,
-  and cache/engine version (with complete syntax layers also covering the
-  selected source file set and parser parameters). Unrelated configuration,
-  rule, option, and analysis-plan changes reuse pure syntax entries while the
-  source inputs remain unchanged.
+- **Go and TS/JS pure-syntax entries and sharded layers** key on normalized
+  relative source path, source content identity, language and parser identity,
+  schema, and cache/engine version (with each language's up-to-32 deterministic
+  path-based syntax shards also covering shard identity, that bucket's file set,
+  and parser parameters, so editing a file invalidates only its bucket).
+  Unrelated configuration, rule, option, and analysis-plan changes reuse pure
+  syntax entries while the source inputs remain unchanged.
 - **Downstream analysis entries and layers** key on the inputs actually consumed
   by the producing provider alongside provider, schema, and engine identity:
   depending on the provider, that includes upstream output digests, loaded
