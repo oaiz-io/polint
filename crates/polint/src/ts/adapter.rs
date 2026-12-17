@@ -35,9 +35,9 @@ use crate::ts::parse::{parse_ts_source, source_type};
 /// binary format, which carries no field names: any change to the cached
 /// TypeScript fact types (a field added, removed or reordered) changes this name,
 /// or an old entry decodes into the wrong fields.
-const TS_CACHE_SCHEMA: &str = "ts-facts-v21";
+const TS_CACHE_SCHEMA: &str = "ts-facts-v22";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
-const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v17";
+const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v18";
 const TS_SYNTAX_CONFIG_ABSENT: &str = "ts_syntax_config_absent";
 const TS_SYNTAX_RULE_ABSENT: &str = "ts_syntax_rule_absent";
 const TS_SYNTAX_PLAN_ABSENT: &str = "ts_syntax_plan_absent";
@@ -1332,8 +1332,8 @@ fn extract_anonymous_callables_from_statement(
     ctx: TsAstCtx<'_>,
     statement: &Statement<'_>,
 ) {
-    if let Some(initializers) = crate::ts::enum_initializers(statement) {
-        for expression in initializers {
+    if let Some(members) = crate::ts::runtime_enum_members(statement) {
+        for expression in members.filter_map(|member| member.initializer.as_ref()) {
             extract_anonymous_callables_from_expression(db, ctx, expression, true);
         }
         return;

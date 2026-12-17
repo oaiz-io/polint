@@ -278,11 +278,15 @@ Both kinds of JSX edges describe possible work by the renderer.
 Literal `require` and dynamic imports inside JSX handlers use the same
 module resolution as other calls. A local file selected by a path mapping
 takes precedence over a package model with the same name.
-Type-only re-exports do not select runtime models or shadow runtime
-exports from another module. A JSX factory can mutate the component
-itself, its props or its children. For example, the factory for `<C/>`
-can replace `C.run`. Later calls through those inputs can lose exact
-precision even with a read-only factory.
+Explicit type-only re-exports (`export type` and `export {type X}`) do
+not select runtime models or shadow runtime exports from another module.
+Without type information, a plain `export {X}` can still hide a runtime
+star export when TypeScript erases `X`.
+
+A JSX factory can mutate the component itself, its props or its children.
+For example, the factory for `<C/>` can replace `C.run`. A factory can also
+reach values through inherited properties and callback results. Later calls
+through those inputs can lose exact precision even with a read-only factory.
 
 | Model | What a rule can see |
 |---|---|

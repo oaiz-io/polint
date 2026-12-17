@@ -2890,6 +2890,8 @@ export function App() { return <>
     <button onClick={()=>{const x={p:1}, b=x; guard(x.p); Reflect.set(b,"p",2); op(x.p);}}/>
     <button onClick={()=>{const a=[1,2]; guard(a[0]); op(a[0]);}}/>
     <button onClick={()=>{const a=[1,2]; guard(a); a.reverse(); op(a);}}/>
+    <button onClick={()=>{const o={x:1}; guard(o.x); <div o={o}/>; op(o.x);}}/>
+    <button onClick={()=>{const o={x:1}; guard(o.x); <>{o}</>; op(o.x);}}/>
 </>; }"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -2916,7 +2918,9 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "09 Unknown",
             "10 Unknown",
             "11 Covered",
-            "12 Covered"
+            "12 Covered",
+            "13 Unknown",
+            "14 Unknown"
         ]
     );
 }
@@ -3934,6 +3938,8 @@ fn inherited_setters_receive_the_written_value_and_the_actual_receiver() {
         "class C{set x(get){get()().reverse()}}const o=new C();o.x=()=>()=>a",
         "class C{set x(get){get().reverse()}}const o=new C();o.x=()=>a",
         "const o=Object.create({set x(get){const alias=get;alias().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){const b=[get];b[0]().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){const b={get};b.get().reverse()}});o.x=()=>a",
         "Object.defineProperty(Object.prototype,'x',{set(v){v.reverse()}});const o={};o.x=a",
         "let k='x';Object.defineProperty(Object.prototype,k,{set(v){v.reverse()}});const o={};o.x=a",
     ] {
@@ -4296,6 +4302,8 @@ export function inner(){ enum Nested { A = (function(f){return f()})(release) } 
 fn iterator_and_jsx_factory_inputs_can_be_mutated_before_indexed_calls() {
     for statement in [
         "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={{a}}/>;",
+        "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={Object.create({a})}/>;",
+        "const React={createElement(t,p){p.get().reverse()}}; <div get={()=>a}/>;",
         "const React={createElement(t,p){p.a.reverse()}}; <div {...{a}}/>;",
         "const React={createElement(t,p,c){c.reverse()}}; <div>{a}</div>;",
         "const rows={*[Symbol.iterator](){yield {a}}}; for(const row of rows)row.a.reverse();",
@@ -4323,6 +4331,12 @@ export function App(x=1){return <button onClick={()=>{
  const o=Object.create({set p(get){get().reverse()}});
  o.p=()=>a;
  console.log(a[0](token))
+}}/>}
+export function Wrapped(x=1){return <button onClick={()=>{
+ const token=x, a=[clean,fresh];
+ const o=Object.create({set p(get){const b=[get];b[0]().reverse()}});
+ o.p=()=>a;
+ console.log(a[0](token))
 }}/>}"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -4338,5 +4352,24 @@ pub(crate) fn boundary(ctx:&mut RuleCtx<'_>, _graph:CallGraph<'_>, data:DataFlow
 }
 "#,
     );
-    assert_eq!(calls, ["unsanitized"]);
+    assert_eq!(calls, ["unsanitized", "unsanitized"]);
+}
+
+#[test]
+fn enum_member_stores_can_bypass_later_initializers() {
+    let calls = guard_results(
+        r#"import {save} from "pkg";
+function localGuard(){return 2}
+export function reverse(){try{enum E{A=({toString(){throw 1}} as any),B=localGuard()}}catch{}save()}
+export function auto(){try{enum E{A,B=localGuard()}}catch{}save()}
+export function numeric(){try{enum E{A=1,B=localGuard()}}catch{}save()}
+"#,
+    );
+    assert_eq!(calls, ["03 Violation", "04 Violation", "05 Violation"]);
+    let lines = cleanup_lines(
+        r#"function begin(){return 1} function release(){return 2}
+export function run(){const bad={toString(){throw 1}} as any; enum E{Start=begin(),A=bad,End=release()}}
+"#,
+    );
+    assert_eq!(lines, [2]);
 }

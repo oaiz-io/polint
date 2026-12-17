@@ -222,6 +222,16 @@ impl Solve<'_> {
                     continue;
                 }
                 self.effect_slots(token, self.dynamic_value, &mut pending);
+                // A consumer can read inherited properties or invoke a
+                // callback and mutate its result. Neither operation makes
+                // the prototype or result an ordinary own field.
+                pending.extend(self.slots.get(&(token, self.proto)));
+                if let super::Token::Function(file, span) = self.tokens[token as usize] {
+                    pending.extend(
+                        self.index
+                            .get(&(file as usize, super::FlowVar::Return(span))),
+                    );
+                }
             }
         }
     }
@@ -366,12 +376,18 @@ impl Solve<'_> {
             if !visited.insert(node) {
                 continue;
             }
-            inputs.extend(self.successors[node].iter().copied().filter(|&dst| {
-                matches!(
-                    self.vars[dst],
-                    Some((_, FlowVar::Local(_) | FlowVar::Temp(_)))
-                )
-            }));
+            // The input can be stored in a local container and reloaded
+            // as a callee. Follow the same slot and copy links as the
+            // alias propagation, excluding the shared escape nodes.
+            inputs.extend(
+                self.successors[node]
+                    .iter()
+                    .chain(self.snapshot_copies.get(&node).into_iter().flatten())
+                    .copied()
+                    .filter(|&dst| {
+                        dst != self.sink && dst != self.export && aliases.contains_key(&dst)
+                    }),
+            );
             inputs.extend(self.loads_by_base[node].iter().map(|load| load.dst));
             let Some(values) = aliases.get(&node) else {
                 continue;

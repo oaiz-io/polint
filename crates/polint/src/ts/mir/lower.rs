@@ -1139,8 +1139,8 @@ fn collect_anonymous_functions_from_statement<'ast>(
     statement: &'ast Statement<'ast>,
     functions: &mut Vec<TsFunctionCandidate<'ast>>,
 ) {
-    if let Some(initializers) = crate::ts::enum_initializers(statement) {
-        for expression in initializers {
+    if let Some(members) = crate::ts::runtime_enum_members(statement) {
+        for expression in members.filter_map(|member| member.initializer.as_ref()) {
             collect_anonymous_functions_from_expression(expression, true, functions);
         }
         return;
@@ -2102,9 +2102,21 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
-        if let Some(initializers) = crate::ts::enum_initializers(statement) {
-            for expression in initializers {
-                self.lower_expression(interner, expression, places, operations, unsupported, false);
+        if let Some(members) = crate::ts::runtime_enum_members(statement) {
+            for member in members {
+                if let Some(expression) = &member.initializer {
+                    self.lower_expression(
+                        interner,
+                        expression,
+                        places,
+                        operations,
+                        unsupported,
+                        false,
+                    );
+                }
+                // Even an auto-numbered member writes a property. A setter
+                // or reverse-key conversion can run before the next member.
+                self.implicit_property_effect(interner, places, operations, member.span);
             }
             return;
         }
@@ -3917,6 +3929,29 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    /// Generated code can change a property without a source-level
+    /// call site. Keep both the exceptional exit and the possible write
+    /// visible to queries that compare a projection across operations.
+    fn implicit_property_effect(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+    ) {
+        self.implicit_throw(interner, operations, span);
+        self.push_assign(
+            interner,
+            operations,
+            span,
+            self.insert_temporary(places, span, PlaceStatus::Unknown),
+            ValueDraft::Unknown {
+                evidence: "implicit property write".into(),
+            },
+            AssignMode::UnknownWrite,
+        );
+    }
+
     fn lower_jsx_fragment(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -3935,7 +3970,7 @@ impl<'source> FunctionLowering<'source> {
             operations,
             unsupported,
         );
-        self.implicit_throw(interner, operations, fragment.span);
+        self.implicit_property_effect(interner, places, operations, fragment.span);
     }
 
     fn lower_jsx_element(
@@ -4044,7 +4079,7 @@ impl<'source> FunctionLowering<'source> {
         } else {
             // Even intrinsic tags invoke a factory. Coercing a key, for
             // example, can throw before the following statement runs.
-            self.implicit_throw(interner, operations, element.span);
+            self.implicit_property_effect(interner, places, operations, element.span);
         }
     }
 

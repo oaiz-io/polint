@@ -134,9 +134,9 @@ pub(crate) use adapter::{class_method_function_span, object_method_function_span
 /// Enum member expressions run in declaration order, including in an
 /// exported enum. Ambient declarations have no runtime initialization.
 #[cfg(feature = "lang-typescript")]
-fn enum_initializers<'a, 'ast>(
+fn runtime_enum_members<'a, 'ast>(
     statement: &'a oxc_ast::ast::Statement<'ast>,
-) -> Option<impl Iterator<Item = &'a oxc_ast::ast::Expression<'ast>>> {
+) -> Option<impl Iterator<Item = &'a oxc_ast::ast::TSEnumMember<'ast>>> {
     use oxc_ast::ast::{Declaration, Statement};
 
     let declaration = match statement {
@@ -152,8 +152,7 @@ fn enum_initializers<'a, 'ast>(
             .body
             .members
             .iter()
-            .filter(move |_| !declaration.declare)
-            .filter_map(|member| member.initializer.as_ref()),
+            .filter(move |_| !declaration.declare),
     )
 }
 
