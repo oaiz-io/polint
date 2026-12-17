@@ -1,16 +1,9 @@
 //! Instantiates validated platform operations as value-flow rows.
 
 use super::*;
+use crate::ts::constraints::BoundValue;
 use crate::ts::constraints::described::COPIED_FROM;
 use crate::ts::constraints::platform::{Invocation, Method, Operation, embedded};
-
-#[derive(Clone)]
-pub(super) struct BoundValue {
-    target: FlowVar,
-    receiver: FlowVar,
-    prefix: Vec<FlowVar>,
-    spread_from: Option<usize>,
-}
 
 /// Keep the same receiver and element effects when a method is invoked
 /// indirectly. A plain append contributes elements without moving old slots.
@@ -366,7 +359,8 @@ impl Lowerer<'_> {
         arguments: Vec<FlowVar>,
         spread_from: Option<usize>,
     ) -> FlowVar {
-        let forwards = self.intrinsic_fields.contains(&field) || !self.bound_values.is_empty();
+        let forwards =
+            self.intrinsic_fields.contains(&field) || !self.flows.bound_values.is_empty();
         let callee = self.load(receiver, field);
         let result = self.temp();
         if forwards {
@@ -607,17 +601,8 @@ impl Lowerer<'_> {
                 let mut forwarded = spread.map(|start| start.saturating_sub(1));
                 if matches!(method.operation, Some(Operation::Bind)) {
                     self.copy(result, receiver);
-                    // The spread tail has already been joined into each
-                    // possible slot. Two receivers can precede the callback.
-                    let fixed = spread.unwrap_or(arguments.len()).saturating_sub(1).min(3);
-                    for count in fixed..=values.len().min(3) {
-                        let prefix = std::array::from_fn(|i| (i < count).then(|| values[i]));
-                        self.flows
-                            .intrinsic_roots
-                            .push((result, Intrinsic::BoundResult(prefix)));
-                    }
                     self.invalidate_receiver(receiver, this, &values);
-                    self.bound_values.insert(
+                    self.flows.bound_values.insert(
                         result,
                         BoundValue {
                             target: receiver,
@@ -1370,7 +1355,7 @@ impl Lowerer<'_> {
             // An outer call/apply cannot replace the receiver of a
             // bound method. The copy relation includes nested binds.
             for source in self.sources(callee) {
-                if let Some(binding) = self.bound_values.get(&source) {
+                if let Some(binding) = self.flows.bound_values.get(&source) {
                     let bound = binding.receiver;
                     self.rewrite_array_slots(bound, self.known_fields(bound));
                 }
@@ -1382,7 +1367,7 @@ impl Lowerer<'_> {
             // Explicit invocation replaces neither the bound receiver nor
             // the arguments already supplied by bind.
             for source in self.sources(callee) {
-                if let Some(binding) = self.bound_values.get(&source) {
+                if let Some(binding) = self.flows.bound_values.get(&source) {
                     let mut args = binding.prefix.clone();
                     args.extend_from_slice(arguments);
                     if set {
@@ -1460,7 +1445,7 @@ impl Lowerer<'_> {
         }
         let bound = sources
             .iter()
-            .filter_map(|var| self.bound_values.get(var).cloned())
+            .filter_map(|var| self.flows.bound_values.get(var).cloned())
             .collect::<Vec<_>>();
         for binding in bound {
             let count = binding.prefix.len();

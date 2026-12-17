@@ -3,36 +3,75 @@
 
 use super::*;
 
+/// A direct path has no previous bind. Each function can reach the same
+/// wrapper by more than one path.
+pub(super) type Previous = HashMap<(Tok, usize), BTreeSet<Option<usize>>>;
+
+impl BoundInputs {
+    fn spread(&mut self, start: usize) {
+        self.spread_from = Some(self.spread_from.map_or(start, |old| old.min(start)));
+    }
+
+    fn add(&mut self, start: usize, file: usize, args: &[FlowVar], spread: Option<usize>) {
+        if let Some(offset) = spread {
+            self.spread(start + offset);
+        }
+        for (offset, &var) in args.iter().enumerate() {
+            if start + offset == self.positions.len() {
+                self.positions.push(BTreeSet::new());
+            }
+            self.positions[start + offset].insert((Solve::var_file(file, var), var));
+        }
+    }
+}
+
 impl Solve<'_> {
     pub(super) fn collect_bound_inputs(
         &mut self,
         (file, index): (usize, usize),
         sources: BTreeSet<(Tok, usize)>,
+        previous: &Previous,
     ) {
         let call = &self.files[file].calls[index];
-        let mut prefixes = BTreeSet::new();
-        let mut captured_callback = false;
+        let mut lengths = BTreeSet::new();
         let mut bound = HashSet::new();
+        let mut inputs = BoundInputs::default();
         for (id, source) in sources {
-            let Some(arguments) = self.bound_results.get(&source) else {
-                prefixes.insert(Vec::new());
+            if !self.bound_results.contains_key(&source) {
+                lengths.insert(0);
                 continue;
-            };
-            bound.insert(id);
-            for args in arguments {
-                let mut prefix = Vec::new();
-                for &arg in args.iter().flatten() {
-                    captured_callback |= self.sets[arg]
-                        .iter()
-                        .any(|id| matches!(self.tokens[id as usize], Token::Function(..)));
-                    if let Some(input) = self.vars[arg] {
-                        prefix.push(input);
-                    }
-                }
-                prefixes.insert(prefix);
             }
+            bound.insert(id);
+            // Walk back to the earliest bind. If the chain branches
+            // or cycles, keep every value but leave positions open.
+            let mut chain = Vec::new();
+            let mut pending = vec![source];
+            let mut visited = HashSet::new();
+            while let Some(node) = pending.pop() {
+                if !visited.insert(node) {
+                    inputs.spread(0);
+                    continue;
+                }
+                let Some(&binding) = self.bound_results.get(&node) else {
+                    inputs.spread(0);
+                    continue;
+                };
+                chain.push(binding);
+                if let Some(parents) = previous.get(&(id, node)) {
+                    if parents.len() > 1 {
+                        inputs.spread(0);
+                    }
+                    pending.extend(parents.iter().flatten());
+                }
+            }
+            let mut offset = 0;
+            for (file, binding) in chain.into_iter().rev() {
+                inputs.add(offset, file, &binding.prefix, binding.spread_from);
+                offset += binding.prefix.len();
+            }
+            lengths.insert(offset);
         }
-        if !captured_callback {
+        if inputs.positions.is_empty() {
             return;
         }
         // A direct alternative may pass its written arguments unchanged.
@@ -43,24 +82,10 @@ impl Solve<'_> {
             .values()
             .any(|paths| paths.direct)
         {
-            prefixes.insert(Vec::new());
+            lengths.insert(0);
         }
-        let mut inputs = BoundInputs::default();
-        for prefix in prefixes {
-            if let Some(spread) = call.spread_from {
-                let start = prefix.len() + spread;
-                inputs.spread_from = Some(inputs.spread_from.map_or(start, |old| old.min(start)));
-            }
-            let written = call
-                .arguments
-                .iter()
-                .map(|&var| (Self::var_file(file, var), var));
-            for (position, input) in prefix.into_iter().chain(written).enumerate() {
-                if position == inputs.positions.len() {
-                    inputs.positions.push(BTreeSet::new());
-                }
-                inputs.positions[position].insert(input);
-            }
+        for offset in lengths {
+            inputs.add(offset, file, &call.arguments, call.spread_from);
         }
         self.descriptions[file].bound_inputs.insert(index, inputs);
     }

@@ -174,48 +174,36 @@ impl Prefix {
         }
     }
 
-    fn bind(self, args: [Option<usize>; 3]) -> Self {
-        let Self::Argument(position, path) = self.forward(Forwarder::Bound) else {
-            return self;
-        };
-        if let Some(arg) = args[position] {
-            Self::Captured(arg, path)
-        } else {
-            Self::Argument(position - args[..position].iter().flatten().count(), path)
-        }
-    }
-}
-
-impl Binding {
-    fn apply(self, solve: &Solve<'_>, prefix: Prefix, mut emit: impl FnMut(Prefix)) {
-        let next = prefix.forward(self.kind);
-        let Prefix::Argument(position, path) = next else {
-            emit(next);
+    fn bind(
+        self,
+        solve: &Solve<'_>,
+        file: usize,
+        args: &[FlowVar],
+        spread: Option<usize>,
+        start: usize,
+        mut emit: impl FnMut(Prefix),
+    ) {
+        let Self::Argument(position, path) = self else {
+            emit(self);
             return;
         };
-        let (file, index) = self.origin;
-        let call = &solve.files[file].calls[index];
-        let fixed = call.spread_from.unwrap_or(call.arguments.len());
-        let at = self.first + position;
+        let fixed = spread.unwrap_or(args.len());
+        let at = start + position;
+        let captured = |var| Self::Captured(solve.index[&(Solve::var_file(file, var), var)], path);
         if at < fixed {
-            let var = call.arguments[at];
-            let arg = solve.index[&(Solve::var_file(file, var), var)];
-            emit(Prefix::Captured(arg, path));
-        } else {
-            // A spread can supply the argument, or leave some
-            // or all of the remaining prefix to a later call.
-            let remaining = position - fixed.saturating_sub(self.first);
-            let first = if call.spread_from.is_some() {
-                0
-            } else {
-                remaining
-            };
-            for offset in first..=remaining {
-                emit(Prefix::Argument(offset, path));
+            emit(captured(args[at]));
+            return;
+        }
+        let remaining = position - fixed.saturating_sub(start);
+        emit(Self::Argument(remaining, path));
+        if spread.is_some() {
+            // The spread can supply the selected argument or any
+            // number of preceding positions, including none.
+            for offset in 0..remaining {
+                emit(Self::Argument(offset, path));
             }
-            for &var in &call.arguments[fixed..] {
-                let arg = solve.index[&(Solve::var_file(file, var), var)];
-                emit(Prefix::Captured(arg, path));
+            for &var in &args[fixed..] {
+                emit(captured(var));
             }
         }
     }
@@ -250,19 +238,31 @@ impl Solve<'_> {
                 continue;
             }
             for &dst in &self.successors[node] {
-                if let Some(arguments) = self.bound_results.get(&dst) {
-                    for &args in arguments {
-                        pending.push((dst, value.clone(), prefix.bind(args)));
-                    }
+                if let Some(&(file, binding)) = self.bound_results.get(&dst) {
+                    prefix.forward(Forwarder::Bound).bind(
+                        self,
+                        file,
+                        &binding.prefix,
+                        binding.spread_from,
+                        0,
+                        |next| pending.push((dst, value.clone(), next)),
+                    );
                 } else {
                     pending.push((dst, value.clone(), prefix));
                 }
             }
             if let Some(results) = self.bound_links.get(&node) {
                 for &(dst, binding) in results {
-                    binding.apply(self, prefix, |next| {
-                        pending.push((dst, value.clone(), next))
-                    });
+                    let (file, index) = binding.origin;
+                    let call = &self.files[file].calls[index];
+                    prefix.forward(binding.kind).bind(
+                        self,
+                        file,
+                        &call.arguments,
+                        call.spread_from,
+                        binding.first,
+                        |next| pending.push((dst, value.clone(), next)),
+                    );
                 }
             }
             // The unknown token cannot distinguish packages. Match writes

@@ -93,7 +93,6 @@ pub(crate) fn lower_ts_program_value_flows(
         field_sources: BTreeMap::new(),
         literal_methods: BTreeMap::new(),
         spreads: BTreeMap::new(),
-        bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
         intrinsic_fields: BTreeSet::new(),
         legacy_accessors: false,
@@ -223,7 +222,6 @@ struct Lowerer<'s> {
     /// Array method names supplied by a literal itself, before possible writes.
     literal_methods: BTreeMap<FlowVar, BTreeSet<Box<str>>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
-    bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
     intrinsic_fields: BTreeSet<Box<str>>,
     legacy_accessors: bool,

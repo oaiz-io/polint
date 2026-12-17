@@ -27,7 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, Intrinsic, TsValueFlows,
+    BoundValue, FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, Intrinsic,
+    TsValueFlows,
 };
 
 /// One call site's copy of one function: when the call reaches the function
@@ -292,13 +293,29 @@ fn copy_function(
         .iter()
         .map(|&(var, kind)| (renaming.var(var), kind))
         .collect::<Vec<_>>();
+    let bound_values = flows
+        .bound_values
+        .range(FlowVar::Temp(extent.temps.start)..FlowVar::Temp(extent.temps.end))
+        .map(|(&result, binding)| {
+            (
+                renaming.var(result),
+                BoundValue {
+                    target: renaming.var(binding.target),
+                    receiver: renaming.var(binding.receiver),
+                    prefix: binding
+                        .prefix
+                        .iter()
+                        .map(|&arg| renaming.var(arg))
+                        .collect(),
+                    spread_from: binding.spread_from,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
     let intrinsic_roots = flows.intrinsic_roots[extent.intrinsic_roots.clone()]
         .iter()
         .map(|&(var, kind)| {
             let kind = match kind {
-                Intrinsic::BoundResult(args) => {
-                    Intrinsic::BoundResult(args.map(|arg| arg.map(|var| renaming.var(var))))
-                }
                 Intrinsic::ApplySource(list) => Intrinsic::ApplySource(renaming.var(list)),
                 Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {
                     target: renaming.var(target),
@@ -328,6 +345,7 @@ fn copy_function(
     flows.required.extend(required);
     flows.rewritten.extend(rewritten);
     flows.intrinsic_roots.extend(intrinsic_roots);
+    flows.bound_values.extend(bound_values);
     copy
 }
 

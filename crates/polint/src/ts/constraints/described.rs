@@ -670,7 +670,7 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
-    bound_results: HashMap<usize, Vec<[Option<usize>; 3]>>,
+    bound_results: HashMap<usize, (usize, &'a super::BoundValue)>,
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
     /// forwarder itself. Record where its first argument comes from.
@@ -1415,12 +1415,12 @@ impl<'a> Solve<'a> {
                     field: self.rewritten,
                 });
             }
-            for &(var, kind) in &flows.intrinsic_roots {
-                if let Intrinsic::BoundResult(args) = kind {
-                    let result = self.var(file, var);
-                    let captured = args.map(|arg| arg.map(|var| self.var(file, var)));
-                    self.bound_results.entry(result).or_default().push(captured);
+            for (&var, binding) in &flows.bound_values {
+                let result = self.var(file, var);
+                for &arg in &binding.prefix {
+                    self.var(file, arg);
                 }
+                self.bound_results.insert(result, (file, binding));
             }
             for (var, name) in &flows.globals {
                 let node = self.var(file, *var);
@@ -2585,7 +2585,6 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::BoundResult(_) => continue,
                     Intrinsic::ApplySource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
@@ -3725,6 +3724,7 @@ impl<'a> Solve<'a> {
     fn bound_calls(&mut self) {
         let mut pending = Vec::new();
         let mut prefixes = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut previous = bindings::Previous::default();
         let sources = self.bound_results.keys().chain(self.bound_links.keys());
         for &source in sources {
             for id in self.sets[source].iter() {
@@ -3752,7 +3752,16 @@ impl<'a> Solve<'a> {
             {
                 continue;
             }
-            pending.extend(self.successors[node].iter().map(|&dst| (dst, id, binding)));
+            for &dst in &self.successors[node] {
+                if self.bound_results.contains_key(&dst) {
+                    // Start a new prefix at the wrapper, preserving the
+                    // previous bind as an earlier part of the same call.
+                    previous.entry((id, dst)).or_default().insert(binding);
+                    pending.push((dst, id, Some(dst)));
+                } else {
+                    pending.push((dst, id, binding));
+                }
+            }
             if let Some(results) = self.bound_links.get(&node) {
                 pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
             }
@@ -3797,7 +3806,7 @@ impl<'a> Solve<'a> {
             }
         }
         for (origin, sources) in prefixes {
-            self.collect_bound_inputs(origin, sources);
+            self.collect_bound_inputs(origin, sources, &previous);
         }
         // Copies of a closure share one source site. A separate copy
         // can call the same target without going through a wrapper.

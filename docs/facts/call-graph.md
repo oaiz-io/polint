@@ -486,13 +486,15 @@ skip two receivers and read up to two nested argument lists. Deeper
 wrappers can leave the callback unidentified. An indexed getter on an
 argument list can supply a callback, including through a prototype.
 
-When a bound local function captures a callback, the solver can recover
-the captured arguments after the function passes through a hook or a
-property. It repeats parameter binding with the recovered inputs. This
-can cost another solve. The recovery tracks the first three captured
-arguments and combines alternatives at each position. Further binds,
-unresolved callbacks and wrappers discovered only on the second pass
-can still leave a target missing or give it the wrong arguments.
+When a bound local function passes through a hook or a property, the
+solver can recover the arguments captured by each successive `bind`.
+It places written arguments after the full prefix, including literals.
+A stored spread leaves positions uncertain from the spread onward.
+If a chain of bindings branches or cycles, the solver keeps the values
+but can lose all positional precision. Repeating parameter binding with
+the recovered inputs can cost another solve. Unresolved callbacks and
+wrappers discovered only on that pass can still leave a target missing
+or give it the wrong arguments.
 Both `f.call.bind(f)` and
 `Function.prototype.bind.call(f, null, x)` can produce a wrapper that
 reaches `f`. The graph can still miss a callback

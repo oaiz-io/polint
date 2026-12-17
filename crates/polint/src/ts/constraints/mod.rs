@@ -142,8 +142,6 @@ pub(crate) enum Intrinsic {
     /// Binding bind to a forwarding method creates a function that can
     /// bind the method supplied to its next call.
     BoundBind(usize),
-    /// Two forwarding receivers can precede a captured callback.
-    BoundResult([Option<FlowVar>; 3]),
     /// A bound call or apply can capture the method and its receiver.
     BoundForward {
         method: usize,
@@ -283,6 +281,16 @@ pub(super) enum Rewrite {
     ArraySlots,
 }
 
+/// Keep the entire positional prefix. A later invocation appends its
+/// written arguments after every captured value, including literals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundValue {
+    target: FlowVar,
+    receiver: FlowVar,
+    prefix: Vec<FlowVar>,
+    spread_from: Option<usize>,
+}
+
 /// The lowered value flow of one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TsValueFlows {
@@ -299,6 +307,8 @@ pub(crate) struct TsValueFlows {
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
     pub(super) rewritten: Vec<(FlowVar, Rewrite)>,
+    /// Bound functions keyed by the temporary allocated for each bind.
+    bound_values: BTreeMap<FlowVar, BoundValue>,
     /// Builtins whose possible writes follow value-flow links.
     pub(crate) intrinsic_roots: Vec<(FlowVar, Intrinsic)>,
     /// The binding of a parameter, with the methods its function calls on

@@ -4927,6 +4927,93 @@ export function make(f,v){return useCallback(f.bind(null,v),[])}"#,
 }
 
 #[test]
+fn written_arguments_follow_the_whole_bound_prefix() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+function guard(x){} function visit(x){} function other(x){} function noop(){}
+function dispatch(a,b,c,d,e){const token=5;guard(token);
+    d(token);
+    e(token);
+}
+function single(a,b,c,d){const token=5;
+    d(token);
+}
+function method(a,b,c,d,e){const token=5;guard(token);
+    d(token);
+    e(token);
+}
+function direct(a,b,c,d,e,f,g){const token=5;guard(token);
+    f(token);
+    g(token);
+}
+function rebound(a,b,c,d,e){const token=5;guard(token);
+    d(token);
+    e(token);
+}
+function literals(a,b,c,d,e){const token=5;guard(token);
+    e(token);
+}
+export function App(){
+    const h=useCallback(dispatch.bind(null,noop,1,2,visit),[]);
+    h(other);
+    const k=useCallback(single.bind(null,noop,1,2,visit),[]);
+    k(other);
+    const o={run:method.bind(null,1,2,3,visit.bind(null,0))};
+    o.run(other);
+    const g=direct.bind(null,noop,1,2,3,4,visit);
+    g(other);
+    const chained=useCallback(rebound.bind(null,noop).bind(null,1).bind(null,2,visit),[]);
+    chained(other);
+    useCallback(literals.bind(null,1,2,3,4),[])(other);
+}"#,
+        &[],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in [4, 5, 8, 11, 12, 15, 16, 19, 20, 23] {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = match line {
+            4 | 15 | 19 => &["visit Covered", "visit flow"],
+            8 => &["visit Violation", "visit flow"],
+            11 => &["visit Unknown"],
+            _ => &["other Covered", "other flow"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
+fn stored_spread_in_a_bound_prefix_leaves_later_slots_heuristic() {
+    let calls = edges(
+        r#"import {useCallback} from "react";
+function visit(){} function other(){} function noop(){}
+function run(a,b,c,d,e){d();e()}
+export function App(flag){
+    const prefix=flag?[visit]:[];
+    const k=useCallback(run.bind(null,noop,1,2,...prefix),[]);
+    k(other);
+}"#,
+        &[],
+    );
+    for name in ["visit", "other"] {
+        let found = calls
+            .iter()
+            .filter(|row| row.starts_with(name))
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 2, "{calls:?}");
+        assert!(
+            found.iter().all(|row| row.ends_with(" Heuristic PointsTo")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
 fn copied_local_functions_and_forwarded_callbacks_keep_both_argument_roles() {
     let report = check_report(
         r#"import {useCallback} from "react";
