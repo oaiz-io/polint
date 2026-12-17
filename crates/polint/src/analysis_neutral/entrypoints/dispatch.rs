@@ -49,7 +49,12 @@ pub fn derive_dispatch_edges(
         });
     }
 
-    edges.sort_by_key(|edge| interner.resolve(edge.stable_key));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut edges, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+    }
     edges
 }
 

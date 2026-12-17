@@ -20,7 +20,9 @@ impl IdentityProviderOutput {
     /// Sorts records by the locked identity sort key
     /// `(language, package_or_module, container_path, file_id, span, kind)`.
     pub fn normalized(mut self, _interner: &StableKeyInterner) -> Self {
-        self.records.sort_by_key(record_sort_key);
+        crate::internal_core::sort_by_dyn(&mut self.records, |left, right| {
+            record_sort_key(left).cmp(&record_sort_key(right))
+        });
         self
     }
 }

@@ -51,7 +51,12 @@ pub fn derive_trust_boundaries(
         }
     }
 
-    boundaries.sort_by_key(|boundary| interner.resolve(boundary.stable_key));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut boundaries, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+    }
     boundaries
 }
 

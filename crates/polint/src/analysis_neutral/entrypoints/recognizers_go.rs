@@ -179,8 +179,15 @@ pub fn recognize_go_entrypoints(db: &impl AnalysisHost) -> GoRecognizerOutput {
     );
 
     // Sort output by stable key
-    entrypoints.sort_by_key(|entrypoint| interner.resolve(entrypoint.stable_key));
-    unresolved.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut entrypoints, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+        crate::internal_core::sort_by_dyn(&mut unresolved, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+    }
 
     GoRecognizerOutput {
         entrypoints,

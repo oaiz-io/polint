@@ -1,12 +1,11 @@
 use crate::internal_core::StableKeyId;
-use serde::{Deserialize, Serialize};
 
 use crate::analysis_neutral::cfg::ids::BasicBlockId;
 use crate::analysis_neutral::ids::{
     DomainEventId, DomainObservationId, MirBodyId, MirOpId, PlaceId,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainSlot {
     Reachability,
     Nilness,
@@ -29,7 +28,7 @@ impl DomainSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainLocation {
     FunctionEntry,
     BlockEntry,
@@ -50,7 +49,7 @@ impl DomainLocation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainValue {
     Label(String),
     DigestParts(Vec<String>),
@@ -67,7 +66,7 @@ impl DomainValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainStatus {
     Present,
     Top,
@@ -90,7 +89,7 @@ impl DomainStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainPrecision {
     ExactLocal,
     SetupAware,

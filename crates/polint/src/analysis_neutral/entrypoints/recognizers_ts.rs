@@ -197,12 +197,22 @@ pub fn recognize_ts_entrypoints(db: &impl AnalysisHost) -> TsRecognizerOutput {
     );
 
     // Sort output by stable key
-    entrypoints.sort_by_key(|entrypoint| interner.resolve(entrypoint.stable_key));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut entrypoints, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+    }
     let mut seen_entrypoints = BTreeSet::new();
     entrypoints.retain(|entrypoint| {
         seen_entrypoints.insert(entrypoint_semantic_identity(interner, entrypoint))
     });
-    unresolved.sort_by_key(|fact| interner.resolve(fact.stable_key));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut unresolved, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
+    }
 
     TsRecognizerOutput {
         entrypoints,

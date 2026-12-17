@@ -144,8 +144,9 @@ impl CfgOutput {
             .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.control_dependence
             .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
-        self.unsupported
-            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
+        crate::internal_core::sort_by_dyn(&mut self.unsupported, |left, right| {
+            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
+        });
         self
     }
 }

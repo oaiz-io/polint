@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-
 use crate::analysis_neutral::cfg::ids::{
     BasicBlockId, CfgEdgeId, CfgFunctionId, CfgNodeId, ControlDependenceId, DominatorId,
     PostDominatorId, ReachabilityId, UnsupportedControlFlowId,
@@ -137,7 +135,7 @@ pub struct UnsupportedControlFlowFact {
     pub precision: CfgPrecision,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CfgNodeKind {
     Entry,
     ExitNormal,
@@ -161,7 +159,7 @@ pub enum CfgNodeKind {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BasicBlockKind {
     Entry,
     ExitNormal,
@@ -176,7 +174,7 @@ pub enum BasicBlockKind {
     Synthetic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CfgEdgeKind {
     Normal,
     True,
@@ -211,14 +209,14 @@ pub enum CfgEdgeKind {
     Extension,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CfgView {
     NormalControl,
     AbruptAware,
     ExceptionConservative,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CfgStatus {
     Resolved,
     Partial,
@@ -226,7 +224,7 @@ pub enum CfgStatus {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CfgPrecision {
     ExactSyntax,
     ExactLowered,
@@ -237,7 +235,7 @@ pub enum CfgPrecision {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ControlFlowAction {
     PreserveUnknownEdge,
     StopAtBoundary,

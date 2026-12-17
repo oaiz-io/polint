@@ -104,10 +104,23 @@ fn sorted_candidates(
         .into_iter()
         .map(ExtensionFactCandidate::normalized)
         .collect();
-    candidates.sort_by(|left, right| {
-        left.output_sort_key(&interner)
-            .cmp(&right.output_sort_key(&interner))
-    });
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut candidates, |left, right| {
+            (
+                left.extension_id.as_str(),
+                left.provider_id.as_str(),
+                left.fact_family.as_str(),
+                keys.text(left.stable_key),
+            )
+                .cmp(&(
+                    right.extension_id.as_str(),
+                    right.provider_id.as_str(),
+                    right.fact_family.as_str(),
+                    keys.text(right.stable_key),
+                ))
+        });
+    }
     candidates
 }
 

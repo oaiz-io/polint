@@ -1,11 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::analysis_neutral::ids::{
     AbstractValueId, AllocationTokenId, MirBodyId, MirOpId, PlaceId, ValueFactId,
 };
 use crate::internal_core::{FileId, FunctionId, Language, Span, StableKeyId};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueFact {
     pub id: ValueFactId,
     pub subject: ValueSubject,
@@ -21,7 +21,7 @@ pub struct ValueFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocationTokenFact {
     pub id: AllocationTokenId,
     pub kind: AllocationKind,
@@ -36,7 +36,7 @@ pub struct AllocationTokenFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ValueSubject {
     Place(PlaceId),
     Operation(MirOpId),
@@ -45,7 +45,7 @@ pub enum ValueSubject {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ValueKind {
     Null,
     Undefined,
@@ -65,7 +65,7 @@ pub enum ValueKind {
     Unknown { evidence: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum AllocationKind {
     ObjectLiteral,
     ArrayLiteral,
@@ -79,7 +79,7 @@ pub enum AllocationKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum ValuePrecision {
     ExactLocal,
     SetupAware,
@@ -89,7 +89,7 @@ pub enum ValuePrecision {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum ValueStatus {
     Present,
     Unknown,
@@ -98,7 +98,7 @@ pub enum ValueStatus {
     BudgetExceeded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum ValueProvenance {
     Native,
     Extension { extension_id: String },

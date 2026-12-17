@@ -130,7 +130,13 @@ pub fn load_model_file(
         });
     }
 
-    facts.sort_by(|left, right| left.sort_key(interner).cmp(&right.sort_key(interner)));
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut facts, |left, right| {
+            left.sort_key_with_view(&keys)
+                .cmp(&right.sort_key_with_view(&keys))
+        });
+    }
     Ok(facts)
 }
 

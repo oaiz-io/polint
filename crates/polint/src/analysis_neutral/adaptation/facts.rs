@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::internal_core::{StableKeyId, StableKeyInterner};
+use crate::internal_core::{StableKeyId, StableKeyInterner, StableKeyReadView};
 
 /// Source language for a repo-local adaptation model fact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelLanguage {
     Go,
@@ -32,7 +32,7 @@ impl ModelLanguage {
 /// Deliberately excludes `Exact`: repo-local adaptation models are source-evident
 /// heuristics/setup-aware facts unless a later internal evidence contract promotes a
 /// stricter ceiling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelConfidence {
     SetupAware,
@@ -51,7 +51,7 @@ impl ModelConfidence {
 }
 
 /// Loaded TOML model fact after schema parsing and path normalization.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LoadedModelFact {
     pub model_path: String,
     pub source_pattern: String,
@@ -90,23 +90,38 @@ impl LoadedModelFact {
             self.evidence.as_slice(),
         )
     }
+
+    pub(crate) fn sort_key_with_view<'a>(
+        &'a self,
+        keys: &'a StableKeyReadView<'_>,
+    ) -> impl Ord + 'a {
+        (
+            self.model_path.as_str(),
+            self.source_pattern.as_str(),
+            self.target_pattern.as_str(),
+            self.confidence,
+            self.language,
+            self.scope.as_str(),
+            keys.text(self.stable_key),
+            self.evidence.as_slice(),
+        )
+    }
 }
 
 /// Accepted model fact. Later plans lower this into `ConstraintKind::ModelEdge`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AcceptedModelFact {
     pub fact: LoadedModelFact,
 }
 
 /// Rejected model fact with a deterministic reason.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RejectedModelFact {
     pub fact: LoadedModelFact,
     pub reason: RejectionReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RejectionReason {
     EmptySourcePattern,
     EmptyTargetPattern,

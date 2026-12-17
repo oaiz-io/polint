@@ -139,9 +139,11 @@ pub fn dedup_identity_records(records: Vec<IdentityRecord>) -> Vec<IdentityRecor
     }
 
     let mut output = collapsed.into_values().collect::<Vec<_>>();
-    // Final ordering uses the same TOTAL-ORDER key as canonical selection so the
-    // retained record and the output order agree and stay byte-stable (CR-03).
-    output.sort_by_key(record_total_order_key);
+    // Final ordering uses the same total-order key as canonical selection so the
+    // retained record and the output order agree and stay byte-stable.
+    crate::internal_core::sort_by_dyn(&mut output, |left, right| {
+        record_total_order_key(left).cmp(&record_total_order_key(right))
+    });
     output
 }
 

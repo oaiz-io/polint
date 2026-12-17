@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::analysis_neutral::cfg::ids::BasicBlockId;
 use crate::analysis_neutral::ids::{
@@ -8,7 +8,7 @@ use crate::internal_core::{FileId, FunctionId, Language, StableKeyId, SymbolId};
 
 pub use crate::ir::TypeShape;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeFact {
     pub id: TypeFactId,
     pub subject: TypeSubject,
@@ -29,7 +29,7 @@ pub struct TypeFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowedTypeFact {
     pub id: NarrowedTypeId,
     pub place: PlaceId,
@@ -47,7 +47,7 @@ pub struct NarrowedTypeFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TypeSubject {
     Symbol(SymbolId),
     Place(PlaceId),
@@ -57,7 +57,7 @@ pub enum TypeSubject {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TypePhase {
     Declared,
     Inferred,
@@ -69,7 +69,7 @@ pub enum TypePhase {
     SetupMissing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TypePrecision {
     ExactLocal,
     SetupAware,
@@ -79,14 +79,14 @@ pub enum TypePrecision {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TypeConfidence {
     High,
     Medium,
     Low,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TypeStatus {
     Present,
     Unknown,
@@ -95,7 +95,7 @@ pub enum TypeStatus {
     BudgetExceeded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TypeProvenance {
     Native,
     OfficialTool { tool: String },

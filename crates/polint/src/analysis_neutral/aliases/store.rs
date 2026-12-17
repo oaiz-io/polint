@@ -11,7 +11,14 @@ pub struct AliasOutput {
 
 impl AliasOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        interner.sort_by_key_text(&mut self.answers, |row| row.stable_key, |row| row.id);
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_dyn(&mut self.answers, |left, right| {
+                keys.text(left.stable_key)
+                    .cmp(keys.text(right.stable_key))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+        }
         for (index, row) in self.answers.iter_mut().enumerate() {
             row.id = AliasAnswerId(index as u64);
         }

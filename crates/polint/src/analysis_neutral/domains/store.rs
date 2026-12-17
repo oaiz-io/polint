@@ -261,7 +261,7 @@ impl DomainOutput {
     pub fn normalized(mut self, interner: &crate::internal_core::StableKeyInterner) -> Self {
         {
             let keys = interner.read_view();
-            self.observations.sort_by(|left, right| {
+            crate::internal_core::sort_by_dyn(&mut self.observations, |left, right| {
                 (
                     keys.text(left.stable_key),
                     left.body,
@@ -285,10 +285,7 @@ impl DomainOutput {
                         right.id,
                     ))
             });
-        }
-        {
-            let keys = interner.read_view();
-            self.events.sort_by(|left, right| {
+            crate::internal_core::sort_by_dyn(&mut self.events, |left, right| {
                 (
                     keys.text(left.stable_key),
                     left.body,
