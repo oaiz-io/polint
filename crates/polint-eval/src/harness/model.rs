@@ -521,11 +521,27 @@ mod tests {
         let lib_rs =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
 
+        let cargo_toml =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let manifest: toml::Value = toml::from_str(&cargo_toml).unwrap();
+        let features = manifest["features"].as_table().unwrap();
+
         assert!(
-            lib_rs.contains(
-                "#[cfg(all(test, feature = \"lang-go\", feature = \"lang-typescript\"))]"
-            ),
-            "polyglot eval harness should require tests and both language implementations:\n{lib_rs}"
+            lib_rs.contains("#[cfg(all(test, feature = \"eval\"))]"),
+            "eval harness should require tests and the opt-in eval feature:\n{lib_rs}"
+        );
+        assert_eq!(
+            features["eval"],
+            toml::Value::Array(vec!["all-languages".into()]),
+            "eval feature should require all-languages"
+        );
+        assert!(
+            !features["default"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value.as_str() == Some("eval")),
+            "eval feature must stay outside default features"
         );
         assert!(
             lib_rs.contains("#[path = \"../../polint-eval/src/harness/mod.rs\"]"),

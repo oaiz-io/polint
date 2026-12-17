@@ -186,7 +186,9 @@ mod tests {
     fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let start = source.find(needle).unwrap() as u32;
         let site = output
             .db

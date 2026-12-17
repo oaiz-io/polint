@@ -54,8 +54,27 @@ strip_ansi() { sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' "$@"; }
 # --- step 0: the dense-id sweep --------------------------------------------
 if [ -z "${POLINT_GATE_SKIP_SWEEP:-}" ]; then
   note "## Step 0: dense-id sweep"
-  if (cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep --locked) \
-      > "$out/dense_id_sweep.log" 2>&1; then
+  if (cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep_matches_baseline --locked -- --exact) \
+      > "$out/dense_id_sweep.log" 2>&1 \
+      && python3 - "$out/dense_id_sweep.log" <<'PY'; then
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+summaries = re.findall(
+    r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;",
+    text,
+    flags=re.MULTILINE,
+)
+if (
+    not re.search(r"^test dense_id_sweep_matches_baseline \.\.\.", text, flags=re.MULTILINE)
+    or len(summaries) != 1
+    or summaries[0][:4] != ("ok", "1", "0", "0")
+):
+    print(f"dense-id sweep did not run 1 passed test (summaries={summaries!r})", file=sys.stderr)
+    sys.exit(1)
+PY
     note "dense-id sweep: pass"
   else
     note "dense-id sweep: FAIL (see $out/dense_id_sweep.log)"
@@ -181,21 +200,91 @@ for cell in $POLINT_GATE_SCOPES; do
   # --- step 3: the fact-row oracle (I1b) ----------------------------------
   rows_before="${POLINT_GATE_ROWS_BEFORE:-}/$label"
   rows_after="$out/$label.rows"
+  rows_dump_failed=0
   if [ -n "${POLINT_GATE_ROWS:-}" ]; then
+    rows_test="eval::fact_rows_dump::tests::dump_fact_rows"
     rm -rf "$rows_after"
-    if (cd "$root" && POLINT_FACT_ROWS_REPO="$POLINT_GATE_REPO" \
+    rows_list_out="$(
+      cd "$root" && cargo test -p polint --lib --all-features --locked --release \
+        "$rows_test" -- --exact --ignored --list 2>&1
+    )"
+    rows_list_rc=$?
+    if [ "$rows_list_rc" -ne 0 ] || ! python3 - "$rows_test" "$rows_list_out" <<'PY'
+import sys
+
+expected = sys.argv[1]
+tests = [
+    line.strip()[: -len(": test")]
+    for line in sys.argv[2].splitlines()
+    if line.strip().endswith(": test")
+]
+if tests != [expected]:
+    print(f"expected exact ignored test {expected!r}, got {tests!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+      printf '%s\n' "$rows_list_out" > "$out/$label.rows.log"
+      note "| fact-row dump | FAIL (selected 0 matching ignored tests; see $label.rows.log) |"
+      rows_dump_failed=1
+      fail=1
+    elif (cd "$root" && POLINT_FACT_ROWS_REPO="$POLINT_GATE_REPO" \
           POLINT_FACT_ROWS_PATHS="$path" POLINT_FACT_ROWS_CAP="$cap" \
           POLINT_FACT_ROWS_OUT="$rows_after" POLINT_CACHE_DIR="$out/$label.rows.cache" \
           cargo test -p polint --lib --all-features --locked --release \
-            eval::fact_rows_dump::tests::dump_fact_rows \
-            -- --exact --ignored --nocapture) > "$out/$label.rows.log" 2>&1; then
+            "$rows_test" \
+            -- --exact --ignored --nocapture) > "$out/$label.rows.log" 2>&1 \
+      && python3 - "$rows_test" "$out/$label.rows.log" "$rows_after" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+expected, log_path, rows_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+log_text = log_path.read_text(encoding="utf-8", errors="replace")
+summaries = re.findall(
+    r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;",
+    log_text,
+    flags=re.MULTILINE,
+)
+if (
+    not re.search(rf"^test {re.escape(expected)} \.\.\.", log_text, flags=re.MULTILINE)
+    or len(summaries) != 1
+    or summaries[0][:4] != ("ok", "1", "0", "0")
+):
+    print(
+        f"fact-row dump exited 0 without 1 passed test for {expected!r} (summaries={summaries!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if not re.search(r"^fact_rows_dump:\s+schema=", log_text, flags=re.MULTILINE):
+    print("fact-row dump log missing fact_rows_dump summary line", file=sys.stderr)
+    sys.exit(1)
+
+index_path = rows_dir / "index.txt"
+if not index_path.is_file():
+    print(f"missing fresh fact-row dump index: {index_path}", file=sys.stderr)
+    sys.exit(1)
+index_text = index_path.read_text(encoding="utf-8", errors="replace")
+if "schema\t" not in index_text:
+    print(f"malformed fact-row dump index: {index_path}", file=sys.stderr)
+    sys.exit(1)
+
+family_files = [p for p in rows_dir.glob("*.txt") if p.name != "index.txt"]
+if not family_files:
+    print(f"fact-row dump wrote no family files under {rows_dir}", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
       note "| fact-row dump | $(grep -m1 '^fact_rows_dump:' "$out/$label.rows.log") |"
     else
       note "| fact-row dump | FAIL (see $label.rows.log) |"
+      rows_dump_failed=1
       fail=1
     fi
   fi
-  if [ -n "${POLINT_GATE_ROWS_BEFORE:-}" ] && [ -d "$rows_before" ] && [ -d "$rows_after" ]; then
+  if [ "$rows_dump_failed" -ne 0 ]; then
+    rows_status=1
+  elif [ -n "${POLINT_GATE_ROWS_BEFORE:-}" ] && [ -d "$rows_before" ] && [ -d "$rows_after" ]; then
     allow_flag=()
     [ -n "${POLINT_GATE_ALLOW:-}" ] && allow_flag=(--allow "$POLINT_GATE_ALLOW")
     rows_report=$(python3 "$here/factrows.py" "$rows_before" "$rows_after" \

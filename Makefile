@@ -64,9 +64,32 @@ scale-corpus-run:
 # read `git diff` on it before keeping the change.
 eval-gate:
 	$(PYTHON) scripts/fetch-scale-repos.py --suites callgraph
-	POLINT_REQUIRE_BENCH_CORPUS=1 POLINT_WRITE_GRAPH_BENCH=1 POLINT_GRAPH_BENCH_TIER=release \
-		$(CARGO) test -p polint --lib --all-features --locked \
-		eval::external::tests::external_graph_baseline_reports_can_be_generated -- --nocapture
+	rm -f .context/graph-benchmarks/summary.md .context/graph-benchmarks/*-baseline.json .context/graph-benchmarks/*-baseline.md
+	CARGO="$(CARGO)" $(PYTHON) -c '\
+import json, os, re, subprocess, sys; \
+from pathlib import Path; \
+cargo = os.environ["CARGO"]; \
+test = "eval::external::tests::external_graph_baseline_reports_can_be_generated"; \
+env = {**os.environ, "POLINT_REQUIRE_BENCH_CORPUS": "1", "POLINT_WRITE_GRAPH_BENCH": "1", "POLINT_GRAPH_BENCH_TIER": "release"}; \
+base = [cargo, "test", "-p", "polint", "--lib", "--all-features", "--locked"]; \
+listed_proc = subprocess.run([*base, test, "--", "--exact", "--list"], env=env, capture_output=True, text=True, check=True); \
+listed = [l.strip()[:-6] for l in listed_proc.stdout.splitlines() if l.strip().endswith(": test")]; \
+sys.exit(f"expected exact test {test!r}, got {listed!r}") if listed != [test] else None; \
+proc = subprocess.Popen([*base, test, "--", "--exact", "--nocapture"], env=env, stdout=subprocess.PIPE, text=True); \
+out = []; \
+[(out.append(line), sys.stdout.write(line), sys.stdout.flush()) for line in proc.stdout]; \
+rc = proc.wait(); \
+sys.exit(rc) if rc != 0 else None; \
+text = "".join(out); \
+summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE); \
+sys.exit(f"eval-gate did not execute 1 passed test: {summaries!r}") if (not re.search(rf"^test {re.escape(test)} \.\.\.", text, flags=re.MULTILINE) or len(summaries) != 1 or summaries[0][:4] != ("ok", "1", "0", "0")) else None; \
+reports = Path(".context/graph-benchmarks"); \
+sys.exit("missing fresh .context/graph-benchmarks/summary.md") if (not (reports / "summary.md").is_file() or (reports / "summary.md").stat().st_size == 0) else None; \
+expected = ("go-x-tools-rta-callgraph-baseline.json", "jelly-callgraph-micro-baseline.json"); \
+missing = [n for n in expected if not (reports / n).is_file()]; \
+sys.exit(f"missing fresh graph benchmark report(s): {missing}") if missing else None; \
+empty = [n for n in expected if not (isinstance(json.loads((reports / n).read_text()).get("cases"), list) and json.loads((reports / n).read_text())["cases"])]; \
+sys.exit(f"graph benchmark report(s) have no scored cases: {empty}") if empty else None'
 	@echo "accuracy and speed summary: .context/graph-benchmarks/summary.md"
 	@echo "per-suite reports: .context/graph-benchmarks/*-baseline.{json,md}"
 

@@ -458,63 +458,10 @@ pub(crate) fn observe_kernel_fixture_repo_with_plan_for_test(
     Ok(observed)
 }
 
-/// Runs the analysis kernel on a repo directory and returns the raw
-/// `KernelOutput`, so renderer-level tests (e.g. the CRLF byte-identical
-/// fixture) can render identity records directly against the live `AnalysisDb`.
 #[cfg(test)]
-pub(crate) fn run_kernel_for_repo_for_test(
-    repo_root: &Path,
-) -> anyhow::Result<crate::analysis_kernel::KernelOutput> {
-    let plan = AnalysisPlan::full_pipeline_for_test();
-    run_kernel_for_repo_with_plan_for_test(repo_root, &plan)
-}
-
-/// Runs the analysis kernel on a repo directory with a caller-supplied plan and
-/// returns the raw [`crate::analysis_kernel::KernelOutput`] for focused fixture
-/// assertions that need private fact access.
-#[cfg(test)]
-pub(crate) fn run_kernel_for_repo_with_plan_for_test(
-    repo_root: &Path,
-    plan: &AnalysisPlan,
-) -> anyhow::Result<crate::analysis_kernel::KernelOutput> {
-    ensure_outside_checked_in_tree(repo_root)?;
-    let loaded = load_config(repo_root)?;
-    let config_digest = config_hash(&loaded);
-    let rule_digest = rule_hash(&[], None, &BTreeMap::new());
-    let cache = Cache::default_for_repo(repo_root, true);
-    AnalysisKernel::run(KernelInput {
-        loaded: &loaded,
-        cache: &cache,
-        config_digest: &config_digest,
-        rule_digest: &rule_digest,
-        plan,
-        parallel: true,
-    })
-}
-
-/// A kernel run writes its analysis cache under the analysed repo. Run in place
-/// on a checked-in fixture, it writes generated state into the source tree, and
-/// a concurrent test copying the same fixture can read a cache file that is
-/// renamed away mid-copy. Tests analyse a temp copy instead.
-#[cfg(test)]
-fn ensure_outside_checked_in_tree(repo_root: &Path) -> anyhow::Result<()> {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .context("workspace root")?
-        .canonicalize()
-        .context("canonicalize workspace root")?;
-    let repo = repo_root
-        .canonicalize()
-        .with_context(|| format!("canonicalize analysed repo {}", repo_root.display()))?;
-    if repo.starts_with(&workspace) && !repo.starts_with(workspace.join("target")) {
-        bail!(
-            "kernel test runs must analyse a temp copy, not the checked-in tree: {}",
-            repo_root.display()
-        );
-    }
-    Ok(())
-}
+pub(crate) use crate::analysis_kernel::test_support::{
+    run_kernel_for_repo_for_test, run_kernel_for_repo_with_plan_for_test,
+};
 
 #[cfg(test)]
 fn copy_dir_contents(source: &Path, destination: &Path) -> anyhow::Result<()> {

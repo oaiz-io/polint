@@ -75,6 +75,22 @@ CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test -p polint --lib
 `.github/workflows/ci.yml` keeps `CARGO_INCREMENTAL=0` and `debug = 0` for CI
 jobs.
 
+### Evaluation harness tests (`eval` feature)
+
+Default `cargo test -p polint --lib` compiles and runs the core library and
+language unit tests without mounting the internal evaluation harness under
+`crates/polint-eval`. This keeps the normal local test edit loop faster while
+leaving production builds completely independent of the harness sources.
+
+Enable the opt-in `eval` feature (which implies `all-languages`), or pass
+`--all-features` as `make test` and CI do, when running evaluation harness tests
+(`eval::*`):
+
+```sh
+cargo test -p polint --lib --features eval --locked
+cargo test -p polint --lib --all-features --locked
+```
+
 Golden outputs live in `tests/golden/`. Regenerate them with
 `POLINT_UPDATE_GOLDENS=1 cargo test` and read the diff before committing it. The golden
 suite also enforces a wall-clock and memory budget, so it can fail on a loaded machine.

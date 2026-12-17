@@ -125,10 +125,58 @@ jobs:
           POLINT_REQUIRE_BENCH_CORPUS: "1"
           POLINT_WRITE_GRAPH_BENCH: "1"
           POLINT_GRAPH_BENCH_TIER: release
-        run: >-
-          cargo test -p polint --lib --all-features --locked
-          eval::external::tests::external_graph_baseline_reports_can_be_generated
-          -- --nocapture
+        run: |
+          rm -f .context/graph-benchmarks/summary.md .context/graph-benchmarks/*-baseline.json .context/graph-benchmarks/*-baseline.md
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          test = "eval::external::tests::external_graph_baseline_reports_can_be_generated"
+          base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
+          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
+          if names != [test]:
+              sys.exit(f"::error::external graph gate selected {names!r}, expected {[test]!r}")
+
+          proc = subprocess.Popen([*base, "--nocapture"], stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+
+          text = "".join(out)
+          summaries = re.findall(
+              r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;",
+              text,
+              flags=re.MULTILINE,
+          )
+          if (
+              not re.search(rf"^test {re.escape(test)} \.\.\.", text, flags=re.MULTILINE)
+              or len(summaries) != 1
+              or summaries[0][:4] != ("ok", "1", "0", "0")
+          ):
+              sys.exit(f"::error::external graph gate did not execute 1 passed test: {summaries!r}")
+
+          reports = Path(".context/graph-benchmarks")
+          summary_md = reports / "summary.md"
+          if not summary_md.is_file() or summary_md.stat().st_size == 0:
+              sys.exit(f"::error::{summary_md} is missing or empty after measurement")
+          for filename in ("go-x-tools-rta-callgraph-baseline.json", "jelly-callgraph-micro-baseline.json"):
+              path = reports / filename
+              if not path.is_file():
+                  sys.exit(f"::error::missing fresh graph report: {path}")
+              payload = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(payload, dict) or not payload.get("cases"):
+                  sys.exit(f"::error::graph report has no scored cases: {path}")
+          PY
 
       # A pass that wrote no summary means the gate never measured anything.
       - name: Publish accuracy and speed report

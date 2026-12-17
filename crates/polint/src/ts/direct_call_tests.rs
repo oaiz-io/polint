@@ -112,7 +112,8 @@ fn analyse_site(
         1,
         "call snippet {call:?} must be unique in {source}"
     );
-    let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
     let main_file = output
         .db
         .files()

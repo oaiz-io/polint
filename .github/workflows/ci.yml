@@ -224,6 +224,94 @@ jobs:
           key: ${{ matrix.cache-key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: verify default and eval test inventories
+        if: matrix.cache-key == 'lib-tests'
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+
+
+          def list_tests(extra_args: list[str]) -> set[str]:
+              cmd = ["cargo", "test", "-p", "polint", "--lib", "--locked", *extra_args]
+              completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              if completed.returncode != 0:
+                  sys.stderr.write(completed.stdout)
+                  sys.stderr.write(completed.stderr)
+                  sys.exit(completed.returncode)
+              return {
+                  line.strip()[: -len(": test")]
+                  for line in completed.stdout.splitlines()
+                  if line.strip().endswith(": test")
+              }
+
+
+          default_tests = list_tests(["--", "--list"])
+          eval_tests = list_tests(["--features", "eval", "--", "--list"])
+          all_tests = list_tests(["--all-features", "--", "--list"])
+          all_ignored = list_tests(["--all-features", "--", "--ignored", "--list"])
+
+          if not default_tests:
+              sys.exit("default lib test inventory is empty")
+          leaked_eval = sorted(name for name in default_tests if name.startswith("eval::"))
+          if leaked_eval:
+              sys.exit(f"default lib tests unexpectedly include eval tests: {leaked_eval[:5]}")
+
+          for required_prefix in (
+              "analysis_kernel::test_support::tests::",
+              "ts::direct_call_tests::",
+              "ts::constraints::platform::tests::",
+              "ts::constraints::callable_values::",
+          ):
+              if not any(name.startswith(required_prefix) for name in default_tests):
+                  sys.exit(f"default lib test inventory missing ordinary tests under {required_prefix}")
+
+          missing_from_eval = sorted(default_tests - eval_tests)
+          if missing_from_eval:
+              sys.exit(f"--features eval lost default tests: {missing_from_eval[:5]}")
+
+          eval_only = sorted(eval_tests - default_tests)
+          if not eval_only:
+              sys.exit("--features eval added zero eval tests")
+          non_eval_gated = [name for name in eval_only if not name.startswith("eval::")]
+          if non_eval_gated:
+              sys.exit(f"non-eval tests hidden behind eval feature: {non_eval_gated[:5]}")
+
+          if eval_tests != all_tests:
+              only_eval = sorted(eval_tests - all_tests)
+              only_all = sorted(all_tests - eval_tests)
+              sys.exit(f"--features eval and --all-features differ: only_eval={only_eval[:5]} only_all={only_all[:5]}")
+
+          required_eval = (
+              "eval::go_rta::polyglot_go_ts_canary_resolves_go_edges_without_ts_interference",
+              "eval::capability_probes::capability_probe_certification_rollup",
+              "eval::bench::scale_corpus::tests::regenerate_scale_corpus_run",
+              "eval::bench::runner::tests::perf_child_measure_entry",
+              "eval::external::tests::external_graph_baseline_reports_can_be_generated",
+          )
+          for name in required_eval:
+              if name not in all_tests:
+                  sys.exit(f"--all-features inventory missing required eval test: {name}")
+          if not any(name.startswith("eval::determinism_gate::") for name in all_tests):
+              sys.exit("--all-features inventory missing eval::determinism_gate tests")
+
+          required_ignored = (
+              "eval::bench::gate::tests::semantic_store_boundary::real_store_enabled_measurement_passes_locked_boundary",
+              "eval::fact_rows_dump::tests::dump_fact_rows",
+              "eval::js_bench::tests::dump_js_bench_facts",
+              "ts::package_graph_composition_tests::stitch_js_bench_trees",
+          )
+          for name in required_ignored:
+              if name not in all_ignored:
+                  sys.exit(f"--all-features ignored inventory missing required test: {name}")
+
+          print(
+              f"Verified inventories: default={len(default_tests)}, "
+              f"eval_only={len(eval_only)}, all_features={len(all_tests)}, "
+              f"ignored={len(all_ignored)}"
+          )
+          PY
+
       - name: cargo test
         env:
           POLINT_TS_TYPESCRIPT: ${{ github.workspace }}/node_modules/typescript
@@ -294,28 +382,145 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: polyglot Go+TS canary
-        run: >-
-          cargo test -p polint --lib --all-features --locked
-          eval::go_rta::polyglot_go_ts_canary_resolves_go_edges_without_ts_interference
-          -- --exact --test-threads=1 --nocapture
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          test = "eval::go_rta::polyglot_go_ts_canary_resolves_go_edges_without_ts_interference"
+          base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
+          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
+          if names != [test]:
+              sys.exit(f"::error::canary selected {names!r}, expected {[test]!r}")
+          proc = subprocess.Popen([*base, "--test-threads=1", "--nocapture"], stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          text = "".join(out)
+          summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE)
+          if not re.search(rf"^test {re.escape(test)} \.\.\.", text, flags=re.MULTILINE) or len(summaries) != 1 or summaries[0][:4] != ("ok", "1", "0", "0"):
+              sys.exit(f"::error::canary did not execute 1 passed test: {summaries!r}")
+          PY
 
       - name: capability probe certification (L1-L3 gated, L4 reported)
-        run: >-
-          cargo test -p polint --lib --all-features --locked
-          eval::capability_probes::capability_probe_certification_rollup
-          -- --exact --test-threads=1 --nocapture
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          test = "eval::capability_probes::capability_probe_certification_rollup"
+          base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
+          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
+          if names != [test]:
+              sys.exit(f"::error::capability certification selected {names!r}, expected {[test]!r}")
+          proc = subprocess.Popen([*base, "--test-threads=1", "--nocapture"], stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          text = "".join(out)
+          summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE)
+          if not re.search(rf"^test {re.escape(test)} \.\.\.", text, flags=re.MULTILINE) or len(summaries) != 1 or summaries[0][:4] != ("ok", "1", "0", "0"):
+              sys.exit(f"::error::capability certification did not execute 1 passed test: {summaries!r}")
+          PY
 
       - name: public-surface leak gate
-        run: cargo test --package polint --test public_surface_leak --locked
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          cmd = ["cargo", "test", "--package", "polint", "--test", "public_surface_leak", "--locked"]
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          text = "".join(out)
+          summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE)
+          passed = sum(int(row[1]) for row in summaries)
+          failed = sum(int(row[2]) for row in summaries)
+          if not summaries or passed < 1 or failed != 0:
+              sys.exit(f"::error::public-surface leak gate did not execute passing tests: {summaries!r}")
+          PY
 
       - name: determinism gate (N=10 seeded permutations)
-        run: cargo test -p polint --lib --all-features --locked eval::determinism_gate
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", "eval::determinism_gate"]
+          listed = subprocess.run([*base, "--", "--list"], capture_output=True, text=True, check=True)
+          names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
+          if not names:
+              sys.exit("::error::determinism gate selected 0 tests")
+          proc = subprocess.Popen(base, stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          text = "".join(out)
+          summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE)
+          if len(summaries) != 1 or summaries[0][0] != "ok" or int(summaries[0][1]) != len(names) or int(summaries[0][2]) != 0:
+              sys.exit(f"::error::determinism gate expected {len(names)} passed tests, got {summaries!r}")
+          PY
 
       - name: semantic-store regression gate (serialized)
-        run: >-
-          cargo test -p polint --lib --all-features --locked
-          eval::bench::gate::tests::semantic_store_boundary::real_store_enabled_measurement_passes_locked_boundary
-          -- --exact --ignored --test-threads=1 --nocapture
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          test = "eval::bench::gate::tests::semantic_store_boundary::real_store_enabled_measurement_passes_locked_boundary"
+          base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact", "--ignored"]
+          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
+          if names != [test]:
+              sys.exit(f"::error::semantic-store gate selected {names!r}, expected {[test]!r}")
+          proc = subprocess.Popen([*base, "--test-threads=1", "--nocapture"], stdout=subprocess.PIPE, text=True)
+          out = []
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              sys.stdout.flush()
+              out.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          text = "".join(out)
+          summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", text, flags=re.MULTILINE)
+          if not re.search(rf"^test {re.escape(test)} \.\.\.", text, flags=re.MULTILINE) or len(summaries) != 1 or summaries[0][:4] != ("ok", "1", "0", "0"):
+              sys.exit(f"::error::semantic-store gate did not execute 1 passed test: {summaries!r}")
+          PY
 
   held-out-authorship:
     name: held-out authorship (HELD-OUT.md rule 2)
