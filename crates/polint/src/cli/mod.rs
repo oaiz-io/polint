@@ -2883,6 +2883,7 @@ fn test_rule_pack_units(root: &Path) -> Result<u8> {
     let mut failed = false;
     for manifest in &manifests {
         let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
+        let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
         let mut command = ProcessCommand::new(&cargo);
         command.current_dir(root).args(["test", "--quiet"]);
         profile.apply_to_cargo_command(&mut command, root, manifest);
@@ -4723,10 +4724,139 @@ fn run_local_rule_host_kind(
     if lease.is_some()
         && let Some(budget) = rules_budget::rules_target_budget()
     {
-        rules_budget::evict_rules_target(&rules_target_dir, budget);
+        let _ = rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
     }
     drop(lease);
     result
+}
+
+/// Result of resolving a repo-local rule host through the unified checked
+/// stamp/store/build resolver.
+pub(crate) struct ResolvedRuleHost {
+    _target_lock: Option<rules_store::TargetLock>,
+    pub(crate) binary: Option<PathBuf>,
+    pub(crate) through_cargo: bool,
+    pub(crate) cargo: String,
+}
+
+pub(crate) fn is_delegated_host_binary(manifest: &Path) -> bool {
+    delegated_host_binary().as_deref() == Some(manifest)
+}
+
+pub(crate) fn probe_rule_host_thin_sdk(
+    root: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    cargo_env: Option<&[(OsString, OsString)]>,
+) -> Result<bool> {
+    thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env)
+        .map(|probed| probed.is_some())
+}
+
+pub(crate) fn capture_cargo_run_environment(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<Vec<(OsString, OsString)>> {
+    cargo_run_environment(root, manifest, cache_layout)
+}
+
+/// Resolve a repo-local rule host binary in `root` using the checked coverage
+/// gate, stat-validated toolchain memo, local stamp, machine-global store, or
+/// Cargo build.
+///
+/// Only packages whose entire effective build input surface is proven covered
+/// by the fingerprint may consult or write local stamps or use the shared store.
+/// Ineligible packages (such as those with external `path` dependencies, config
+/// redirects, wrappers, extra build inputs, or embedded checkout paths) bypass
+/// stamps, store lookup, and toolchain probing and always go through Cargo.
+pub(crate) fn resolve_local_rule_host(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+    acquire_target_lock: bool,
+) -> ResolvedRuleHost {
+    let cargo = local_rule_host_cargo();
+    let rules_target_dir = cache_layout.rules_target_dir();
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        return ResolvedRuleHost {
+            _target_lock: None,
+            binary: Some(manifest.to_path_buf()),
+            through_cargo: false,
+            cargo,
+        };
+    }
+
+    // Authorize reuse BEFORE toolchain probing and BEFORE any stamp read.
+    if let Some(plan) = local_rule_host_plan(root, manifest, &rules_target_dir, acquire_target_lock)
+    {
+        if let Some(binary) = rules_store::binary_recorded_by_stamp(
+            &rules_target_dir,
+            &plan.fingerprint.complete,
+            &plan.local_identity,
+        ) {
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+        if let Some(store) = plan.store.as_ref()
+            && let Some(binary) = rules_store::restore(
+                store,
+                &rules_target_dir,
+                &plan.fingerprint.complete,
+                &plan.local_identity,
+            )
+        {
+            tracing::info!(target: "polint::rules", "rule host restored from store");
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+
+        // Eligible for local stamping (and store publishing when enabled):
+        // hold the target mutation guard across build and stamp recording so
+        // concurrent eviction scans cannot certify clean mid-build.
+        let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
+        if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
+        {
+            record_built_rule_host(root, &plan, &rules_target_dir, &binary);
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+        return ResolvedRuleHost {
+            _target_lock: plan.target_lock,
+            binary: None,
+            through_cargo: false,
+            cargo,
+        };
+    }
+
+    // Ineligible for direct reuse (for example external `path` dependencies,
+    // config redirects, wrappers, or embedded checkout paths): always let Cargo
+    // evaluate freshness without consulting or writing stamps.
+    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
+        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+    });
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
+    let binary = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
+        .ok()
+        .flatten();
+    ResolvedRuleHost {
+        _target_lock: None,
+        binary,
+        through_cargo,
+        cargo,
+    }
 }
 
 /// [`run_local_rule_host_kind`] while its lease is held.
@@ -4738,16 +4868,13 @@ fn run_leased_local_rule_host(
     kind: &str,
     changed_files: Option<&Path>,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
-    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
     let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
-    // A cargo `[env]` table or runner reaches the host only through `cargo run`.
-    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
-        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
-    });
-    let execute = |binary: &Path| {
-        execute_compiled_rule_host(
+    let resolved = resolve_local_rule_host(root, manifest, &cache_layout, true);
+
+    if let Some(binary) = resolved.binary.as_deref()
+        && let Some(result) = execute_compiled_rule_host(
             root,
             manifest,
             binary,
@@ -4757,71 +4884,17 @@ fn run_leased_local_rule_host(
             kind,
             changed_files,
             &host_args,
-            through_cargo,
+            resolved.through_cargo,
         )
-    };
-
-    if let Some(plan) = local_rule_host_plan(root, manifest, &cargo, &rules_target_dir) {
-        // The host this checkout compiled last, when it is still the host these
-        // inputs name. No Cargo build or run is needed.
-        if let Some(binary) =
-            rules_store::binary_recorded_by_stamp(&rules_target_dir, &plan.fingerprint.complete)
-            && let Some(result) = execute(&binary)
-        {
-            return result;
-        }
-        // The store answers a question asked from another checkout, so it may
-        // only be reached when this fingerprint names the same bytes there.
-        // Decided once, past the stamp a warm run returns on, and used by both
-        // the restore below and the publish after the build, which therefore
-        // cannot disagree about it.
-        let store = plan.store.as_ref().filter(|_| {
-            rules_store::inputs_are_the_same_from_every_checkout(&plan.rule_package_dir, root)
-        });
-        if let Some(store) = store {
-            if let Some(binary) =
-                rules_store::restore(store, &rules_target_dir, &plan.fingerprint.complete)
-                && let Some(result) = execute(&binary)
-            {
-                tracing::info!(target: "polint::rules", "rule host restored from store");
-                return result;
-            }
-            // Compiling and running are separated here so the binary can be
-            // named, recorded, and shared. A build that cannot be attributed to
-            // one binary falls through to the combined `cargo run` below, which
-            // needs no such answer.
-            if let Ok(Some(binary)) =
-                build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-            {
-                record_built_rule_host(root, &plan, store, &rules_target_dir, &binary);
-                if let Some(result) = execute(&binary) {
-                    return result;
-                }
-            }
-            return run_local_rule_host_through_cargo(
-                root,
-                manifest,
-                &cargo,
-                &cache_layout,
-                &host_args,
-                args.timings,
-            );
-        }
-    }
-
-    // Even when cross-checkout store sharing is disabled (for example local
-    // `path` dependencies or `POLINT_CACHE_STORE=off`), build the host binary
-    // separately so thin-SDK hosts execute directly via the snapshot protocol.
-    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(result) = execute(&binary)
     {
         return result;
     }
 
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
     run_local_rule_host_through_cargo(
         root,
         manifest,
-        &cargo,
+        &resolved.cargo,
         &cache_layout,
         &host_args,
         args.timings,
@@ -4924,11 +4997,14 @@ fn local_rule_host_cargo() -> String {
 /// be found.
 struct LocalRuleHostPlan {
     /// Serializes this target directory through verification and execution.
-    _target_lock: rules_store::TargetLock,
+    target_lock: Option<rules_store::TargetLock>,
     /// The digests over every input the build reads, taken before it runs.
     fingerprint: rules_store::BuildFingerprint,
+    /// Local identity binding a stamp to canonical checkout, package, target,
+    /// profile, target triple, toolchain, and binary target selection.
+    local_identity: String,
     /// The directory holding the rule package, whose sources the fingerprint
-    /// covers and whose manifests decide whether it may be shared.
+    /// covers.
     rule_package_dir: PathBuf,
     /// What the fingerprint was taken against, so it can be taken again once the
     /// build has finished.
@@ -4937,107 +5013,77 @@ struct LocalRuleHostPlan {
     store: Option<rules_store::RuleHostStore>,
 }
 
-/// Name this rule host's build inputs, or `None` when they cannot be named.
+/// Authorize reuse and name this rule host's build inputs, or return `None`
+/// when any effective input is uncovered or cannot be proved.
 ///
-/// `None` is not a failure: it means this run compiles and runs the host the one
-/// way it always could. Resolving the compiler costs two process starts, so it
-/// is not paid at all when there is neither a stamp to check nor a store to
-/// look in.
+/// Coverage is checked first, before probing the toolchain or reading any
+/// stamp. Eligible self-contained packages proceed even when
+/// `POLINT_CACHE_STORE=off`, enabling local stamp creation and reuse without
+/// consulting the machine-global store.
 fn local_rule_host_plan(
     root: &Path,
     manifest: &Path,
-    cargo: &str,
     rules_target_dir: &Path,
+    acquire_target_lock: bool,
 ) -> Option<LocalRuleHostPlan> {
-    let store = rules_store::RuleHostStore::from_env();
-    if store.is_none() && !rules_store::is_stamped(rules_target_dir) {
-        return None;
-    }
-    let target_lock = rules_store::TargetLock::acquire(rules_target_dir)?;
     let rule_package_dir = manifest.parent()?.to_path_buf();
+    let surface = rules_store::prepare_reuse_surface(&rule_package_dir, root)?;
+    let target_lock = if acquire_target_lock {
+        Some(rules_store::TargetLock::acquire(rules_target_dir)?)
+    } else {
+        rules_store::create_dir_all_private(rules_target_dir).ok()?;
+        None
+    };
+    let store = rules_store::RuleHostStore::from_env();
     let profile = rules_store::LocalRuleHostProfile::from_env();
+    let toolchain =
+        rules_store::resolve_toolchain(root, Some(&rule_package_dir), rules_target_dir)?;
     let environment = rules_store::BuildEnvironment::new(
         profile.name(),
-        local_rule_host_toolchain(root, cargo)?,
-        profile.cargo_config_settings(root, manifest),
+        toolchain,
+        surface.profile_settings(&profile),
     )?;
+    let fingerprint = surface.build_fingerprint(root, &environment)?;
+    let local_identity = surface.local_stamp_identity(root, rules_target_dir, &environment)?;
     Some(LocalRuleHostPlan {
-        _target_lock: target_lock,
-        fingerprint: rules_store::build_fingerprint(root, &rule_package_dir, &environment)?,
+        target_lock,
+        fingerprint,
+        local_identity,
         rule_package_dir,
         environment,
         store,
     })
 }
 
-/// Record a freshly built rule host, under the identity it has now that cargo
-/// has finished.
+/// Record a freshly built rule host under the identity it has now that Cargo
+/// has finished, rechecking both reuse eligibility and authored inputs across
+/// compilation.
 ///
-/// The key is taken again because the build writes one of its own inputs: cargo
-/// creates or updates the rule package's lockfile, and the key every later run
-/// computes is the one that includes it. Nothing is recorded when the sources
-/// changed while cargo was reading them — that binary is still correct to run,
-/// but it is not the answer to the question the new sources ask.
+/// Generated or updated lockfiles move `complete` without moving `authored`.
+/// If any authored source changed during compilation, nothing is recorded.
+/// When `plan.store` is `None` (for example `POLINT_CACHE_STORE=off`), this
+/// still records the local stamp for the eligible self-contained package.
 fn record_built_rule_host(
     root: &Path,
     plan: &LocalRuleHostPlan,
-    store: &rules_store::RuleHostStore,
     rules_target_dir: &Path,
     binary: &Path,
 ) {
-    if let Some(after) =
-        rules_store::build_fingerprint(root, &plan.rule_package_dir, &plan.environment)
-        && after.authored == plan.fingerprint.authored
+    if let Some(after_surface) = rules_store::prepare_reuse_surface(&plan.rule_package_dir, root)
+        && let Some(after_fp) = after_surface.build_fingerprint(root, &plan.environment)
+        && after_fp.authored == plan.fingerprint.authored
+        && let Some(after_local_id) =
+            after_surface.local_stamp_identity(root, rules_target_dir, &plan.environment)
+        && after_local_id == plan.local_identity
     {
-        rules_store::record(Some(store), rules_target_dir, &after.complete, binary);
+        rules_store::record(
+            plan.store.as_ref(),
+            rules_target_dir,
+            &after_fp.complete,
+            &after_local_id,
+            binary,
+        );
     }
-}
-
-/// The compiler and cargo a rule-host build in `root` would use.
-///
-/// Both are read in `root` with the same toolchain override the build gets, so
-/// they report what would actually compile the host: a `rust-toolchain.toml`
-/// there, a pinned `POLINT_RULES_TOOLCHAIN`, or a floating `stable` that moved.
-/// They are started together because each is a rustup shim away and a warm run
-/// waits for both before it can decide anything.
-fn local_rule_host_toolchain(root: &Path, cargo: &str) -> Option<rules_store::ToolchainIdentity> {
-    let toolchain = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("RUSTUP_TOOLCHAIN")
-                .ok()
-                .filter(|value| !value.is_empty())
-        });
-    let start = |program: &str, argument: &str| {
-        let mut command = ProcessCommand::new(program);
-        command
-            .current_dir(root)
-            .arg(argument)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        if let Some(toolchain) = &toolchain {
-            command.env("RUSTUP_TOOLCHAIN", toolchain);
-        }
-        command.spawn().ok()
-    };
-    let rustc_program = match std::env::var_os("RUSTC") {
-        Some(value) => value.into_string().ok()?,
-        None => "rustc".to_string(),
-    };
-    let rustc = start(&rustc_program, "-vV")?;
-    let cargo = start(cargo, "-V")?;
-    let rustc = rustc.wait_with_output().ok()?;
-    let cargo = cargo.wait_with_output().ok()?;
-    if !rustc.status.success() || !cargo.status.success() {
-        return None;
-    }
-    Some(rules_store::ToolchainIdentity {
-        rustc: String::from_utf8(rustc.stdout).ok()?,
-        cargo: String::from_utf8(cargo.stdout).ok()?,
-        rustup_toolchain: toolchain,
-    })
 }
 
 /// The arguments the rule host itself is invoked with — everything cargo would
@@ -5508,7 +5554,6 @@ fn merge_run_summary(summary: &mut crate::diagnostics::RunSummary) {
 }
 
 fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRuleReport> {
-    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
     // A thin host run directly hands `inspect rule` here with its own binary.
     if delegated_host_binary().as_deref() == Some(manifest) {
@@ -5521,27 +5566,47 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
             })?;
         return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
     }
-    let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
-
-    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(host_info) = thin_host::probe_thin_sdk_host(
-            root,
-            &binary,
-            &cache_layout,
-            manifest
-                .parent()
-                .is_some_and(|rule_package_dir| {
-                    rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
-                })
-                .then(|| cargo_run_environment(root, manifest, &cache_layout))
-                .flatten()
-                .as_deref(),
-        )?
+    let rules_target_dir = cache_layout.rules_target_dir();
+    let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
+    let result = run_leased_local_rule_host_inspect(root, manifest, &cache_layout);
+    if lease.is_some()
+        && let Some(budget) = rules_budget::rules_target_budget()
     {
-        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+        let _ = rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
+    }
+    drop(lease);
+    result
+}
+
+fn run_leased_local_rule_host_inspect(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Result<InspectRuleReport> {
+    let resolved = resolve_local_rule_host(root, manifest, cache_layout, true);
+
+    if let Some(binary) = resolved.binary.as_deref() {
+        let cargo_env = if resolved.through_cargo {
+            cargo_run_environment(root, manifest, cache_layout)
+        } else {
+            None
+        };
+        if !resolved.through_cargo || cargo_env.is_some() {
+            if let Some(host_info) =
+                thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env.as_deref())?
+            {
+                return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+            }
+            if !resolved.through_cargo
+                && let Some(report) = run_local_rule_host_inspect_binary(root, binary, cache_layout)
+            {
+                return Ok(report);
+            }
+        }
     }
 
-    let mut command = ProcessCommand::new(&cargo);
+    let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
+    let mut command = ProcessCommand::new(&resolved.cargo);
     command.current_dir(root).args(["run", "--quiet"]);
     rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
         &mut command,
@@ -5559,12 +5624,13 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
         "--format",
         "json",
     ]);
-    apply_local_rule_host_env(&mut command, &cache_layout);
+    apply_local_rule_host_env(&mut command, cache_layout);
 
     let output = command.output().with_context(|| {
         format!(
-            "failed to inspect local rule host {} with `{cargo}`",
-            manifest.display()
+            "failed to inspect local rule host {} with `{}`",
+            manifest.display(),
+            resolved.cargo
         )
     })?;
     if !output.status.success() {
@@ -5590,6 +5656,24 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
             manifest.display()
         )
     })
+}
+
+fn run_local_rule_host_inspect_binary(
+    root: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<InspectRuleReport> {
+    let mut command = ProcessCommand::new(binary);
+    command
+        .current_dir(root)
+        .args(["inspect", "rule", "--format", "json"]);
+    apply_local_rule_host_env(&mut command, cache_layout);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    serde_json::from_str(stdout).ok()
 }
 
 fn local_manifest_path(root: &Path, manifest: &Path) -> String {

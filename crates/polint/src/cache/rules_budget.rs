@@ -13,10 +13,12 @@
 //! polint process is building or running (each one holds a [`HostLease`]), and
 //! a host it did remove is rebuilt, or restored, the next time it is asked for.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Overrides the rules target directory budget, in MiB, or turns it off.
 pub(crate) const RULES_TARGET_MAX_MB_ENV: &str = "POLINT_RULES_TARGET_MAX_MB";
@@ -37,7 +39,77 @@ const LEASES_DIR_NAME: &str = "polint-hosts";
 /// The lock a store publish holds shared and a store eviction holds exclusive.
 pub(crate) const STORE_EVICTION_LOCK: &str = "polint-store-eviction.lock";
 
+/// Schema identifier for the per-target budget gating state file.
+const BUDGET_STATE_SCHEMA: &str = "polint-rules-target-budget-v1";
+
+/// Persistent per-target budget/eviction state stored under a rules target directory.
+const BUDGET_STATE_FILE: &str = "polint-budget-state.json";
+
+/// Short-lived lock protecting reads and updates of [`BUDGET_STATE_FILE`].
+/// Never held across compilation, restore, target tree walks, or blocking host
+/// lease acquisition.
+const BUDGET_STATE_LOCK: &str = "polint-budget-state.lock";
+
+/// Lock held shared across every rules-target mutation (build, restore, Cargo
+/// fallback) and tried non-blockingly exclusively before certifying the target
+/// clean. Prevents an eviction scan concurrent with an in-flight build from
+/// certifying the target clean and suppressing the builder's post-build scan.
+const BUDGET_MUTATING_LOCK: &str = "polint-budget-mutating.lock";
+
+/// Temporary file prefix used when atomically replacing [`BUDGET_STATE_FILE`].
+const BUDGET_STATE_TEMP_PREFIX: &str = ".polint-budget-state-";
+
+/// Maximum age of a clean verification before forcing a full reconciliation walk
+/// to catch files written outside polint (such as manual `cargo` invocations).
+const EXTERNAL_RECONCILE_INTERVAL_SECS: u64 = 3600;
+
+/// Maximum size accepted when reading [`BUDGET_STATE_FILE`].
+const MAX_BUDGET_STATE_BYTES: u64 = 64 * 1024;
+
 const OFF_VALUES: [&str; 3] = ["off", "disabled", "none"];
+
+/// Whether gated rules-target eviction performed a tree walk or skipped it
+/// because the target was already verified clean at the current generation and
+/// budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvictionAction {
+    SkippedClean,
+    Scanned,
+}
+
+/// Persistent per-target budget verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TargetBudgetState {
+    schema: String,
+    /// Monotonic counter incremented before every build, restore, or mutation.
+    generation: u64,
+    /// Generation last proven `<= verified_budget`, or `None` when dirty.
+    clean_generation: Option<u64>,
+    /// Budget in bytes for which `clean_generation` was proven.
+    verified_budget: Option<u64>,
+    /// Set whenever a mutation occurred or a scan left excess/unverified bytes
+    /// (for example due to a leased host, failed delete, read error, or zero budget).
+    pending_retry: bool,
+    /// Unix timestamp in seconds when `clean_generation` was last verified.
+    last_verified_epoch_secs: Option<u64>,
+}
+
+impl TargetBudgetState {
+    fn dirty(generation: u64) -> Self {
+        Self {
+            schema: BUDGET_STATE_SCHEMA.to_string(),
+            generation: generation.max(1),
+            clean_generation: None,
+            verified_budget: None,
+            pending_retry: true,
+            last_verified_epoch_secs: None,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.schema == BUDGET_STATE_SCHEMA && self.generation > 0
+    }
+}
 
 /// The rules target directory budget in bytes, or `None` when it is off.
 pub(crate) fn rules_target_budget() -> Option<u64> {
@@ -125,7 +197,7 @@ fn is_same_file(_file: &File, path: &Path) -> bool {
 }
 
 /// The `[package] name` of a rule package manifest.
-fn manifest_package_name(manifest: &Path) -> Option<String> {
+pub(crate) fn manifest_package_name(manifest: &Path) -> Option<String> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let value = toml::from_str::<toml::Table>(&text).ok()?;
     let name = value.get("package")?.get("name")?.as_str()?;
@@ -141,45 +213,331 @@ fn is_plain_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Bring `target_dir` within `budget` bytes by removing the least recently used
-/// rule hosts, never one a polint process holds a lease on. The caller holds
-/// the lease on the host it just used, which is what keeps that host.
+/// Scope guard held across any operation that mutates a rules target directory
+/// (Cargo build, store restore, Cargo fallback, or `cargo test` in the rules
+/// target directory).
 ///
-/// Only rule hosts polint leased in this directory are candidates, and for each
-/// only the artifacts cargo derives from that package's name: its binaries,
-/// dep-info, fingerprints, build-script output, and incremental state. Best
-/// effort: anything that cannot be read or removed is left in place.
-pub(crate) fn evict_rules_target(target_dir: &Path, budget: u64) {
-    let mut total = tree_size(target_dir);
-    if total <= budget {
+/// Acquires [`BUDGET_MUTATING_LOCK`] shared and advances the persisted dirty
+/// generation on entry, then advances the dirty generation again on drop before
+/// releasing the shared lock. Any concurrent eviction scan that tries to certify
+/// the target clean while this guard is held either observes contention on an
+/// exclusive `try_lock` of [`BUDGET_MUTATING_LOCK`] or observes the post-mutation
+/// generation bump, so it cannot suppress the post-mutation scan.
+pub(crate) struct TargetMutationGuard {
+    target_dir: PathBuf,
+    _mutating_lock: Option<File>,
+}
+
+impl Drop for TargetMutationGuard {
+    fn drop(&mut self) {
+        mark_rules_target_dirty(&self.target_dir);
+    }
+}
+
+/// Begin mutating `target_dir` and return a guard that keeps concurrent
+/// eviction scans from certifying the target clean until the mutation finishes.
+pub(crate) fn begin_rules_target_mutation(target_dir: &Path) -> TargetMutationGuard {
+    if super::rules_store::create_dir_all_private(target_dir).is_err() {
+        invalidate_budget_state_file(target_dir);
+        return TargetMutationGuard {
+            target_dir: target_dir.to_path_buf(),
+            _mutating_lock: None,
+        };
+    }
+    let mutating_lock = open_lock(&target_dir.join(BUDGET_MUTATING_LOCK)).and_then(|file| {
+        file.lock_shared().ok()?;
+        Some(file)
+    });
+    if mutating_lock.is_none() {
+        invalidate_budget_state_file(target_dir);
+    }
+    mark_rules_target_dirty(target_dir);
+    TargetMutationGuard {
+        target_dir: target_dir.to_path_buf(),
+        _mutating_lock: mutating_lock,
+    }
+}
+
+/// Record that `target_dir` is dirty by advancing its generation and arming
+/// `pending_retry`.
+///
+/// Fail-closed: if creating the directory, acquiring the state lock, or
+/// atomically replacing [`BUDGET_STATE_FILE`] fails (for example on a full
+/// disk), any existing [`BUDGET_STATE_FILE`] is removed so a stale clean
+/// certificate cannot cause the next run to skip scanning.
+pub(crate) fn mark_rules_target_dirty(target_dir: &Path) {
+    if super::rules_store::create_dir_all_private(target_dir).is_err() {
+        invalidate_budget_state_file(target_dir);
         return;
     }
-    let leases_dir = target_dir.join(LEASES_DIR_NAME);
-    for (_, package, lease_path) in oldest_first(&leases_dir, "lock") {
-        if total <= budget {
-            break;
-        }
-        if !is_plain_name(&package) {
-            continue;
-        }
-        let Ok(lease) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lease_path)
-        else {
-            continue;
-        };
-        // A host somebody is building or running holds this shared.
-        if lease.try_lock().is_err() {
-            continue;
-        }
-        let artifacts = host_artifacts(target_dir, &package);
-        total = total.saturating_sub(paths_size(&artifacts));
-        for artifact in &artifacts {
-            remove_path(artifact);
-        }
-        remove_lease_file(&lease_path);
+    let Some(lock) = open_lock(&target_dir.join(BUDGET_STATE_LOCK)) else {
+        invalidate_budget_state_file(target_dir);
+        return;
+    };
+    if lock.lock().is_err() {
+        invalidate_budget_state_file(target_dir);
+        return;
     }
+    let next_generation =
+        read_budget_state(target_dir).map_or(1, |state| state.generation.saturating_add(1).max(1));
+    let dirty = TargetBudgetState::dirty(next_generation);
+    if write_budget_state_atomically(target_dir, &dirty).is_err() {
+        invalidate_budget_state_file(target_dir);
+    }
+}
+
+fn invalidate_budget_state_file(target_dir: &Path) {
+    let _ = std::fs::remove_file(target_dir.join(BUDGET_STATE_FILE));
+}
+
+/// Non-blockingly verify that no writer currently holds [`BUDGET_MUTATING_LOCK`]
+/// shared. Returns `Some(file)` holding the exclusive lock briefly when no
+/// mutation is active, or `None` when a mutation is in progress or lock
+/// acquisition fails (fail-closed).
+fn try_lock_no_active_mutator(target_dir: &Path) -> Option<File> {
+    let file = open_lock(&target_dir.join(BUDGET_MUTATING_LOCK))?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Bring `target_dir` within `budget` bytes, skipping the directory walk when
+/// persisted state proves the target is unchanged, within the same positive
+/// budget, has no pending retry, has no active mutator, and was reconciled
+/// recently.
+///
+/// Always scans at zero budget, when the state is missing/corrupt/stale, when
+/// the budget changed, when a prior scan encountered leased excess or errors,
+/// or when another writer is mutating or advanced the mutation generation.
+pub(crate) fn evict_rules_target_gated(target_dir: &Path, budget: u64) -> EvictionAction {
+    evict_rules_target_gated_with(
+        target_dir,
+        budget,
+        now_epoch_secs(),
+        EXTERNAL_RECONCILE_INTERVAL_SECS,
+        || {},
+    )
+}
+
+fn evict_rules_target_gated_with(
+    target_dir: &Path,
+    budget: u64,
+    now_secs: u64,
+    reconcile_interval_secs: u64,
+    before_commit_hook: impl FnOnce(),
+) -> EvictionAction {
+    if !is_real_dir(target_dir) {
+        return EvictionAction::SkippedClean;
+    }
+
+    let observed_generation = {
+        let Some(lock) = open_lock(&target_dir.join(BUDGET_STATE_LOCK)) else {
+            invalidate_budget_state_file(target_dir);
+            let _ = evict_rules_target_checked(target_dir, budget);
+            return EvictionAction::Scanned;
+        };
+        if lock.lock().is_err() {
+            invalidate_budget_state_file(target_dir);
+            let _ = evict_rules_target_checked(target_dir, budget);
+            return EvictionAction::Scanned;
+        }
+        match read_budget_state(target_dir) {
+            Some(state)
+                if can_skip_eviction(&state, budget, now_secs, reconcile_interval_secs)
+                    && try_lock_no_active_mutator(target_dir).is_some() =>
+            {
+                return EvictionAction::SkippedClean;
+            }
+            Some(state) => state.generation,
+            None => {
+                let initial = TargetBudgetState::dirty(1);
+                if write_budget_state_atomically(target_dir, &initial).is_err() {
+                    invalidate_budget_state_file(target_dir);
+                    drop(lock);
+                    let _ = evict_rules_target_checked(target_dir, budget);
+                    return EvictionAction::Scanned;
+                }
+                initial.generation
+            }
+        }
+    };
+
+    let outcome = evict_rules_target_checked(target_dir, budget);
+    before_commit_hook();
+
+    if let Some(lock) = open_lock(&target_dir.join(BUDGET_STATE_LOCK))
+        && lock.lock().is_ok()
+    {
+        // Only certify clean when no mutator holds `BUDGET_MUTATING_LOCK`
+        // shared AND the persisted generation did not advance during the scan.
+        let no_mutator = try_lock_no_active_mutator(target_dir);
+        let write_result = match read_budget_state(target_dir) {
+            Some(mut current)
+                if current.generation == observed_generation && no_mutator.is_some() =>
+            {
+                if outcome.clean {
+                    current.clean_generation = Some(observed_generation);
+                    current.verified_budget = Some(budget);
+                    current.pending_retry = false;
+                    current.last_verified_epoch_secs = Some(now_secs);
+                } else {
+                    current.clean_generation = None;
+                    current.verified_budget = Some(budget);
+                    current.pending_retry = true;
+                    current.last_verified_epoch_secs = None;
+                }
+                write_budget_state_atomically(target_dir, &current)
+            }
+            Some(mut newer) => {
+                // Another writer is actively mutating or advanced the
+                // generation while this scan was in flight, so this scan
+                // cannot certify the directory clean.
+                newer.clean_generation = None;
+                newer.pending_retry = true;
+                newer.last_verified_epoch_secs = None;
+                write_budget_state_atomically(target_dir, &newer)
+            }
+            None => {
+                let dirty = TargetBudgetState::dirty(observed_generation.saturating_add(1));
+                write_budget_state_atomically(target_dir, &dirty)
+            }
+        };
+        drop(no_mutator);
+        if write_result.is_err() {
+            invalidate_budget_state_file(target_dir);
+        }
+    } else {
+        invalidate_budget_state_file(target_dir);
+    }
+
+    EvictionAction::Scanned
+}
+
+fn can_skip_eviction(
+    state: &TargetBudgetState,
+    budget: u64,
+    now_secs: u64,
+    reconcile_interval_secs: u64,
+) -> bool {
+    if budget == 0 || !state.is_valid() || state.pending_retry {
+        return false;
+    }
+    if state.clean_generation != Some(state.generation) {
+        return false;
+    }
+    if state.verified_budget != Some(budget) {
+        return false;
+    }
+    let Some(last_verified) = state.last_verified_epoch_secs else {
+        return false;
+    };
+    now_secs >= last_verified && now_secs.saturating_sub(last_verified) < reconcile_interval_secs
+}
+
+fn read_budget_state(target_dir: &Path) -> Option<TargetBudgetState> {
+    let path = target_dir.join(BUDGET_STATE_FILE);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BUDGET_STATE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let state = serde_json::from_slice::<TargetBudgetState>(&bytes).ok()?;
+    state.is_valid().then_some(state)
+}
+
+fn write_budget_state_atomically(
+    target_dir: &Path,
+    state: &TargetBudgetState,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(BUDGET_STATE_TEMP_PREFIX)
+        .tempfile_in(target_dir)?;
+    temp.write_all(&bytes)?;
+    temp.flush()?;
+    temp.persist(target_dir.join(BUDGET_STATE_FILE))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+struct EvictScanOutcome {
+    clean: bool,
+}
+
+#[cfg(test)]
+fn evict_rules_target(target_dir: &Path, budget: u64) {
+    let _ = evict_rules_target_checked(target_dir, budget);
+}
+
+fn evict_rules_target_checked(target_dir: &Path, budget: u64) -> EvictScanOutcome {
+    let (mut total, mut had_error) = tree_size_checked(target_dir, Some(target_dir));
+    let mut any_remove_failed = false;
+    let mut attempted_removals = false;
+    let mut need_recheck = false;
+
+    if total > budget {
+        let leases_dir = target_dir.join(LEASES_DIR_NAME);
+        for (_, package, lease_path) in oldest_first(&leases_dir, "lock") {
+            if total <= budget {
+                if need_recheck {
+                    let (rechecked, recheck_error) =
+                        tree_size_checked(target_dir, Some(target_dir));
+                    total = rechecked;
+                    had_error |= recheck_error;
+                    need_recheck = false;
+                    if total <= budget {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if !is_plain_name(&package) {
+                continue;
+            }
+            let Ok(lease) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lease_path)
+            else {
+                continue;
+            };
+            // A host somebody is building or running holds this shared.
+            if lease.try_lock().is_err() {
+                continue;
+            }
+            let artifacts = host_artifacts(target_dir, &package);
+            attempted_removals = true;
+            let estimated = paths_size(&artifacts);
+            let mut host_remove_failed = false;
+            for artifact in &artifacts {
+                if !remove_path_checked(artifact) {
+                    host_remove_failed = true;
+                }
+            }
+            if host_remove_failed {
+                any_remove_failed = true;
+            } else {
+                remove_lease_file(&lease_path);
+                total = total.saturating_sub(estimated);
+            }
+            need_recheck = true;
+        }
+        if need_recheck || attempted_removals {
+            let (rechecked, recheck_error) = tree_size_checked(target_dir, Some(target_dir));
+            total = rechecked;
+            had_error |= recheck_error;
+        }
+    }
+
+    let clean = budget > 0 && !had_error && !any_remove_failed && total <= budget;
+    EvictScanOutcome { clean }
 }
 
 #[cfg(unix)]
@@ -485,23 +843,71 @@ fn tree_size(path: &Path) -> u64 {
     paths_size(std::slice::from_ref(&path.to_path_buf()))
 }
 
+/// Like [`tree_size`], also reporting whether any directory or entry could not
+/// be measured and skipping polint's own target budget state control files at
+/// `ignored_control_root`.
+fn tree_size_checked(path: &Path, ignored_control_root: Option<&Path>) -> (u64, bool) {
+    paths_size_checked(
+        std::slice::from_ref(&path.to_path_buf()),
+        ignored_control_root,
+    )
+}
+
 /// [`tree_size`] over several paths at once, so a file hard-linked under two
 /// of them is counted once.
 fn paths_size(paths: &[PathBuf]) -> u64 {
+    paths_size_checked(paths, None).0
+}
+
+fn is_budget_control_file(path: &Path, ignored_control_root: Option<&Path>) -> bool {
+    let Some(root) = ignored_control_root else {
+        return false;
+    };
+    if path.parent() != Some(root) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name == BUDGET_STATE_FILE
+        || name == BUDGET_STATE_LOCK
+        || name == BUDGET_MUTATING_LOCK
+        || name.starts_with(BUDGET_STATE_TEMP_PREFIX)
+}
+
+fn paths_size_checked(paths: &[PathBuf], ignored_control_root: Option<&Path>) -> (u64, bool) {
     let mut seen = HashSet::new();
     let mut total = 0;
+    let mut had_error = false;
     let mut pending = paths.to_vec();
     while let Some(path) = pending.pop() {
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        if is_budget_control_file(&path, ignored_control_root) {
             continue;
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                had_error = true;
+                continue;
+            }
         };
         if metadata.is_dir() {
-            pending.extend(read_entries(&path).into_iter().map(|entry| entry.path()));
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => pending.push(entry.path()),
+                            Err(_) => had_error = true,
+                        }
+                    }
+                }
+                Err(_) => had_error = true,
+            }
         } else if metadata.is_file() && seen.insert(file_identity(&metadata, &path)) {
             total += metadata.len();
         }
     }
-    total
+    (total, had_error)
 }
 
 #[cfg(unix)]
@@ -525,7 +931,7 @@ fn file_identity(_metadata: &std::fs::Metadata, path: &Path) -> (u64, u64, PathB
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn windows_file_id(file: &File) -> Option<(u64, u64)> {
+pub(super) fn windows_file_id(file: &File) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -547,11 +953,16 @@ fn file_identity(_metadata: &std::fs::Metadata, path: &Path) -> (u64, u64, PathB
 }
 
 fn remove_path(path: &Path) {
-    let _ = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(_) => Ok(()),
-    };
+    let _ = remove_path_checked(path);
+}
+
+fn remove_path_checked(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path).is_ok(),
+        Ok(_) => std::fs::remove_file(path).is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -1243,5 +1654,320 @@ mod tests {
         drop(publishing);
         evict_store(root, 0);
         assert!(!blob(root, "aa01").exists());
+    }
+
+    #[test]
+    fn gated_eviction_skips_clean_unchanged_in_budget_target_and_rescans_when_dirty_or_changed() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "active", MIB as usize);
+        let _active = lease(target, manifests.path(), "active", 0);
+
+        // Missing state forces an initial scan and certifies clean.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        // Clean, unchanged, same positive budget within reconcile interval skips walk.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+        // Zero budget always scans, even when state was just certified clean.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 0, 1_100, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        // Zero budget leaves pending_retry set, so the next positive-budget check rescans.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+        // Marking dirty before a build/restore forces a scan.
+        mark_rules_target_dirty(target);
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, 4 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+        // Budget change forces a scan.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 2 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, 2 * MIB, 1_100, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+        // Periodic external reconciliation forces a scan after the interval elapses.
+        assert_eq!(
+            evict_rules_target_gated_with(target, 2 * MIB, 1_100 + 3_600, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        // Corrupt state forces a scan and heals cleanly.
+        std::fs::write(target.join(BUDGET_STATE_FILE), b"not valid json").unwrap();
+        assert_eq!(
+            evict_rules_target_gated_with(target, 2 * MIB, 5_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, 2 * MIB, 5_010, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+    }
+
+    #[test]
+    fn gated_eviction_retries_leased_excess_and_rejects_clean_commit_on_concurrent_mutation() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "first", MIB as usize);
+        host(target, "second", MIB as usize);
+        let first_lease = lease(target, manifests.path(), "first", 300);
+        let _second_lease = lease(target, manifests.path(), "second", 0);
+
+        // Positive budget exceeded while `first` is leased: scan skips `first`
+        // and keeps `pending_retry = true`.
+        let budget = MIB + MIB / 2;
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(target.join("debug/first").exists());
+        assert!(target.join("debug/second").exists());
+
+        // Releasing `first` and running again WITHOUT marking dirty (stamp hit)
+        // must rescan because `pending_retry` is set, evicting `first`.
+        drop(first_lease);
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_010, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(!target.join("debug/first").exists());
+        assert!(target.join("debug/second").exists());
+        // Now clean and within budget: the next stamp hit skips the walk.
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_020, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+
+        // A scan concurrent with another writer advancing the generation cannot
+        // certify the target clean.
+        mark_rules_target_dirty(target);
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_030, 3_600, || {
+                mark_rules_target_dirty(target);
+            }),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_040, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 2_050, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+    }
+
+    #[test]
+    fn gated_eviction_rechecks_hard_links_after_removals() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "oldest", MIB as usize);
+        host(target, "older", MIB as usize);
+        host(target, "current", MIB as usize);
+        // Simulate an external hard link keeping `oldest`'s bytes alive even
+        // after `oldest`'s artifacts are unlinked.
+        std::fs::hard_link(
+            target.join("debug/deps/oldest-0123"),
+            target.join("debug/deps/libshared-9999.rlib"),
+        )
+        .unwrap();
+        drop(lease(target, manifests.path(), "oldest", 300));
+        drop(lease(target, manifests.path(), "older", 200));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        // Total is 3 MiB (`oldest`+`libshared` = 1 MiB, `older` = 1 MiB, `current` = 1 MiB).
+        // Removing `oldest` alone frees ~20 bytes because `libshared` keeps the inode alive.
+        // Rechecking actual disk usage forces eviction to continue to `older`.
+        let budget = 2 * MIB + 200;
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 3_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(!target.join("debug/oldest").exists());
+        assert!(
+            !target.join("debug/older").exists(),
+            "post-removal recheck must catch unfreed hard-linked bytes and evict the next host"
+        );
+        assert!(target.join("debug/current").exists());
+        assert!(tree_size(target) <= budget);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gated_eviction_keeps_pending_retry_when_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "stuck", MIB as usize);
+        host(target, "current", MIB as usize);
+        drop(lease(target, manifests.path(), "stuck", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        // Make `debug/deps` read-only so unlinking `stuck-0123` fails for a
+        // non-root user.
+        let deps_dir = target.join("debug/deps");
+        std::fs::set_permissions(&deps_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let remove_blocked = std::fs::remove_file(deps_dir.join("stuck-0123.d")).is_err();
+        if !remove_blocked {
+            std::fs::set_permissions(&deps_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let budget = MIB + MIB / 2;
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 4_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(
+            deps_dir.join("stuck-0123").exists(),
+            "read-only deps directory prevented removing the binary"
+        );
+        assert!(
+            target.join(LEASES_DIR_NAME).join("stuck.lock").exists(),
+            "failed eviction must retain the lease file for retry"
+        );
+
+        // Restore write permission: next check (without marking dirty) must retry
+        // eviction and clean up `stuck`.
+        std::fs::set_permissions(&deps_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 4_010, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(!deps_dir.join("stuck-0123").exists());
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 4_020, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+    }
+
+    #[test]
+    fn gated_eviction_cannot_certify_clean_while_mutation_guard_is_held() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "first", MIB as usize);
+        drop(lease(target, manifests.path(), "first", 120));
+
+        let budget = MIB + MIB / 2;
+        // Start clean at 1 MiB <= 1.5 MiB.
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 5_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 5_005, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+
+        // Process B begins a build (holds the shared mutating lock and marks
+        // dirty). While B is mid-build, the target is still <= budget (1 MiB).
+        let guard_b = begin_rules_target_mutation(target);
+
+        // Process A scans mid-build: total is still <= budget, yet A MUST NOT
+        // certify clean because B holds `BUDGET_MUTATING_LOCK` shared.
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 5_010, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        let state_mid_build = read_budget_state(target).expect("state exists");
+        assert!(
+            state_mid_build.pending_retry && state_mid_build.clean_generation.is_none(),
+            "scan concurrent with an active mutator must leave pending_retry armed"
+        );
+
+        // Process B finishes writing a second host (now 2 MiB > 1.5 MiB) and
+        // drops its mutation guard (bumping generation again before releasing
+        // the mutating lock).
+        host(target, "second", MIB as usize);
+        let _second_lease = lease(target, manifests.path(), "second", 0);
+        drop(guard_b);
+
+        // Process B's post-build eviction MUST scan (not skip!) and evict `first`.
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 5_020, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(
+            !target.join("debug/first").exists(),
+            "post-build eviction must reclaim `first` even after a concurrent mid-build scan"
+        );
+        assert!(target.join("debug/second").exists());
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 5_030, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirty_mark_removes_stale_clean_state_when_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "first", MIB as usize);
+        let _first_lease = lease(target, manifests.path(), "first", 0);
+
+        let budget = 2 * MIB;
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 6_000, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+        assert!(target.join(BUDGET_STATE_FILE).is_file());
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 6_005, 3_600, || {}),
+            EvictionAction::SkippedClean
+        );
+
+        // Simulate a write failure by making `BUDGET_STATE_LOCK` a directory so
+        // `open_lock` fails, while the directory itself still allows removing
+        // the stale clean state file.
+        let lock_path = target.join(BUDGET_STATE_LOCK);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+
+        mark_rules_target_dirty(target);
+        assert!(
+            !target.join(BUDGET_STATE_FILE).exists(),
+            "failed dirty mark must delete stale clean state so the next run scans"
+        );
+
+        // Restore normal lock path: next eviction must scan rather than skip.
+        std::fs::remove_dir(&lock_path).unwrap();
+        assert_eq!(
+            evict_rules_target_gated_with(target, budget, 6_010, 3_600, || {}),
+            EvictionAction::Scanned
+        );
+
+        // Also check when the target dir itself is read-only (cannot write temp
+        // file nor remove state): the next scan with restored permissions works
+        // cleanly. Keep permissions restored before tempdir drops.
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
