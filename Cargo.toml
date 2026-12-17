@@ -46,7 +46,7 @@ assert_cmd = "2.2.1"
 clap = { version = "4.6.1", features = ["derive"] }
 cc = "1.2"
 foldhash = "0.2.0"
-globset = { version = "0.4.18", default-features = false }
+globset = "0.4.18"
 ignore = "0.4.25"
 insta = { version = "1.47.2", default-features = false }
 json-strip-comments = "3.1.1"
@@ -79,7 +79,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.18"
 toml = { version = "1.1.2", default-features = false, features = ["std", "serde"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi", "smallvec"] }
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tree-sitter = "=0.26.8"
 windows-sys = "0.61.2"
 
