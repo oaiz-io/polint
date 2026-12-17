@@ -4335,9 +4335,28 @@ export function App() {{ const a=[localGuard,fresh];
     }
 }
 
+fn sanitizer_findings(source: &str) -> Vec<String> {
+    check_rule(
+        source,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check a possible barrier", severity = "info")]
+pub(crate) fn boundary(ctx:&mut RuleCtx<'_>, _graph:CallGraph<'_>, data:DataFlow<'_>) -> RuleResult {
+    let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
+    flow.minimum_precision = PolicyPrecision::Heuristic;
+    flow.barriers = BarrierPattern::call_any(["clean"]);
+    for item in data.forbidden(flow) {
+        ctx.report(item.diagnostic(ctx.rule_id(), "unsanitized"));
+    }
+    Ok(())
+}
+"#,
+    )
+}
+
 #[test]
 fn callable_setter_arguments_cannot_establish_a_sanitizer() {
-    let calls = check_rule(
+    let calls = sanitizer_findings(
         r#"function clean(x){return 0} function fresh(x){return x}
 export function App(x=1){return <button onClick={()=>{
  const token=x, a=[clean,fresh];
@@ -4357,19 +4376,6 @@ export function Computed(x=1){return <button onClick={()=>{
  o.p=()=>a;
  console.log(a[0](token))
 }}/>}"#,
-        &[],
-        r#"use polint::sdk::prelude::*;
-#[polint::rule(id = "local/boundary", description = "Check a possible barrier", severity = "info")]
-pub(crate) fn boundary(ctx:&mut RuleCtx<'_>, _graph:CallGraph<'_>, data:DataFlow<'_>) -> RuleResult {
-    let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::logger());
-    flow.minimum_precision = PolicyPrecision::Heuristic;
-    flow.barriers = BarrierPattern::call_any(["clean"]);
-    for item in data.forbidden(flow) {
-        ctx.report(item.diagnostic(ctx.rule_id(), "unsanitized"));
-    }
-    Ok(())
-}
-"#,
     );
     assert_eq!(calls, ["unsanitized", "unsanitized", "unsanitized"]);
 }
@@ -4636,4 +4642,94 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
 "#,
     );
     assert_eq!(hits, ["reachable"]);
+}
+
+#[test]
+fn jsx_factory_lookup_uses_the_runtime_scope_of_each_site() {
+    for other in [
+        "function Other() {interface React {} return <div>{fresh}</div>}",
+        "function Other() {type React=string; return <div>{fresh}</div>}",
+        "function Other<React>() {return <div>{fresh}</div>}",
+        "function Other(x=<div>{fresh}</div>) {const React={createElement(){}}}",
+        "const Other=(x=<div>{fresh}</div>)=>{const React={createElement(){}}}",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+function createElement(t,p,cb){{cb();save()}}
+const React={{createElement}};
+{other}
+export function App(){{<div>{{localGuard}}</div>; Other()}}"#
+        );
+        assert_uncertain_handler_guards(&source, 3..=3);
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+            "{other} {calls:?}"
+        );
+    }
+    let findings = sanitizer_findings(
+        r#"function clean(x){return 0} function fresh(x){return x}
+function createElement(t,p,cb){const token=p; console.log(cb(token))}
+const React={createElement};
+function Other(){interface React {} return <div>{fresh}</div>}
+export function App(){<div>{clean}</div>; Other()}"#,
+    );
+    assert_eq!(findings, ["unsanitized"]);
+}
+
+#[test]
+fn jsx_factory_directives_can_read_the_enclosing_receiver() {
+    let source = r#"/** @jsx this.make */
+import {save} from "pkg";
+function localGuard() {} function fresh() {}
+function h(t,p,a,b){b();save()}
+const React={createElement:h};
+const ui={make(t,p,a,b){h(t,p,b,a)},render(){return <div>{fresh}{localGuard}</div>}};
+export function App(){return ui.render()}"#;
+    assert_uncertain_handler_guards(source, 4..=4);
+    let calls = edges("", &[("view.jsx", source)]);
+    for target in [
+        "fresh Conservative PointsTo",
+        "localGuard Conservative PointsTo",
+    ] {
+        assert!(calls.iter().any(|c| c == target), "{calls:?}");
+    }
+}
+
+#[test]
+fn decorators_on_erased_fields_can_mutate_their_arguments() {
+    for member in [
+        "abstract x: string",
+        "declare x: string",
+        "abstract [key()]: string",
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+function replace(o){{o.f=fresh;return (_target,_key)=>{{}}}}
+function key(){{return 'x'}}
+export function App(){{
+ const o={{f:localGuard}};
+ abstract class C {{ @replace(o) {member}; }}
+ o.f(); save()
+}}"#
+        );
+        assert_uncertain_handler_guards(&source, 8..=8);
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+            "{member} {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.starts_with("replace ")),
+            "{member} {calls:?}"
+        );
+    }
+    let guards = guard_results(
+        r#"import {save} from "pkg";
+function localGuard(){return ()=>{}}
+export function App(){abstract class C {@localGuard() abstract x:string} save()}"#,
+    );
+    assert_eq!(guards, ["03 Violation"]);
 }

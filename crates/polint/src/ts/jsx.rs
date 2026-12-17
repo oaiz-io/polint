@@ -120,20 +120,53 @@ impl<'a> Runtime<'a> {
     }
 }
 
+pub(super) enum Binding {
+    Receiver,
+    Local(oxc_semantic::SymbolId),
+}
+
 pub(super) fn binding(
     path: &str,
     scoping: &oxc_semantic::Scoping,
     nodes: &oxc_semantic::AstNodes<'_>,
     node: oxc_semantic::NodeId,
-) -> Option<oxc_semantic::SymbolId> {
+) -> Option<Binding> {
+    use oxc_ast::AstKind;
+    use oxc_span::GetSpan;
+
     let name = path.split('.').next()?;
-    let scope = nodes.get_node(node).scope_id();
-    let symbol = scoping.find_binding(scope, name.into())?;
-    let flags = scoping.symbol_flags(symbol);
-    if !flags.is_value() || flags.is_ambient() || flags.is_type_import() {
-        return None;
+    if name == "this" {
+        return Some(Binding::Receiver);
     }
-    // A package specifier can resolve to a local factory via tsconfig.
-    // The solver distinguishes external runtimes after module resolution.
-    Some(symbol)
+    let site = nodes.get_node(node);
+    // The transform inserts a value reference. Type declarations have no
+    // runtime binding, and parameter defaults run outside the body scope.
+    for scope in scoping.scope_ancestors(site.scope_id()) {
+        let Some(symbol) = scoping.get_binding(scope, name.into()) else {
+            continue;
+        };
+        let flags = scoping.symbol_flags(symbol);
+        if !flags.is_value() || flags.is_ambient() || flags.is_type_import() {
+            continue;
+        }
+        let declaration = scoping.symbol_span(symbol);
+        let hidden = match nodes.kind(scoping.get_node_id(scope)) {
+            AstKind::Function(f) => {
+                super::in_parameter_decorator(f, site.span())
+                    || (f.params.span.contains_inclusive(site.span())
+                        && f.body
+                            .as_ref()
+                            .is_some_and(|body| body.span.contains_inclusive(declaration)))
+            }
+            AstKind::ArrowFunctionExpression(f) => {
+                f.params.span.contains_inclusive(site.span())
+                    && f.body.span.contains_inclusive(declaration)
+            }
+            _ => false,
+        };
+        if !hidden {
+            return Some(Binding::Local(symbol));
+        }
+    }
+    None
 }

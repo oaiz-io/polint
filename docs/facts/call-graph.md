@@ -295,6 +295,9 @@ Classic transforms differ in how they recognize JSX directives. The graph
 keeps the default factory and named alternatives from line and block
 comments anywhere in the file. Babel can use a directive after an import
 or after the JSX itself. TypeScript reads leading comments only.
+A factory such as `this.make` uses the enclosing receiver. Lookup skips
+type-only names. A default parameter can use an outer factory even if
+the function body declares a local factory with the same name.
 
 Ordinary indentation between lines is ignored and a space on the same
 line is a text child. Unicode whitespace and character references can
@@ -360,6 +363,10 @@ last operand, `m.f`, run with `this` undefined.
 Computed class keys and decorators evaluate `super` against the enclosing
 method. A member body uses the class it belongs to. Functions passed to a
 decorator or created in a computed key own the calls inside those functions.
+Legacy TypeScript can emit a decorator expression and its computed key on
+an abstract or declared field even when the field itself disappears. Those
+expressions can mutate their inputs. A guard inside them cannot establish
+coverage for a later call because another transform can omit them.
 
 A class decorator can replace the constructor. A call such as `new Alias()`
 can therefore list the original decorated class as a conservative candidate

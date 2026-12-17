@@ -183,7 +183,6 @@ fn visit_class_definition_expressions<'a, 'ast>(
     class: &'a oxc_ast::ast::Class<'ast>,
     mut visit: impl FnMut(&'a oxc_ast::ast::Expression<'ast>),
 ) {
-    use oxc_ast::ast::ClassElement;
     for decorator in &class.decorators {
         visit(&decorator.expression);
     }
@@ -191,25 +190,36 @@ fn visit_class_definition_expressions<'a, 'ast>(
         visit(parent);
     }
     for member in &class.body.body {
-        if erased_class_member(member) {
-            continue;
-        }
-        let (key, computed, decorators) = match member {
-            ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
-            ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
-            ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
-            _ => continue,
-        };
-        for d in decorators {
+        visit_member_definition_expressions(member, &mut visit);
+    }
+}
+
+/// Legacy emit can retain decorators and the key used to apply them
+/// even if the corresponding member has no runtime definition.
+#[cfg(feature = "lang-typescript")]
+fn visit_member_definition_expressions<'a, 'ast>(
+    member: &'a oxc_ast::ast::ClassElement<'ast>,
+    mut visit: impl FnMut(&'a oxc_ast::ast::Expression<'ast>),
+) {
+    use oxc_ast::ast::ClassElement;
+    if erased_class_member(member) && !member.has_decorator() {
+        return;
+    }
+    let (key, computed, decorators) = match member {
+        ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
+        ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
+        ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
+        _ => return,
+    };
+    for d in decorators {
+        visit(&d.expression);
+    }
+    if computed && let Some(expr) = key.as_expression() {
+        visit(expr);
+    }
+    if let ClassElement::MethodDefinition(method) = member {
+        for d in parameter_decorators(&method.value.params) {
             visit(&d.expression);
-        }
-        if computed && let Some(expr) = key.as_expression() {
-            visit(expr);
-        }
-        if let ClassElement::MethodDefinition(method) = member {
-            for d in parameter_decorators(&method.value.params) {
-                visit(&d.expression);
-            }
         }
     }
 }

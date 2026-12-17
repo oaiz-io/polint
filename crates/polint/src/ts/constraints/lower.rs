@@ -877,6 +877,11 @@ impl Lowerer<'_> {
         let mut explicit = false;
         for element in &class.body.body {
             if crate::ts::erased_class_member(element) {
+                crate::ts::visit_member_definition_expressions(element, |expr| {
+                    let result = self.expression(expr);
+                    self.sink(result);
+                    self.rewrite(if element.r#static() { value } else { prototype });
+                });
                 continue;
             }
             match element {

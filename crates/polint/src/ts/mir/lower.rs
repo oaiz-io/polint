@@ -3408,18 +3408,16 @@ impl<'source> FunctionLowering<'source> {
         }
         let mut steps = Vec::new();
         for d in &class.decorators {
-            steps.push((Phase::ClassDecorator, Some(&d.expression)));
+            steps.push((Phase::ClassDecorator, Some(&d.expression), false));
         }
         if let Some(parent) = &class.super_class {
-            steps.push((Phase::Definition, Some(parent)));
+            steps.push((Phase::Definition, Some(parent), false));
         }
         let mut legacy = false;
         let mut static_work = false;
         for member in &class.body.body {
-            if crate::ts::erased_class_member(member) {
-                // Some legacy emit modes retain decorators on ambient
-                // fields. Their effects can throw but cannot prove a call.
-                static_work |= member.has_decorator();
+            let optional = crate::ts::erased_class_member(member);
+            if optional && !member.has_decorator() {
                 continue;
             }
             let (key, computed, decorators) = match member {
@@ -3448,22 +3446,22 @@ impl<'source> FunctionLowering<'source> {
                 Phase::InstanceDecorator(member.span().start)
             };
             for d in decorators {
-                steps.push((phase, Some(&d.expression)));
+                steps.push((phase, Some(&d.expression), optional));
             }
             if let ClassElement::MethodDefinition(m) = member {
                 for d in crate::ts::parameter_decorators(&m.value.params) {
                     legacy = true;
-                    steps.push((phase, Some(&d.expression)));
+                    steps.push((phase, Some(&d.expression), optional));
                 }
             }
             if computed && let Some(expr) = key.as_expression() {
-                steps.push((Phase::Definition, Some(expr)));
+                steps.push((Phase::Definition, Some(expr), optional));
             }
         }
         // Static initializers have their own call-site owners. Their
         // failures can unwind this scope after all computed keys.
         if static_work {
-            steps.push((Phase::Definition, None));
+            steps.push((Phase::Definition, None, false));
         }
 
         // Parameter decorators require legacy emit. Otherwise the compiler
@@ -3472,8 +3470,8 @@ impl<'source> FunctionLowering<'source> {
         // extra walks, but neither order alone can prove dominance.
         let mut boundaries = Vec::new();
         if legacy {
-            steps.sort_by_key(|&(phase, _)| phase);
-        } else if !steps.is_sorted_by_key(|&(phase, _)| phase) {
+            steps.sort_by_key(|&(phase, ..)| phase);
+        } else if !steps.is_sorted_by_key(|&(phase, ..)| phase) {
             let mut order = (0..steps.len()).collect::<Vec<_>>();
             order.sort_by_key(|&index| steps[index].0);
             boundaries = self.alternate_order(order);
@@ -3482,23 +3480,44 @@ impl<'source> FunctionLowering<'source> {
         for index in 0..=steps.len() {
             let step = steps.get(index);
             let span = match step {
-                Some((_, Some(expr))) => expr.span(),
-                Some((_, None)) => class.span,
+                Some((_, Some(expr), _)) => expr.span(),
+                Some((_, None, _)) => class.span,
                 None => oxc_span::Span::empty(class.span.end),
             };
             if let Some(boundary) = boundaries.get(index) {
-                self.order_boundary(interner, operations, span, boundary);
+                // The choice of evaluation order, optional emission and
+                // the expression itself can each introduce a branch.
+                // Anchor the two synthetic decisions at opposite ends.
+                self.order_boundary(
+                    interner,
+                    operations,
+                    oxc_span::Span::empty(span.start),
+                    boundary,
+                );
             }
-            let Some((phase, expression)) = step else {
+            let Some((phase, expression, optional)) = step else {
                 break;
             };
             if let Some(expr) = expression {
+                let skip = optional.then(|| {
+                    let done = self.control.label();
+                    self.push_branch(
+                        interner,
+                        operations,
+                        oxc_span::Span::empty(span.end),
+                        ControlShape::Guard(done),
+                    );
+                    done
+                });
                 self.lower_expression(interner, expr, places, operations, unsupported, false);
+                if let Some(done) = skip {
+                    self.step(interner, operations, span, Step::Label(done));
+                }
             }
             // A decorator group evaluates all its expressions before any
             // application. A factory call itself can still throw earlier.
             if *phase == Phase::Definition
-                || steps.get(index + 1).is_none_or(|(next, _)| next != phase)
+                || steps.get(index + 1).is_none_or(|(next, ..)| next != phase)
             {
                 self.implicit_throw(interner, operations, span);
             }

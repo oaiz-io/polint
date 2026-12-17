@@ -84,8 +84,11 @@ impl Lowerer<'_> {
         node: oxc_semantic::NodeId,
         path: &str,
     ) -> Option<(FlowVar, Option<FlowVar>)> {
-        let symbol = crate::ts::jsx::binding(path, self.scoping, self.nodes, node)?;
-        let mut value = self.local(symbol);
+        use crate::ts::jsx::Binding;
+        let mut value = match crate::ts::jsx::binding(path, self.scoping, self.nodes, node)? {
+            Binding::Receiver => self.this(),
+            Binding::Local(symbol) => self.local(symbol),
+        };
         let mut receiver = None;
         for name in path.split('.').skip(1) {
             receiver = Some(value);
