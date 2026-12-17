@@ -12,6 +12,28 @@ impl BoundInputs {
         self.spread_from = Some(self.spread_from.map_or(start, |old| old.min(start)));
     }
 
+    /// Each source and position comes from a finite chain of bind sites.
+    /// Joining their alternatives also terminates for recursive dispatch.
+    fn include(&mut self, other: Self) -> bool {
+        let old_spread = self.spread_from;
+        if let Some(start) = other.spread_from {
+            self.spread(start);
+        }
+        let mut changed = self.spread_from != old_spread;
+        for (index, sources) in other.positions.into_iter().enumerate() {
+            if index == self.positions.len() {
+                self.positions.push(sources);
+                changed = true;
+            } else {
+                let position = &mut self.positions[index];
+                let count = position.len();
+                position.extend(sources);
+                changed |= position.len() != count;
+            }
+        }
+        changed
+    }
+
     fn add(&mut self, start: usize, file: usize, args: &[FlowVar], spread: Option<usize>) {
         if let Some(offset) = spread {
             self.spread(start + offset);
@@ -100,56 +122,80 @@ impl Solve<'_> {
         request_target: impl Fn(usize, u32) -> Option<usize>,
     ) -> Vec<Described> {
         let (files, substitutions) = (self.files, self.substitutions);
-        let mut descriptions = self.finish();
+        let descriptions = self.finish();
         if descriptions.iter().all(|d| d.bound_inputs.is_empty()) {
             return descriptions;
         }
-        let mut solve = Self::new(files, substitutions);
-        solve.seed(has_node, request_target);
-        for (file, description) in descriptions.iter().enumerate() {
-            for (&index, inputs) in &description.bound_inputs {
-                let callee = files[file].calls[index].callee;
-                let node = solve.index[&(Self::var_file(file, callee), callee)];
-                let mut arguments = Vec::new();
-                for sources in &inputs.positions {
-                    let mut nodes = sources.iter().map(|source| solve.index[source]);
-                    let first = nodes.next().expect("each argument has a source");
-                    if nodes.len() == 0 {
-                        arguments.push(first);
-                    } else {
-                        let sources = nodes.collect::<Vec<_>>();
-                        let joint = solve.node(None);
-                        solve.edge(first, joint);
-                        for src in sources {
-                            solve.edge(src, joint);
+        // A captured callback can itself be a bound dispatcher. Rebuild
+        // parameter links until no further argument sources appear.
+        let mut recovered: Vec<_> = descriptions
+            .into_iter()
+            .map(|description| description.bound_inputs)
+            .collect();
+        let mut result = loop {
+            let mut solve = Self::new(files, substitutions);
+            solve.seed(&has_node, &request_target);
+            for (file, bindings) in recovered.iter().enumerate() {
+                for (&index, inputs) in bindings {
+                    let callee = files[file].calls[index].callee;
+                    let node = solve.index[&(Self::var_file(file, callee), callee)];
+                    let mut arguments = Vec::new();
+                    for sources in &inputs.positions {
+                        let mut nodes = sources.iter().map(|source| solve.index[source]);
+                        let first = nodes.next().expect("each argument has a source");
+                        if nodes.len() == 0 {
+                            arguments.push(first);
+                        } else {
+                            let sources = nodes.collect::<Vec<_>>();
+                            let joint = solve.node(None);
+                            solve.edge(first, joint);
+                            for src in sources {
+                                solve.edge(src, joint);
+                            }
+                            arguments.push(joint);
                         }
-                        arguments.push(joint);
+                    }
+                    if let Some(call) = solve.calls_by_callee[node]
+                        .iter_mut()
+                        .find(|call| call.origin == (file, index))
+                    {
+                        call.arguments = arguments;
+                        call.spread_from = inputs.spread_from;
                     }
                 }
-                if let Some(call) = solve.calls_by_callee[node]
-                    .iter_mut()
-                    .find(|call| call.origin == (file, index))
-                {
-                    call.arguments = arguments;
-                    call.spread_from = inputs.spread_from;
+            }
+            solve.run();
+            let mut result = solve.finish();
+            let mut changed = false;
+            for (file, description) in result.iter_mut().enumerate() {
+                let bindings = &mut recovered[file];
+                for (&index, inputs) in bindings.iter_mut() {
+                    if !description.bound_inputs.contains_key(&index) {
+                        // A former bound alternative can disappear after
+                        // parameter links change. Allow an ordinary call.
+                        let call = &files[file].calls[index];
+                        let mut written = BoundInputs::default();
+                        written.add(0, file, &call.arguments, call.spread_from);
+                        changed |= inputs.include(written);
+                    }
+                }
+                for (index, args) in std::mem::take(&mut description.bound_inputs) {
+                    changed |= bindings.entry(index).or_default().include(args);
                 }
             }
-        }
-        solve.run();
-        let mut result = solve.finish();
-        for (file, previous) in descriptions.iter_mut().enumerate() {
-            for sources in previous
-                .bound_inputs
-                .values()
-                .flat_map(|args| &args.positions)
-            {
+            if !changed {
+                break result;
+            }
+        };
+        for (file, bindings) in recovered.into_iter().enumerate() {
+            for sources in bindings.values().flat_map(|args| &args.positions) {
                 for &(origin, var) in sources {
                     if origin != file && origin != usize::MAX {
                         result[origin].capture_sources.insert(var);
                     }
                 }
             }
-            result[file].bound_inputs = std::mem::take(&mut previous.bound_inputs);
+            result[file].bound_inputs = bindings;
         }
         result
     }

@@ -4927,6 +4927,43 @@ export function make(f,v){return useCallback(f.bind(null,v),[])}"#,
 }
 
 #[test]
+fn captured_dispatchers_can_reveal_more_bound_calls() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+function guard(x){} function visit(x){} function other(x){} function unused(){}
+function send(f){const token=5;guard(token);f(token)}
+function sendBound(f){const token=5;guard(token);f(token)}
+function outer(g){g(other)}
+function middle(g){g(other)}
+function start(g){g(other)}
+export function App(){
+    const run=useCallback(outer.bind(null,send.bind(null,visit)),[]);
+    run(unused);
+    const inner=sendBound.bind(null,visit.bind(null,0));
+    const o={run:start.bind(null,middle.bind(null,inner))};
+    o.run(unused);
+}"#,
+        &[],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in [3, 4] {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = if line == 3 {
+            &["visit Covered", "visit flow"]
+        } else {
+            &["visit Unknown"]
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
 fn written_arguments_follow_the_whole_bound_prefix() {
     let report = check_report(
         r#"import {useCallback} from "react";

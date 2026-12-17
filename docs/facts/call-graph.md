@@ -491,10 +491,11 @@ solver can recover the arguments captured by each successive `bind`.
 It places written arguments after the full prefix, including literals.
 A stored spread leaves positions uncertain from the spread onward.
 If a chain of bindings branches or cycles, the solver keeps the values
-but can lose all positional precision. Repeating parameter binding with
-the recovered inputs can cost another solve. Unresolved callbacks and
-wrappers discovered only on that pass can still leave a target missing
-or give it the wrong arguments.
+but can lose all positional precision. A captured callback can itself be a bound
+dispatcher. The solver repeats parameter binding until it finds no new
+argument sources. Each newly discovered nesting level can cost another
+solve. Combining alternatives at a shared call can send extra values
+to a parameter, including values from an earlier pass.
 Both `f.call.bind(f)` and
 `Function.prototype.bind.call(f, null, x)` can produce a wrapper that
 reaches `f`. The graph can still miss a callback
