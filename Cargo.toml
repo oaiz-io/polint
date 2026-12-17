@@ -48,7 +48,7 @@ cc = "1.2"
 foldhash = "0.2.0"
 globset = "0.4.18"
 ignore = "0.4.25"
-insta = "1.47.2"
+insta = { version = "1.47.2", default-features = false }
 json-strip-comments = "3.1.1"
 libc = "0.2"
 # These versions are part of persistent cache identities. Keep them exact so a
@@ -62,13 +62,13 @@ oxc_parser = "=0.129.0"
 oxc_resolver = "=11.19.1"
 oxc_semantic = "=0.129.0"
 oxc_span = "=0.129.0"
-petgraph = "0.8.3"
-predicates = "3.1.4"
+petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
+predicates = { version = "3.1.4", default-features = false }
 proc-macro2 = "1.0.103"
-proptest = "1.11.0"
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 quote = "1.0.42"
 rayon = "1.12.0"
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
@@ -78,7 +78,7 @@ syn = { version = "2.0.111", features = ["derive", "parsing", "printing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.18"
 toml = { version = "1.1.2", default-features = false, features = ["std", "serde"] }
-tracing = "0.1.44"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tree-sitter = "=0.26.8"
 windows-sys = "0.61.2"
