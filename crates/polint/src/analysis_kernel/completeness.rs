@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::unknown_taxonomy::facts::{UnknownCategory, UnknownRow, UnknownRowInput};
 use crate::analysis_kernel::{AnalysisKernel, ProviderOutcome, ProviderOutcomeStatus};
-use crate::analysis_plan::AnalysisPlan;
+use crate::analysis_plan::{AnalysisPlan, PlannedRule};
 use crate::core::{
     AnalysisDb, CapabilityCompleteness, CapabilityCompletenessStatus, CapabilitySupportStatus,
     CapabilitySupportView, CompletenessView,
@@ -15,7 +15,6 @@ pub(super) fn view_from_run(
     outcomes: &[ProviderOutcome],
     diagnostics: &[Diagnostic],
 ) -> CompletenessView {
-    let rules_by_capability = direct_rules_by_capability(plan);
     let unknowns =
         crate::analysis::unknown_taxonomy::collect::all_unknowns_with_diagnostics(db, diagnostics);
     let outcomes_by_provider = outcomes
@@ -23,32 +22,45 @@ pub(super) fn view_from_run(
         .map(|outcome| (outcome.provider_id.as_str(), outcome))
         .collect::<BTreeMap<_, _>>();
 
-    let entries = rules_by_capability
-        .into_iter()
-        .map(|(capability, rules)| {
+    let mut grouped = BTreeMap::<
+        (String, u8, Option<String>),
+        (CapabilityCompletenessStatus, BTreeSet<String>),
+    >::new();
+    for rule in plan.rules() {
+        for capability in &rule.requested_capabilities {
             let (status, reason) =
-                capability_status(plan, db, &capability, &outcomes_by_provider, &unknowns);
+                capability_status(plan, rule, db, capability, &outcomes_by_provider, &unknowns);
+            let key = (capability.clone(), status_sort_rank(status), reason);
+            grouped
+                .entry(key)
+                .or_insert_with(|| (status, BTreeSet::new()))
+                .1
+                .insert(rule.id.clone());
+        }
+    }
+
+    let entries = grouped
+        .into_iter()
+        .map(|((capability, _, reason), (status, rules))| {
             CapabilityCompleteness::new(capability, status, reason, rules.into_iter().collect())
         })
         .collect();
     CompletenessView::new(entries)
 }
 
-fn direct_rules_by_capability(plan: &AnalysisPlan) -> BTreeMap<String, BTreeSet<String>> {
-    let mut rules_by_capability = BTreeMap::<String, BTreeSet<String>>::new();
-    for rule in plan.rules() {
-        for capability in &rule.requested_capabilities {
-            rules_by_capability
-                .entry(capability.clone())
-                .or_default()
-                .insert(rule.id.clone());
-        }
+fn status_sort_rank(status: CapabilityCompletenessStatus) -> u8 {
+    match status {
+        CapabilityCompletenessStatus::BudgetExceeded => 0,
+        CapabilityCompletenessStatus::ProviderFailed => 1,
+        CapabilityCompletenessStatus::Unknown => 2,
+        CapabilityCompletenessStatus::Degraded => 3,
+        CapabilityCompletenessStatus::Complete => 4,
     }
-    rules_by_capability
 }
 
 fn capability_status(
     plan: &AnalysisPlan,
+    rule: &PlannedRule,
     db: &AnalysisDb,
     capability: &str,
     outcomes: &BTreeMap<&str, &ProviderOutcome>,
@@ -65,7 +77,9 @@ fn capability_status(
         return (CapabilityCompletenessStatus::Unknown, reason);
     }
 
-    let providers = AnalysisKernel::capability_providers(capability, db);
+    let demands = rule.fact_demands_for_capability(capability);
+    let providers =
+        AnalysisKernel::capability_providers_for_demand(capability, &demands, db, outcomes);
     if providers.is_empty() {
         return (
             CapabilityCompletenessStatus::Unknown,
@@ -125,8 +139,7 @@ fn capability_status(
         );
     }
 
-    let requested = BTreeSet::from([capability]);
-    let relevant_providers = super::provider::providers_enabled_by_capability_closure(&requested);
+    let relevant_providers = super::provider::providers_enabled_by_demand(&demands);
     let relevant_unknowns = unknowns
         .iter()
         .filter(|row| {

@@ -1,10 +1,10 @@
-use crate::analysis_neutral::metrics::METRIC_CAPABILITIES;
-use crate::analysis_plan::AnalysisPlan;
+use crate::analysis_plan::{AnalysisPlan, FactDemand};
 use crate::cache::Cache;
 use crate::config::LoadedConfig;
 use crate::core::{AnalysisDb, CapabilitySupportView};
 use crate::diagnostics::{Diagnostic, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[rustfmt::skip]
 #[cfg(test)] mod debug;
@@ -46,33 +46,41 @@ pub(crate) use provider::ProviderKind;
 pub(crate) use provider::{CachePolicy, SchemaVersion};
 pub(crate) use provider::{
     PrecisionCeiling, ProviderCtx, ProviderManifest, ProviderRunResult,
-    providers_enabled_by_boolean_gates, providers_enabled_by_capability_closure,
-    run_named_provider, scheduled_order, scheduled_order_for,
+    providers_enabled_by_demand, providers_enabled_for_empty_plan, run_named_provider,
+    scheduled_order, scheduled_order_for_enabled,
 };
 pub(crate) use store::StoreStatus;
 
-fn requested_trigger_capabilities(plan: &AnalysisPlan) -> std::collections::BTreeSet<&str> {
-    const CANDIDATES: &[&str] = &[
-        "resolved_imports",
-        "module_graph",
-        "symbols",
-        "references",
-        "calls",
-        "control_flow",
-        "dataflow",
-        "evidence",
-        "call_graph",
-        "go_types",
-        "routes",
-        "file_metrics",
-        "function_metrics",
-        "complexity_metrics",
-    ];
-    CANDIDATES
-        .iter()
-        .copied()
-        .filter(|capability| plan.requests_capability(capability))
-        .collect()
+#[cfg(test)]
+thread_local! {
+    static SOURCE_SUMMARY_PROJECTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INPUT_SNAPSHOT_BUILD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIFECYCLE_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_input_snapshot_build_for_test() {
+    INPUT_SNAPSHOT_BUILD_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn record_lifecycle_probe_for_test() {
+    LIFECYCLE_PROBE_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn source_summary_projection_calls_for_test() -> usize {
+    SOURCE_SUMMARY_PROJECTION_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn input_snapshot_build_calls_for_test() -> usize {
+    INPUT_SNAPSHOT_BUILD_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn lifecycle_probe_calls_for_test() -> usize {
+    LIFECYCLE_PROBE_CALLS.with(std::cell::Cell::get)
 }
 
 /// Rule id for scope-versus-analysis notes.
@@ -234,32 +242,39 @@ fn skipped_direct_summaries_result(
 
 struct ScheduledProviderResults {
     capability_support: CapabilitySupportView,
+    input_snapshot: Option<Arc<incremental::InputSnapshot>>,
     scc_closure: Option<crate::analysis::summaries::provider::SccClosureProviderOutput>,
     provider_tracker: ProviderOutcomeTracker,
     provider_telemetry: Vec<incremental::ProviderTelemetry>,
     provider_outputs: Vec<incremental::ProviderOutputMeta>,
 }
 
-/// `syntax_level_rule_check` marks a rule check that requests nothing past
-/// syntax and the metrics derived from it: its only readers are the rules and
-/// the report.
+/// `syntax_level_rule_check` marks a rule check whose enabled providers stay
+/// within source, syntax, and metrics. `disposable_shallow_check` additionally
+/// guarantees that neither validation nor the semantic store reads input
+/// snapshots, synthetic skipped-summary digests, or fallback source projections.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider scheduling passes run inputs, demand gates, and mutable diagnostic sink separately"
+)]
 fn run_scheduled_providers<'a>(
     db: &'a mut AnalysisDb,
     input: &KernelInput<'a>,
-    input_snapshot: &'a incremental::InputSnapshot,
+    input_snapshot: Option<Arc<incremental::InputSnapshot>>,
     enabled_providers: &std::collections::BTreeSet<&'static str>,
     syntax_level_rule_check: bool,
+    disposable_shallow_check: bool,
     diagnostics: &mut Vec<Diagnostic>,
     analysis_cache: crate::cache::analysis_cache_adapter::SharedAnalysisCache,
 ) -> anyhow::Result<ScheduledProviderResults> {
     let mut provider_outputs = Vec::new();
     let mut upstream_digests = std::collections::BTreeMap::new();
     let capability_support = input.plan.support_view().clone();
-    let host_scope = crate::analysis_kernel::host::ProviderHostSessionScope::install(
-        crate::analysis_kernel::host::ProviderHostSession {
+    let host_scope = crate::analysis_kernel::host::ProviderHostSessionScope::install_lazy(
+        crate::analysis_kernel::host::KernelHostSession {
             cache: input.cache.clone(),
             loaded: input.loaded.clone(),
-            input_snapshot: input_snapshot.clone(),
+            input_snapshot,
             plan: input.plan.clone(),
             capability_support,
             scc_closure: None,
@@ -349,8 +364,12 @@ fn run_scheduled_providers<'a>(
                 host_attachment: &mut host_attachment,
             };
             run_named_provider(provider_id, &mut ctx)
-        } else if provider_id == "polint.direct_summaries" {
-            skipped_direct_summaries_result(db, input_snapshot, &upstream_digests)
+        } else if provider_id == "polint.direct_summaries" && !disposable_shallow_check {
+            let snapshot =
+                crate::analysis_kernel::host::with_provider_host_session_mut(|session| {
+                    session.get_or_build_input_snapshot(db, input.config_digest, input.rule_digest)
+                });
+            skipped_direct_summaries_result(db, &snapshot, &upstream_digests)
         } else {
             ProviderRunResult {
                 diagnostics: Vec::new(),
@@ -366,19 +385,25 @@ fn run_scheduled_providers<'a>(
         // a failed result's digest enter the dependency map or the identity
         // report; downstream blockers must observe the failure immediately.
         let execution = result.execution;
-        let output_digest =
-            if matches!(execution, crate::analysis_api::ProviderExecution::Succeeded) {
-                result.output_digest
-            } else {
-                None
-            };
+        let execution_succeeded =
+            matches!(execution, crate::analysis_api::ProviderExecution::Succeeded);
+        let output_digest = if execution_succeeded {
+            result.output_digest
+        } else {
+            None
+        };
         // A syntax provider without a native identity falls back to a digest
         // over the metadata of the facts it produced, so any of those it
-        // deferred must be recorded before the fallback reads them. A provider
-        // that restored nothing — no sources in its language — deferred nothing,
-        // and the other provider's deferred rows are not its to read.
+        // deferred must be recorded before the fallback reads them on a
+        // non-disposable run. A provider that restored nothing — no sources in
+        // its language — deferred nothing, and the other provider's deferred
+        // rows are not its to read.
         let deferred_by_provider = db.deferred_syntax_metadata_len() > deferred_before;
-        if output_digest.is_none() && is_syntax_provider(provider_id) && deferred_by_provider {
+        if !disposable_shallow_check
+            && output_digest.is_none()
+            && is_syntax_provider(provider_id)
+            && deferred_by_provider
+        {
             db.record_deferred_syntax_metadata();
         }
         if ready {
@@ -406,84 +431,113 @@ fn run_scheduled_providers<'a>(
         }
         diagnostics.extend(result.diagnostics);
         let cache_stats = result.cache_stats;
-        if let Some(digest) = output_digest.clone() {
-            upstream_digests.insert(provider_id, digest);
-        }
         provider_telemetry.push(
             incremental::ProviderTelemetry::new(provider_id, cache_stats.clone())
                 .with_stage(stage_elapsed_ms, result.counts),
         );
-        provider_outputs.push(AnalysisKernel::provider_output_for_with_optional_digest(
-            provider_id,
-            db,
-            cache_stats,
-            output_digest.clone(),
-            ready && matches!(execution, crate::analysis_api::ProviderExecution::Succeeded),
-        ));
-        if ready {
-            let manifest = AnalysisKernel::provider_manifest(provider_id);
-            if let crate::analysis_api::ProviderExecution::Failed { stage, reason } = execution {
+        let manifest = AnalysisKernel::provider_manifest(provider_id);
+        let succeeded = ready && execution_succeeded;
+        if succeeded {
+            // Compute any fallback summary projection at most once and reuse
+            // it for both provider_outputs and tracker/upstream identity.
+            let (native_digest, skipped_in_memory_digest) = match output_digest.clone() {
+                Some(digest) => (digest, false),
+                None if disposable_shallow_check => (
+                    incremental::Digest::skipped_in_memory_output(provider_id),
+                    true,
+                ),
+                None => (
+                    incremental::provider_output_digest_from_manifest(
+                        manifest,
+                        &provider_output_summary_parts(db, manifest),
+                    ),
+                    false,
+                ),
+            };
+            provider_outputs.push(AnalysisKernel::provider_output_for_with_optional_digest(
+                provider_id,
+                db,
+                cache_stats,
+                Some(native_digest.clone()),
+                true,
+            ));
+            let recorded_digest = match provider_id {
+                // The canonical projection makes the go.syntax identity
+                // independent of the adapter's encoding, for the providers
+                // that key their caches on it. A syntax-level rule check
+                // runs none of them — the metrics provider keys its layer on
+                // its own canonical inputs — and past them the identity
+                // reaches only the run report, which a rule check neither
+                // prints nor persists, so it keeps the adapter's native
+                // digest.
+                "polint.go.syntax" if !syntax_level_rule_check => {
+                    let parser_diagnostics = diagnostics
+                        .iter()
+                        .filter(|diagnostic| diagnostic.rule_id == "parser/go")
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    crate::analysis_kernel::go_syntax_projection::canonical_go_syntax_digest(
+                        db,
+                        input.cache,
+                        output_digest.as_ref(),
+                        &parser_diagnostics,
+                    )
+                    .unwrap_or(native_digest)
+                }
+                _ => native_digest,
+            };
+            let identity = incremental::provider_output_identity_from_manifest(
+                manifest,
+                recorded_digest.clone(),
+            );
+            tracker
+                .record_success(provider_id, identity)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            if !skipped_in_memory_digest {
+                upstream_digests.insert(provider_id, recorded_digest);
+            }
+        } else {
+            if let Some(digest) = output_digest.clone() {
+                upstream_digests.insert(provider_id, digest);
+            }
+            provider_outputs.push(AnalysisKernel::provider_output_for_with_optional_digest(
+                provider_id,
+                db,
+                cache_stats,
+                output_digest,
+                false,
+            ));
+            if ready
+                && let crate::analysis_api::ProviderExecution::Failed { stage, reason } = execution
+            {
                 let (status, stage, reason) = provider_failure_outcome(stage, reason);
                 tracker
                     .record_failure(provider_id, status, stage, reason)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            } else {
-                let digest = match provider_id {
-                    // The canonical projection makes the go.syntax identity
-                    // independent of the adapter's encoding, for the providers
-                    // that key their caches on it. A syntax-level rule check
-                    // runs none of them — the metrics provider keys its layer on
-                    // its own canonical inputs — and past them the identity
-                    // reaches only the run report, which a rule check neither
-                    // prints nor persists, so it keeps the adapter's native
-                    // digest.
-                    "polint.go.syntax" if !syntax_level_rule_check => {
-                        let parser_diagnostics = diagnostics
-                            .iter()
-                            .filter(|diagnostic| diagnostic.rule_id == "parser/go")
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        crate::analysis_kernel::go_syntax_projection::canonical_go_syntax_digest(
-                            db,
-                            input.cache,
-                            output_digest.as_ref(),
-                            &parser_diagnostics,
-                        )
-                    }
-                    _ => output_digest,
-                };
-                let digest = match digest {
-                    Some(digest) => digest,
-                    None => {
-                        if is_syntax_provider(provider_id) && deferred_by_provider {
-                            db.record_deferred_syntax_metadata();
-                        }
-                        incremental::provider_output_digest_from_manifest(
-                            manifest,
-                            &provider_output_summary_parts(db, manifest),
-                        )
-                    }
-                };
-                let identity =
-                    incremental::provider_output_identity_from_manifest(manifest, digest.clone());
-                tracker
-                    .record_success(provider_id, identity)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                upstream_digests.insert(provider_id, digest);
             }
         }
-        if provider_id == "polint.go.syntax"
-            && ready
-            && matches!(execution, crate::analysis_api::ProviderExecution::Succeeded)
-        {
-            call_cache = CallCacheState::decide(
-                db,
-                input,
-                input_snapshot,
-                enabled_providers,
-                &upstream_digests,
-            );
-            if enabled_providers.contains("polint.go.semantic")
+        if provider_id == "polint.go.syntax" && succeeded {
+            let needs_go_semantic = enabled_providers.contains("polint.go.semantic");
+            let can_use_call_cache = call_cache::cache_dir(input.cache).is_some()
+                && call_cache::eligible(input.plan, db, enabled_providers);
+            if can_use_call_cache {
+                let snapshot =
+                    crate::analysis_kernel::host::with_provider_host_session_mut(|session| {
+                        session.get_or_build_input_snapshot(
+                            db,
+                            input.config_digest,
+                            input.rule_digest,
+                        )
+                    });
+                call_cache = CallCacheState::decide(
+                    db,
+                    input,
+                    &snapshot,
+                    enabled_providers,
+                    &upstream_digests,
+                );
+            }
+            if needs_go_semantic
                 && (!call_cache.will_restore()
                     || !call_cache::restores("polint.go.semantic", input.plan))
             {
@@ -509,6 +563,7 @@ fn run_scheduled_providers<'a>(
     let session = host_scope.take();
     Ok(ScheduledProviderResults {
         capability_support: session.capability_support,
+        input_snapshot: session.input_snapshot,
         scc_closure: session.scc_closure,
         provider_tracker: tracker,
         provider_telemetry,
@@ -815,7 +870,7 @@ impl AnalysisKernel {
         Self::run_with(input, true, false)
     }
 
-    #[cfg(all(test, feature = "lang-typescript"))]
+    #[cfg(test)]
     fn run_for_rule_check_without_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
@@ -827,39 +882,42 @@ impl AnalysisKernel {
         rule_check: bool,
         skip_validation_for_test: bool,
     ) -> anyhow::Result<KernelOutput> {
-        let requested_capabilities = requested_trigger_capabilities(input.plan);
-        let run_cross_file_analysis = requested_capabilities.iter().any(|capability| {
-            matches!(
-                *capability,
-                "resolved_imports"
-                    | "module_graph"
-                    | "symbols"
-                    | "references"
-                    | "calls"
-                    | "control_flow"
-                    | "dataflow"
-                    | "evidence"
-                    | "call_graph"
-                    | "go_types"
-                    | "routes"
-            )
-        });
+        let active_demand = input.plan.active_demand();
+        let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
         let rule_scope = if run_cross_file_analysis {
             None
         } else {
             Self::rule_scope_globset(input.plan)
         };
+        let mut enabled_providers = providers_enabled_by_demand(&active_demand);
+        if !rule_check {
+            enabled_providers.extend(providers_enabled_for_empty_plan());
+        }
+        let shallow_enabled = enabled_providers.iter().all(|id| is_shallow_provider(id));
+        let syntax_level_rule_check = rule_check && shallow_enabled;
+        let validate_fact_metadata =
+            !skip_validation_for_test && validation::fact_metadata_validation_enabled();
+        let disposable_shallow_check = syntax_level_rule_check
+            && !validate_fact_metadata
+            && !input.cache.semantic_store_enabled();
         tracing::info!(
             target: "polint::kernel",
-            ?requested_capabilities,
+            demand_count = active_demand.len(),
+            enabled_provider_count = enabled_providers.len(),
+            shallow = shallow_enabled,
             rule_scoped = rule_scope.is_some(),
             "analysis kernel pipeline gate"
         );
 
-        let enabled_providers = providers_enabled_by_capability_closure(&requested_capabilities);
         let share_syntax =
             input.cache.is_enabled() && enabled_providers.iter().any(|id| is_syntax_provider(id));
-        let load = || crate::fs::load_analysis_files_scoped(input.loaded, rule_scope.as_ref());
+        let load = || {
+            crate::fs::load_analysis_files_scoped_with_deferred_metadata(
+                input.loaded,
+                rule_scope.as_ref(),
+                syntax_level_rule_check,
+            )
+        };
         let open_cache = || {
             if share_syntax {
                 crate::cache::CacheAnalysisCache::new(input.cache.clone())
@@ -873,19 +931,6 @@ impl AnalysisKernel {
             (load(), open_cache())
         };
         let (mut db, load_diagnostics) = loaded?;
-        // Every capability a provider past syntax does work for is a trigger
-        // capability. The metric ones give work only to the metrics provider,
-        // which derives its facts from syntax facts without reading their
-        // metadata or the go.syntax identity, and defers its own metadata with
-        // theirs. So with no other one requested, nothing in the run reads
-        // syntax metadata before validation, or the go.syntax identity at all.
-        let syntax_level_rule_check = rule_check
-            && requested_capabilities
-                .iter()
-                .all(|capability| METRIC_CAPABILITIES.contains(capability));
-        if syntax_level_rule_check {
-            db.defer_syntax_fact_metadata();
-        }
         log_loaded_source_files(&db);
         let scope_diagnostics = if run_cross_file_analysis {
             rule_scope_narrower_than_analysis(input.plan, &db)
@@ -893,22 +938,27 @@ impl AnalysisKernel {
             Vec::new()
         };
 
-        let input_snapshot = incremental::input_snapshot_from_run_inputs(
-            input.loaded,
-            &db,
-            input.config_digest,
-            input.rule_digest,
-            input.plan.digest(),
-            Self::provider_manifests(),
-        );
-        let validate_fact_metadata =
-            !skip_validation_for_test && validation::fact_metadata_validation_enabled();
-        if deep_rule_check_fast_path_applies(
-            rule_check,
-            validate_fact_metadata,
-            input.cache.semantic_store_enabled(),
-            &input_snapshot.extensions,
-        ) {
+        let input_snapshot = if disposable_shallow_check {
+            None
+        } else {
+            Some(Arc::new(incremental::input_snapshot_from_run_inputs(
+                input.loaded,
+                &db,
+                input.config_digest,
+                input.rule_digest,
+                input.plan.digest(),
+                Self::provider_manifests(),
+            )))
+        };
+        if !shallow_enabled
+            && let Some(snapshot) = input_snapshot.as_deref()
+            && deep_rule_check_fast_path_applies(
+                rule_check,
+                validate_fact_metadata,
+                input.cache.semantic_store_enabled(),
+                &snapshot.extensions,
+            )
+        {
             db.enable_deep_rule_check_fast_path();
         }
         let mut diagnostics = load_diagnostics;
@@ -922,12 +972,7 @@ impl AnalysisKernel {
             "scheduled provider order must match declared manifest order"
         );
         debug_assert_eq!(
-            enabled_providers,
-            providers_enabled_by_boolean_gates(&requested_capabilities),
-            "capability closure must match boolean gates for {requested_capabilities:?}"
-        );
-        debug_assert_eq!(
-            scheduled_order_for(&requested_capabilities),
+            scheduled_order_for_enabled(&enabled_providers),
             scheduled_order()
                 .into_iter()
                 .filter(|id| enabled_providers.contains(id))
@@ -936,6 +981,7 @@ impl AnalysisKernel {
 
         let ScheduledProviderResults {
             capability_support,
+            input_snapshot,
             scc_closure,
             provider_tracker,
             provider_telemetry,
@@ -943,20 +989,21 @@ impl AnalysisKernel {
         } = run_scheduled_providers(
             &mut db,
             &input,
-            &input_snapshot,
+            input_snapshot,
             &enabled_providers,
             syntax_level_rule_check,
+            disposable_shallow_check,
             &mut diagnostics,
             analysis_cache,
         )?;
         tracing::info!(target: "polint::kernel", "phase: metrics + derived done");
 
         let validation_downgrades = if validate_fact_metadata {
-            // Validation reads every metadata row. A run that deferred syntax
-            // metadata validates a copy with the rows recorded and returns the
-            // database a release build returns, so a reader of deferred
-            // metadata after the run trips `AnalysisDb::metadata_for` in tests
-            // instead of passing them.
+            // Validation reads every metadata row. A run that deferred source
+            // or syntax metadata validates a copy with the rows recorded and
+            // returns the database a release build returns, so a reader of
+            // deferred metadata after the run trips `AnalysisDb::metadata_for`
+            // in tests instead of passing them.
             let recorded;
             let validated = if db.deferred_syntax_metadata_len() > 0 {
                 let mut copy = db.clone();
@@ -993,7 +1040,7 @@ impl AnalysisKernel {
         let demand_query_trace = scc_closure
             .map(|output| output.demand_query_trace)
             .unwrap_or_default();
-        let mut run_report = incremental::KernelRunReport::new(
+        let mut run_report = incremental::KernelRunReport::with_optional_input_snapshot(
             input_snapshot,
             provider_outcomes,
             provider_telemetry,
@@ -1043,8 +1090,11 @@ impl AnalysisKernel {
 
     #[cfg(test)]
     pub(crate) fn input_snapshot_json_for_test(output: &KernelOutput) -> serde_json::Value {
-        serde_json::to_value(&output.run_report.input_snapshot)
-            .expect("input snapshot should serialize")
+        let snapshot = output
+            .run_report
+            .input_snapshot()
+            .expect("test run should have materialized InputSnapshot");
+        serde_json::to_value(snapshot).expect("input snapshot should serialize")
     }
 
     #[cfg(test)]
@@ -1132,6 +1182,16 @@ impl AnalysisKernel {
         let mut diagnostics = Vec::new();
         let mut unavailable = BTreeSet::new();
         for rule in plan.rules() {
+            if !rule.has_supported_hard_requirements(plan.support_view()) {
+                for capability in &rule.requested_capabilities {
+                    if plan.support_view().status_for(capability)
+                        != Some(crate::core::CapabilitySupportStatus::Supported)
+                    {
+                        unavailable.insert(capability.clone());
+                    }
+                }
+                continue;
+            }
             for capability in &rule.requested_capabilities {
                 if plan.support_view().status_for(capability)
                     != Some(crate::core::CapabilitySupportStatus::Supported)
@@ -1139,21 +1199,9 @@ impl AnalysisKernel {
                     unavailable.insert(capability.clone());
                     continue;
                 }
-                let mut providers = Self::capability_providers(capability, db);
-                if capability == "events" {
-                    for (provider_id, has_rows) in [
-                        ("polint.calls", !db.call_sites().is_empty()),
-                        ("polint.refined_calls", !db.refined_call_edges().is_empty()),
-                    ] {
-                        if has_rows
-                            && by_id.get(provider_id).is_some_and(|outcome| {
-                                outcome.status != ProviderOutcomeStatus::PlannedAbsent
-                            })
-                        {
-                            providers.push(provider_id);
-                        }
-                    }
-                }
+                let demands = rule.fact_demands_for_capability(capability);
+                let providers =
+                    Self::capability_providers_for_demand(capability, &demands, db, &by_id);
                 let failed = providers
                     .into_iter()
                     .filter_map(|provider_id| by_id.get(provider_id).copied())
@@ -1205,42 +1253,105 @@ impl AnalysisKernel {
         (blocked_rules, diagnostics, unavailable)
     }
 
-    fn capability_providers(capability: &str, db: &AnalysisDb) -> Vec<&'static str> {
-        let providers: &[&str] = match capability {
-            "source_files" => &["polint.source"],
-            "syntax" | "packages" | "functions" | "imports" => {
-                &["polint.go.syntax", "polint.ts.syntax"]
-            }
-            "go_tests" | "branch_obligations" | "coverage_facts" => &["polint.go.syntax"],
-            "string_literals" => &["polint.go.syntax", "polint.ts.syntax"],
-            "ts_components" | "ts_classes" | "jsx_attributes" => &["polint.ts.syntax"],
-            "events" => &["polint.go.syntax", "polint.ts.syntax"],
-            "resolved_imports" | "module_graph" => &["polint.module_graph"],
-            "symbols" | "references" => &["polint.symbol_graph"],
-            "calls" | "control_flow" | "cfg" | "call_graph" => &["polint.refined_calls"],
-            "go_types" | "routes" => &["polint.go.semantic"],
-            "dataflow" => &["polint.data_flow"],
-            "evidence" => &["polint.evidence"],
-            "file_metrics" | "function_metrics" | "complexity_metrics" => &["polint.metrics"],
-            _ => &[],
-        };
-        providers
+    pub(super) fn capability_providers_for_demand(
+        capability: &str,
+        demands: &BTreeSet<FactDemand>,
+        db: &AnalysisDb,
+        outcomes: &BTreeMap<&str, &ProviderOutcome>,
+    ) -> Vec<&'static str> {
+        let has_go = db
+            .files()
             .iter()
-            .copied()
-            .filter(|provider| {
-                !matches!(capability, "events" | "string_literals")
-                    || db.files().iter().any(|file| match *provider {
-                        "polint.go.syntax" => file.language == crate::core::Language::Go,
-                        "polint.ts.syntax" => file.language.is_ts_family(),
-                        _ => false,
+            .any(|file| file.language == crate::core::Language::Go);
+        let has_ts = db.files().iter().any(|file| file.language.is_ts_family());
+        let mut providers = Vec::new();
+        let mut push_unique = |provider_id: &'static str| {
+            if !providers.contains(&provider_id) {
+                providers.push(provider_id);
+            }
+        };
+        for &demand in demands {
+            match demand {
+                FactDemand::SourceFiles | FactDemand::ChangedFiles => {
+                    push_unique("polint.source");
+                }
+                FactDemand::Packages
+                | FactDemand::GoTypeDecls
+                | FactDemand::GoTests
+                | FactDemand::BranchObligations => {
+                    push_unique("polint.source");
+                    push_unique("polint.go.syntax");
+                }
+                FactDemand::TsComponents | FactDemand::TsClasses | FactDemand::JsxAttributes => {
+                    push_unique("polint.source");
+                    push_unique("polint.ts.syntax");
+                }
+                FactDemand::Functions | FactDemand::Imports | FactDemand::CoarseSyntax => {
+                    push_unique("polint.source");
+                    push_unique("polint.go.syntax");
+                    push_unique("polint.ts.syntax");
+                }
+                FactDemand::StringLiterals | FactDemand::Events => {
+                    push_unique("polint.source");
+                    if has_go {
+                        push_unique("polint.go.syntax");
+                    }
+                    if has_ts {
+                        push_unique("polint.ts.syntax");
+                    }
+                }
+                FactDemand::FileMetrics
+                | FactDemand::FunctionMetrics
+                | FactDemand::ComplexityMetrics => {
+                    push_unique("polint.metrics");
+                }
+                FactDemand::ResolvedImports | FactDemand::ModuleGraph => {
+                    push_unique("polint.module_graph");
+                }
+                FactDemand::Symbols | FactDemand::References => {
+                    push_unique("polint.symbol_graph");
+                }
+                FactDemand::Calls | FactDemand::ControlFlow | FactDemand::CallGraph => {
+                    push_unique("polint.refined_calls");
+                }
+                FactDemand::GoTypes | FactDemand::Routes => {
+                    push_unique("polint.go.semantic");
+                }
+                FactDemand::DataFlow => {
+                    push_unique("polint.data_flow");
+                }
+                FactDemand::Evidence => {
+                    push_unique("polint.evidence");
+                }
+            }
+        }
+        if capability == "events" {
+            for (provider_id, has_rows) in [
+                ("polint.calls", !db.call_sites().is_empty()),
+                ("polint.refined_calls", !db.refined_call_edges().is_empty()),
+            ] {
+                if has_rows
+                    && outcomes.get(provider_id).is_some_and(|outcome| {
+                        outcome.status != ProviderOutcomeStatus::PlannedAbsent
                     })
-            })
-            .collect()
+                {
+                    push_unique(provider_id);
+                }
+            }
+        }
+        providers
     }
 }
 
 fn is_syntax_provider(provider_id: &str) -> bool {
     matches!(provider_id, "polint.go.syntax" | "polint.ts.syntax")
+}
+
+fn is_shallow_provider(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "polint.source" | "polint.go.syntax" | "polint.ts.syntax" | "polint.metrics"
+    )
 }
 
 fn typed_go_frontend_unloaded_diagnostic(rule_id: &str, capability: &str) -> Diagnostic {
@@ -1259,23 +1370,53 @@ fn typed_go_frontend_unloaded_diagnostic(rule_id: &str, capability: &str) -> Dia
 }
 
 fn provider_output_summary_parts(db: &AnalysisDb, manifest: &ProviderManifest) -> Vec<String> {
-    let mut parts = db
-        .fact_meta()
-        .rows()
-        .filter(|(_reference, metadata)| {
-            metadata.producer_id == manifest.id || metadata.layer_id == manifest.id
-        })
-        .flat_map(|(reference, metadata)| {
-            [
-                format!("fact_family={}", reference.family.label()),
-                format!("run_id={}", reference.run_id),
-                format!("stable_key={}", db.resolve_stable_key(metadata.stable_key)),
-                format!("payload_digest={}", metadata.payload_digest),
-                format!("precision={:?}", metadata.precision),
-                format!("validation={:?}", metadata.validation),
-            ]
-        })
-        .collect::<Vec<_>>();
+    struct SummaryRowMeta<'a> {
+        payload_digest: &'a str,
+        precision: crate::analysis_api::FactPrecision,
+        validation: crate::analysis_api::ValidationStatus,
+    }
+
+    #[cfg(test)]
+    if manifest.id == "polint.source" {
+        SOURCE_SUMMARY_PROJECTION_CALLS.with(|count| count.set(count.get() + 1));
+    }
+    let mut parts = Vec::new();
+    let mut push_row = |reference: FactRef, stable_key: &str, metadata: SummaryRowMeta<'_>| {
+        parts.extend([
+            format!("fact_family={}", reference.family.label()),
+            format!("run_id={}", reference.run_id),
+            format!("stable_key={stable_key}"),
+            format!("payload_digest={}", metadata.payload_digest),
+            format!("precision={:?}", metadata.precision),
+            format!("validation={:?}", metadata.validation),
+        ]);
+    };
+    for (reference, metadata) in db.fact_meta().rows().filter(|(_reference, metadata)| {
+        metadata.producer_id == manifest.id || metadata.layer_id == manifest.id
+    }) {
+        push_row(
+            reference,
+            &db.resolve_stable_key(metadata.stable_key),
+            SummaryRowMeta {
+                payload_digest: &metadata.payload_digest,
+                precision: metadata.precision,
+                validation: metadata.validation,
+            },
+        );
+    }
+    if manifest.id == "polint.source" && db.has_deferred_source_file_metadata() {
+        for row in db.deferred_source_file_metadata_rows() {
+            push_row(
+                row.reference,
+                &row.stable_key,
+                SummaryRowMeta {
+                    payload_digest: &row.payload_digest,
+                    precision: row.precision,
+                    validation: row.validation,
+                },
+            );
+        }
+    }
 
     if parts.is_empty() {
         parts.push("fact_summary=empty".to_string());
@@ -1661,22 +1802,52 @@ mod tests {
                 assert_eq!(deferred_facts, eager_facts, "{label}: {family}");
             }
             assert!(!eager.db.function_metrics().is_empty(), "{label}");
-            // Every provider outcome except `polint.go.syntax` (kept native)
-            // and `polint.metrics` (derived directly in memory without
-            // persisting a layer or canonical digest on syntax-level checks).
+            // Rule checks schedule only the providers demanded by active rule
+            // views (`polint.module_graph` and `polint.symbol_graph` remain
+            // `PlannedAbsent`), whereas `AnalysisKernel::run` preserves legacy
+            // baseline seeds. Every other provider outcome except
+            // `polint.go.syntax` (kept native) and `polint.metrics` (derived
+            // directly in memory on syntax-level checks) must match exactly.
             let outcomes = |output: &KernelOutput| {
                 output
                     .run_report
                     .provider_outcomes
                     .iter()
                     .filter(|outcome| {
-                        outcome.provider_id != "polint.go.syntax"
-                            && outcome.provider_id != "polint.metrics"
+                        !matches!(
+                            outcome.provider_id.as_str(),
+                            "polint.go.syntax"
+                                | "polint.metrics"
+                                | "polint.module_graph"
+                                | "polint.symbol_graph"
+                        )
                     })
                     .cloned()
                     .collect::<Vec<_>>()
             };
             assert_eq!(outcomes(&deferred), outcomes(&eager), "{label}");
+            for baseline_only in ["polint.module_graph", "polint.symbol_graph"] {
+                assert_eq!(
+                    deferred
+                        .run_report
+                        .provider_outcomes
+                        .iter()
+                        .find(|outcome| outcome.provider_id == baseline_only)
+                        .map(|outcome| outcome.status),
+                    Some(ProviderOutcomeStatus::PlannedAbsent),
+                    "{label}: rule check leaves unrequested {baseline_only} planned-absent"
+                );
+                assert_eq!(
+                    eager
+                        .run_report
+                        .provider_outcomes
+                        .iter()
+                        .find(|outcome| outcome.provider_id == baseline_only)
+                        .map(|outcome| outcome.status),
+                    Some(ProviderOutcomeStatus::Succeeded),
+                    "{label}: AnalysisKernel::run preserves baseline {baseline_only}"
+                );
+            }
             assert_eq!(
                 deferred
                     .run_report
@@ -1687,13 +1858,20 @@ mod tests {
                 Some(ProviderOutcomeStatus::Succeeded),
                 "{label}"
             );
-            // The rows the report prints, less the wall time two runs never share.
+            // The rows the report prints for demanded providers, less the wall
+            // time two runs never share.
             let report_rows = |output: &KernelOutput| {
                 provider_outcome_rows(
                     &output.run_report.provider_outcomes,
                     &output.run_report.provider_telemetry,
                 )
                 .into_iter()
+                .filter(|row| {
+                    !matches!(
+                        row.provider_id.as_str(),
+                        "polint.module_graph" | "polint.symbol_graph"
+                    )
+                })
                 .map(|mut row| {
                     row.elapsed_ms = None;
                     if row.provider_id == "polint.metrics" {
@@ -4958,5 +5136,825 @@ function setup() {
             .iter()
             .find(|row| row.provider_id == provider_id)
             .unwrap_or_else(|| panic!("missing provider output row {provider_id}"))
+    }
+
+    fn rule_with_views(
+        id: &'static str,
+        kind: crate::core::RuleKind,
+        capabilities: crate::core::Capabilities,
+        views: &[(&'static str, &'static str)],
+    ) -> crate::core::Rule {
+        let requirements = views
+            .iter()
+            .map(|&(view_type, capability)| {
+                crate::rule_manifest::FactViewRequirement::generated(
+                    view_type, view_type, capability, "view",
+                )
+            })
+            .collect();
+        crate::core::Rule::from_parts_with_fact_views(
+            move || crate::core::RuleMeta {
+                id: id.to_string(),
+                description: id.to_string(),
+                severity: crate::diagnostics::Severity::Warn,
+                kind,
+            },
+            move || capabilities,
+            requirements,
+            |_db, _ctx| Ok(()),
+        )
+    }
+
+    fn succeeded_providers(output: &KernelOutput) -> Vec<&str> {
+        output
+            .run_report
+            .provider_outcomes
+            .iter()
+            .filter(|outcome| outcome.status == ProviderOutcomeStatus::Succeeded)
+            .map(|outcome| outcome.provider_id.as_str())
+            .collect()
+    }
+
+    fn write_lifecycle_heavy_repo(root: &Path) {
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/demand\n\ngo 1.22\n",
+        )
+        .expect("write go.mod");
+        std::fs::write(root.join("go.sum"), "").expect("write go.sum");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"demand","version":"1.0.0"}"#,
+        )
+        .expect("write package.json");
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
+            .expect("write pnpm-lock.yaml");
+        std::fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{}}"#)
+            .expect("write tsconfig.json");
+        let ext_dir = root.join(".polint/extensions/demo");
+        std::fs::create_dir_all(&ext_dir).expect("create extension dir");
+        std::fs::write(
+            ext_dir.join("extension.toml"),
+            "name = \"demo\"\nversion = \"1.0.0\"\n",
+        )
+        .expect("write extension manifest");
+        std::fs::create_dir_all(root.join("src")).expect("create src dir");
+        std::fs::write(
+            root.join("src/main.go"),
+            "package main\n\nimport \"fmt\"\n\ntype Widget struct{ Name string }\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n",
+        )
+        .expect("write main.go");
+        std::fs::write(
+            root.join("src/app.tsx"),
+            "import { helper } from './util';\n\nexport class Service {}\n\nexport function Button() {\n  return <button aria-label=\"save\">{helper('ok')}</button>;\n}\n",
+        )
+        .expect("write app.tsx");
+        std::fs::write(
+            root.join("src/util.ts"),
+            "export function helper(label: string): string {\n  return label;\n}\n",
+        )
+        .expect("write util.ts");
+    }
+
+    #[test]
+    fn lazy_input_snapshot_and_single_source_digest_behavior_across_disposable_and_full_paths() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        write_lifecycle_heavy_repo(temp.path());
+        let loaded = load_config(temp.path()).expect("config loads");
+        let source_rule = rule_with_views(
+            "local/source-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("SourceFiles", "syntax")],
+        );
+        let review_rule = rule_with_views(
+            "local/review-only",
+            crate::core::RuleKind::Review,
+            crate::core::Capabilities::new().changeset(),
+            &[("ChangedFiles", "changeset")],
+        );
+        let imports_rule = rule_with_views(
+            "local/imports-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().imports(),
+            &[("Imports", "imports")],
+        );
+        let literals_rule = rule_with_views(
+            "local/literals-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().string_literals(),
+            &[("StringLiterals", "string_literals")],
+        );
+        let metrics_rule = rule_with_views(
+            "local/metrics-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().file_metrics(),
+            &[("FileMetrics", "file_metrics")],
+        );
+
+        let manifest_ids: Vec<&'static str> = AnalysisKernel::provider_manifests()
+            .iter()
+            .map(|manifest| manifest.id)
+            .collect();
+
+        for (label, rules) in [
+            ("source", vec![source_rule.clone()]),
+            ("review", vec![review_rule]),
+            ("imports", vec![imports_rule]),
+            ("literals", vec![literals_rule]),
+            ("metrics", vec![metrics_rule]),
+        ] {
+            let plan = AnalysisPlan::from_rules(&rules, None, &std::collections::BTreeMap::new());
+            let cache_dir = temp.path().join(format!("cache-disposable-{label}"));
+            let cache = Cache::new(cache_dir.clone(), true);
+            let snapshot_before = input_snapshot_build_calls_for_test();
+            let probes_before = lifecycle_probe_calls_for_test();
+            let projections_before = source_summary_projection_calls_for_test();
+
+            let output =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &cache,
+                    config_digest: "config",
+                    rule_digest: "rules",
+                    plan: &plan,
+                    parallel: false,
+                })
+                .expect("disposable shallow rule check should run");
+
+            assert_eq!(
+                input_snapshot_build_calls_for_test() - snapshot_before,
+                0,
+                "{label}: disposable shallow check must not construct InputSnapshot"
+            );
+            assert_eq!(
+                lifecycle_probe_calls_for_test() - probes_before,
+                0,
+                "{label}: disposable shallow check must not run lifecycle probes"
+            );
+            assert_eq!(
+                source_summary_projection_calls_for_test() - projections_before,
+                0,
+                "{label}: disposable shallow check must omit fallback source digest projection"
+            );
+            assert!(
+                output.run_report.input_snapshot().is_none(),
+                "{label}: disposable shallow check leaves input_snapshot absent"
+            );
+            let source_row = provider_output(&output, "polint.source");
+            assert!(
+                !source_row.output_digest.value.is_empty(),
+                "{label}: source output digest must never be empty"
+            );
+            assert_eq!(
+                output
+                    .run_report
+                    .provider_outcomes
+                    .iter()
+                    .map(|row| row.provider_id.as_str())
+                    .collect::<Vec<_>>(),
+                manifest_ids,
+                "{label}: provider_outcomes must preserve manifest order"
+            );
+            assert_eq!(
+                output
+                    .run_report
+                    .provider_outputs
+                    .iter()
+                    .map(|row| row.provider_id.as_str())
+                    .collect::<Vec<_>>(),
+                manifest_ids,
+                "{label}: provider_outputs must preserve manifest order"
+            );
+            assert_eq!(
+                output
+                    .run_report
+                    .provider_telemetry
+                    .iter()
+                    .map(|row| row.provider_id.as_str())
+                    .collect::<Vec<_>>(),
+                manifest_ids,
+                "{label}: provider_telemetry must preserve manifest order"
+            );
+            if matches!(label, "source" | "review") {
+                assert_eq!(succeeded_providers(&output), vec!["polint.source"]);
+                let analysis_dir = cache_dir.join("analysis");
+                let cached_count = std::fs::read_dir(&analysis_dir)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0);
+                assert_eq!(
+                    cached_count, 0,
+                    "{label}: source/review run must write zero syntax cache records"
+                );
+            }
+        }
+
+        // Full AnalysisKernel::run, forced validation, semantic store, and deep plans
+        // must construct InputSnapshot once and project polint.source at most once.
+        let source_plan = AnalysisPlan::from_rules(
+            std::slice::from_ref(&source_rule),
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+
+        let snapshot_before = input_snapshot_build_calls_for_test();
+        let projections_before = source_summary_projection_calls_for_test();
+        let eager_cache = Cache::new(temp.path().join("cache-eager"), true);
+        let eager_output = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &eager_cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &source_plan,
+            parallel: false,
+        })
+        .expect("eager run should succeed");
+        assert_eq!(input_snapshot_build_calls_for_test() - snapshot_before, 1);
+        assert_eq!(
+            source_summary_projection_calls_for_test() - projections_before,
+            1,
+            "eager run must compute polint.source summary projection at most once"
+        );
+        assert!(eager_output.run_report.input_snapshot().is_some());
+
+        let snapshot_before = input_snapshot_build_calls_for_test();
+        let projections_before = source_summary_projection_calls_for_test();
+        let validated_cache = Cache::new(temp.path().join("cache-validated"), true);
+        let validated_output = AnalysisKernel::run_for_rule_check(KernelInput {
+            loaded: &loaded,
+            cache: &validated_cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &source_plan,
+            parallel: false,
+        })
+        .expect("validated rule check should succeed");
+        assert_eq!(input_snapshot_build_calls_for_test() - snapshot_before, 1);
+        assert_eq!(
+            source_summary_projection_calls_for_test() - projections_before,
+            1,
+            "validated rule check must compute polint.source summary projection at most once"
+        );
+        assert!(validated_output.run_report.input_snapshot().is_some());
+        assert_eq!(
+            provider_output(&validated_output, "polint.source").output_digest,
+            provider_output(&eager_output, "polint.source").output_digest,
+            "validated deferred source digest must equal eager canonical digest"
+        );
+
+        let snapshot_before = input_snapshot_build_calls_for_test();
+        let projections_before = source_summary_projection_calls_for_test();
+        let store_cache = Cache::new(temp.path().join("cache-store"), true)
+            .with_semantic_store_enabled_for_test();
+        let store_output =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &store_cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &source_plan,
+                parallel: false,
+            })
+            .expect("semantic-store rule check should succeed");
+        assert_eq!(input_snapshot_build_calls_for_test() - snapshot_before, 1);
+        assert_eq!(
+            source_summary_projection_calls_for_test() - projections_before,
+            1
+        );
+        assert!(store_output.run_report.input_snapshot().is_some());
+
+        let resolved_rule = rule_with_views(
+            "local/resolved",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().resolved_imports(),
+            &[("ResolvedImports", "resolved_imports")],
+        );
+        let resolved_plan =
+            AnalysisPlan::from_rules(&[resolved_rule], None, &std::collections::BTreeMap::new());
+        let snapshot_before = input_snapshot_build_calls_for_test();
+        let projections_before = source_summary_projection_calls_for_test();
+        let deep_cache = Cache::new(temp.path().join("cache-deep"), true);
+        let deep_output =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &deep_cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &resolved_plan,
+                parallel: false,
+            })
+            .expect("deep rule check should succeed");
+        assert_eq!(input_snapshot_build_calls_for_test() - snapshot_before, 1);
+        assert_eq!(
+            source_summary_projection_calls_for_test() - projections_before,
+            1
+        );
+        assert!(deep_output.run_report.input_snapshot().is_some());
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn provider_scheduling_isolates_views_legacy_metadata_and_blocked_siblings() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        write_lifecycle_heavy_repo(temp.path());
+        let loaded = load_config(temp.path()).expect("config loads");
+        let run_rules = |rules: &[crate::core::Rule]| -> KernelOutput {
+            let plan = AnalysisPlan::from_rules(rules, None, &std::collections::BTreeMap::new());
+            let cache = Cache::default_for_repo(temp.path(), false);
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            })
+            .expect("rule check should succeed")
+        };
+
+        let source_rule = rule_with_views(
+            "local/source",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("SourceFiles", "syntax")],
+        );
+        assert_eq!(
+            succeeded_providers(&run_rules(std::slice::from_ref(&source_rule))),
+            vec!["polint.source"]
+        );
+
+        let go_decls_rule = rule_with_views(
+            "local/go-decls",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("GoTypeDecls", "syntax")],
+        );
+        let go_output = run_rules(&[go_decls_rule]);
+        assert_eq!(
+            succeeded_providers(&go_output),
+            vec!["polint.source", "polint.go.syntax"]
+        );
+        assert!(!go_output.db.go_types().is_empty());
+
+        let ts_classes_rule = rule_with_views(
+            "local/ts-classes",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().ts_classes(),
+            &[("TsClasses", "ts_classes")],
+        );
+        let ts_output = run_rules(&[ts_classes_rule]);
+        assert_eq!(
+            succeeded_providers(&ts_output),
+            vec!["polint.source", "polint.ts.syntax"]
+        );
+        assert!(!ts_output.db.ts_classes().is_empty());
+
+        let legacy_syntax_rule = rule_with_views(
+            "local/legacy-syntax",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[],
+        );
+        assert_eq!(
+            succeeded_providers(&run_rules(&[legacy_syntax_rule])),
+            vec!["polint.source", "polint.go.syntax", "polint.ts.syntax"]
+        );
+
+        let unknown_view_rule = rule_with_views(
+            "local/unknown-view",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("FutureUnknownView", "syntax")],
+        );
+        assert_eq!(
+            succeeded_providers(&run_rules(&[unknown_view_rule])),
+            vec!["polint.source", "polint.go.syntax", "polint.ts.syntax"]
+        );
+
+        let unsupported_hard_rule = rule_with_views(
+            "local/unsupported-hard",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().cfg().calls(),
+            &[("Cfg", "cfg"), ("Calls", "calls")],
+        );
+        let mixed_output = run_rules(&[source_rule.clone(), unsupported_hard_rule]);
+        assert_eq!(
+            succeeded_providers(&mixed_output),
+            vec!["polint.source"],
+            "a rule with an unsupported hard capability must not pull deep or syntax providers"
+        );
+
+        let full_run_plan =
+            AnalysisPlan::from_rules(&[source_rule], None, &std::collections::BTreeMap::new());
+        let full_run_cache = Cache::default_for_repo(temp.path(), false);
+        let full_run = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &full_run_cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &full_run_plan,
+            parallel: false,
+        })
+        .expect("non-rule-check AnalysisKernel::run should succeed");
+        assert_eq!(
+            succeeded_providers(&full_run),
+            vec![
+                "polint.source",
+                "polint.go.syntax",
+                "polint.ts.syntax",
+                "polint.module_graph",
+                "polint.symbol_graph",
+                "polint.metrics",
+            ],
+            "non-rule-check AnalysisKernel::run preserves baseline providers for non-empty plans"
+        );
+    }
+
+    #[test]
+    fn failed_go_syntax_blocks_packages_rule_without_blocking_source_only_sibling() {
+        let source_rule = rule_with_views(
+            "local/source-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("SourceFiles", "syntax")],
+        );
+        let packages_rule = rule_with_views(
+            "local/packages-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("Packages", "syntax")],
+        );
+        let plan = AnalysisPlan::from_rules(
+            &[source_rule, packages_rule],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let active_demand = plan.active_demand();
+        let enabled = providers_enabled_by_demand(&active_demand);
+        let mut tracker =
+            ProviderOutcomeTracker::from_manifests(AnalysisKernel::provider_manifests(), &enabled)
+                .expect("tracker initializes");
+        let source_manifest = AnalysisKernel::provider_manifest("polint.source");
+        tracker
+            .record_success(
+                "polint.source",
+                incremental::provider_output_identity_from_manifest(
+                    source_manifest,
+                    incremental::Digest::skipped_in_memory_output("polint.source"),
+                ),
+            )
+            .expect("source success records");
+        tracker
+            .record_failure(
+                "polint.go.syntax",
+                ProviderOutcomeStatus::Failed,
+                ProviderFailureStage::Execution,
+                ProviderFailureReason::ExecutionFailed,
+            )
+            .expect("go.syntax failure records");
+        let outcomes = tracker
+            .seal(&ValidationDowngrades::default())
+            .expect("tracker seals");
+        let db = AnalysisDb::new();
+
+        let (blocked_rules, cap_diags, _unavailable) =
+            AnalysisKernel::runtime_capability_blockers(&plan, &db, &outcomes);
+        assert!(
+            blocked_rules.contains("local/packages-only"),
+            "packages rule must be blocked when polint.go.syntax fails"
+        );
+        assert!(
+            !blocked_rules.contains("local/source-only"),
+            "source-only sibling sharing syntax bit must not be blocked when polint.go.syntax fails"
+        );
+        assert_eq!(cap_diags.len(), 1);
+        assert!(
+            cap_diags[0]
+                .evidence
+                .iter()
+                .any(|item| item.label == "rule" && item.value == "local/packages-only")
+        );
+
+        let completeness = completeness::view_from_run(&plan, &db, &outcomes, &cap_diags);
+        let source_view = completeness.for_rule("local/source-only");
+        assert!(source_view.is_complete());
+        assert_eq!(
+            source_view.status_for("syntax"),
+            crate::core::CapabilityCompletenessStatus::Complete
+        );
+
+        let packages_view = completeness.for_rule("local/packages-only");
+        assert!(!packages_view.is_complete());
+        assert_eq!(
+            packages_view.status_for("syntax"),
+            crate::core::CapabilityCompletenessStatus::ProviderFailed
+        );
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn malformed_sources_emit_parser_diagnostics_only_for_requested_parsers_and_preserve_load_diagnostics()
+     {
+        let temp = tempfile::tempdir().expect("temp directory");
+        std::fs::write(
+            temp.path().join(".polint.toml"),
+            "[workspace]\ninclude = [\"**/*.go\", \"**/*.ts\"]\nexclude = []\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            temp.path().join("broken.go"),
+            "package main\nfunc broken( {\n",
+        )
+        .expect("write malformed Go");
+        std::fs::write(temp.path().join("broken.ts"), "export function broken( {\n")
+            .expect("write malformed TS");
+
+        let loaded = load_config(temp.path()).expect("config loads");
+        let cache = Cache::default_for_repo(temp.path(), false);
+
+        let run_diags = |plan: &AnalysisPlan, rule_check: bool| -> Vec<String> {
+            let input = KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan,
+                parallel: false,
+            };
+            let output = if rule_check {
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(input)
+            } else {
+                AnalysisKernel::run(input)
+            }
+            .expect("kernel should run");
+            output
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.rule_id)
+                .collect()
+        };
+
+        let source_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/source",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().syntax(),
+                &[("SourceFiles", "syntax")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let source_diags = run_diags(&source_plan, true);
+        assert!(
+            !source_diags
+                .iter()
+                .any(|id| id == "parser/go" || id == "parser/ts"),
+            "source-only check must not emit unrelated parser diagnostics"
+        );
+
+        let invalid_utf8 = tempfile::tempdir().expect("invalid utf8 temp directory");
+        std::fs::write(
+            invalid_utf8.path().join(".polint.toml"),
+            "[workspace]\ninclude = [\"**/*.go\"]\nexclude = []\n",
+        )
+        .expect("write invalid utf8 config");
+        std::fs::write(
+            invalid_utf8.path().join("bad.go"),
+            [0xff_u8, 0xfe_u8, 0xfd_u8],
+        )
+        .expect("write non-UTF-8 Go file");
+        let invalid_loaded = load_config(invalid_utf8.path()).expect("config loads");
+        let invalid_cache = Cache::default_for_repo(invalid_utf8.path(), false);
+        assert!(
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &invalid_loaded,
+                cache: &invalid_cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &source_plan,
+                parallel: false,
+            })
+            .is_err(),
+            "source-only check must still propagate file load errors"
+        );
+
+        let packages_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/packages",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().syntax(),
+                &[("Packages", "syntax")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let packages_diags = run_diags(&packages_plan, true);
+        assert!(packages_diags.iter().any(|id| id == "parser/go"));
+        assert!(!packages_diags.iter().any(|id| id == "parser/ts"));
+
+        let ts_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/ts-classes",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().ts_classes(),
+                &[("TsClasses", "ts_classes")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let ts_diags = run_diags(&ts_plan, true);
+        assert!(!ts_diags.iter().any(|id| id == "parser/go"));
+        assert!(ts_diags.iter().any(|id| id == "parser/ts"));
+
+        let functions_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/functions",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().syntax(),
+                &[("Functions", "syntax")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let functions_diags = run_diags(&functions_plan, true);
+        assert!(functions_diags.iter().any(|id| id == "parser/go"));
+        assert!(functions_diags.iter().any(|id| id == "parser/ts"));
+
+        let empty_diags = run_diags(&AnalysisPlan::empty(), false);
+        assert!(empty_diags.iter().any(|id| id == "parser/go"));
+        assert!(empty_diags.iter().any(|id| id == "parser/ts"));
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn early_source_metadata_deferral_matches_eager_kernel_allocation_order() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        write_lifecycle_heavy_repo(temp.path());
+        let loaded = load_config(temp.path()).expect("config loads");
+        let plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/metrics",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().file_metrics(),
+                &[("FileMetrics", "file_metrics")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let cache = Cache::default_for_repo(temp.path(), false);
+
+        let eager = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &cache,
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &plan,
+            parallel: false,
+        })
+        .expect("eager run should succeed");
+        let mut deferred =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            })
+            .expect("deferred rule check should succeed");
+
+        assert!(deferred.db.has_deferred_source_file_metadata());
+        assert_eq!(
+            deferred
+                .db
+                .files()
+                .iter()
+                .map(|file| (file.id, file.relative_path.as_str()))
+                .collect::<Vec<_>>(),
+            eager
+                .db
+                .files()
+                .iter()
+                .map(|file| (file.id, file.relative_path.as_str()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            deferred.db.fact_meta().row_count() + deferred.db.deferred_syntax_metadata_len(),
+            eager.db.fact_meta().row_count()
+        );
+
+        deferred.db.record_deferred_syntax_metadata();
+        let rows = |db: &AnalysisDb| -> Vec<(FactRef, String, String, &'static str)> {
+            db.fact_meta()
+                .rows()
+                .map(|(reference, meta)| {
+                    (
+                        reference,
+                        db.resolve_stable_key(meta.stable_key).to_string(),
+                        meta.payload_digest.clone(),
+                        meta.producer_id,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(rows(&deferred.db), rows(&eager.db));
+    }
+
+    #[cfg(not(feature = "lang-go"))]
+    #[test]
+    fn disabled_go_frontend_emits_diagnostic_and_blocks_packages_without_blocking_source_sibling() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        std::fs::write(
+            temp.path().join(".polint.toml"),
+            "[workspace]\ninclude = [\"**/*.go\"]\nexclude = []\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            temp.path().join("main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .expect("write go file");
+        let loaded = load_config(temp.path()).expect("config loads");
+        let cache = Cache::default_for_repo(temp.path(), false);
+
+        let source_rule = rule_with_views(
+            "local/source-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("SourceFiles", "syntax")],
+        );
+        let packages_rule = rule_with_views(
+            "local/packages-only",
+            crate::core::RuleKind::Check,
+            crate::core::Capabilities::new().syntax(),
+            &[("Packages", "syntax")],
+        );
+
+        let source_plan = AnalysisPlan::from_rules(
+            std::slice::from_ref(&source_rule),
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let source_only =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &source_plan,
+                parallel: false,
+            })
+            .expect("source-only check runs");
+        assert!(
+            !source_only
+                .diagnostics
+                .iter()
+                .any(|diag| diag.rule_id == "polint/capability"),
+            "source-only check does not invoke disabled Go frontend"
+        );
+        assert!(source_only.runtime_blocked_rules.is_empty());
+
+        let combined_plan = AnalysisPlan::from_rules(
+            &[source_rule, packages_rule],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let combined =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &combined_plan,
+                parallel: false,
+            })
+            .expect("combined check runs");
+        assert!(
+            combined.diagnostics.iter().any(|diag| {
+                diag.rule_id == "polint/capability"
+                    && diag.evidence.iter().any(|item| {
+                        item.label == "reason" && item.value == "language-feature-disabled"
+                    })
+            }),
+            "disabled Go frontend must retain language-feature-disabled diagnostic"
+        );
+        assert!(
+            combined
+                .runtime_blocked_rules
+                .contains("local/packages-only")
+        );
+        assert!(!combined.runtime_blocked_rules.contains("local/source-only"));
+        assert!(
+            combined
+                .completeness
+                .for_rule("local/source-only")
+                .is_complete()
+        );
+        assert!(
+            !combined
+                .completeness
+                .for_rule("local/packages-only")
+                .is_complete()
+        );
     }
 }

@@ -6,6 +6,7 @@ use crate::core::{
     Rule, RuleMeta, RuleOptions, SourceFile, rule_id_matches,
 };
 use crate::diagnostics::{Diagnostic, Severity, TextRange};
+use crate::rule_manifest::FactViewRequirement;
 use crate::sdk::policy::POLICY_QUERY_VERSION;
 use foldhash::{HashMap, HashSet};
 use rayon::prelude::*;
@@ -49,10 +50,302 @@ pub(crate) struct RulePlanInputs {
     diagnostics: Vec<Diagnostic>,
 }
 
+/// Canonical fact-view and capability demand unit shared by planning, provider
+/// scheduling, runtime blocker checks, completeness reporting, and thin-host
+/// snapshot selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FactDemand {
+    SourceFiles,
+    ChangedFiles,
+    Packages,
+    GoTypeDecls,
+    GoTests,
+    BranchObligations,
+    TsComponents,
+    TsClasses,
+    JsxAttributes,
+    Functions,
+    Imports,
+    StringLiterals,
+    Events,
+    /// Conservative expansion for legacy `syntax` requests lacking specific
+    /// view metadata or carrying unrecognized view metadata.
+    CoarseSyntax,
+    FileMetrics,
+    FunctionMetrics,
+    ComplexityMetrics,
+    ResolvedImports,
+    ModuleGraph,
+    Symbols,
+    References,
+    Calls,
+    ControlFlow,
+    CallGraph,
+    GoTypes,
+    Routes,
+    DataFlow,
+    Evidence,
+}
+
+impl FactDemand {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 28] = [
+        Self::SourceFiles,
+        Self::ChangedFiles,
+        Self::Packages,
+        Self::GoTypeDecls,
+        Self::GoTests,
+        Self::BranchObligations,
+        Self::TsComponents,
+        Self::TsClasses,
+        Self::JsxAttributes,
+        Self::Functions,
+        Self::Imports,
+        Self::StringLiterals,
+        Self::Events,
+        Self::CoarseSyntax,
+        Self::FileMetrics,
+        Self::FunctionMetrics,
+        Self::ComplexityMetrics,
+        Self::ResolvedImports,
+        Self::ModuleGraph,
+        Self::Symbols,
+        Self::References,
+        Self::Calls,
+        Self::ControlFlow,
+        Self::CallGraph,
+        Self::GoTypes,
+        Self::Routes,
+        Self::DataFlow,
+        Self::Evidence,
+    ];
+
+    pub(crate) const fn is_cross_file(self) -> bool {
+        matches!(
+            self,
+            Self::ResolvedImports
+                | Self::ModuleGraph
+                | Self::Symbols
+                | Self::References
+                | Self::Calls
+                | Self::ControlFlow
+                | Self::CallGraph
+                | Self::GoTypes
+                | Self::Routes
+                | Self::DataFlow
+                | Self::Evidence
+        )
+    }
+
+    pub(crate) const fn is_syntax_capability_view(self) -> bool {
+        matches!(
+            self,
+            Self::SourceFiles | Self::Packages | Self::Functions | Self::GoTypeDecls
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::SourceFiles => "source_files",
+            Self::ChangedFiles => "changeset",
+            Self::Packages => "packages",
+            Self::GoTypeDecls => "go_type_decls",
+            Self::GoTests => "go_tests",
+            Self::BranchObligations => "branch_obligations",
+            Self::TsComponents => "ts_components",
+            Self::TsClasses => "ts_classes",
+            Self::JsxAttributes => "jsx_attributes",
+            Self::Functions => "functions",
+            Self::Imports => "imports",
+            Self::StringLiterals => "string_literals",
+            Self::Events => "events",
+            Self::CoarseSyntax => "syntax",
+            Self::FileMetrics => "file_metrics",
+            Self::FunctionMetrics => "function_metrics",
+            Self::ComplexityMetrics => "complexity_metrics",
+            Self::ResolvedImports => "resolved_imports",
+            Self::ModuleGraph => "module_graph",
+            Self::Symbols => "symbols",
+            Self::References => "references",
+            Self::Calls => "calls",
+            Self::ControlFlow => "control_flow",
+            Self::CallGraph => "call_graph",
+            Self::GoTypes => "go_types",
+            Self::Routes => "routes",
+            Self::DataFlow => "dataflow",
+            Self::Evidence => "evidence",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedFactView {
+    Supported(FactDemand),
+    Unsupported,
+}
+
+fn parse_fact_view_type(view_type: &str) -> Option<ParsedFactView> {
+    let parsed = match view_type {
+        "SourceFiles" => ParsedFactView::Supported(FactDemand::SourceFiles),
+        "ChangedFiles" => ParsedFactView::Supported(FactDemand::ChangedFiles),
+        "Packages" => ParsedFactView::Supported(FactDemand::Packages),
+        "GoTypeDecls" => ParsedFactView::Supported(FactDemand::GoTypeDecls),
+        "GoTests" => ParsedFactView::Supported(FactDemand::GoTests),
+        "BranchObligations" => ParsedFactView::Supported(FactDemand::BranchObligations),
+        "TsComponents" => ParsedFactView::Supported(FactDemand::TsComponents),
+        "TsClasses" => ParsedFactView::Supported(FactDemand::TsClasses),
+        "JsxAttributes" => ParsedFactView::Supported(FactDemand::JsxAttributes),
+        "Functions" => ParsedFactView::Supported(FactDemand::Functions),
+        "Imports" => ParsedFactView::Supported(FactDemand::Imports),
+        "StringLiterals" => ParsedFactView::Supported(FactDemand::StringLiterals),
+        "Events" => ParsedFactView::Supported(FactDemand::Events),
+        "FileMetrics" => ParsedFactView::Supported(FactDemand::FileMetrics),
+        "FunctionMetrics" => ParsedFactView::Supported(FactDemand::FunctionMetrics),
+        "ComplexityMetrics" => ParsedFactView::Supported(FactDemand::ComplexityMetrics),
+        "ResolvedImports" => ParsedFactView::Supported(FactDemand::ResolvedImports),
+        "ModuleGraphFacts" => ParsedFactView::Supported(FactDemand::ModuleGraph),
+        "Symbols" => ParsedFactView::Supported(FactDemand::Symbols),
+        "References" => ParsedFactView::Supported(FactDemand::References),
+        "Calls" => ParsedFactView::Supported(FactDemand::Calls),
+        "ControlFlow" => ParsedFactView::Supported(FactDemand::ControlFlow),
+        "CallGraph" => ParsedFactView::Supported(FactDemand::CallGraph),
+        "GoTypes" => ParsedFactView::Supported(FactDemand::GoTypes),
+        "Routes" => ParsedFactView::Supported(FactDemand::Routes),
+        "DataFlow" => ParsedFactView::Supported(FactDemand::DataFlow),
+        "Cfg" | "CoverageFacts" | "TestSuiteMetrics" => ParsedFactView::Unsupported,
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+pub(crate) fn fact_demand_for_capability_name(capability: &str) -> Option<FactDemand> {
+    match capability {
+        "syntax" => Some(FactDemand::CoarseSyntax),
+        "source_files" => Some(FactDemand::SourceFiles),
+        "changeset" => Some(FactDemand::ChangedFiles),
+        "packages" => Some(FactDemand::Packages),
+        "go_type_decls" => Some(FactDemand::GoTypeDecls),
+        "go_tests" => Some(FactDemand::GoTests),
+        "branch_obligations" => Some(FactDemand::BranchObligations),
+        "ts_components" => Some(FactDemand::TsComponents),
+        "ts_classes" => Some(FactDemand::TsClasses),
+        "jsx_attributes" => Some(FactDemand::JsxAttributes),
+        "functions" => Some(FactDemand::Functions),
+        "imports" => Some(FactDemand::Imports),
+        "string_literals" => Some(FactDemand::StringLiterals),
+        "events" => Some(FactDemand::Events),
+        "file_metrics" => Some(FactDemand::FileMetrics),
+        "function_metrics" => Some(FactDemand::FunctionMetrics),
+        "complexity_metrics" => Some(FactDemand::ComplexityMetrics),
+        "resolved_imports" => Some(FactDemand::ResolvedImports),
+        "module_graph" => Some(FactDemand::ModuleGraph),
+        "symbols" => Some(FactDemand::Symbols),
+        "references" => Some(FactDemand::References),
+        "calls" => Some(FactDemand::Calls),
+        "control_flow" => Some(FactDemand::ControlFlow),
+        "call_graph" => Some(FactDemand::CallGraph),
+        "go_types" => Some(FactDemand::GoTypes),
+        "routes" => Some(FactDemand::Routes),
+        "dataflow" => Some(FactDemand::DataFlow),
+        "evidence" => Some(FactDemand::Evidence),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalized_fact_views(fact_views: &[FactViewRequirement]) -> Vec<String> {
+    let mut normalized = BTreeSet::new();
+    for view in fact_views {
+        let view_type = view.view_type.trim();
+        if !view_type.is_empty() {
+            normalized.insert(view_type.to_string());
+        } else {
+            let canonical_path = view.canonical_path.trim();
+            if !canonical_path.is_empty() {
+                normalized.insert(canonical_path.to_string());
+            } else {
+                // Preserve malformed metadata as an unrecognized sentinel so it
+                // cannot silently collapse into an empty view list.
+                normalized.insert("<unknown>".to_string());
+            }
+        }
+    }
+    normalized.into_iter().collect()
+}
+
+pub(crate) fn fact_demands_for_single_capability_and_views(
+    capability: &str,
+    normalized_views: &[String],
+) -> BTreeSet<FactDemand> {
+    if capability == "syntax" {
+        if normalized_views.is_empty()
+            || normalized_views
+                .iter()
+                .any(|view| parse_fact_view_type(view).is_none())
+        {
+            return BTreeSet::from([FactDemand::CoarseSyntax]);
+        }
+        let refined = normalized_views
+            .iter()
+            .filter_map(|view| match parse_fact_view_type(view) {
+                Some(ParsedFactView::Supported(demand)) if demand.is_syntax_capability_view() => {
+                    Some(demand)
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        return if refined.is_empty() {
+            BTreeSet::from([FactDemand::CoarseSyntax])
+        } else {
+            refined
+        };
+    }
+    fact_demand_for_capability_name(capability)
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn fact_demands_for_names_and_views<S: AsRef<str>>(
+    requested_capabilities: &[S],
+    normalized_views: &[String],
+) -> BTreeSet<FactDemand> {
+    let mut demands = BTreeSet::new();
+    for capability in requested_capabilities {
+        demands.extend(fact_demands_for_single_capability_and_views(
+            capability.as_ref(),
+            normalized_views,
+        ));
+    }
+    for view in normalized_views {
+        match parse_fact_view_type(view) {
+            Some(ParsedFactView::Supported(demand)) => {
+                demands.insert(demand);
+            }
+            Some(ParsedFactView::Unsupported) => {}
+            None => {
+                // Unknown metadata must never silently narrow provider or
+                // snapshot demand.
+                demands.insert(FactDemand::CoarseSyntax);
+            }
+        }
+    }
+    demands
+}
+
+pub(crate) fn fact_demands_for_capabilities_and_views(
+    capabilities: Capabilities,
+    fact_views: &[FactViewRequirement],
+) -> BTreeSet<FactDemand> {
+    let requested = capabilities.requested_names().collect::<Vec<_>>();
+    let normalized = normalized_fact_views(fact_views);
+    fact_demands_for_names_and_views(&requested, &normalized)
+}
+
 #[derive(Debug, Clone)]
 struct RulePlanInput {
     meta: RuleMeta,
     capabilities: Capabilities,
+    fact_views: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,9 +356,36 @@ pub(crate) struct PlannedRule {
     pub(crate) requested_capabilities: Vec<String>,
     /// Requested capabilities the rule runs without when they are unavailable.
     pub(crate) optional_capabilities: Vec<String>,
+    /// Normalized, deterministically deduplicated SDK fact-view type names
+    /// declared by the rule (empty for capability-only rules).
+    pub(crate) fact_views: Vec<String>,
     pub(crate) files: Vec<String>,
     pub(crate) allow_files: Vec<String>,
     pub(crate) options_digest: String,
+}
+
+impl PlannedRule {
+    /// Whether every hard (non-optional) public capability requested by this
+    /// rule is supported by `support_view`. Internal engine-only triggers
+    /// (`evidence`) are allowed through for internal plans.
+    pub(crate) fn has_supported_hard_requirements(
+        &self,
+        support_view: &CapabilitySupportView,
+    ) -> bool {
+        self.requested_capabilities.iter().all(|capability| {
+            capability == "evidence"
+                || self.optional_capabilities.contains(capability)
+                || support_view.status_for(capability) == Some(CapabilitySupportStatus::Supported)
+        })
+    }
+
+    pub(crate) fn fact_demands(&self) -> BTreeSet<FactDemand> {
+        fact_demands_for_names_and_views(&self.requested_capabilities, &self.fact_views)
+    }
+
+    pub(crate) fn fact_demands_for_capability(&self, capability: &str) -> BTreeSet<FactDemand> {
+        fact_demands_for_single_capability_and_views(capability, &self.fact_views)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +487,7 @@ impl AnalysisPlan {
                         .optional_names()
                         .map(str::to_string)
                         .collect(),
+                    fact_views: input.fact_views.clone(),
                     files: rule_options.files.clone(),
                     allow_files: rule_options.allow_files.clone(),
                     options_digest,
@@ -209,6 +530,19 @@ impl AnalysisPlan {
         self.capabilities
             .iter()
             .any(|planned| planned.capability == capability)
+    }
+
+    /// Union of canonical fact demands across all active planned rules whose
+    /// hard requirements are supported.
+    pub(crate) fn active_demand(&self) -> BTreeSet<FactDemand> {
+        let mut demands = BTreeSet::new();
+        for rule in &self.rules {
+            if !rule.has_supported_hard_requirements(&self.support_view) {
+                continue;
+            }
+            demands.extend(rule.fact_demands());
+        }
+        demands
     }
 
     /// See [`AnalysisPlan::per_point_domain_facts`]: false for every plan built
@@ -407,6 +741,7 @@ impl AnalysisPlan {
             severity: Severity::Warn,
             requested_capabilities: names.iter().map(|name| (*name).to_string()).collect(),
             optional_capabilities: Vec::new(),
+            fact_views: Vec::new(),
             files: Vec::new(),
             allow_files: Vec::new(),
             options_digest: deterministic_rule_options(&RuleOptions::default()),
@@ -444,6 +779,7 @@ impl AnalysisPlan {
             severity: Severity::Warn,
             requested_capabilities: names.iter().map(|name| (*name).to_string()).collect(),
             optional_capabilities: Vec::new(),
+            fact_views: Vec::new(),
             files: Vec::new(),
             allow_files: Vec::new(),
             options_digest: deterministic_rule_options(&RuleOptions::default()),
@@ -577,15 +913,20 @@ impl RulePlanInputs {
                 continue;
             }
 
-            let capabilities = match catch_unwind(AssertUnwindSafe(|| rule.capabilities())) {
-                Ok(capabilities) => capabilities,
-                Err(_) => {
-                    diagnostics.push(capability_collection_error(&meta));
-                    Capabilities::new()
-                }
-            };
+            let (capabilities, fact_views) =
+                match catch_unwind(AssertUnwindSafe(|| rule.capabilities())) {
+                    Ok(capabilities) => (capabilities, normalized_fact_views(rule.fact_views())),
+                    Err(_) => {
+                        diagnostics.push(capability_collection_error(&meta));
+                        (Capabilities::new(), Vec::new())
+                    }
+                };
 
-            inputs.push(RulePlanInput { meta, capabilities });
+            inputs.push(RulePlanInput {
+                meta,
+                capabilities,
+                fact_views,
+            });
         }
 
         Self {
@@ -620,10 +961,13 @@ impl RulePlanInputs {
                     inputs.push(RulePlanInput {
                         meta: meta.clone(),
                         capabilities: Capabilities::new(),
+                        fact_views: Vec::new(),
                     });
                 }
                 HostRuleEntry::Rule {
-                    meta, capabilities, ..
+                    meta,
+                    capabilities,
+                    fact_views,
                 } => {
                     if let Some(enabled) = enabled
                         && !enabled
@@ -635,6 +979,7 @@ impl RulePlanInputs {
                     inputs.push(RulePlanInput {
                         meta: meta.clone(),
                         capabilities: *capabilities,
+                        fact_views: normalized_fact_views(fact_views),
                     });
                 }
             }
@@ -1183,6 +1528,12 @@ fn plan_digest(
             parts.push(format!(
                 "rule.optional_capabilities={}",
                 encode_str_list(&rule.optional_capabilities)
+            ));
+        }
+        if !rule.fact_views.is_empty() {
+            parts.push(format!(
+                "rule.fact_views={}",
+                encode_str_list(&rule.fact_views)
             ));
         }
     }
@@ -1870,6 +2221,7 @@ mod tests {
                 severity: Severity::Warn,
                 requested_capabilities: vec!["coverage_facts".to_string()],
                 optional_capabilities: Vec::new(),
+                fact_views: Vec::new(),
                 files: Vec::new(),
                 allow_files: Vec::new(),
                 options_digest: "options".to_string(),
@@ -2374,6 +2726,7 @@ mod tests {
             severity: Severity::Warn,
             requested_capabilities: vec!["imports".to_string()],
             optional_capabilities: Vec::new(),
+            fact_views: Vec::new(),
             files: Vec::new(),
             allow_files: Vec::new(),
             options_digest: "options".to_string(),
@@ -2734,6 +3087,224 @@ mod tests {
             empty
                 .rule_execution_rows(&BTreeMap::new(), &["src/a.ts"], &[], &BTreeMap::new())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn fact_views_are_normalized_preserved_and_distinguished_in_plan_digest() {
+        let make_rule = |id: &'static str, views: Vec<FactViewRequirement>| {
+            Rule::from_parts_with_fact_views(
+                move || RuleMeta {
+                    id: id.to_string(),
+                    description: "view test".to_string(),
+                    severity: Severity::Warn,
+                    kind: RuleKind::Check,
+                },
+                || Capabilities::new().syntax(),
+                views,
+                |_db, _ctx| Ok(()),
+            )
+        };
+
+        let source_rule = make_rule(
+            "local/check",
+            vec![
+                FactViewRequirement::generated(
+                    "SourceFiles",
+                    "polint::sdk::facts::SourceFiles<'_>",
+                    "syntax",
+                    "files",
+                ),
+                FactViewRequirement::generated(
+                    "SourceFiles",
+                    "polint::sdk::facts::SourceFiles<'_>",
+                    "syntax",
+                    "duplicate",
+                ),
+            ],
+        );
+        let packages_rule = make_rule(
+            "local/check",
+            vec![FactViewRequirement::generated(
+                "Packages",
+                "polint::sdk::facts::Packages<'_>",
+                "syntax",
+                "packages",
+            )],
+        );
+        let go_types_syntax_rule = make_rule(
+            "local/check",
+            vec![FactViewRequirement::generated(
+                "GoTypeDecls",
+                "polint::sdk::facts::GoTypeDecls<'_>",
+                "syntax",
+                "decls",
+            )],
+        );
+        let functions_rule = make_rule(
+            "local/check",
+            vec![FactViewRequirement::generated(
+                "Functions",
+                "polint::sdk::facts::Functions<'_>",
+                "syntax",
+                "functions",
+            )],
+        );
+        let legacy_rule = rule(
+            "local/check",
+            "view test",
+            Severity::Warn,
+            Capabilities::new().syntax(),
+        );
+
+        let source_plan = AnalysisPlan::from_rules(&[source_rule], None, &BTreeMap::new());
+        let packages_plan = AnalysisPlan::from_rules(&[packages_rule], None, &BTreeMap::new());
+        let go_type_decls_plan =
+            AnalysisPlan::from_rules(&[go_types_syntax_rule], None, &BTreeMap::new());
+        let functions_plan = AnalysisPlan::from_rules(&[functions_rule], None, &BTreeMap::new());
+        let legacy_plan = AnalysisPlan::from_rules(&[legacy_rule], None, &BTreeMap::new());
+
+        assert_eq!(
+            source_plan.rules()[0].fact_views,
+            vec!["SourceFiles".to_string()]
+        );
+        assert_eq!(
+            source_plan.active_demand(),
+            BTreeSet::from([FactDemand::SourceFiles])
+        );
+        assert_eq!(
+            packages_plan.active_demand(),
+            BTreeSet::from([FactDemand::Packages])
+        );
+        assert_eq!(
+            go_type_decls_plan.active_demand(),
+            BTreeSet::from([FactDemand::GoTypeDecls])
+        );
+        assert_eq!(
+            functions_plan.active_demand(),
+            BTreeSet::from([FactDemand::Functions])
+        );
+        assert_eq!(
+            legacy_plan.active_demand(),
+            BTreeSet::from([FactDemand::CoarseSyntax])
+        );
+
+        let digests = BTreeSet::from([
+            source_plan.digest().to_string(),
+            packages_plan.digest().to_string(),
+            go_type_decls_plan.digest().to_string(),
+            functions_plan.digest().to_string(),
+            legacy_plan.digest().to_string(),
+        ]);
+        assert_eq!(digests.len(), 5);
+
+        let host_inputs = RulePlanInputs::collect_host_rules(
+            &[crate::snapshot_protocol::HostRuleEntry::Rule {
+                meta: RuleMeta {
+                    id: "local/check".to_string(),
+                    description: "view test".to_string(),
+                    severity: Severity::Warn,
+                    kind: RuleKind::Check,
+                },
+                capabilities: Capabilities::new().syntax(),
+                fact_views: vec![
+                    FactViewRequirement::generated(
+                        "Packages",
+                        "polint::sdk::facts::Packages<'_>",
+                        "syntax",
+                        "packages",
+                    ),
+                    FactViewRequirement::generated(
+                        "SourceFiles",
+                        "polint::sdk::facts::SourceFiles<'_>",
+                        "syntax",
+                        "files",
+                    ),
+                    FactViewRequirement::generated(
+                        "Packages",
+                        "polint::sdk::facts::Packages<'_>",
+                        "syntax",
+                        "packages_dup",
+                    ),
+                ],
+            }],
+            None,
+        );
+        let host_plan = AnalysisPlan::from_inputs(&host_inputs, &BTreeMap::new());
+        assert_eq!(
+            host_plan.rules()[0].fact_views,
+            vec!["Packages".to_string(), "SourceFiles".to_string()]
+        );
+        assert_eq!(
+            host_plan.active_demand(),
+            BTreeSet::from([FactDemand::Packages, FactDemand::SourceFiles])
+        );
+    }
+
+    #[test]
+    fn active_demand_skips_unsupported_hard_rules_and_expands_unknown_views_conservatively() {
+        let supported_source = Rule::from_parts_with_fact_views(
+            || RuleMeta {
+                id: "local/source".to_string(),
+                description: "source".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            || Capabilities::new().syntax(),
+            vec![FactViewRequirement::generated(
+                "SourceFiles",
+                "polint::sdk::facts::SourceFiles<'_>",
+                "syntax",
+                "files",
+            )],
+            |_db, _ctx| Ok(()),
+        );
+        let blocked_deep = Rule::from_parts_with_fact_views(
+            || RuleMeta {
+                id: "local/blocked".to_string(),
+                description: "blocked".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            || Capabilities::new().cfg().calls(),
+            vec![
+                FactViewRequirement::generated("Cfg", "polint::sdk::facts::Cfg<'_>", "cfg", "cfg"),
+                FactViewRequirement::generated(
+                    "Calls",
+                    "polint::sdk::facts::Calls<'_>",
+                    "calls",
+                    "calls",
+                ),
+            ],
+            |_db, _ctx| Ok(()),
+        );
+        let plan =
+            AnalysisPlan::from_rules(&[supported_source, blocked_deep], None, &BTreeMap::new());
+        assert_eq!(
+            plan.active_demand(),
+            BTreeSet::from([FactDemand::SourceFiles])
+        );
+
+        let unknown_view_rule = Rule::from_parts_with_fact_views(
+            || RuleMeta {
+                id: "local/unknown-view".to_string(),
+                description: "unknown view".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            || Capabilities::new().syntax(),
+            vec![FactViewRequirement::generated(
+                "FutureSyntaxView",
+                "polint::sdk::facts::FutureSyntaxView<'_>",
+                "syntax",
+                "future",
+            )],
+            |_db, _ctx| Ok(()),
+        );
+        let unknown_plan = AnalysisPlan::from_rules(&[unknown_view_rule], None, &BTreeMap::new());
+        assert_eq!(
+            unknown_plan.active_demand(),
+            BTreeSet::from([FactDemand::CoarseSyntax])
         );
     }
 }

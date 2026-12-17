@@ -279,7 +279,18 @@ pub(crate) fn load_analysis_files_scoped(
     config: &LoadedConfig,
     scope: Option<&GlobSet>,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
-    let (db, _, diagnostics) = load_analysis_files_with_timings_scoped(config, scope)?;
+    load_analysis_files_scoped_with_deferred_metadata(config, scope, false)
+}
+
+/// Load files narrowed to an extra `scope` glob set, optionally deferring
+/// `SourceFile` metadata before pushing files into the database.
+pub(crate) fn load_analysis_files_scoped_with_deferred_metadata(
+    config: &LoadedConfig,
+    scope: Option<&GlobSet>,
+    defer_metadata: bool,
+) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
+    let (db, _, diagnostics) =
+        load_analysis_files_with_timings_scoped(config, scope, defer_metadata)?;
     Ok((db, diagnostics))
 }
 
@@ -289,13 +300,14 @@ pub(crate) fn load_analysis_files_scoped(
 pub fn load_analysis_files_with_timings(
     config: &LoadedConfig,
 ) -> Result<(AnalysisDb, LoadSourcesTimings)> {
-    let (db, timings, _) = load_analysis_files_with_timings_scoped(config, None)?;
+    let (db, timings, _) = load_analysis_files_with_timings_scoped(config, None, false)?;
     Ok((db, timings))
 }
 
 fn load_analysis_files_with_timings_scoped(
     config: &LoadedConfig,
     scope: Option<&GlobSet>,
+    defer_metadata: bool,
 ) -> Result<(AnalysisDb, LoadSourcesTimings, Vec<Diagnostic>)> {
     let mut timings = LoadSourcesTimings::default();
 
@@ -312,6 +324,9 @@ fn load_analysis_files_with_timings_scoped(
 
     let t2 = Instant::now();
     let mut db = AnalysisDb::new();
+    if defer_metadata {
+        db.defer_syntax_fact_metadata();
+    }
     db.reserve_files(outcomes.len());
     let mut diagnostics = Vec::new();
     for outcome in outcomes {

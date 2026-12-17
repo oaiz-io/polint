@@ -1122,6 +1122,8 @@ impl SnapshotFactSelection {
         exact_enabled: &BTreeSet<String>,
         blocked: &BTreeSet<String>,
     ) -> Self {
+        use crate::analysis_plan::{FactDemand, fact_demands_for_capabilities_and_views};
+
         let mut selection = Self::default();
         for entry in entries {
             let HostRuleEntry::Rule {
@@ -1135,91 +1137,68 @@ impl SnapshotFactSelection {
             if !exact_enabled.contains(&meta.id) || blocked.contains(&meta.id) {
                 continue;
             }
-            if fact_views.is_empty() {
-                if capabilities.syntax {
-                    selection.source_text = true;
-                    selection.packages = true;
-                    selection.functions = true;
-                    selection.go_type_decls = true;
-                }
-            } else {
-                for view in fact_views {
-                    match view.view_type.as_str() {
-                        "SourceFiles" => selection.source_text = true,
-                        "Packages" => selection.packages = true,
-                        "Functions" => selection.functions = true,
-                        "GoTypeDecls" => selection.go_type_decls = true,
-                        _ => {}
+            for demand in fact_demands_for_capabilities_and_views(*capabilities, fact_views) {
+                match demand {
+                    FactDemand::SourceFiles => selection.source_text = true,
+                    FactDemand::ChangedFiles => selection.changeset = true,
+                    FactDemand::Packages => selection.packages = true,
+                    FactDemand::GoTypeDecls => selection.go_type_decls = true,
+                    FactDemand::GoTests => selection.tests = true,
+                    FactDemand::BranchObligations => selection.branches = true,
+                    FactDemand::TsComponents => selection.ts_components = true,
+                    FactDemand::TsClasses => selection.ts_classes = true,
+                    FactDemand::JsxAttributes => selection.jsx_attributes = true,
+                    FactDemand::Functions => selection.functions = true,
+                    FactDemand::Imports => {
+                        selection.imports = true;
+                        // `Imports::edges()` exposes `&SourceFile`, which includes `.source`.
+                        selection.source_text = true;
                     }
+                    FactDemand::StringLiterals => selection.string_literals = true,
+                    FactDemand::CoarseSyntax => {
+                        selection.source_text = true;
+                        selection.packages = true;
+                        selection.functions = true;
+                        selection.go_type_decls = true;
+                    }
+                    FactDemand::FileMetrics => selection.file_metrics = true,
+                    FactDemand::FunctionMetrics => selection.function_metrics = true,
+                    FactDemand::ComplexityMetrics => selection.complexity_metrics = true,
+                    FactDemand::ResolvedImports => {
+                        selection.resolved_imports = true;
+                        // `ResolvedImports::by_specifier()` joins against `db.imports()`.
+                        selection.imports = true;
+                    }
+                    FactDemand::ModuleGraph => {
+                        selection.module_graph = true;
+                        // `ModuleGraphFacts::nodes_for_package()` joins against `db.packages()`.
+                        selection.packages = true;
+                    }
+                    FactDemand::Symbols => selection.symbols = true,
+                    FactDemand::References => {
+                        selection.symbols = true;
+                        selection.references = true;
+                    }
+                    FactDemand::CallGraph => selection.call_graph = true,
+                    FactDemand::GoTypes => {
+                        selection.go_types = true;
+                        // `GoTypesIndex` joins typed Go functions to syntax `Functions`.
+                        selection.functions = true;
+                    }
+                    FactDemand::Routes => {
+                        selection.routes = true;
+                        // `Routes` resolves handlers via `GoTypesIndex` (`functions` + `go_semantic_functions`).
+                        selection.functions = true;
+                    }
+                    FactDemand::Events
+                    | FactDemand::Calls
+                    | FactDemand::ControlFlow
+                    | FactDemand::DataFlow
+                    | FactDemand::Evidence => {}
                 }
-            }
-            if capabilities.imports {
-                selection.imports = true;
-                // `Imports::edges()` exposes `&SourceFile`, which includes `.source`.
-                selection.source_text = true;
-            }
-            if capabilities.resolved_imports {
-                selection.resolved_imports = true;
-                // `ResolvedImports::by_specifier()` joins against `db.imports()`.
-                selection.imports = true;
-            }
-            if capabilities.module_graph {
-                selection.module_graph = true;
-                // `ModuleGraphFacts::nodes_for_package()` joins against `db.packages()`.
-                selection.packages = true;
-            }
-            if capabilities.symbols {
-                selection.symbols = true;
-            }
-            if capabilities.references {
-                selection.symbols = true;
-                selection.references = true;
-            }
-            if capabilities.branch_obligations {
-                selection.branches = true;
-            }
-            if capabilities.go_tests {
-                selection.tests = true;
-            }
-            if capabilities.file_metrics {
-                selection.file_metrics = true;
-            }
-            if capabilities.function_metrics {
-                selection.function_metrics = true;
-            }
-            if capabilities.complexity_metrics {
-                selection.complexity_metrics = true;
-            }
-            if capabilities.ts_components {
-                selection.ts_components = true;
-            }
-            if capabilities.ts_classes {
-                selection.ts_classes = true;
-            }
-            if capabilities.string_literals {
-                selection.string_literals = true;
-            }
-            if capabilities.jsx_attributes {
-                selection.jsx_attributes = true;
             }
             if capabilities.coverage_facts {
                 selection.coverage = true;
-            }
-            if capabilities.changeset {
-                selection.changeset = true;
-            }
-            if capabilities.call_graph {
-                selection.call_graph = true;
-            }
-            if capabilities.go_types {
-                selection.go_types = true;
-                // `GoTypesIndex` joins typed Go functions to syntax `Functions`.
-                selection.functions = true;
-            }
-            if capabilities.routes {
-                selection.routes = true;
-                // `Routes` resolves handlers via `GoTypesIndex` (`functions` + `go_semantic_functions`).
-                selection.functions = true;
             }
         }
         selection
@@ -2345,5 +2324,135 @@ mod host_environment_tests {
         let bytes = encode_host_environment(environment.clone().into_iter());
         assert_eq!(decode_host_environment(&bytes), Some(environment));
         assert_eq!(decode_host_environment(b"NO_SEPARATOR\0"), None);
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn snapshot_fact_selection_routes_exact_views_and_conservative_fallbacks() {
+        use super::{HostRuleEntry, SnapshotFactSelection};
+        use crate::core::{Capabilities, RuleKind, RuleMeta};
+        use crate::diagnostics::Severity;
+        use crate::rule_manifest::FactViewRequirement;
+        use std::collections::BTreeSet;
+
+        let select = |id: &str, capabilities: Capabilities, views: &[(&str, &str)]| {
+            let entry = HostRuleEntry::Rule {
+                meta: RuleMeta {
+                    id: id.to_string(),
+                    description: id.to_string(),
+                    severity: Severity::Warn,
+                    kind: RuleKind::Check,
+                },
+                capabilities,
+                fact_views: views
+                    .iter()
+                    .map(|(view_type, capability)| FactViewRequirement {
+                        view_type: (*view_type).to_string(),
+                        canonical_path: format!("polint::sdk::facts::{view_type}<'_>"),
+                        capability: (*capability).to_string(),
+                        parameter_name: "view".to_string(),
+                    })
+                    .collect(),
+            };
+            let enabled = BTreeSet::from([id.to_string()]);
+            let blocked = BTreeSet::new();
+            SnapshotFactSelection::from_host_rules(&[entry], &enabled, &blocked)
+        };
+
+        let source_only = select(
+            "local/source",
+            Capabilities::new().syntax(),
+            &[("SourceFiles", "syntax")],
+        );
+        assert!(source_only.source_text);
+        assert!(!source_only.packages);
+        assert!(!source_only.functions);
+        assert!(!source_only.go_type_decls);
+        assert!(!source_only.imports);
+
+        let changed_only = select(
+            "local/review",
+            Capabilities::new().changeset(),
+            &[("ChangedFiles", "changeset")],
+        );
+        assert!(changed_only.changeset);
+        assert!(!changed_only.source_text);
+        assert!(!changed_only.packages);
+        assert!(!changed_only.functions);
+
+        let go_type_decls = select(
+            "local/go-decls",
+            Capabilities::new().syntax(),
+            &[("GoTypeDecls", "syntax")],
+        );
+        assert!(go_type_decls.go_type_decls);
+        assert!(!go_type_decls.source_text);
+        assert!(!go_type_decls.packages);
+        assert!(!go_type_decls.functions);
+
+        let imports_only = select(
+            "local/imports",
+            Capabilities::new().imports(),
+            &[("Imports", "imports")],
+        );
+        assert!(imports_only.imports);
+        assert!(imports_only.source_text);
+        assert!(!imports_only.functions);
+
+        let resolved = select(
+            "local/resolved",
+            Capabilities::new().resolved_imports(),
+            &[("ResolvedImports", "resolved_imports")],
+        );
+        assert!(resolved.resolved_imports);
+        assert!(resolved.imports);
+
+        let module_graph = select(
+            "local/modules",
+            Capabilities::new().module_graph(),
+            &[("ModuleGraphFacts", "module_graph")],
+        );
+        assert!(module_graph.module_graph);
+        assert!(module_graph.packages);
+
+        let refs = select(
+            "local/refs",
+            Capabilities::new().references(),
+            &[("References", "references")],
+        );
+        assert!(refs.references);
+        assert!(refs.symbols);
+
+        let go_types = select(
+            "local/go-types",
+            Capabilities::new().go_types(),
+            &[("GoTypes", "go_types")],
+        );
+        assert!(go_types.go_types);
+        assert!(go_types.functions);
+
+        let routes = select(
+            "local/routes",
+            Capabilities::new().routes(),
+            &[("Routes", "routes")],
+        );
+        assert!(routes.routes);
+        assert!(routes.functions);
+
+        let legacy = select("local/legacy", Capabilities::new().syntax(), &[]);
+        assert!(legacy.source_text);
+        assert!(legacy.packages);
+        assert!(legacy.functions);
+        assert!(legacy.go_type_decls);
+
+        let unknown_view = select(
+            "local/unknown",
+            Capabilities::new().syntax(),
+            &[("UnrecognizedView", "syntax")],
+        );
+        assert!(unknown_view.source_text);
+        assert!(unknown_view.packages);
+        assert!(unknown_view.functions);
+        assert!(unknown_view.go_type_decls);
     }
 }
