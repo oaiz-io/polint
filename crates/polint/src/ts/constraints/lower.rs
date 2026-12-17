@@ -676,8 +676,9 @@ impl Lowerer<'_> {
                 dst: array,
                 object: FlowObject::Site(flow_span(rest.span)),
             });
-            self.store(array, "$array".into(), FlowVar::Prim);
-            self.store(array, "$spread".into(), FlowVar::Prim);
+            // The solver can inherit array methods, but a rest parameter
+            // provides no literal snapshot of the supplied arguments.
+            self.emit_store(array, "$array".into(), FlowVar::Prim, StoreKind::Unindexed);
             self.store(array, "$elements".into(), FlowVar::Rest(span));
             self.flows.rests.push(span);
             if let Some(frame) = self.frames.last_mut() {
@@ -2692,6 +2693,24 @@ mod tests {
             .map(|call| call.site)
             .find(|site| site.0 == start)
             .expect("a call at the needle")
+    }
+
+    #[test]
+    fn popping_a_rest_argument_reads_elements_without_a_literal_reorder() {
+        let flows = lower("function run(...args) { const cb = args.pop(); cb(); }");
+        assert!(flows.lowered);
+        // Only pop reads the element union. There are no literal positions
+        // to update, even though a rest array inherits Array.prototype.
+        let loads = flows
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row,
+                    FlowRow::Load {field, ..} if field.as_ref() == "$elements"
+                )
+            })
+            .count();
+        assert_eq!(loads, 1);
     }
 
     #[test]
