@@ -607,9 +607,22 @@ impl Lowerer<'_> {
                 let mut forwarded = spread.map(|start| start.saturating_sub(1));
                 if matches!(method.operation, Some(Operation::Bind)) {
                     self.copy(result, receiver);
+                    // A bound package model can read its first argument
+                    // long after the wrapper leaves this scope. A spread
+                    // can supply that argument or leave the prefix empty.
+                    let first = if let Some(at) = spread.filter(|&at| at <= 1) {
+                        for &first in &arguments[at..] {
+                            self.flows
+                                .intrinsic_roots
+                                .push((result, Intrinsic::BoundResult(Some(first))));
+                        }
+                        None
+                    } else {
+                        arguments.get(1).copied()
+                    };
                     self.flows
                         .intrinsic_roots
-                        .push((result, Intrinsic::BoundResult));
+                        .push((result, Intrinsic::BoundResult(first)));
                     self.invalidate_receiver(receiver, this, &values);
                     self.bound_values.insert(
                         result,

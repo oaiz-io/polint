@@ -4683,6 +4683,106 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
 }
 
 #[test]
+fn factory_copies_and_bound_hooks_join_argument_paths_at_the_source_site() {
+    let report = check_report(
+        r#"import {save,send} from "pkg";
+import {useCallback} from "react";
+function guard(x,y){} function visit(x){} function other(){}
+function make(f){return ()=>{ const token=5;guard(token);f(token); }}
+function wrap(f){return ()=>{ const token=5;guard(token);f(token); }}
+export function App(flag){
+    make(visit)();make(visit.bind(null,0))();make(other)();
+    wrap(save)();wrap(save.bind(null,0))();wrap(other)();
+    const token=5;
+    const f=flag?save:send.bind(null,0);
+    const a=[1];if(flag)a.map=save;
+    const bound=useCallback.bind(null,visit.bind(null,0));
+    const either=flag?bound:useCallback;
+    const cb=bound([]);
+    const mixed=either(...(flag?[]:[visit]),[]);
+    const direct=useCallback.bind(null,visit)([]);
+    guard(token,token);
+    f(token);
+    a.map(save,token);
+    [1].map(save,token);
+    cb(token);
+    mixed(token);
+    direct(token);
+}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Compare argument paths", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for (name,i) in [("visit",0),("pkg#save",0),("pkg#save",1),("f",0)] {
+        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
+        query.argument_binding = Some(ArgumentBinding::new(i,i));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {i} {:?}", result.outcome())));
+        }
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,i));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{name} {i} flow")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for (line, target, identity, flow) in [
+        (4, "visit 0", "Unknown", true),
+        (5, "pkg#save 0", "Unknown", true),
+        (18, "f 0", "Unknown", false),
+        (18, "pkg#save 0", "Covered", true),
+        (19, "pkg#save 1", "Unknown", true),
+        (20, "pkg#save 1", "Unknown", false),
+        (21, "visit 0", "Unknown", false),
+        (22, "visit 0", "Unknown", true),
+        (23, "visit 0", "Covered", true),
+    ] {
+        let messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .filter_map(|d| d["message"].as_str()?.strip_prefix(target))
+            .map(str::trim)
+            .collect();
+        assert!(
+            messages.contains(&identity),
+            "line {line} {target}: {messages:?}"
+        );
+        assert_eq!(
+            messages.contains(&"flow"),
+            flow,
+            "line {line} {target}: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn bound_target_evidence_preserves_the_spread_tier() {
+    let calls = edges(
+        r#"function visit(){} function other(){}
+function run(f,g){ f(); g() }
+const args=[visit.bind(null,0),other];run(...args)"#,
+        &[],
+    );
+    for target in ["visit", "other"] {
+        let candidates = calls
+            .iter()
+            .filter(|s| s.starts_with(target))
+            .collect::<Vec<_>>();
+        assert_eq!(candidates.len(), 2, "{calls:?}");
+        assert!(
+            candidates
+                .iter()
+                .all(|s| s.ends_with(" Heuristic PointsTo")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
 fn helper_installed_bound_apply_can_reorder_array_targets() {
     let source = r#"import {save} from "pkg";
 function localGuard(){} function fresh(){}
@@ -4692,6 +4792,14 @@ export function App(){return <button onClick={()=>{
 }}/>}"#;
     assert_uncertain_handler_guards(source, 5..=5);
     for (binding, args) in [
+        (
+            "obj.values=Function.prototype.call.bind(Reflect.set,null).bind(null,{})",
+            "0,fresh,a",
+        ),
+        (
+            "obj.values=Function.prototype.call.bind(Reflect.set,null,{},0)",
+            "fresh,a",
+        ),
         (
             "const f=Reflect.apply.bind(null,Array.prototype.reverse);obj.values=f.bind(null,a)",
             "[]",

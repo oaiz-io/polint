@@ -806,7 +806,9 @@ impl FileProjection<'_, '_> {
                     && let Token::Function(file, span) = token
                     && let Some(target) = self.function_target(*file, *span)
                 {
-                    let role = if paths.direct {
+                    let role = if paths.direct
+                        || described.direct_targets.contains(&(call.site, *token))
+                    {
                         "ambiguous:bound"
                     } else {
                         "invocation:bound"
@@ -820,6 +822,7 @@ impl FileProjection<'_, '_> {
                     ExternalOrigin::Import if call.model.is_some() => "callback:import",
                     ExternalOrigin::Import => "import",
                     ExternalOrigin::Callback => "callback:external",
+                    ExternalOrigin::Invocation => "invocation:external",
                     ExternalOrigin::Model if call.model.is_some() => "callback:external",
                     ExternalOrigin::Model => "external",
                 };
@@ -837,6 +840,15 @@ impl FileProjection<'_, '_> {
                     && let Some(target) = self.function_target(*file, *span)
                 {
                     self.push_model_edge(source, target, &format!("callback:{label}"));
+                }
+            }
+        }
+        if let Some(captured) = described.captured_identities.get(&index) {
+            let dst = self.var(call.result, true);
+            for &token in captured {
+                if matches!(token, Token::Function(..) | Token::Object(..)) {
+                    let src = self.token_value(token);
+                    self.push(ConstraintKind::CopyEdge { dst, src });
                 }
             }
         }

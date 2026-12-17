@@ -143,7 +143,7 @@ pub(crate) enum Intrinsic {
     /// bind the method supplied to its next call.
     BoundBind(usize),
     /// Bind copies the function identity but changes the argument list.
-    BoundResult,
+    BoundResult(Option<FlowVar>),
     /// A bound call or apply can capture the method and its receiver.
     BoundForward {
         method: usize,

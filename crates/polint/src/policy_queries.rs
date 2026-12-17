@@ -493,7 +493,13 @@ impl<'a> ProtectedSite<'a> {
             .copied()
             .filter(|event| event_matches_pattern(event, pattern));
         let scheduled = matching.clone().find(|event| event.scheduled);
-        let event = matching.find(|event| !event.scheduled).or(scheduled)?;
+        // Factory copies and different targets can match the same operation.
+        // Any matching forwarder prevents proof from the written arguments.
+        let event = matching
+            .clone()
+            .find(|event| !event.scheduled && event.remapped_arguments)
+            .or_else(|| matching.find(|event| !event.scheduled))
+            .or(scheduled)?;
         Some(Self { event, scheduled })
     }
 
@@ -3155,6 +3161,7 @@ fn ordered_control_call_events(
     let blocks = cfg_blocks_by_operation(db);
     let mut events = Vec::new();
     let mut alternatives = BTreeSet::new();
+    let mut forwarded_guards = BTreeSet::new();
     // If a non-callable guard exits the function, it cannot reach the
     // protected operation. A non-callable cleanup instead leaves the
     // resource outstanding even when the exception is uncaught.
@@ -3186,6 +3193,11 @@ fn ordered_control_call_events(
             // A whole-site proof must hold for every direct alternative,
             // including targets below the query's display threshold.
             if direct {
+                if event.remapped_arguments
+                    && explicit_values_match_preferred(proof_names, &event.candidates, &[])
+                {
+                    forwarded_guards.insert(event.site);
+                }
                 // Even a single exact callable target does not exclude null
                 // or another non-callable value. An unwind can then reach a
                 // handler before invocation. A fixed function binding does
@@ -3209,6 +3221,11 @@ fn ordered_control_call_events(
     }
     for event in &mut events {
         event.alternative = alternatives.contains(&event.site);
+        if forwarded_guards.contains(&event.site)
+            && explicit_values_match_preferred(proof_names, &event.candidates, &[])
+        {
+            event.remapped_arguments = true;
+        }
     }
 
     events.sort_by(|left, right| {

@@ -317,7 +317,33 @@ fn mark_forwarded_targets(edges: &mut [RefinedCallEdgeFact]) {
     if direct.is_empty() {
         return;
     }
+    // Bound evidence describes argument positions. It cannot strengthen
+    // the points-to claim that carried the target through a spread.
+    let mut ordinary = BTreeMap::new();
+    for edge in edges.iter() {
+        if let Some(target) = edge.target_function
+            && direct.contains_key(&(edge.site, target))
+            && !edge.may_remap_arguments()
+            && edge.algorithm == CallAlgorithm::PointsTo
+        {
+            let precision = ordinary
+                .entry((edge.site, target))
+                .or_insert(edge.precision);
+            *precision = (*precision).min(edge.precision);
+        }
+    }
     for edge in edges {
+        if let Some(target) = edge.target_function
+            && let Some(&precision) = ordinary.get(&(edge.site, target))
+            && edge.evidence.iter().any(|e| {
+                matches!(
+                    e.as_str(),
+                    "platform:invocation:bound" | "platform:ambiguous:bound"
+                )
+            })
+        {
+            edge.precision = edge.precision.max(precision);
+        }
         if let Some(target) = edge.target_function
             && let Some(&possible) = direct.get(&(edge.site, target))
             && !edge.may_remap_arguments()

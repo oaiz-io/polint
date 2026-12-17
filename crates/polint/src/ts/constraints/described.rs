@@ -63,6 +63,7 @@ pub(crate) enum ExternalOrigin {
     Model,
     Import,
     Callback,
+    Invocation,
 }
 
 /// A direct path suffices for a possible argument flow. A bound path
@@ -97,6 +98,7 @@ pub(crate) struct Described {
     pub(crate) external: BTreeMap<usize, BTreeMap<(String, ExternalOrigin), ArgumentPaths>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
     pub(crate) identities: BTreeSet<usize>,
+    pub(crate) captured_identities: BTreeMap<usize, BTreeSet<Token>>,
     /// Targets reached through bind. The ordinary callee copy keeps
     /// the target but cannot establish positional argument identity.
     pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
@@ -649,7 +651,7 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
-    bound_results: HashSet<usize>,
+    bound_results: HashMap<usize, Vec<Option<usize>>>,
     /// Binding call or apply captures the target separately from the
     /// forwarder itself. These links carry identity, never source positions.
     bound_links: BTreeMap<usize, BTreeSet<usize>>,
@@ -803,7 +805,7 @@ impl<'a> Solve<'a> {
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
-            bound_results: HashSet::new(),
+            bound_results: HashMap::new(),
             bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
@@ -1389,9 +1391,10 @@ impl<'a> Solve<'a> {
                 });
             }
             for &(var, kind) in &flows.intrinsic_roots {
-                if kind == Intrinsic::BoundResult {
+                if let Intrinsic::BoundResult(first) = kind {
                     let result = self.var(file, var);
-                    self.bound_results.insert(result);
+                    let captured = first.map(|var| self.var(file, var));
+                    self.bound_results.entry(result).or_default().push(captured);
                 }
             }
             for (var, name) in &flows.globals {
@@ -2561,7 +2564,7 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::BoundResult => continue,
+                    Intrinsic::BoundResult(_) => continue,
                     Intrinsic::ApplySource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
@@ -2584,6 +2587,7 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut forwarded = Vec::<forward::Invocation<'_>>::new();
         let mut linked_binds = 0;
+        let mut bound_writers = Vec::<(usize, usize, &Call)>::new();
         let mut bound_links = BTreeSet::new();
         let mut bindings = Vec::new();
         let mut reflective_reads = BTreeSet::new();
@@ -2641,6 +2645,14 @@ impl<'a> Solve<'a> {
                         }
                     }
                 }
+                // A bound call can capture both the receiver and part
+                // of a writer's arguments. Each rebind shifts the remaining
+                // destinations by the number of newly captured values.
+                for &(target, first, call) in &bound_writers {
+                    for position in forward::destinations(&seen, target) {
+                        call.bind_destination(first, position, &mut targets, &mut pending);
+                    }
+                }
                 // An indirect bind receives the method as this. It can
                 // capture a mutator receiver or part of a writer's prefix.
                 // Propagate only the remaining destination positions.
@@ -2666,6 +2678,17 @@ impl<'a> Solve<'a> {
                         if seen.contains(&(method, kind)) {
                             for &target in call.candidates(start) {
                                 bound_links.insert((target, call.result));
+                                if kind == Intrinsic::Call && !call.candidates(start + 1).is_empty()
+                                {
+                                    for position in forward::destinations(&seen, target) {
+                                        call.bind_destination(
+                                            start + 1,
+                                            position,
+                                            &mut targets,
+                                            &mut pending,
+                                        );
+                                    }
+                                }
                                 call.bind_forwarder(
                                     target,
                                     start + 1,
@@ -2850,6 +2873,12 @@ impl<'a> Solve<'a> {
                                     receiver,
                                 } = kind
                                 {
+                                    if !apply {
+                                        let first = usize::from(receiver.is_none());
+                                        if !call.candidates(first).is_empty() {
+                                            bound_writers.push((method, first, call));
+                                        }
+                                    }
                                     if receiver.is_some() {
                                         pending.push((call.result, kind));
                                     } else {
@@ -3623,11 +3652,11 @@ impl<'a> Solve<'a> {
     /// paths. Visit only functions that were actually bound.
     fn bound_calls(&mut self) {
         let mut pending = Vec::new();
-        let sources = self.bound_results.iter().chain(self.bound_links.keys());
+        let sources = self.bound_results.keys().chain(self.bound_links.keys());
         for &source in sources {
             for id in self.sets[source].iter() {
                 if let Token::Function(file, span) = self.tokens[id as usize] {
-                    if self.bound_results.contains(&source) {
+                    if self.bound_results.contains_key(&source) {
                         pending.push((source, id, true));
                     }
                     if let Some(results) = self.bound_links.get(&source) {
@@ -3644,7 +3673,7 @@ impl<'a> Solve<'a> {
         while let Some((node, id, bound)) = pending.pop() {
             if node == self.sink
                 || node == self.export
-                || (!bound && self.bound_results.contains(&node))
+                || (!bound && self.bound_results.contains_key(&node))
                 || !visited.insert((node, id, bound))
             {
                 continue;
@@ -3666,6 +3695,18 @@ impl<'a> Solve<'a> {
                     .or_default();
                 paths.bound |= bound;
                 paths.direct |= !bound;
+            }
+        }
+        // Copies of a closure share one source site. A separate copy
+        // can call the same target without going through a wrapper.
+        for (file, description) in self.descriptions.iter_mut().enumerate() {
+            for (&index, targets) in &description.bound_targets {
+                let site = self.files[file].calls[index].site;
+                for (&token, paths) in targets {
+                    if paths.direct {
+                        description.direct_targets.insert((site, token));
+                    }
+                }
             }
         }
     }

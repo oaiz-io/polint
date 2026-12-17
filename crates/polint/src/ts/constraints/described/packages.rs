@@ -108,6 +108,15 @@ impl Boundary {
     }
 }
 
+/// Only the first argument selects a package callback. An earlier bind
+/// takes precedence over any arguments supplied by a later bind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prefix {
+    Direct,
+    Bound,
+    Captured(usize),
+}
+
 impl Solve<'_> {
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
@@ -119,7 +128,7 @@ impl Solve<'_> {
         let mut pending = self
             .boundary
             .iter()
-            .map(|(node, value)| (*node, value.clone(), false))
+            .map(|(node, value)| (*node, value.clone(), Prefix::Direct))
             .collect::<Vec<_>>();
         if pending.is_empty() {
             return false;
@@ -129,22 +138,34 @@ impl Solve<'_> {
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
         let mut reads = Vec::new();
         let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
-        while let Some((node, value, bound)) = pending.pop() {
+        while let Some((node, value, prefix)) = pending.pop() {
             if node == self.sink
                 || node == self.export
-                || !seen.insert((node, value.clone(), bound))
+                || !seen.insert((node, value.clone(), prefix))
             {
                 continue;
             }
             for &dst in &self.successors[node] {
-                pending.push((
-                    dst,
-                    value.clone(),
-                    bound || self.bound_results.contains(&dst),
-                ));
+                if let Some(arguments) = self.bound_results.get(&dst)
+                    && !matches!(prefix, Prefix::Captured(_))
+                {
+                    for &arg in arguments {
+                        pending.push((
+                            dst,
+                            value.clone(),
+                            arg.map_or(Prefix::Bound, Prefix::Captured),
+                        ));
+                    }
+                } else {
+                    pending.push((dst, value.clone(), prefix));
+                }
             }
             if let Some(results) = self.bound_links.get(&node) {
-                pending.extend(results.iter().map(|&dst| (dst, value.clone(), true)));
+                pending.extend(
+                    results
+                        .iter()
+                        .map(|&dst| (dst, value.clone(), Prefix::Bound)),
+                );
             }
             // The unknown token cannot distinguish packages. Match writes
             // by the imported path or the producing factory call instead.
@@ -163,7 +184,7 @@ impl Solve<'_> {
                 };
                 if let Some(member) = value.member(field, app) {
                     reads.push(((value.clone(), load.field), load.dst));
-                    pending.push((load.dst, member, false));
+                    pending.push((load.dst, member, Prefix::Direct));
                 }
             }
             for call in &self.calls_by_callee[node] {
@@ -182,11 +203,19 @@ impl Solve<'_> {
                     scheduled.entry(node).or_default().push(call.origin);
                     continue;
                 }
-                if flow
-                    .model
-                    .as_deref()
-                    .is_some_and(|m| m != app.jsx_component)
+                if let Some(model) = flow.model.as_deref()
+                    && model != app.jsx_component
                 {
+                    // A synchronous invocation has its own argument list.
+                    // The ordinary bound path already carries its package label.
+                    if model != app.jsx_factory && model != "member:bind" {
+                        self.descriptions[file]
+                            .external
+                            .entry(index)
+                            .or_default()
+                            .entry((label.to_owned(), ExternalOrigin::Invocation))
+                            .or_default();
+                    }
                     continue;
                 }
                 let description = &mut self.descriptions[file];
@@ -196,6 +225,7 @@ impl Solve<'_> {
                     .or_default()
                     .entry((label.to_owned(), origin))
                     .or_default();
+                let bound = prefix != Prefix::Direct;
                 paths.bound |= bound;
                 paths.direct |= !bound;
                 for factory in &app.factories {
@@ -203,11 +233,14 @@ impl Solve<'_> {
                         pending.push((
                             call.result,
                             Boundary::Client(factory.result.as_str().into(), call.result),
-                            false,
+                            Prefix::Direct,
                         ));
                     }
                 }
-                let candidates = &call.arguments[..flow.first_argument_candidates().len()];
+                let candidates = match &prefix {
+                    Prefix::Captured(first) => std::slice::from_ref(first),
+                    _ => &call.arguments[..flow.first_argument_candidates().len()],
+                };
                 for callback in &app.callbacks {
                     if !callback.names.iter().any(|n| n == label) {
                         continue;
@@ -227,8 +260,19 @@ impl Solve<'_> {
                             }
                         }
                     }
-                    if callback.identity && self.descriptions[file].identities.insert(index) {
-                        // Retain the open return as well as possible callbacks.
+                    if callback.identity {
+                        // A captured callback can come from another module.
+                        // Keep its tokens for projection and link its original
+                        // node for package names and bound argument paths.
+                        if let Prefix::Captured(first) = prefix {
+                            self.descriptions[file]
+                                .captured_identities
+                                .entry(index)
+                                .or_default()
+                                .extend(self.sets[first].iter().map(|id| self.tokens[id as usize]));
+                        } else {
+                            self.descriptions[file].identities.insert(index);
+                        }
                         links.extend(candidates.iter().map(|&arg| (arg, call.result)));
                     }
                 }

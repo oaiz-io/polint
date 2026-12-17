@@ -342,8 +342,12 @@ event delivery or route match is guaranteed. JSX event prop names start with
 `on` followed by an ASCII uppercase letter, including on custom components.
 Computed keys, opaque spreads, wrapper functions and callbacks whose values
 are unavailable can leave targets unknown. A hook or SDK factory forwarded
-through `call` or `apply` can lose its model. A platform callback such as
-`items.map(importedFn)` may lack the imported function's package label.
+through `call` or `apply` can lose its model. Synchronous invocations such
+as `items.map(importedFn)` can retain the package label. If the function
+also overrides `map`, both roles can reach the same target. Binding a
+hook can supply its callback before the hook runs. For example,
+`useCallback.bind(null, visit)` returns a hook whose result can reach
+`visit`, even when the later call passes only a dependency array.
 Passing query options directly can preserve a callback that spreading
 the same imported object loses. An alias of a timer or a qualified
 access such as `window.setTimeout` can miss the scheduling model.
@@ -464,6 +468,8 @@ if the actual receiver is an unrelated object. A stored override can also
 forward calls through `Reflect.apply` or a bound function. The graph can
 follow a bound function through properties, parameters and returns.
 The target can be known even when its argument positions are uncertain.
+Tracking a bound function through an argument spread preserves the
+heuristic tier when the spread leaves the target heuristic.
 For example, both `f.call.bind(f)` and
 `Function.prototype.bind.call(f, null, x)` can produce a wrapper that
 reaches `f`. The graph can still miss a callback

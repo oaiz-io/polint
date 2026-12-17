@@ -35,7 +35,10 @@ identify the same target on both paths. The bound path still prevents
 an identity proof. For `flag ? save : save.call.bind(save)`, the second
 path uses the first argument as the receiver, so the query also reports
 `Unknown`. This distinction also applies to package exports, platform
-functions and callbacks returned through `useCallback`.
+functions and callbacks returned through `useCallback`. A proof must
+hold for every matching invocation at the source site, including separate
+closures returned by calls to the same factory. If a method override and
+a synchronous callback both match, either can prevent an identity proof.
 
 If a protected target matches both the direct call and a scheduled
 callback at one site, `guard_outcomes` and `missing_guard` each count the
