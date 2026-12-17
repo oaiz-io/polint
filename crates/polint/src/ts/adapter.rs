@@ -4999,7 +4999,7 @@ mod layer_digest_tests {
 mod syntax_shard_matrix_tests {
     use super::*;
     use crate::cache::{Cache, CacheAnalysisCache};
-    use crate::core::AnalysisDb;
+    use crate::ts::local_db::LocalFactDb;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -5039,8 +5039,8 @@ mod syntax_shard_matrix_tests {
         panic!("could not locate TS path for bucket {target_bucket}");
     }
 
-    fn build_db(entries: &[(u8, String, String)]) -> AnalysisDb {
-        let mut db = AnalysisDb::new();
+    fn build_db(entries: &[(u8, String, String)]) -> LocalFactDb {
+        let mut db = LocalFactDb::new();
         for (_, rel, src) in entries {
             db.add_file(PathBuf::from(rel), rel.clone(), src.clone());
         }
@@ -5051,7 +5051,7 @@ mod syntax_shard_matrix_tests {
         entries: &[(u8, String, String)],
         cache: &dyn AnalysisCache,
         parallel: bool,
-    ) -> (AnalysisDb, ProviderRunResult) {
+    ) -> (LocalFactDb, ProviderRunResult) {
         let mut db = build_db(entries);
         let owned = db.files().to_vec();
         let refs = owned.iter().collect::<Vec<_>>();
@@ -5061,7 +5061,7 @@ mod syntax_shard_matrix_tests {
         (db, result)
     }
 
-    fn snapshot_ts_db(db: &AnalysisDb, result: &ProviderRunResult) -> String {
+    fn snapshot_ts_db(db: &LocalFactDb, result: &ProviderRunResult) -> String {
         serde_json::to_string(&(
             db.imports(),
             db.functions(),
@@ -5281,7 +5281,7 @@ mod syntax_shard_matrix_tests {
         let cache =
             CacheAnalysisCache::local_only(Cache::new(temp.path().join("cache/analysis"), true));
 
-        let mut db = AnalysisDb::new();
+        let mut db = LocalFactDb::new();
         db.add_file(
             PathBuf::from("/outside/escape.ts"),
             "../escape.ts".to_string(),

@@ -412,33 +412,11 @@ impl LayerCacheStore {
         }
     }
 
-    pub(crate) fn write_json<T>(
-        &self,
-        manifest: &LayerCacheManifest,
-        value: &T,
-    ) -> Result<LayerCacheWriteStatus>
-    where
-        T: Serialize,
-    {
-        if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
-            return Err(anyhow!("unsupported layer cache manifest schema"));
-        }
-        let payload = crate::bin_codec::to_vec(value)?;
-        let payload_digest = payload_digest_for_bytes(&payload)?;
-        if payload_digest != manifest.payload_digest {
-            return Err(anyhow!("layer cache payload digest mismatch"));
-        }
-        if !self.manifest_metadata_is_supported(manifest, &manifest.key) {
-            return Err(anyhow!("unsupported layer cache manifest metadata"));
-        }
-        self.write_json_bytes_inner(&manifest.key, manifest, &payload)
-    }
-
-    pub(crate) fn write_json_bytes(
+    fn validate_manifest_and_payload(
         &self,
         manifest: &LayerCacheManifest,
         payload: &[u8],
-    ) -> Result<LayerCacheWriteStatus> {
+    ) -> Result<()> {
         if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
             return Err(anyhow!("unsupported layer cache manifest schema"));
         }
@@ -449,6 +427,28 @@ impl LayerCacheStore {
         if !self.manifest_metadata_is_supported(manifest, &manifest.key) {
             return Err(anyhow!("unsupported layer cache manifest metadata"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn write_json<T>(
+        &self,
+        manifest: &LayerCacheManifest,
+        value: &T,
+    ) -> Result<LayerCacheWriteStatus>
+    where
+        T: Serialize,
+    {
+        let payload = crate::bin_codec::to_vec(value)?;
+        self.validate_manifest_and_payload(manifest, &payload)?;
+        self.write_json_bytes_inner(&manifest.key, manifest, &payload)
+    }
+
+    pub(crate) fn write_json_bytes(
+        &self,
+        manifest: &LayerCacheManifest,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus> {
+        self.validate_manifest_and_payload(manifest, payload)?;
         self.write_json_bytes_inner(&manifest.key, manifest, payload)
     }
 
@@ -841,19 +841,8 @@ impl LayerCacheStoreBatch {
         manifest: &LayerCacheManifest,
         payload: &[u8],
     ) -> Result<LayerCacheWriteStatus> {
-        if manifest.manifest_schema != LAYER_CACHE_MANIFEST_SCHEMA {
-            return Err(anyhow!("unsupported layer cache manifest schema"));
-        }
-        let payload_digest = payload_digest_for_bytes(payload)?;
-        if payload_digest != manifest.payload_digest {
-            return Err(anyhow!("layer cache payload digest mismatch"));
-        }
-        if !self
-            .store
-            .manifest_metadata_is_supported(manifest, &manifest.key)
-        {
-            return Err(anyhow!("unsupported layer cache manifest metadata"));
-        }
+        self.store
+            .validate_manifest_and_payload(manifest, payload)?;
         if !self.store.enabled {
             return Ok(LayerCacheWriteStatus::BypassedDisabled);
         }
@@ -866,7 +855,7 @@ impl LayerCacheStoreBatch {
             .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
         {
             Ok(status) => Ok(status),
-            Err(first_error) => {
+            Err(first_error) if is_missing_dir_error(&first_error) => {
                 // Retry directory creation once in case `layers/` was removed
                 // concurrently after the initial setup check succeeded.
                 self.dirs_ready.store(false, Ordering::Release);
@@ -876,6 +865,7 @@ impl LayerCacheStoreBatch {
                     .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
                     .or(Err(first_error))
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -897,6 +887,18 @@ impl LayerCacheStoreBatch {
             self.store.evict_stale_manifests_for_keys(&missed);
         }
     }
+}
+
+fn is_missing_dir_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+            || matches!(
+                cause.downcast_ref::<crate::repo_fs::RepoFileReadError>(),
+                Some(crate::repo_fs::RepoFileReadError::NotFound)
+            )
+    })
 }
 
 impl Drop for LayerCacheStoreBatch {
