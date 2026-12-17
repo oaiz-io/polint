@@ -186,6 +186,7 @@ fn parse(source: &str) -> Result<Platform, String> {
         for name in &method.names {
             if !(name.starts_with("global:")
                 || name.starts_with("member:")
+                || name == "symbol:iterator"
                 || name.starts_with("new:"))
                 || !names.insert(name)
             {

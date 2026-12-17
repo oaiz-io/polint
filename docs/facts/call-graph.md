@@ -450,6 +450,10 @@ iterator can yield values outside the known elements, including during
 destructuring. A consumer can mutate a yielded object even if the program
 never calls `next` explicitly. The analysis allows that mutation on every
 yield, including when a particular consumer only reads the value.
+For an explicit `rows[Symbol.iterator]().next().value`, the graph follows
+possible elements and key-value pairs. Arrays and sets yield elements,
+while maps yield pairs. Without a receiver type the graph allows both.
+A local iterator method can still contribute its own return value.
 Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a

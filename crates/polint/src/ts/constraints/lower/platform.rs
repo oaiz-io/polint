@@ -160,14 +160,23 @@ impl Lowerer<'_> {
             }
             format!("global:{name}")
         });
-        let member = match call.callee.get_inner_expression() {
-            Expression::StaticMemberExpression(member) => {
-                Some((&member.object, member.property.name.as_str().to_string()))
+        let (member, symbol) = match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => (
+                Some((&member.object, member.property.name.to_string())),
+                false,
+            ),
+            Expression::ComputedMemberExpression(member)
+                if matches!(member.expression.get_inner_expression(),
+                    Expression::StaticMemberExpression(key) if key.property.name == "iterator")
+                    && self.is_symbol_key(&member.expression) =>
+            {
+                (Some((&member.object, "iterator".to_owned())), true)
             }
-            Expression::ComputedMemberExpression(member) => {
-                Some((&member.object, self.constant_string(&member.expression, 0)?))
-            }
-            _ => None,
+            Expression::ComputedMemberExpression(member) => (
+                Some((&member.object, self.constant_string(&member.expression, 0)?)),
+                false,
+            ),
+            _ => (None, false),
         };
         let selector = global
             .as_deref()
@@ -179,7 +188,11 @@ impl Lowerer<'_> {
             })
             .or_else(|| {
                 let (_, name) = member.as_ref()?;
-                let selector = format!("member:{name}");
+                let selector = if symbol {
+                    format!("symbol:{name}")
+                } else {
+                    format!("member:{name}")
+                };
                 embedded()?
                     .methods
                     .iter()
@@ -193,7 +206,7 @@ impl Lowerer<'_> {
             // An own write on an array might be conditional or store the
             // built-in itself. Keep both the ordinary call and its possible
             // mutation effect, including on the method lookup.
-            if !mutates && fields.contains_key(format!("exact:{name}").as_str()) {
+            if !symbol && !mutates && fields.contains_key(format!("exact:{name}").as_str()) {
                 return Some(self.ordinary_member_call(call, receiver, &name));
             }
             if mutates {
@@ -299,7 +312,14 @@ impl Lowerer<'_> {
         if (global.is_none() || matches!(selector.operation, Some(Operation::Bind)))
             && let Some(name) = member_name
         {
-            let callee = self.load(receiver, format!("exact:{name}").into());
+            // A custom iterator can coexist with the built-in candidate.
+            // Its property is disjoint from a method named "iterator".
+            let field = if symbol {
+                SYMBOL_KEY.into()
+            } else {
+                format!("exact:{name}").into()
+            };
+            let callee = self.load(receiver, field);
             let ordinary = self.temp();
             self.flows.calls.push(FlowCall {
                 site,

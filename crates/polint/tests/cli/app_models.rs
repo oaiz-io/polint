@@ -4309,6 +4309,53 @@ export function inner(){ enum Nested { A = (function(f){return f()})(release) } 
 }
 
 #[test]
+fn explicit_symbol_iterators_preserve_mutable_elements_in_jsx_handlers() {
+    let source = r#"import {save} from "pkg";
+function localGuard() {} function fresh() {}
+export function App() { return <>
+<button onClick={()=>{const a=[localGuard,fresh];const it=[a][Symbol.iterator]();it.next().value.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];[a]?.[Symbol.iterator]?.().next().value.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const rows=(function(){return arguments})(a);rows[Symbol.iterator]().next().value.reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const rows=new Map([["x",a]]);rows[Symbol.iterator]().next().value[1].reverse();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];[[a]][Symbol.iterator]().next().value[0].reverse();a[0]();save()}}/>
+</>}"#;
+    assert_uncertain_handler_guards(source, 4..=8);
+}
+
+#[test]
+fn explicit_symbol_iterators_keep_custom_methods_separate_from_string_keys() {
+    let calls = edges(
+        r#"function custom(){return [1].values()}
+function unrelated(){return [2].values()}
+function first(){} function second(){}
+export function App(){return <button onClick={()=>{
+    const rows={[Symbol.iterator]:custom,iterator:unrelated};
+    rows[Symbol.iterator]();
+    const a=[first,second]; [a][Symbol.iterator]().next().value; a[0]();
+}}/>}"#,
+        &[],
+    );
+    assert!(calls.iter().any(|c| c.starts_with("custom ")), "{calls:?}");
+    assert!(
+        !calls.iter().any(|c| c.starts_with("unrelated ")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "first Exact PointsTo"),
+        "{calls:?}"
+    );
+    let copy = edges(
+        r#"function first(){} function second(){}
+export function App(){return <button onClick={()=>{
+    const a=[first,second]; [a][Symbol.iterator]().next().value.slice().reverse(); a[0]();
+}}/>}"#,
+        &[],
+    );
+    assert!(copy.iter().any(|c| c.starts_with("first ")), "{copy:?}");
+    assert!(!copy.iter().any(|c| c.starts_with("second ")), "{copy:?}");
+}
+
+#[test]
 fn iterator_and_jsx_factory_inputs_can_be_mutated_before_indexed_calls() {
     for statement in [
         "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={{a}}/>;",

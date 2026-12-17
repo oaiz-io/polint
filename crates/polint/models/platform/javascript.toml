@@ -168,6 +168,15 @@ allocate = "array"
 operation = "iterator_entries"
 returns = ["$result"]
 
+# Array, arguments and Set iterators yield values. Map iterators yield
+# entries. Without a receiver type both shapes are possible.
+[[methods]]
+names = ["symbol:iterator"]
+allocate = "object"
+operation = "iterator_entries"
+stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+returns = ["$result"]
+
 [[methods]]
 names = ["member:flat"]
 allocate = "array"
