@@ -8,8 +8,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -185,7 +185,7 @@ pub(crate) struct LayerCacheStore {
 pub(crate) struct LayerCacheStoreBatch {
     store: LayerCacheStore,
     had_existing_manifests: bool,
-    dirs_ready: OnceLock<std::result::Result<(), String>>,
+    dirs_ready: AtomicBool,
     missed_keys: Mutex<Vec<LayerKey>>,
     finished: AtomicBool,
 }
@@ -247,7 +247,7 @@ impl LayerCacheStore {
         LayerCacheStoreBatch {
             store: self,
             had_existing_manifests,
-            dirs_ready: OnceLock::new(),
+            dirs_ready: AtomicBool::new(false),
             missed_keys: Mutex::new(Vec::new()),
             finished: AtomicBool::new(false),
         }
@@ -270,17 +270,6 @@ impl LayerCacheStore {
         T: for<'de> Deserialize<'de>,
     {
         self.read_json_validated(key, |_, _| true)
-    }
-
-    pub(crate) fn read_json_bytes_validated<F>(
-        &self,
-        key: &LayerKey,
-        validator: F,
-    ) -> LayerCacheReadOutcome<Vec<u8>>
-    where
-        F: FnOnce(&[u8], &LayerCacheManifest) -> bool,
-    {
-        self.read_payload_bytes_validated(key, validator)
     }
 
     pub(crate) fn read_json_validated<T, F>(
@@ -868,19 +857,26 @@ impl LayerCacheStoreBatch {
         if !self.store.enabled {
             return Ok(LayerCacheWriteStatus::BypassedDisabled);
         }
-        if let Err(message) = self
-            .dirs_ready
-            .get_or_init(|| {
-                self.store
-                    .prepare_storage_dirs()
-                    .map_err(|error| format!("{error:#}"))
-            })
-            .as_ref()
-        {
-            return Err(anyhow!("{message}"));
+        if !self.dirs_ready.load(Ordering::Acquire) {
+            self.store.prepare_storage_dirs()?;
+            self.dirs_ready.store(true, Ordering::Release);
         }
-        self.store
+        match self
+            .store
             .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
+        {
+            Ok(status) => Ok(status),
+            Err(first_error) => {
+                // Retry directory creation once in case `layers/` was removed
+                // concurrently after the initial setup check succeeded.
+                self.dirs_ready.store(false, Ordering::Release);
+                self.store.prepare_storage_dirs()?;
+                self.dirs_ready.store(true, Ordering::Release);
+                self.store
+                    .write_json_bytes_to_prepared_dirs(&manifest.key, manifest, payload)
+                    .or(Err(first_error))
+            }
+        }
     }
 
     pub(crate) fn finish(&self) {
@@ -905,6 +901,9 @@ impl LayerCacheStoreBatch {
 
 impl Drop for LayerCacheStoreBatch {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         self.finish();
     }
 }
@@ -2335,33 +2334,96 @@ mod tests {
 
     #[test]
     fn batched_rollover_from_v3_unsharded_manifest_evicts_legacy_entry_in_one_scan() {
+        /// Exact pre-sharding manifest key shape without the `shard` field.
+        #[derive(Serialize)]
+        struct LegacyV3LayerKey {
+            layer_kind: LayerKind,
+            provider_id: String,
+            provider_version: String,
+            schema_version: String,
+            parameter_digest: Digest,
+            lifecycle_digest: Digest,
+            config_digest: Digest,
+            toolchain_digest: Digest,
+            input_digests: Vec<Digest>,
+            dependency_layer_digests: Vec<Digest>,
+            extension_digests: Vec<Digest>,
+        }
+
+        /// Exact pre-sharding v3 manifest shape (`polint-layer-cache-manifest-3`).
+        #[derive(Serialize)]
+        struct LegacyV3LayerCacheManifest {
+            manifest_schema: String,
+            dependency_index_schema: String,
+            key: LegacyV3LayerKey,
+            output_digest: Digest,
+            payload_digest: Digest,
+            created_by_polint: String,
+            #[serde(with = "manifest_dependencies")]
+            dependencies: Vec<DependencyEdge>,
+            precision: PrecisionTier,
+            validation: String,
+            warnings: Vec<String>,
+        }
+
         let scratch = scratch_dir();
         let store = LayerCacheStore::new(scratch.path().join("layers"), true);
 
-        let legacy_key = LayerKey::syntax_layer_key(
-            LayerKind::GoSyntax,
-            "polint.go.syntax",
-            "0.6.2",
-            "go-facts-v3",
-            None,
-            vec![digest(DigestKind::SourceText, "legacy-all-files")],
-            Digest::absent(DigestKind::Config, "none"),
-            Digest::absent(DigestKind::GoLifecycle, "none"),
-            Digest::absent(DigestKind::ToolInvocation, "none"),
-            digest(DigestKind::ProviderParameters, "legacy"),
-        );
+        let legacy_key = LegacyV3LayerKey {
+            layer_kind: LayerKind::GoSyntax,
+            provider_id: "polint.go.syntax".to_string(),
+            provider_version: "0.6.2".to_string(),
+            schema_version: "go-facts-v3".to_string(),
+            parameter_digest: digest(DigestKind::ProviderParameters, "legacy"),
+            lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "none"),
+            config_digest: Digest::absent(DigestKind::Config, "none"),
+            toolchain_digest: Digest::absent(DigestKind::ToolInvocation, "none"),
+            input_digests: vec![digest(DigestKind::SourceText, "legacy-all-files")],
+            dependency_layer_digests: Vec::new(),
+            extension_digests: Vec::new(),
+        };
         let legacy_payload = Payload {
             items: vec!["legacy-unsharded".to_string()],
         };
-        let mut legacy_manifest = manifest_for_payload(legacy_key.clone(), &legacy_payload);
-        legacy_manifest.manifest_schema = "polint-layer-cache-manifest-3".to_string();
-        store
-            .write_json_without_repair_for_test(&legacy_manifest, &legacy_payload)
-            .unwrap();
-        let legacy_manifest_path = store.manifest_path_for_test(&legacy_key);
+        let legacy_payload_bytes = crate::bin_codec::to_vec(&legacy_payload).unwrap();
+        let legacy_payload_digest =
+            LayerCacheStore::payload_digest_for_json_bytes(&legacy_payload_bytes).unwrap();
+        let legacy_manifest = LegacyV3LayerCacheManifest {
+            manifest_schema: "polint-layer-cache-manifest-3".to_string(),
+            dependency_index_schema: DEPENDENCY_INDEX_SCHEMA.to_string(),
+            key: legacy_key,
+            output_digest: digest(DigestKind::ProviderOutput, "legacy-output"),
+            payload_digest: legacy_payload_digest.clone(),
+            created_by_polint: "0.6.2".to_string(),
+            dependencies: vec![DependencyEdge {
+                from: relative_manifest_dependency_source(),
+                to: CacheNode::Input("syntax-input:legacy".to_string()),
+                kind: DependencyKind::SourceText,
+                required_shape: ShapeKind::Content,
+            }],
+            precision: PrecisionTier::Syntax,
+            validation: "native_trusted".to_string(),
+            warnings: Vec::new(),
+        };
+        let legacy_manifest_bytes = crate::bin_codec::to_vec(&legacy_manifest).unwrap();
+        // Verify the real v3 bytes (encoded without a `shard` field) decode cleanly
+        // into the current `LayerCacheManifest` with `shard == None`.
+        let decoded_v3: LayerCacheManifest =
+            crate::bin_codec::from_slice(&legacy_manifest_bytes).expect("v3 manifest decodes");
+        assert_eq!(decoded_v3.manifest_schema, "polint-layer-cache-manifest-3");
+        assert_eq!(decoded_v3.key.shard, None);
+
+        // Store at the legacy `stable_hash(&[&serde_json::to_string(&key)])` filename.
+        let legacy_key_json = serde_json::to_string(&legacy_manifest.key).unwrap();
+        let legacy_filename = format!("{}.bin", crate::cache::stable_hash(&[&legacy_key_json]));
+        fs::create_dir_all(store.manifests_dir()).unwrap();
+        fs::create_dir_all(store.blobs_dir()).unwrap();
+        let legacy_manifest_path = store.manifests_dir().join(legacy_filename);
         let legacy_blob_path = store
             .blobs_dir_for_test()
-            .join(format!("{}.bin", legacy_manifest.payload_digest.value));
+            .join(format!("{}.bin", legacy_payload_digest.value));
+        fs::write(&legacy_manifest_path, &legacy_manifest_bytes).unwrap();
+        fs::write(&legacy_blob_path, &legacy_payload_bytes).unwrap();
         assert!(legacy_manifest_path.exists());
         assert!(legacy_blob_path.exists());
 
@@ -2401,5 +2463,40 @@ mod tests {
         );
         assert_eq!(fs::read_dir(store.manifests_dir()).unwrap().count(), 32);
         assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 32);
+    }
+
+    #[test]
+    fn batch_write_recovers_when_storage_dirs_vanish_mid_batch() {
+        let scratch = scratch_dir();
+        let store = LayerCacheStore::new(scratch.path().join("layers"), true);
+        let batch = store.clone().into_batch();
+
+        let key_zero = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 0, "v1");
+        let payload_zero = Payload {
+            items: vec!["bucket-0".to_string()],
+        };
+        let bytes_zero = crate::bin_codec::to_vec(&payload_zero).unwrap();
+        let manifest_zero = manifest_for_payload(key_zero, &payload_zero);
+        assert_eq!(
+            batch.write_json_bytes(&manifest_zero, &bytes_zero).unwrap(),
+            LayerCacheWriteStatus::Written
+        );
+
+        // Simulate concurrent external deletion of the layer cache directory mid-batch.
+        fs::remove_dir_all(scratch.path().join("layers")).unwrap();
+
+        let key_one = sharded_syntax_key(LayerKind::GoSyntax, "polint.go.syntax", 1, "v1");
+        let payload_one = Payload {
+            items: vec!["bucket-1".to_string()],
+        };
+        let bytes_one = crate::bin_codec::to_vec(&payload_one).unwrap();
+        let manifest_one = manifest_for_payload(key_one.clone(), &payload_one);
+        assert_eq!(
+            batch.write_json_bytes(&manifest_one, &bytes_one).unwrap(),
+            LayerCacheWriteStatus::Written
+        );
+        batch.finish();
+
+        assert!(store.manifest_path_for_test(&key_one).exists());
     }
 }

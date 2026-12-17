@@ -1084,10 +1084,46 @@ impl ShardedWorktrees {
     }
 }
 
-fn surviving_inodes(before: &BTreeMap<PathBuf, u64>, after: &BTreeMap<PathBuf, u64>) -> usize {
+fn record_bytes(family: &Path, category: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(family.join(category))
+        .unwrap()
+        .map(|record| {
+            let record = record.unwrap();
+            let name = record.file_name();
+            let name = name.to_str().unwrap();
+            assert!(
+                !name.starts_with(".polint-btmp-"),
+                "abandoned temporary file in {category}: {name}"
+            );
+            let path = record.path();
+            assert_eq!(path.extension().unwrap(), "bin");
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+fn dir_bytes_with_ext(dir: &Path, extension: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            (path.extension().and_then(|ext| ext.to_str()) == Some(extension)).then(|| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+        })
+        .collect()
+}
+
+fn surviving_entries(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> usize {
     before
         .iter()
-        .filter(|(path, inode)| after.get(*path) == Some(*inode))
+        .filter(|(path, bytes)| after.get(*path) == Some(*bytes))
         .count()
 }
 
@@ -1103,8 +1139,8 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         baseline
     );
-    let initial_layers = records(&family, "layers");
-    let initial_files = records(&family, "analysis");
+    let initial_layers = record_bytes(&family, "layers");
+    let initial_files = record_bytes(&family, "analysis");
     assert_eq!(initial_layers.len(), 64);
     assert_eq!(initial_files.len(), 66);
 
@@ -1117,8 +1153,8 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.linked, None, "2", false),
         baseline
     );
-    assert_eq!(records(&family, "layers"), initial_layers);
-    assert_eq!(records(&family, "analysis"), initial_files);
+    assert_eq!(record_bytes(&family, "layers"), initial_layers);
+    assert_eq!(record_bytes(&family, "analysis"), initial_files);
 
     // Serial (--jobs 1) and parallel (--jobs 4) produce byte-for-byte identical output.
     assert_eq!(
@@ -1129,7 +1165,7 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "4", false),
         baseline
     );
-    assert_eq!(records(&family, "layers"), initial_layers);
+    assert_eq!(record_bytes(&family, "layers"), initial_layers);
 
     // Editing 1 Go file in bucket 0 adds only 1 new shard record and 1 new per-file record;
     // the other 31 Go shards, all 32 TS shards, and the sibling Go file in bucket 0 are reused.
@@ -1150,19 +1186,19 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_go_edit_baseline
     );
-    let after_go_layers = records(&family, "layers");
-    let after_go_files = records(&family, "analysis");
+    let after_go_layers = record_bytes(&family, "layers");
+    let after_go_files = record_bytes(&family, "analysis");
     assert_eq!(after_go_layers.len(), 65);
-    assert_eq!(surviving_inodes(&initial_layers, &after_go_layers), 64);
+    assert_eq!(surviving_entries(&initial_layers, &after_go_layers), 64);
     assert_eq!(after_go_files.len(), 67);
-    assert_eq!(surviving_inodes(&initial_files, &after_go_files), 66);
+    assert_eq!(surviving_entries(&initial_files, &after_go_files), 66);
 
     // Warm run after the Go edit hits all 64 active shards with zero additional writes.
     assert_eq!(
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_go_edit_baseline
     );
-    assert_eq!(records(&family, "layers"), after_go_layers);
+    assert_eq!(record_bytes(&family, "layers"), after_go_layers);
 
     // Editing 1 TS file in bucket 0 adds only 1 new TS shard record and 1 new per-file record.
     let edited_ts_rel = fixture
@@ -1181,12 +1217,12 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_ts_edit_baseline
     );
-    let after_ts_layers = records(&family, "layers");
-    let after_ts_files = records(&family, "analysis");
+    let after_ts_layers = record_bytes(&family, "layers");
+    let after_ts_files = record_bytes(&family, "analysis");
     assert_eq!(after_ts_layers.len(), 66);
-    assert_eq!(surviving_inodes(&after_go_layers, &after_ts_layers), 65);
+    assert_eq!(surviving_entries(&after_go_layers, &after_ts_layers), 65);
     assert_eq!(after_ts_files.len(), 68);
-    assert_eq!(surviving_inodes(&after_go_files, &after_ts_files), 67);
+    assert_eq!(surviving_entries(&after_go_files, &after_ts_files), 67);
 
     // Inserting lexicographically earlier files shifts every subsequent FileId across both
     // languages; only the 2 affected buckets miss while the remaining 62 shards hit.
@@ -1208,9 +1244,12 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_insert_baseline
     );
-    let after_insert_layers = records(&family, "layers");
+    let after_insert_layers = record_bytes(&family, "layers");
     assert_eq!(after_insert_layers.len(), 68);
-    assert_eq!(surviving_inodes(&after_ts_layers, &after_insert_layers), 66);
+    assert_eq!(
+        surviving_entries(&after_ts_layers, &after_insert_layers),
+        66
+    );
 
     // Deleting the inserted files restores the prior snapshot without writing any new shards.
     fs::remove_file(fixture.trees.primary.join(shift_go)).unwrap();
@@ -1219,7 +1258,7 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_ts_edit_baseline
     );
-    assert_eq!(records(&family, "layers"), after_insert_layers);
+    assert_eq!(record_bytes(&family, "layers"), after_insert_layers);
 
     // Renaming 1 of the 2 Go files in bucket 0 into bucket 2 keeps both shards populated
     // and adds exactly 2 new shard records while leaving the other 62 shards untouched.
@@ -1242,40 +1281,42 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.primary, None, "2", false),
         after_rename_baseline
     );
-    let after_rename_layers = records(&family, "layers");
+    let after_rename_layers = record_bytes(&family, "layers");
     assert_eq!(after_rename_layers.len(), 70);
     assert_eq!(
-        surviving_inodes(&after_insert_layers, &after_rename_layers),
+        surviving_entries(&after_insert_layers, &after_rename_layers),
         68
     );
 
-    // Corrupting 2 shard records active for the linked worktree repairs only those 2 records.
+    // Corrupting 2 shard records active for the linked worktree repairs only those 2 records
+    // back to valid bytes while leaving the other 68 records untouched.
     let linked_targets: Vec<PathBuf> = initial_layers.keys().take(2).cloned().collect();
     for path in &linked_targets {
         let mut bytes = fs::read(path).unwrap();
         bytes[7] ^= 0x80;
         fs::write(path, bytes).unwrap();
     }
+    let tampered_layers = record_bytes(&family, "layers");
     assert_eq!(
         fixture.check_profile(&fixture.trees.linked, None, "2", false),
         baseline
     );
-    let after_corrupt_layers = records(&family, "layers");
+    let after_corrupt_layers = record_bytes(&family, "layers");
     assert_eq!(after_corrupt_layers.len(), 70);
     for path in &linked_targets {
-        assert_ne!(after_corrupt_layers.get(path), initial_layers.get(path));
+        assert_ne!(after_corrupt_layers.get(path), tampered_layers.get(path));
+        assert_eq!(after_corrupt_layers.get(path), initial_layers.get(path));
     }
-    let untouched = initial_layers
-        .iter()
-        .filter(|(path, _)| !linked_targets.contains(*path))
-        .filter(|(path, inode)| after_corrupt_layers.get(*path) == Some(*inode))
-        .count();
-    assert_eq!(untouched, 62);
+    assert_eq!(
+        surviving_entries(&tampered_layers, &after_corrupt_layers),
+        68
+    );
+    assert_eq!(after_corrupt_layers, after_rename_layers);
 
     // Obsolete unsharded layer rollover: replacing all layer records with an unrecognized
-    // legacy record rebuilds all 64 linked shards while reusing every per-file .bin inode.
-    let files_before_rollover = records(&family, "analysis");
-    for path in records(&family, "layers").keys() {
+    // legacy record rebuilds all 64 linked shards while preserving every per-file .bin record.
+    let files_before_rollover = record_bytes(&family, "analysis");
+    for path in record_bytes(&family, "layers").keys() {
         fs::remove_file(path).unwrap();
     }
     let legacy_layer = family
@@ -1286,8 +1327,8 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
         fixture.check_profile(&fixture.trees.linked, None, "2", false),
         baseline
     );
-    assert_eq!(records(&family, "analysis"), files_before_rollover);
-    assert_eq!(records(&family, "layers").len(), 65);
+    assert_eq!(record_bytes(&family, "analysis"), files_before_rollover);
+    assert_eq!(record_bytes(&family, "layers").len(), 65);
 
     // Concurrent writers across primary and linked checkouts converge cleanly with no stale temps.
     let barrier = std::sync::Barrier::new(4);
@@ -1311,8 +1352,8 @@ fn shared_syntax_32_way_shards_isolate_edits_shifts_corruption_pressure_and_conc
             });
         }
     });
-    let _ = records(&family, "layers");
-    let _ = records(&family, "analysis");
+    let _ = record_bytes(&family, "layers");
+    let _ = record_bytes(&family, "analysis");
 
     // Tight budget pressure still succeeds and matches --no-cache byte-for-byte.
     let pressured = stdout_string(
@@ -1349,25 +1390,22 @@ fn local_layer_cache_32_way_shards_retain_31_siblings_and_roll_over_legacy_manif
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         baseline
     );
-    let initial_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let initial_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
-    let initial_files = dir_inodes_with_ext(&files_dir, "bin");
+    let initial_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let initial_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
+    let initial_files = dir_bytes_with_ext(&files_dir, "bin");
     assert_eq!(initial_manifests.len(), 64);
     assert_eq!(initial_blobs.len(), 64);
     assert_eq!(initial_files.len(), 66);
 
-    // Warm run + --jobs 1 vs --jobs 4 parity reuse every single manifest and blob inode.
+    // Warm run + --jobs 1 vs --jobs 4 parity preserve every manifest, blob, and file record.
     for jobs in ["2", "1", "4"] {
         assert_eq!(
             fixture.check_profile(&fixture.trees.primary, Some(&local_cache), jobs, false),
             baseline
         );
-        assert_eq!(
-            dir_inodes_with_ext(&manifests_dir, "bin"),
-            initial_manifests
-        );
-        assert_eq!(dir_inodes_with_ext(&blobs_dir, "bin"), initial_blobs);
-        assert_eq!(dir_inodes_with_ext(&files_dir, "bin"), initial_files);
+        assert_eq!(dir_bytes_with_ext(&manifests_dir, "bin"), initial_manifests);
+        assert_eq!(dir_bytes_with_ext(&blobs_dir, "bin"), initial_blobs);
+        assert_eq!(dir_bytes_with_ext(&files_dir, "bin"), initial_files);
     }
 
     // Editing 1 Go file in bucket 0 replaces ONLY that 1 manifest and 1 blob on disk;
@@ -1390,18 +1428,18 @@ fn local_layer_cache_32_way_shards_retain_31_siblings_and_roll_over_legacy_manif
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         after_go_baseline
     );
-    let after_go_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let after_go_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
-    let after_go_files = dir_inodes_with_ext(&files_dir, "bin");
+    let after_go_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let after_go_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
+    let after_go_files = dir_bytes_with_ext(&files_dir, "bin");
     assert_eq!(after_go_manifests.len(), 64);
     assert_eq!(after_go_blobs.len(), 64);
     assert_eq!(
-        surviving_inodes(&initial_manifests, &after_go_manifests),
+        surviving_entries(&initial_manifests, &after_go_manifests),
         63
     );
-    assert_eq!(surviving_inodes(&initial_blobs, &after_go_blobs), 63);
+    assert_eq!(surviving_entries(&initial_blobs, &after_go_blobs), 63);
     assert_eq!(after_go_files.len(), 67);
-    assert_eq!(surviving_inodes(&initial_files, &after_go_files), 66);
+    assert_eq!(surviving_entries(&initial_files, &after_go_files), 66);
 
     // Warm run after the Go edit hits all 64 manifests and blobs with zero rewrites.
     assert_eq!(
@@ -1409,10 +1447,10 @@ fn local_layer_cache_32_way_shards_retain_31_siblings_and_roll_over_legacy_manif
         after_go_baseline
     );
     assert_eq!(
-        dir_inodes_with_ext(&manifests_dir, "bin"),
+        dir_bytes_with_ext(&manifests_dir, "bin"),
         after_go_manifests
     );
-    assert_eq!(dir_inodes_with_ext(&blobs_dir, "bin"), after_go_blobs);
+    assert_eq!(dir_bytes_with_ext(&blobs_dir, "bin"), after_go_blobs);
 
     // Editing 1 TS file in bucket 0 replaces ONLY 1 TS manifest and 1 TS blob; 63 survive!
     let edited_ts_rel = fixture
@@ -1432,18 +1470,18 @@ fn local_layer_cache_32_way_shards_retain_31_siblings_and_roll_over_legacy_manif
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         after_ts_baseline
     );
-    let after_ts_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let after_ts_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
-    let after_ts_files = dir_inodes_with_ext(&files_dir, "bin");
+    let after_ts_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let after_ts_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
+    let after_ts_files = dir_bytes_with_ext(&files_dir, "bin");
     assert_eq!(after_ts_manifests.len(), 64);
     assert_eq!(after_ts_blobs.len(), 64);
     assert_eq!(
-        surviving_inodes(&after_go_manifests, &after_ts_manifests),
+        surviving_entries(&after_go_manifests, &after_ts_manifests),
         63
     );
-    assert_eq!(surviving_inodes(&after_go_blobs, &after_ts_blobs), 63);
+    assert_eq!(surviving_entries(&after_go_blobs, &after_ts_blobs), 63);
     assert_eq!(after_ts_files.len(), 68);
-    assert_eq!(surviving_inodes(&after_go_files, &after_ts_files), 67);
+    assert_eq!(surviving_entries(&after_go_files, &after_ts_files), 67);
 
     // Inserting lexicographically earlier files shifts every FileId while retaining 62 siblings.
     write_file(
@@ -1464,55 +1502,66 @@ fn local_layer_cache_32_way_shards_retain_31_siblings_and_roll_over_legacy_manif
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         after_shift_baseline
     );
-    let after_shift_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let after_shift_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
+    let after_shift_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let after_shift_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
     assert_eq!(after_shift_manifests.len(), 64);
     assert_eq!(after_shift_blobs.len(), 64);
     assert_eq!(
-        surviving_inodes(&after_ts_manifests, &after_shift_manifests),
+        surviving_entries(&after_ts_manifests, &after_shift_manifests),
         62
     );
-    assert_eq!(surviving_inodes(&after_ts_blobs, &after_shift_blobs), 62);
+    assert_eq!(surviving_entries(&after_ts_blobs, &after_shift_blobs), 62);
 
-    // Corrupting 1 local shard blob recovers cleanly while preserving the other 63 manifests & blobs.
+    // Corrupting 1 local shard blob recovers cleanly back to valid bytes while leaving the
+    // other 63 blobs and all 64 manifests intact.
     let corrupted_blob = after_shift_blobs.keys().next().unwrap().clone();
     let mut bytes = fs::read(&corrupted_blob).unwrap();
     bytes[0] ^= 0xff;
     fs::write(&corrupted_blob, bytes).unwrap();
+    let tampered_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
     assert_eq!(
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         after_shift_baseline
     );
-    let after_corrupt_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let after_corrupt_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
-    assert_eq!(after_corrupt_manifests.len(), 64);
-    assert_eq!(after_corrupt_blobs.len(), 64);
+    let after_corrupt_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let after_corrupt_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
+    assert_eq!(after_corrupt_manifests, after_shift_manifests);
+    assert_eq!(after_corrupt_blobs, after_shift_blobs);
+    assert_eq!(surviving_entries(&tampered_blobs, &after_corrupt_blobs), 63);
+
+    // Corrupting 1 local shard manifest recovers cleanly back to valid bytes while leaving the
+    // other 63 manifests and all 64 blobs intact.
+    let corrupted_manifest = after_shift_manifests.keys().next().unwrap().clone();
+    let mut manifest_bytes = fs::read(&corrupted_manifest).unwrap();
+    manifest_bytes[0] ^= 0xff;
+    fs::write(&corrupted_manifest, manifest_bytes).unwrap();
+    let tampered_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
     assert_eq!(
-        surviving_inodes(&after_shift_manifests, &after_corrupt_manifests),
+        fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
+        after_shift_baseline
+    );
+    let after_manifest_repair = dir_bytes_with_ext(&manifests_dir, "bin");
+    assert_eq!(after_manifest_repair, after_shift_manifests);
+    assert_eq!(
+        surviving_entries(&tampered_manifests, &after_manifest_repair),
         63
     );
-    assert_eq!(
-        surviving_inodes(&after_shift_blobs, &after_corrupt_blobs),
-        63
-    );
+    assert_eq!(dir_bytes_with_ext(&blobs_dir, "bin"), after_shift_blobs);
 
     // Legacy layer rollover: dropping layers/ while preserving analysis/*.bin rebuilds all 64
-    // sharded manifests cleanly while reusing every single per-file .bin inode.
-    let files_before_rollover = dir_inodes_with_ext(&files_dir, "bin");
+    // sharded manifests cleanly while preserving every single per-file .bin record.
+    let files_before_rollover = dir_bytes_with_ext(&files_dir, "bin");
     fs::remove_dir_all(local_cache.join("layers")).unwrap();
     assert_eq!(
         fixture.check_profile(&fixture.trees.primary, Some(&local_cache), "2", false),
         after_shift_baseline
     );
-    assert_eq!(
-        dir_inodes_with_ext(&files_dir, "bin"),
-        files_before_rollover
-    );
-    let rebuilt_manifests = dir_inodes_with_ext(&manifests_dir, "bin");
-    let rebuilt_blobs = dir_inodes_with_ext(&blobs_dir, "bin");
+    assert_eq!(dir_bytes_with_ext(&files_dir, "bin"), files_before_rollover);
+    let rebuilt_manifests = dir_bytes_with_ext(&manifests_dir, "bin");
+    let rebuilt_blobs = dir_bytes_with_ext(&blobs_dir, "bin");
     assert_eq!(rebuilt_manifests.len(), 64);
     assert_eq!(rebuilt_blobs.len(), 64);
     let rebuilt_paths: BTreeSet<&PathBuf> = rebuilt_manifests.keys().collect();
-    let prior_paths: BTreeSet<&PathBuf> = after_corrupt_manifests.keys().collect();
+    let prior_paths: BTreeSet<&PathBuf> = after_manifest_repair.keys().collect();
     assert_eq!(rebuilt_paths, prior_paths);
 }

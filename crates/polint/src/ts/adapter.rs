@@ -1,11 +1,17 @@
 use crate::analysis_api::{
-    AnalysisCache, CacheStats, CachedFileFacts, Digest, DigestKind, DisabledAnalysisCache,
-    FactDatabase, FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus, FunctionFact, ImportFact,
-    ImportSyntax, JsxAttributeFact, LayerCacheBatch, LayerCacheEntryDigests, LayerCacheKeyParts,
-    LayerCacheKind, LayerCachePrecision, LayerCacheReadStatus, LayerCacheWriteStatus, LayerShard,
-    ProviderRunResult, SYNTAX_SHARD_COUNT, SYNTAX_SHARD_LAYOUT, SourceFile, StringLiteralFact,
+    AnalysisCache, CachedFileFacts, Digest, DigestKind, DisabledAnalysisCache, FactDatabase,
+    FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus, FunctionFact, ImportFact, ImportSyntax,
+    JsxAttributeFact, LayerCacheKeyParts, LayerCacheKind, LayerShard, ProviderRunResult,
+    SourceFile, StringLiteralFact, SyntaxFileAnalysis, SyntaxShardDriver,
     TS_JS_MODULE_FUNCTION_NAME, TS_PARSER_BACKEND, TsClassFact, TsComponentFact,
-    is_portable_relative_path, syntax_shard_bucket,
+    run_sharded_syntax_provider,
+};
+#[cfg(test)]
+use crate::analysis_api::{
+    CacheStats, LayerCacheBatch, LayerCacheEntryDigests, LayerCachePrecision, LayerCacheReadStatus,
+    LayerCacheWriteStatus, SYNTAX_SHARD_COUNT, SyntaxLayerPayload, decode_syntax_layer_payload,
+    encode_syntax_layer_payload, parse_syntax_shard_payload_with_batch, syntax_shard_bucket,
+    syntax_shard_output_digest, validate_syntax_layer_payload, write_syntax_layer_payload_to_batch,
 };
 use crate::internal_core::{
     Diagnostic, DiagnosticRange as TextRange, FileId, FunctionId, Language, Span,
@@ -22,7 +28,6 @@ use oxc_ast::ast::{
     Statement, TemplateLiteral, VariableDeclarator,
 };
 use oxc_span::GetSpan;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -37,6 +42,8 @@ use crate::ts::parse::{parse_ts_source, source_type};
 const TS_CACHE_SCHEMA: &str = "ts-facts-v16";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
 const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v13";
+const TS_SHARD_OUTPUT_DOMAIN: &str = "ts-syntax-shard-output-v1";
+const TS_PROVIDER_OUTPUT_DOMAIN: &str = "ts-syntax-output-v2";
 const TS_SYNTAX_CONFIG_ABSENT: &str = "ts_syntax_config_absent";
 const TS_SYNTAX_RULE_ABSENT: &str = "ts_syntax_rule_absent";
 const TS_SYNTAX_PLAN_ABSENT: &str = "ts_syntax_plan_absent";
@@ -133,467 +140,59 @@ pub fn analyze_with_plan_options_and_cache_stats(
     )
 }
 
-pub fn analyze_files_with_plan_options_and_cache_stats<'src>(
+struct TsSyntaxShardDriver;
+
+impl SyntaxShardDriver for TsSyntaxShardDriver {
+    fn parser_rule_id(&self) -> &'static str {
+        "parser/ts"
+    }
+
+    fn layer_label(&self) -> &'static str {
+        "ts syntax layer"
+    }
+
+    fn layer_schema(&self) -> &'static str {
+        TS_SYNTAX_LAYER_SCHEMA
+    }
+
+    fn shard_digest_domain(&self) -> &'static str {
+        TS_SHARD_OUTPUT_DOMAIN
+    }
+
+    fn provider_digest_domain(&self) -> &'static str {
+        TS_PROVIDER_OUTPUT_DOMAIN
+    }
+
+    fn layer_key(
+        &self,
+        files: &[&SourceFile],
+        shard: LayerShard,
+        shared: bool,
+        parallel: bool,
+    ) -> LayerCacheKeyParts {
+        ts_syntax_layer_key(files, shard, shared, parallel)
+    }
+
+    fn analyze_file(
+        &self,
+        file: &SourceFile,
+        batch: &dyn FileCacheBatch,
+        precomputed_shared_hash: Option<&str>,
+    ) -> SyntaxFileAnalysis {
+        analyze_ts_source_file(file, batch, precomputed_shared_hash)
+    }
+}
+
+pub fn analyze_files_with_plan_options_and_cache_stats(
     db: &mut dyn FactDatabase,
-    files: &[&'src SourceFile],
+    files: &[&SourceFile],
     cache: &dyn AnalysisCache,
     _config_hash: &str,
     _rule_hash: &str,
     _plan_digest: &str,
     parallel: bool,
 ) -> ProviderRunResult {
-    let mut cache_stats = CacheStats::default();
-    if files.is_empty() {
-        return ProviderRunResult {
-            counts: Default::default(),
-            diagnostics: Vec::new(),
-            cache_stats,
-            output_digest: None,
-            execution: Default::default(),
-        };
-    }
-
-    let mut canonical_files: Vec<&SourceFile> = files.to_vec();
-    if !canonical_files
-        .windows(2)
-        .all(|pair| pair[0].relative_path <= pair[1].relative_path)
-    {
-        canonical_files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    }
-
-    let mut buckets: [Vec<(usize, &SourceFile)>; SYNTAX_SHARD_COUNT] =
-        std::array::from_fn(|_| Vec::new());
-    for (slot, &file) in canonical_files.iter().enumerate() {
-        let bucket = syntax_shard_bucket(&file.relative_path) as usize;
-        buckets[bucket].push((slot, file));
-    }
-    let populated_buckets: Vec<(u8, Vec<(usize, &SourceFile)>)> = buckets
-        .into_iter()
-        .enumerate()
-        .filter_map(|(bucket, entries)| (!entries.is_empty()).then_some((bucket as u8, entries)))
-        .collect();
-
-    if !cache.is_enabled() {
-        cache_stats.record_disabled_bypass();
-        cache_stats.record_recompute();
-        let file_batch = cache.open_file_cache_batch();
-        let results = parse_ts_source_files(&canonical_files, file_batch.as_ref(), None, parallel);
-        let mut slot_digests = Vec::with_capacity(results.len());
-        let mut slots = Vec::with_capacity(results.len());
-        for result in results {
-            slot_digests.push(result.output_digest);
-            slots.push(Some(SyntaxLayerFile {
-                relative_path: result.relative_path,
-                content_hash: result.content_hash,
-                diagnostics: result.diagnostics,
-                facts: result.facts,
-            }));
-        }
-        let shard_digests = populated_buckets
-            .iter()
-            .map(|(bucket, entries)| {
-                let file_digests = entries
-                    .iter()
-                    .map(|(slot, _)| slot_digests[*slot].clone())
-                    .collect::<Option<Vec<_>>>()?;
-                Some((
-                    *bucket,
-                    ts_syntax_shard_output_digest(*bucket, &file_digests),
-                ))
-            })
-            .collect::<Option<Vec<_>>>();
-        let output_digest = shard_digests.map(|digests| ts_syntax_provider_output_digest(&digests));
-        return ProviderRunResult {
-            counts: Default::default(),
-            diagnostics: restore_syntax_slots(db, &canonical_files, slots),
-            cache_stats,
-            output_digest,
-            execution: Default::default(),
-        };
-    }
-
-    let shares_syntax = cache.shares_syntax();
-    let layer_batch = cache.open_layer_cache_batch();
-    let shard_count = populated_buckets.len();
-    let inner_key_parallel = parallel && shard_count == 1;
-
-    enum ShardRead<'a> {
-        Hit {
-            bucket: u8,
-            entries: Vec<(usize, &'a SourceFile)>,
-            payload: SyntaxLayerPayload,
-            output_digest: Option<Digest>,
-        },
-        Miss {
-            bucket: u8,
-            entries: Vec<(usize, &'a SourceFile)>,
-            status: LayerCacheReadStatus,
-            layer_key: Option<LayerCacheKeyParts>,
-        },
-    }
-
-    let read_bucket = |(bucket, entries): (u8, Vec<(usize, &'src SourceFile)>)| -> ShardRead<'src> {
-        let has_duplicate_paths = entries
-            .windows(2)
-            .any(|pair| pair[0].1.relative_path == pair[1].1.relative_path);
-        let has_nonportable_paths = entries
-            .iter()
-            .any(|(_, file)| !is_portable_relative_path(&file.relative_path));
-        if has_duplicate_paths || has_nonportable_paths {
-            return ShardRead::Miss {
-                bucket,
-                entries,
-                status: LayerCacheReadStatus::Miss,
-                layer_key: None,
-            };
-        }
-
-        let bucket_files: Vec<&SourceFile> = entries.iter().map(|(_, file)| *file).collect();
-        let shard = LayerShard::syntax(bucket);
-        let layer_key = ts_syntax_layer_key(
-            &bucket_files,
-            shard.clone(),
-            shares_syntax,
-            inner_key_parallel,
-        );
-        // The validator parses the blob to check it; keep that payload so a hit does
-        // not deserialize the same bytes a second time.
-        let mut validated_payload: Option<SyntaxLayerPayload> = None;
-        let read = {
-            let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let Ok(payload) = decode_syntax_layer_payload(bytes) else {
-                    return false;
-                };
-                if !validate_syntax_layer_payload(
-                    &payload,
-                    digests,
-                    TS_SYNTAX_LAYER_SCHEMA,
-                    &shard,
-                    &bucket_files,
-                ) {
-                    return false;
-                }
-                if shares_syntax && !payload.is_portable() {
-                    return false;
-                }
-                validated_payload = Some(payload);
-                true
-            };
-            layer_batch.read_layer_json(&layer_key, &mut validate)
-        };
-        if read.status == LayerCacheReadStatus::Hit {
-            let payload = validated_payload
-                .take()
-                .expect("layer cache hit ran the validator, which keeps the parsed payload");
-            ShardRead::Hit {
-                bucket,
-                entries,
-                payload,
-                output_digest: read.output_digest,
-            }
-        } else {
-            ShardRead::Miss {
-                bucket,
-                entries,
-                status: read.status,
-                layer_key: Some(layer_key),
-            }
-        }
-    };
-
-    let read_results: Vec<ShardRead<'_>> = if parallel && shard_count > 1 {
-        populated_buckets.into_par_iter().map(read_bucket).collect()
-    } else {
-        populated_buckets.into_iter().map(read_bucket).collect()
-    };
-
-    let all_bypassed_disabled = read_results.iter().all(|result| {
-        matches!(
-            result,
-            ShardRead::Miss {
-                status: LayerCacheReadStatus::BypassedDisabled,
-                ..
-            }
-        )
-    });
-    let missed_count = read_results
-        .iter()
-        .filter(|result| matches!(result, ShardRead::Miss { .. }))
-        .count();
-
-    struct ShardResult {
-        bucket: u8,
-        stats: CacheStats,
-        output_digest: Option<Digest>,
-        files: Vec<(usize, SyntaxLayerFile)>,
-        write_diagnostics: Vec<Diagnostic>,
-    }
-
-    let file_batch = (missed_count > 0).then(|| cache.open_file_cache_batch());
-    let finish_bucket = |read: ShardRead<'_>| -> ShardResult {
-        match read {
-            ShardRead::Hit {
-                bucket,
-                entries,
-                payload,
-                output_digest,
-            } => {
-                let mut stats = CacheStats::default();
-                stats.record_hit();
-                stats.record_verified_reuse();
-                let files = entries
-                    .into_iter()
-                    .zip(payload.files)
-                    .map(|((slot, _), file)| (slot, file))
-                    .collect();
-                ShardResult {
-                    bucket,
-                    stats,
-                    output_digest,
-                    files,
-                    write_diagnostics: Vec::new(),
-                }
-            }
-            ShardRead::Miss {
-                bucket,
-                entries,
-                status,
-                layer_key,
-            } => {
-                let mut stats = CacheStats::default();
-                let bucket_files: Vec<&SourceFile> =
-                    entries.iter().map(|(_, file)| *file).collect();
-                let shared_source_digests = layer_key
-                    .as_ref()
-                    .and_then(|key| key.shared_source_digests(shares_syntax, bucket_files.len()));
-                let batch = file_batch
-                    .as_deref()
-                    .expect("missed shard opens a shared per-file cache batch");
-                let shard = LayerShard::syntax(bucket);
-                let payload = parse_ts_syntax_layer_payload_with_batch(
-                    &bucket_files,
-                    shard,
-                    batch,
-                    shared_source_digests,
-                    parallel,
-                );
-                let mut write_diagnostics = Vec::new();
-                let output_digest = if status == LayerCacheReadStatus::BypassedDisabled {
-                    if !all_bypassed_disabled {
-                        stats.record_disabled_bypass();
-                        stats.record_recompute();
-                    }
-                    payload.output_digest.clone()
-                } else {
-                    if status == LayerCacheReadStatus::Miss {
-                        stats.record_miss();
-                    } else {
-                        stats.record_invalid_evicted_read();
-                    }
-                    stats.record_recompute();
-                    if let Some(layer_key) = &layer_key {
-                        write_syntax_layer_payload_to_batch(
-                            layer_batch.as_ref(),
-                            cache,
-                            layer_key,
-                            &payload,
-                            &mut stats,
-                            &mut write_diagnostics,
-                        )
-                    } else {
-                        payload.output_digest.clone()
-                    }
-                };
-                let files = entries
-                    .into_iter()
-                    .zip(payload.files)
-                    .map(|((slot, _), file)| (slot, file))
-                    .collect();
-                ShardResult {
-                    bucket,
-                    stats,
-                    output_digest,
-                    files,
-                    write_diagnostics,
-                }
-            }
-        }
-    };
-
-    let shard_results: Vec<ShardResult> = if parallel && missed_count > 1 {
-        read_results.into_par_iter().map(finish_bucket).collect()
-    } else {
-        read_results.into_iter().map(finish_bucket).collect()
-    };
-    drop(file_batch);
-    layer_batch.finish();
-
-    if all_bypassed_disabled {
-        cache_stats.record_disabled_bypass();
-        cache_stats.record_recompute();
-    }
-
-    let mut slots: Vec<Option<SyntaxLayerFile>> = vec![None; canonical_files.len()];
-    let mut shard_digests: Option<Vec<(u8, Digest)>> =
-        Some(Vec::with_capacity(shard_results.len()));
-    let mut write_diagnostics = Vec::new();
-    for result in shard_results {
-        merge_cache_stats(&mut cache_stats, &result.stats);
-        match (&mut shard_digests, result.output_digest) {
-            (Some(digests), Some(digest)) => digests.push((result.bucket, digest)),
-            _ => shard_digests = None,
-        }
-        write_diagnostics.extend(result.write_diagnostics);
-        for (slot, file) in result.files {
-            debug_assert_eq!(file.relative_path, canonical_files[slot].relative_path);
-            debug_assert!(slots[slot].is_none());
-            slots[slot] = Some(file);
-        }
-    }
-
-    let output_digest = shard_digests.map(|digests| ts_syntax_provider_output_digest(&digests));
-    let mut diagnostics = restore_syntax_slots(db, &canonical_files, slots);
-    diagnostics.extend(write_diagnostics);
-    ProviderRunResult {
-        counts: Default::default(),
-        diagnostics,
-        cache_stats,
-        output_digest,
-        execution: Default::default(),
-    }
-}
-
-fn merge_cache_stats(total: &mut CacheStats, delta: &CacheStats) {
-    total.hits += delta.hits;
-    total.misses += delta.misses;
-    total.recomputes += delta.recomputes;
-    total.writes += delta.writes;
-    total.bypasses_disabled += delta.bypasses_disabled;
-    total.invalid_evicted_reads += delta.invalid_evicted_reads;
-    total.verified_reuse += delta.verified_reuse;
-    total.quarantines += delta.quarantines;
-}
-
-struct TsFileAnalysis {
-    relative_path: String,
-    content_hash: String,
-    diagnostics: Vec<Diagnostic>,
-    facts: Option<crate::analysis_api::CachedFileFacts>,
-    output_digest: Option<Digest>,
-}
-
-#[derive(Clone, Debug)]
-struct SyntaxLayerPayload {
-    schema: String,
-    shard: Option<LayerShard>,
-    output_digest: Option<Digest>,
-    files: Vec<SyntaxLayerFile>,
-}
-
-#[derive(Clone, Debug)]
-struct SyntaxLayerFile {
-    relative_path: String,
-    content_hash: String,
-    diagnostics: Vec<Diagnostic>,
-    facts: Option<crate::analysis_api::CachedFileFacts>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SyntaxLayerHeader {
-    schema: String,
-    #[serde(default)]
-    shard: Option<LayerShard>,
-    #[serde(default)]
-    output_digest: Option<Digest>,
-}
-
-#[derive(Serialize)]
-struct WireSyntaxLayerFileRef<'a> {
-    relative_path: &'a str,
-    content_hash: &'a str,
-    diagnostics_plb1: Option<Vec<u8>>,
-    facts: Option<&'a CachedFileFacts>,
-}
-
-#[derive(Deserialize)]
-struct WireSyntaxLayerFileOwned {
-    relative_path: String,
-    content_hash: String,
-    diagnostics_plb1: Option<Vec<u8>>,
-    facts: Option<CachedFileFacts>,
-}
-
-struct WireSyntaxChunk<'a>(&'a [SyntaxLayerFile]);
-
-impl Serialize for WireSyntaxChunk<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for file in self.0 {
-            let diagnostics_plb1 = if file.diagnostics.is_empty() {
-                None
-            } else {
-                Some(
-                    crate::bin_codec::to_vec(&file.diagnostics)
-                        .map_err(serde::ser::Error::custom)?,
-                )
-            };
-            seq.serialize_element(&WireSyntaxLayerFileRef {
-                relative_path: &file.relative_path,
-                content_hash: &file.content_hash,
-                diagnostics_plb1,
-                facts: file.facts.as_ref(),
-            })?;
-        }
-        seq.end()
-    }
-}
-
-fn encode_syntax_layer_payload(payload: &SyntaxLayerPayload) -> crate::bin_codec::Result<Vec<u8>> {
-    let header = SyntaxLayerHeader {
-        schema: payload.schema.clone(),
-        shard: payload.shard.clone(),
-        output_digest: payload.output_digest.clone(),
-    };
-    crate::bin_codec::encode_chunked_fast_with(&header, &payload.files, |chunk| {
-        crate::bin_codec::fast_to_vec_with_capacity(
-            &WireSyntaxChunk(chunk),
-            chunk.len().saturating_mul(256),
-        )
-    })
-}
-
-fn decode_syntax_layer_payload(bytes: &[u8]) -> crate::bin_codec::Result<SyntaxLayerPayload> {
-    let (header, files) = crate::bin_codec::decode_chunked_fast_with::<
-        SyntaxLayerHeader,
-        SyntaxLayerFile,
-        _,
-    >(bytes, |chunk_bytes| {
-        let raw: Vec<WireSyntaxLayerFileOwned> = crate::bin_codec::fast_from_slice(chunk_bytes)?;
-        raw.into_iter()
-            .map(|file| {
-                let diagnostics = match file.diagnostics_plb1 {
-                    None => Vec::new(),
-                    Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
-                };
-                Ok(SyntaxLayerFile {
-                    relative_path: file.relative_path,
-                    content_hash: file.content_hash,
-                    diagnostics,
-                    facts: file.facts,
-                })
-            })
-            .collect()
-    })?;
-    Ok(SyntaxLayerPayload {
-        schema: header.schema,
-        shard: header.shard,
-        output_digest: header.output_digest,
-        files,
-    })
+    run_sharded_syntax_provider(&TsSyntaxShardDriver, db, files, cache, parallel)
 }
 
 /// Builds the cache key for one deterministic TypeScript/JavaScript syntax shard.
@@ -654,97 +253,6 @@ fn parser_parameter_digest(files: &[&SourceFile]) -> Digest {
     )
 }
 
-/// Accepts a cached shard payload when it describes the exact `expected_shard`
-/// and `files` in canonical order, and its embedded native output digest matches
-/// the layer manifest.
-///
-/// The cache verifies the digest of the complete blob before calling this
-/// validator, so the embedded identity is already covered by the payload's
-/// integrity check. This avoids reserializing every fact on warm reads.
-fn validate_syntax_layer_payload(
-    payload: &SyntaxLayerPayload,
-    digests: LayerCacheEntryDigests<'_>,
-    schema: &str,
-    expected_shard: &LayerShard,
-    files: &[&SourceFile],
-) -> bool {
-    if payload.schema != schema
-        || payload.shard.as_ref() != Some(expected_shard)
-        || !expected_shard.is_valid()
-        || payload.files.len() != files.len()
-        || digests.payload.is_none()
-        || payload
-            .output_digest
-            .as_ref()
-            .is_none_or(|expected| digests.output != Some(expected))
-    {
-        return false;
-    }
-    if payload
-        .files
-        .iter()
-        .any(|file| !is_portable_relative_path(&file.relative_path))
-        || payload
-            .files
-            .windows(2)
-            .any(|pair| pair[0].relative_path >= pair[1].relative_path)
-    {
-        return false;
-    }
-    if files
-        .windows(2)
-        .all(|pair| pair[0].relative_path < pair[1].relative_path)
-    {
-        return payload
-            .files
-            .iter()
-            .zip(files.iter())
-            .all(|(actual, expected)| {
-                actual.relative_path == expected.relative_path
-                    && actual.content_hash == expected.content_hash
-            });
-    }
-    let mut expected = files
-        .iter()
-        .map(|file| (file.relative_path.as_str(), file.content_hash.as_str()))
-        .collect::<Vec<_>>();
-    expected.sort();
-    if expected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return false;
-    }
-    payload
-        .files
-        .iter()
-        .zip(expected.iter())
-        .all(|(actual, (path, hash))| actual.relative_path == *path && actual.content_hash == *hash)
-}
-
-fn parse_ts_source_files(
-    files: &[&SourceFile],
-    batch: &dyn FileCacheBatch,
-    shared_source_digests: Option<&[Digest]>,
-    parallel: bool,
-) -> Vec<TsFileAnalysis> {
-    let shared_hash_at = |index: usize| {
-        shared_source_digests
-            .and_then(|digests| digests.get(index))
-            .map(|digest| digest.value.as_str())
-    };
-    if parallel && files.len() > 1 {
-        files
-            .par_iter()
-            .enumerate()
-            .map(|(index, file)| analyze_ts_source_file(file, batch, shared_hash_at(index)))
-            .collect()
-    } else {
-        files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| analyze_ts_source_file(file, batch, shared_hash_at(index)))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 fn parse_ts_syntax_layer_payload(
     files: &[&SourceFile],
@@ -754,97 +262,14 @@ fn parse_ts_syntax_layer_payload(
     parallel: bool,
 ) -> SyntaxLayerPayload {
     let batch = cache.open_file_cache_batch();
-    parse_ts_syntax_layer_payload_with_batch(
+    parse_syntax_shard_payload_with_batch(
+        &TsSyntaxShardDriver,
         files,
         shard,
         batch.as_ref(),
         shared_source_digests,
         parallel,
     )
-}
-
-fn parse_ts_syntax_layer_payload_with_batch(
-    files: &[&SourceFile],
-    shard: LayerShard,
-    batch: &dyn FileCacheBatch,
-    shared_source_digests: Option<&[Digest]>,
-    parallel: bool,
-) -> SyntaxLayerPayload {
-    let mut results = parse_ts_source_files(files, batch, shared_source_digests, parallel);
-    if !results
-        .windows(2)
-        .all(|pair| pair[0].relative_path <= pair[1].relative_path)
-    {
-        results.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    }
-
-    let bucket = shard.bucket;
-    let output_digest = results
-        .iter()
-        .map(|result| result.output_digest.clone())
-        .collect::<Option<Vec<_>>>()
-        .map(|file_digests| ts_syntax_shard_output_digest(bucket, &file_digests));
-
-    SyntaxLayerPayload {
-        schema: TS_SYNTAX_LAYER_SCHEMA.to_string(),
-        shard: Some(shard),
-        output_digest,
-        files: results
-            .into_iter()
-            .map(|result| SyntaxLayerFile {
-                relative_path: result.relative_path,
-                content_hash: result.content_hash,
-                diagnostics: result.diagnostics,
-                facts: result.facts,
-            })
-            .collect(),
-    }
-}
-
-fn restore_syntax_slots(
-    db: &mut dyn FactDatabase,
-    canonical_files: &[&SourceFile],
-    slots: Vec<Option<SyntaxLayerFile>>,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for (slot, layer_file) in slots.into_iter().enumerate() {
-        let Some(layer_file) = layer_file else {
-            continue;
-        };
-        let target = canonical_files[slot];
-        let file_id = if db
-            .file(target.id)
-            .is_some_and(|source| source.relative_path == target.relative_path)
-        {
-            Some(target.id)
-        } else {
-            db.files()
-                .iter()
-                .find(|source| source.relative_path == target.relative_path)
-                .map(|source| source.id)
-        };
-        let Some(file_id) = file_id else {
-            continue;
-        };
-        if let Some(facts) = layer_file.facts {
-            db.restore_file_facts(file_id, facts);
-        }
-        diagnostics.extend(layer_file.diagnostics);
-    }
-    diagnostics
-}
-
-impl SyntaxLayerPayload {
-    fn is_portable(&self) -> bool {
-        self.files.iter().all(|file| {
-            file.facts.is_some()
-                && crate::analysis_api::portable_parser_diagnostics(
-                    "parser/ts",
-                    &file.relative_path,
-                    &file.diagnostics,
-                )
-        })
-    }
 }
 
 #[cfg(test)]
@@ -857,6 +282,7 @@ fn write_syntax_layer_payload(
 ) -> Option<Digest> {
     let batch = cache.open_layer_cache_batch();
     let result = write_syntax_layer_payload_to_batch(
+        &TsSyntaxShardDriver,
         batch.as_ref(),
         cache,
         layer_key,
@@ -866,68 +292,6 @@ fn write_syntax_layer_payload(
     );
     batch.finish();
     result
-}
-
-fn write_syntax_layer_payload_to_batch(
-    layer_batch: &dyn LayerCacheBatch,
-    cache: &dyn AnalysisCache,
-    layer_key: &LayerCacheKeyParts,
-    payload: &SyntaxLayerPayload,
-    stats: &mut CacheStats,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Digest> {
-    let output_digest = payload.output_digest.clone()?;
-    if cache.shares_syntax() && !payload.is_portable() {
-        return Some(output_digest);
-    }
-    let payload_bytes = match encode_syntax_layer_payload(payload) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            diagnostics.push(cache_write_diagnostic(
-                "ts syntax layer",
-                anyhow::anyhow!(error),
-            ));
-            return None;
-        }
-    };
-    let payload_digest = if cache.shares_syntax() {
-        Digest::absent(DigestKind::LayerOutput, "shared_syntax_checksummed")
-    } else {
-        match cache.payload_digest_for_json_bytes(&payload_bytes) {
-            Ok(digest) => digest,
-            Err(error) => {
-                diagnostics.push(cache_write_diagnostic(
-                    "ts syntax layer",
-                    anyhow::anyhow!(error),
-                ));
-                return None;
-            }
-        }
-    };
-    match layer_batch.write_layer_json(
-        layer_key,
-        &output_digest,
-        &payload_digest,
-        LayerCachePrecision::Syntax,
-        "native_trusted",
-        &payload_bytes,
-    ) {
-        Ok(LayerCacheWriteStatus::Written) => {
-            stats.record_write();
-            Some(output_digest)
-        }
-        Ok(LayerCacheWriteStatus::BypassedDisabled) => {
-            stats.record_disabled_bypass();
-            Some(output_digest)
-        }
-        Err(error) => {
-            diagnostics.push(cache_write_diagnostic(
-                "ts syntax layer",
-                anyhow::anyhow!(error),
-            ));
-            None
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -1007,30 +371,6 @@ fn ts_file_output_digest(
     ))
 }
 
-fn ts_syntax_shard_output_digest(bucket: u8, file_digests: &[Digest]) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "ts-syntax-shard-output-v1");
-    digest.field("schema", TS_SYNTAX_LAYER_SCHEMA);
-    digest.field("layout", SYNTAX_SHARD_LAYOUT);
-    digest.u64_field("bucket", u64::from(bucket));
-    digest.u64_field("file-count", file_digests.len() as u64);
-    for file_digest in file_digests {
-        digest.field("file", &file_digest.to_string());
-    }
-    digest.finish()
-}
-
-fn ts_syntax_provider_output_digest(shard_digests: &[(u8, Digest)]) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "ts-syntax-output-v2");
-    digest.field("schema", TS_SYNTAX_LAYER_SCHEMA);
-    digest.field("layout", SYNTAX_SHARD_LAYOUT);
-    digest.u64_field("shard-count", shard_digests.len() as u64);
-    for (bucket, shard_digest) in shard_digests {
-        digest.u64_field("bucket", u64::from(*bucket));
-        digest.field("shard", &shard_digest.to_string());
-    }
-    digest.finish()
-}
-
 #[cfg(test)]
 fn ts_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<Digest> {
     let bucket = payload.shard.as_ref()?.bucket;
@@ -1046,7 +386,12 @@ fn ts_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<D
             )
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(ts_syntax_shard_output_digest(bucket, &file_digests))
+    Some(syntax_shard_output_digest(
+        TS_SHARD_OUTPUT_DOMAIN,
+        TS_SYNTAX_LAYER_SCHEMA,
+        bucket,
+        &file_digests,
+    ))
 }
 
 /// Builds the per-file cache key for pure TypeScript/JavaScript syntax facts.
@@ -1070,7 +415,7 @@ fn analyze_ts_source_file(
     file: &SourceFile,
     cache: &dyn FileCacheBatch,
     precomputed_shared_hash: Option<&str>,
-) -> TsFileAnalysis {
+) -> SyntaxFileAnalysis {
     let mut key = ts_file_cache_key(file);
     if cache.shares_syntax() {
         key.content_hash = precomputed_shared_hash
@@ -1094,7 +439,7 @@ fn analyze_ts_source_file(
             &file.content_hash,
             &bytes,
         ));
-        return TsFileAnalysis {
+        return SyntaxFileAnalysis {
             relative_path: file.relative_path.clone(),
             content_hash: file.content_hash.clone(),
             diagnostics,
@@ -1116,7 +461,7 @@ fn analyze_ts_source_file(
             )];
             let output_digest =
                 ts_file_output_digest(&file.relative_path, &file.content_hash, &diagnostics, None);
-            return TsFileAnalysis {
+            return SyntaxFileAnalysis {
                 relative_path: file.relative_path.clone(),
                 content_hash: file.content_hash.clone(),
                 diagnostics,
@@ -1148,7 +493,7 @@ fn analyze_ts_source_file(
             output_digest = None;
         }
     }
-    TsFileAnalysis {
+    SyntaxFileAnalysis {
         relative_path: file.relative_path.clone(),
         content_hash: file.content_hash.clone(),
         diagnostics,
@@ -5310,29 +4655,37 @@ mod parser_identity_tests {
                 Ok(())
             }
 
-            fn read_layer_json(
-                &self,
-                _key: &LayerCacheKeyParts,
-                _validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-            ) -> crate::analysis_api::LayerCacheReadOutcome {
-                crate::analysis_api::LayerCacheReadOutcome {
-                    status: LayerCacheReadStatus::Miss,
-                    output_digest: None,
-                    payload_digest: None,
-                    value: None,
-                }
-            }
+            fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+                struct AlwaysMissBatch;
 
-            fn write_layer_json(
-                &self,
-                _key: &LayerCacheKeyParts,
-                _output_digest: &Digest,
-                _payload_digest: &Digest,
-                _precision: LayerCachePrecision,
-                _validation: &str,
-                _payload: &[u8],
-            ) -> Result<LayerCacheWriteStatus, String> {
-                Ok(LayerCacheWriteStatus::Written)
+                impl LayerCacheBatch for AlwaysMissBatch {
+                    fn read_layer_json(
+                        &self,
+                        _key: &LayerCacheKeyParts,
+                        _validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+                    ) -> crate::analysis_api::LayerCacheReadOutcome {
+                        crate::analysis_api::LayerCacheReadOutcome {
+                            status: LayerCacheReadStatus::Miss,
+                            output_digest: None,
+                            payload_digest: None,
+                            value: None,
+                        }
+                    }
+
+                    fn write_layer_json(
+                        &self,
+                        _key: &LayerCacheKeyParts,
+                        _output_digest: &Digest,
+                        _payload_digest: &Digest,
+                        _precision: LayerCachePrecision,
+                        _validation: &str,
+                        _payload: &[u8],
+                    ) -> Result<LayerCacheWriteStatus, String> {
+                        Ok(LayerCacheWriteStatus::Written)
+                    }
+                }
+
+                Box::new(AlwaysMissBatch)
             }
 
             fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
@@ -5569,7 +4922,8 @@ mod layer_digest_tests {
                     &files,
                 )
             };
-            cache.read_layer_json(&layer_key, &mut validate)
+            let batch = cache.open_layer_cache_batch();
+            batch.read_layer_json(&layer_key, &mut validate)
         };
 
         assert_eq!(read.status, LayerCacheReadStatus::Hit);
@@ -5631,7 +4985,8 @@ mod layer_digest_tests {
                     &files,
                 )
             };
-            cache.read_layer_json(&layer_key, &mut validate)
+            let batch = cache.open_layer_cache_batch();
+            batch.read_layer_json(&layer_key, &mut validate)
         };
 
         assert_eq!(read.status, LayerCacheReadStatus::InvalidEvicted);

@@ -42,6 +42,11 @@ impl CacheAnalysisCache {
             shared: None,
         })
     }
+
+    #[cfg(all(test, any(feature = "lang-go", feature = "lang-typescript")))]
+    pub(crate) fn layer_key_for_test(key: &LayerCacheKeyParts) -> LayerKey {
+        to_layer_key(key)
+    }
 }
 
 impl AnalysisCache for CacheAnalysisCache {
@@ -106,66 +111,6 @@ impl AnalysisCache for CacheAnalysisCache {
         Box::new(LocalLayerCacheBatch(
             self.cache.layer_cache_store().into_batch(),
         ))
-    }
-
-    fn read_layer_json(
-        &self,
-        key: &LayerCacheKeyParts,
-        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-    ) -> LayerCacheReadOutcome {
-        let layer_key = to_layer_key(key);
-        if let Some(shared) = &self.shared {
-            return shared.read_layer(&layer_key, validate);
-        }
-        let store = self.cache.layer_cache_store();
-        let read = store.read_json_bytes_validated(&layer_key, |bytes, manifest| {
-            validate(
-                bytes,
-                LayerCacheEntryDigests {
-                    output: Some(&manifest.output_digest),
-                    payload: Some(&manifest.payload_digest),
-                },
-            )
-        });
-        LayerCacheReadOutcome {
-            status: map_layer_read_status(read.status),
-            output_digest: read.output_digest,
-            payload_digest: read.payload_digest,
-            value: read.value,
-        }
-    }
-
-    fn write_layer_json(
-        &self,
-        key: &LayerCacheKeyParts,
-        output_digest: &Digest,
-        payload_digest: &Digest,
-        precision: LayerCachePrecision,
-        validation: &str,
-        payload: &[u8],
-    ) -> Result<LayerCacheWriteStatus, String> {
-        let layer_key = to_layer_key(key);
-        if let Some(shared) = &self.shared {
-            if precision != LayerCachePrecision::Syntax || validation != "native_trusted" {
-                return Ok(LayerCacheWriteStatus::BypassedDisabled);
-            }
-            return Ok(shared.write_layer(&layer_key, output_digest, payload));
-        }
-        let manifest = build_local_layer_manifest(
-            layer_key,
-            output_digest,
-            payload_digest,
-            precision,
-            validation,
-        );
-        let store = self.cache.layer_cache_store();
-        match store.write_json_bytes(&manifest, payload) {
-            Ok(FacadeLayerWriteStatus::Written) => Ok(LayerCacheWriteStatus::Written),
-            Ok(FacadeLayerWriteStatus::BypassedDisabled) => {
-                Ok(LayerCacheWriteStatus::BypassedDisabled)
-            }
-            Err(error) => Err(error.to_string()),
-        }
     }
 
     fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis_api::{
     AnalysisCache, Digest, DigestKind, FileCacheKeyParts, FileCacheReadOutcome,
-    FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCachePrecision,
-    LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
+    FileCacheReadStatus, LayerCacheBatch, LayerCacheEntryDigests, LayerCacheKeyParts,
+    LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -103,12 +103,27 @@ impl AnalysisCache for FsAnalysisCache {
         repo_fs::write_file_atomic_no_symlink(&path, bytes).map_err(|error| error.to_string())
     }
 
+    fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+        Box::new(FsLayerCacheBatch(self))
+    }
+
+    fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
+        Ok(Digest {
+            kind: DigestKind::LayerOutput,
+            value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
+        })
+    }
+}
+
+struct FsLayerCacheBatch<'a>(&'a FsAnalysisCache);
+
+impl LayerCacheBatch for FsLayerCacheBatch<'_> {
     fn read_layer_json(
         &self,
         key: &LayerCacheKeyParts,
         validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
     ) -> LayerCacheReadOutcome {
-        if !self.enabled {
+        if !self.0.enabled {
             return LayerCacheReadOutcome {
                 status: LayerCacheReadStatus::BypassedDisabled,
                 output_digest: None,
@@ -117,7 +132,7 @@ impl AnalysisCache for FsAnalysisCache {
             };
         }
 
-        let manifest_path = self.manifest_path(key);
+        let manifest_path = self.0.manifest_path(key);
         let raw_manifest = match read_bytes(&manifest_path) {
             ReadBytes::Missing => {
                 return LayerCacheReadOutcome {
@@ -149,7 +164,7 @@ impl AnalysisCache for FsAnalysisCache {
             };
         };
 
-        let blob_path = self.blob_path(&manifest.payload_digest);
+        let blob_path = self.0.blob_path(&manifest.payload_digest);
         let payload_bytes = match read_bytes(&blob_path) {
             ReadBytes::Ok(bytes) => bytes,
             ReadBytes::Missing | ReadBytes::Invalid => {
@@ -167,6 +182,7 @@ impl AnalysisCache for FsAnalysisCache {
         // checked against the blob, which is the contract the real layer cache
         // upholds before validating.
         let payload_digest_matches = self
+            .0
             .payload_digest_for_json_bytes(&payload_bytes)
             .is_ok_and(|digest| digest == manifest.payload_digest);
         if !payload_digest_matches {
@@ -213,11 +229,11 @@ impl AnalysisCache for FsAnalysisCache {
         _validation: &str,
         payload: &[u8],
     ) -> Result<LayerCacheWriteStatus, String> {
-        if !self.enabled {
+        if !self.0.enabled {
             return Ok(LayerCacheWriteStatus::BypassedDisabled);
         }
 
-        let blob_path = self.blob_path(payload_digest);
+        let blob_path = self.0.blob_path(payload_digest);
         repo_fs::write_file_atomic_no_symlink(&blob_path, payload)
             .map_err(|error| error.to_string())?;
 
@@ -227,18 +243,11 @@ impl AnalysisCache for FsAnalysisCache {
         };
         let manifest_bytes =
             crate::bin_codec::to_vec(&manifest).map_err(|error| error.to_string())?;
-        let manifest_path = self.manifest_path(key);
+        let manifest_path = self.0.manifest_path(key);
         repo_fs::write_file_atomic_no_symlink(&manifest_path, manifest_bytes)
             .map_err(|error| error.to_string())?;
 
         Ok(LayerCacheWriteStatus::Written)
-    }
-
-    fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
-        Ok(Digest {
-            kind: DigestKind::LayerOutput,
-            value: crate::bin_codec::fast_hash_128_hex(b"PLB1-layer-cache-payload", payload),
-        })
     }
 }
 
@@ -262,7 +271,7 @@ fn file_stable_id(key: &FileCacheKeyParts) -> String {
 }
 
 fn layer_key_hash(key: &LayerCacheKeyParts) -> String {
-    key.streaming_sha256_hex()
+    crate::cache::CacheAnalysisCache::layer_key_for_test(key).streaming_sha256_hex()
 }
 
 enum ReadBytes {

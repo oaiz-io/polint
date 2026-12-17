@@ -51,7 +51,7 @@ pub(crate) use crate::analysis_api::PrecisionTier;
 
 const LAYER_KEY_HASH_DOMAIN: &str = "polint-layer-key-sha256-v1";
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LayerKey {
     pub(crate) layer_kind: LayerKind,
     pub(crate) provider_id: String,

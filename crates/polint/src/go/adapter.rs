@@ -1,18 +1,23 @@
 use crate::analysis_api::{
-    AnalysisCache, BranchObligation, CacheStats, CachedFileFacts, Digest, DigestKind,
-    DisabledAnalysisCache, FactDatabase, FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus,
-    FunctionFact, GO_PARSER_BACKEND, GO_PARSER_GRAMMAR, GoTypeDeclFact, GoTypeDeclKind, ImportFact,
-    LayerCacheBatch, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
-    LayerCachePrecision, LayerCacheReadStatus, LayerCacheWriteStatus, LayerShard, PackageFact,
-    ProviderRunResult, SYNTAX_SHARD_COUNT, SYNTAX_SHARD_LAYOUT, SourceFile, StringLiteralFact,
-    TestFact, is_portable_relative_path, syntax_shard_bucket,
+    AnalysisCache, BranchObligation, CachedFileFacts, Digest, DigestKind, DisabledAnalysisCache,
+    FactDatabase, FileCacheBatch, FileCacheKeyParts, FileCacheReadStatus, FunctionFact,
+    GO_PARSER_BACKEND, GO_PARSER_GRAMMAR, GoTypeDeclFact, GoTypeDeclKind, ImportFact,
+    LayerCacheKeyParts, LayerCacheKind, LayerShard, PackageFact, ProviderRunResult, SourceFile,
+    StringLiteralFact, SyntaxFileAnalysis, SyntaxShardDriver, TestFact,
+    run_sharded_syntax_provider,
+};
+#[cfg(test)]
+use crate::analysis_api::{
+    CacheStats, LayerCacheBatch, LayerCacheEntryDigests, LayerCachePrecision, LayerCacheReadStatus,
+    LayerCacheWriteStatus, SYNTAX_SHARD_COUNT, SyntaxLayerPayload, decode_syntax_layer_payload,
+    encode_syntax_layer_payload, parse_syntax_shard_payload_with_batch, syntax_shard_bucket,
+    syntax_shard_output_digest, validate_syntax_layer_payload, write_syntax_layer_payload_to_batch,
 };
 use crate::internal_core::{
     BranchId, Diagnostic, DiagnosticRange as TextRange, FileId, FunctionId, Language, Span,
     fingerprint,
 };
 use anyhow::{Context, Result};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -27,6 +32,8 @@ use crate::go::local_db::LocalFactDb;
 const GO_CACHE_SCHEMA: &str = "go-facts-v3";
 const GO_PROVIDER_ID: &str = "polint.go.syntax";
 const GO_SYNTAX_LAYER_SCHEMA: &str = "go-syntax-layer-v3";
+const GO_SHARD_OUTPUT_DOMAIN: &str = "go-syntax-shard-output-v1";
+const GO_PROVIDER_OUTPUT_DOMAIN: &str = "go-syntax-output-v2";
 const GO_SYNTAX_CONFIG_ABSENT: &str = "go_syntax_config_absent";
 const GO_SYNTAX_RULE_ABSENT: &str = "go_syntax_rule_absent";
 const GO_SYNTAX_PLAN_ABSENT: &str = "go_syntax_plan_absent";
@@ -110,467 +117,59 @@ pub(crate) fn analyze_with_plan_options_and_cache_stats(
     )
 }
 
-pub(crate) fn analyze_files_with_plan_options_and_cache_stats<'src>(
+struct GoSyntaxShardDriver;
+
+impl SyntaxShardDriver for GoSyntaxShardDriver {
+    fn parser_rule_id(&self) -> &'static str {
+        "parser/go"
+    }
+
+    fn layer_label(&self) -> &'static str {
+        "go syntax layer"
+    }
+
+    fn layer_schema(&self) -> &'static str {
+        GO_SYNTAX_LAYER_SCHEMA
+    }
+
+    fn shard_digest_domain(&self) -> &'static str {
+        GO_SHARD_OUTPUT_DOMAIN
+    }
+
+    fn provider_digest_domain(&self) -> &'static str {
+        GO_PROVIDER_OUTPUT_DOMAIN
+    }
+
+    fn layer_key(
+        &self,
+        files: &[&SourceFile],
+        shard: LayerShard,
+        shared: bool,
+        parallel: bool,
+    ) -> LayerCacheKeyParts {
+        go_syntax_layer_key(files, shard, shared, parallel)
+    }
+
+    fn analyze_file(
+        &self,
+        file: &SourceFile,
+        batch: &dyn FileCacheBatch,
+        precomputed_shared_hash: Option<&str>,
+    ) -> SyntaxFileAnalysis {
+        analyze_go_source_file(file, batch, precomputed_shared_hash)
+    }
+}
+
+pub(crate) fn analyze_files_with_plan_options_and_cache_stats(
     db: &mut dyn FactDatabase,
-    files: &[&'src SourceFile],
+    files: &[&SourceFile],
     cache: &dyn AnalysisCache,
     _config_hash: &str,
     _rule_hash: &str,
     _plan_digest: &str,
     parallel: bool,
 ) -> ProviderRunResult {
-    let mut cache_stats = CacheStats::default();
-    if files.is_empty() {
-        return ProviderRunResult {
-            counts: Default::default(),
-            diagnostics: Vec::new(),
-            cache_stats,
-            output_digest: None,
-            execution: Default::default(),
-        };
-    }
-
-    let mut canonical_files: Vec<&SourceFile> = files.to_vec();
-    if !canonical_files
-        .windows(2)
-        .all(|pair| pair[0].relative_path <= pair[1].relative_path)
-    {
-        canonical_files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    }
-
-    let mut buckets: [Vec<(usize, &SourceFile)>; SYNTAX_SHARD_COUNT] =
-        std::array::from_fn(|_| Vec::new());
-    for (slot, &file) in canonical_files.iter().enumerate() {
-        let bucket = syntax_shard_bucket(&file.relative_path) as usize;
-        buckets[bucket].push((slot, file));
-    }
-    let populated_buckets: Vec<(u8, Vec<(usize, &SourceFile)>)> = buckets
-        .into_iter()
-        .enumerate()
-        .filter_map(|(bucket, entries)| (!entries.is_empty()).then_some((bucket as u8, entries)))
-        .collect();
-
-    if !cache.is_enabled() {
-        cache_stats.record_disabled_bypass();
-        cache_stats.record_recompute();
-        let file_batch = cache.open_file_cache_batch();
-        let results = parse_go_source_files(&canonical_files, file_batch.as_ref(), None, parallel);
-        let mut slot_digests = Vec::with_capacity(results.len());
-        let mut slots = Vec::with_capacity(results.len());
-        for result in results {
-            slot_digests.push(result.output_digest);
-            slots.push(Some(SyntaxLayerFile {
-                relative_path: result.relative_path,
-                content_hash: result.content_hash,
-                diagnostics: result.diagnostics,
-                facts: result.facts,
-            }));
-        }
-        let shard_digests = populated_buckets
-            .iter()
-            .map(|(bucket, entries)| {
-                let file_digests = entries
-                    .iter()
-                    .map(|(slot, _)| slot_digests[*slot].clone())
-                    .collect::<Option<Vec<_>>>()?;
-                Some((
-                    *bucket,
-                    go_syntax_shard_output_digest(*bucket, &file_digests),
-                ))
-            })
-            .collect::<Option<Vec<_>>>();
-        let output_digest = shard_digests.map(|digests| go_syntax_provider_output_digest(&digests));
-        return ProviderRunResult {
-            counts: Default::default(),
-            diagnostics: restore_syntax_slots(db, &canonical_files, slots),
-            cache_stats,
-            output_digest,
-            execution: Default::default(),
-        };
-    }
-
-    let shares_syntax = cache.shares_syntax();
-    let layer_batch = cache.open_layer_cache_batch();
-    let shard_count = populated_buckets.len();
-    let inner_key_parallel = parallel && shard_count == 1;
-
-    enum ShardRead<'a> {
-        Hit {
-            bucket: u8,
-            entries: Vec<(usize, &'a SourceFile)>,
-            payload: SyntaxLayerPayload,
-            output_digest: Option<Digest>,
-        },
-        Miss {
-            bucket: u8,
-            entries: Vec<(usize, &'a SourceFile)>,
-            status: LayerCacheReadStatus,
-            layer_key: Option<LayerCacheKeyParts>,
-        },
-    }
-
-    let read_bucket = |(bucket, entries): (u8, Vec<(usize, &'src SourceFile)>)| -> ShardRead<'src> {
-        let has_duplicate_paths = entries
-            .windows(2)
-            .any(|pair| pair[0].1.relative_path == pair[1].1.relative_path);
-        let has_nonportable_paths = entries
-            .iter()
-            .any(|(_, file)| !is_portable_relative_path(&file.relative_path));
-        if has_duplicate_paths || has_nonportable_paths {
-            return ShardRead::Miss {
-                bucket,
-                entries,
-                status: LayerCacheReadStatus::Miss,
-                layer_key: None,
-            };
-        }
-
-        let bucket_files: Vec<&SourceFile> = entries.iter().map(|(_, file)| *file).collect();
-        let shard = LayerShard::syntax(bucket);
-        let layer_key = go_syntax_layer_key(
-            &bucket_files,
-            shard.clone(),
-            shares_syntax,
-            inner_key_parallel,
-        );
-        // The validator parses the blob to check it; keep that payload so a hit does
-        // not deserialize the same bytes a second time.
-        let mut validated_payload: Option<SyntaxLayerPayload> = None;
-        let read = {
-            let mut validate = |bytes: &[u8], digests: LayerCacheEntryDigests<'_>| -> bool {
-                let Ok(payload) = decode_syntax_layer_payload(bytes) else {
-                    return false;
-                };
-                if !validate_syntax_layer_payload(
-                    &payload,
-                    digests,
-                    GO_SYNTAX_LAYER_SCHEMA,
-                    &shard,
-                    &bucket_files,
-                ) {
-                    return false;
-                }
-                if shares_syntax && !payload.is_portable() {
-                    return false;
-                }
-                validated_payload = Some(payload);
-                true
-            };
-            layer_batch.read_layer_json(&layer_key, &mut validate)
-        };
-        if read.status == LayerCacheReadStatus::Hit {
-            let payload = validated_payload
-                .take()
-                .expect("layer cache hit ran the validator, which keeps the parsed payload");
-            ShardRead::Hit {
-                bucket,
-                entries,
-                payload,
-                output_digest: read.output_digest,
-            }
-        } else {
-            ShardRead::Miss {
-                bucket,
-                entries,
-                status: read.status,
-                layer_key: Some(layer_key),
-            }
-        }
-    };
-
-    let read_results: Vec<ShardRead<'_>> = if parallel && shard_count > 1 {
-        populated_buckets.into_par_iter().map(read_bucket).collect()
-    } else {
-        populated_buckets.into_iter().map(read_bucket).collect()
-    };
-
-    let all_bypassed_disabled = read_results.iter().all(|result| {
-        matches!(
-            result,
-            ShardRead::Miss {
-                status: LayerCacheReadStatus::BypassedDisabled,
-                ..
-            }
-        )
-    });
-    let missed_count = read_results
-        .iter()
-        .filter(|result| matches!(result, ShardRead::Miss { .. }))
-        .count();
-
-    struct ShardResult {
-        bucket: u8,
-        stats: CacheStats,
-        output_digest: Option<Digest>,
-        files: Vec<(usize, SyntaxLayerFile)>,
-        write_diagnostics: Vec<Diagnostic>,
-    }
-
-    let file_batch = (missed_count > 0).then(|| cache.open_file_cache_batch());
-    let finish_bucket = |read: ShardRead<'_>| -> ShardResult {
-        match read {
-            ShardRead::Hit {
-                bucket,
-                entries,
-                payload,
-                output_digest,
-            } => {
-                let mut stats = CacheStats::default();
-                stats.record_hit();
-                stats.record_verified_reuse();
-                let files = entries
-                    .into_iter()
-                    .zip(payload.files)
-                    .map(|((slot, _), file)| (slot, file))
-                    .collect();
-                ShardResult {
-                    bucket,
-                    stats,
-                    output_digest,
-                    files,
-                    write_diagnostics: Vec::new(),
-                }
-            }
-            ShardRead::Miss {
-                bucket,
-                entries,
-                status,
-                layer_key,
-            } => {
-                let mut stats = CacheStats::default();
-                let bucket_files: Vec<&SourceFile> =
-                    entries.iter().map(|(_, file)| *file).collect();
-                let shared_source_digests = layer_key
-                    .as_ref()
-                    .and_then(|key| key.shared_source_digests(shares_syntax, bucket_files.len()));
-                let batch = file_batch
-                    .as_deref()
-                    .expect("missed shard opens a shared per-file cache batch");
-                let shard = LayerShard::syntax(bucket);
-                let payload = parse_go_syntax_layer_payload_with_batch(
-                    &bucket_files,
-                    shard,
-                    batch,
-                    shared_source_digests,
-                    parallel,
-                );
-                let mut write_diagnostics = Vec::new();
-                let output_digest = if status == LayerCacheReadStatus::BypassedDisabled {
-                    if !all_bypassed_disabled {
-                        stats.record_disabled_bypass();
-                        stats.record_recompute();
-                    }
-                    payload.output_digest.clone()
-                } else {
-                    if status == LayerCacheReadStatus::Miss {
-                        stats.record_miss();
-                    } else {
-                        stats.record_invalid_evicted_read();
-                    }
-                    stats.record_recompute();
-                    if let Some(layer_key) = &layer_key {
-                        write_syntax_layer_payload_to_batch(
-                            layer_batch.as_ref(),
-                            cache,
-                            layer_key,
-                            &payload,
-                            &mut stats,
-                            &mut write_diagnostics,
-                        )
-                    } else {
-                        payload.output_digest.clone()
-                    }
-                };
-                let files = entries
-                    .into_iter()
-                    .zip(payload.files)
-                    .map(|((slot, _), file)| (slot, file))
-                    .collect();
-                ShardResult {
-                    bucket,
-                    stats,
-                    output_digest,
-                    files,
-                    write_diagnostics,
-                }
-            }
-        }
-    };
-
-    let shard_results: Vec<ShardResult> = if parallel && missed_count > 1 {
-        read_results.into_par_iter().map(finish_bucket).collect()
-    } else {
-        read_results.into_iter().map(finish_bucket).collect()
-    };
-    drop(file_batch);
-    layer_batch.finish();
-
-    if all_bypassed_disabled {
-        cache_stats.record_disabled_bypass();
-        cache_stats.record_recompute();
-    }
-
-    let mut slots: Vec<Option<SyntaxLayerFile>> = vec![None; canonical_files.len()];
-    let mut shard_digests: Option<Vec<(u8, Digest)>> =
-        Some(Vec::with_capacity(shard_results.len()));
-    let mut write_diagnostics = Vec::new();
-    for result in shard_results {
-        merge_cache_stats(&mut cache_stats, &result.stats);
-        match (&mut shard_digests, result.output_digest) {
-            (Some(digests), Some(digest)) => digests.push((result.bucket, digest)),
-            _ => shard_digests = None,
-        }
-        write_diagnostics.extend(result.write_diagnostics);
-        for (slot, file) in result.files {
-            debug_assert_eq!(file.relative_path, canonical_files[slot].relative_path);
-            debug_assert!(slots[slot].is_none());
-            slots[slot] = Some(file);
-        }
-    }
-
-    let output_digest = shard_digests.map(|digests| go_syntax_provider_output_digest(&digests));
-    let mut diagnostics = restore_syntax_slots(db, &canonical_files, slots);
-    diagnostics.extend(write_diagnostics);
-    ProviderRunResult {
-        counts: Default::default(),
-        diagnostics,
-        cache_stats,
-        output_digest,
-        execution: Default::default(),
-    }
-}
-
-fn merge_cache_stats(total: &mut CacheStats, delta: &CacheStats) {
-    total.hits += delta.hits;
-    total.misses += delta.misses;
-    total.recomputes += delta.recomputes;
-    total.writes += delta.writes;
-    total.bypasses_disabled += delta.bypasses_disabled;
-    total.invalid_evicted_reads += delta.invalid_evicted_reads;
-    total.verified_reuse += delta.verified_reuse;
-    total.quarantines += delta.quarantines;
-}
-
-struct GoFileAnalysis {
-    relative_path: String,
-    content_hash: String,
-    diagnostics: Vec<Diagnostic>,
-    facts: Option<crate::analysis_api::CachedFileFacts>,
-    output_digest: Option<Digest>,
-}
-
-#[derive(Clone, Debug)]
-struct SyntaxLayerPayload {
-    schema: String,
-    shard: Option<LayerShard>,
-    output_digest: Option<Digest>,
-    files: Vec<SyntaxLayerFile>,
-}
-
-#[derive(Clone, Debug)]
-struct SyntaxLayerFile {
-    relative_path: String,
-    content_hash: String,
-    diagnostics: Vec<Diagnostic>,
-    facts: Option<crate::analysis_api::CachedFileFacts>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SyntaxLayerHeader {
-    schema: String,
-    #[serde(default)]
-    shard: Option<LayerShard>,
-    #[serde(default)]
-    output_digest: Option<Digest>,
-}
-
-#[derive(Serialize)]
-struct WireSyntaxLayerFileRef<'a> {
-    relative_path: &'a str,
-    content_hash: &'a str,
-    diagnostics_plb1: Option<Vec<u8>>,
-    facts: Option<&'a CachedFileFacts>,
-}
-
-#[derive(Deserialize)]
-struct WireSyntaxLayerFileOwned {
-    relative_path: String,
-    content_hash: String,
-    diagnostics_plb1: Option<Vec<u8>>,
-    facts: Option<CachedFileFacts>,
-}
-
-struct WireSyntaxChunk<'a>(&'a [SyntaxLayerFile]);
-
-impl Serialize for WireSyntaxChunk<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for file in self.0 {
-            let diagnostics_plb1 = if file.diagnostics.is_empty() {
-                None
-            } else {
-                Some(
-                    crate::bin_codec::to_vec(&file.diagnostics)
-                        .map_err(serde::ser::Error::custom)?,
-                )
-            };
-            seq.serialize_element(&WireSyntaxLayerFileRef {
-                relative_path: &file.relative_path,
-                content_hash: &file.content_hash,
-                diagnostics_plb1,
-                facts: file.facts.as_ref(),
-            })?;
-        }
-        seq.end()
-    }
-}
-
-fn encode_syntax_layer_payload(payload: &SyntaxLayerPayload) -> crate::bin_codec::Result<Vec<u8>> {
-    let header = SyntaxLayerHeader {
-        schema: payload.schema.clone(),
-        shard: payload.shard.clone(),
-        output_digest: payload.output_digest.clone(),
-    };
-    crate::bin_codec::encode_chunked_fast_with(&header, &payload.files, |chunk| {
-        crate::bin_codec::fast_to_vec_with_capacity(
-            &WireSyntaxChunk(chunk),
-            chunk.len().saturating_mul(256),
-        )
-    })
-}
-
-fn decode_syntax_layer_payload(bytes: &[u8]) -> crate::bin_codec::Result<SyntaxLayerPayload> {
-    let (header, files) = crate::bin_codec::decode_chunked_fast_with::<
-        SyntaxLayerHeader,
-        SyntaxLayerFile,
-        _,
-    >(bytes, |chunk_bytes| {
-        let raw: Vec<WireSyntaxLayerFileOwned> = crate::bin_codec::fast_from_slice(chunk_bytes)?;
-        raw.into_iter()
-            .map(|file| {
-                let diagnostics = match file.diagnostics_plb1 {
-                    None => Vec::new(),
-                    Some(diag_bytes) => crate::bin_codec::from_slice(&diag_bytes)?,
-                };
-                Ok(SyntaxLayerFile {
-                    relative_path: file.relative_path,
-                    content_hash: file.content_hash,
-                    diagnostics,
-                    facts: file.facts,
-                })
-            })
-            .collect()
-    })?;
-    Ok(SyntaxLayerPayload {
-        schema: header.schema,
-        shard: header.shard,
-        output_digest: header.output_digest,
-        files,
-    })
+    run_sharded_syntax_provider(&GoSyntaxShardDriver, db, files, cache, parallel)
 }
 
 /// Builds the cache key for one deterministic Go syntax shard.
@@ -647,97 +246,6 @@ fn parser_parameter_digest(files: &[&SourceFile]) -> Digest {
     )
 }
 
-/// Accepts a cached shard payload when it describes the exact `expected_shard`
-/// and `files` in canonical order, and its embedded native output digest matches
-/// the layer manifest.
-///
-/// The cache verifies the digest of the complete blob before calling this
-/// validator, so the embedded identity is already covered by the payload's
-/// integrity check. This avoids reserializing every fact on warm reads.
-fn validate_syntax_layer_payload(
-    payload: &SyntaxLayerPayload,
-    digests: LayerCacheEntryDigests<'_>,
-    schema: &str,
-    expected_shard: &LayerShard,
-    files: &[&SourceFile],
-) -> bool {
-    if payload.schema != schema
-        || payload.shard.as_ref() != Some(expected_shard)
-        || !expected_shard.is_valid()
-        || payload.files.len() != files.len()
-        || digests.payload.is_none()
-        || payload
-            .output_digest
-            .as_ref()
-            .is_none_or(|expected| digests.output != Some(expected))
-    {
-        return false;
-    }
-    if payload
-        .files
-        .iter()
-        .any(|file| !is_portable_relative_path(&file.relative_path))
-        || payload
-            .files
-            .windows(2)
-            .any(|pair| pair[0].relative_path >= pair[1].relative_path)
-    {
-        return false;
-    }
-    if files
-        .windows(2)
-        .all(|pair| pair[0].relative_path < pair[1].relative_path)
-    {
-        return payload
-            .files
-            .iter()
-            .zip(files.iter())
-            .all(|(actual, expected)| {
-                actual.relative_path == expected.relative_path
-                    && actual.content_hash == expected.content_hash
-            });
-    }
-    let mut expected = files
-        .iter()
-        .map(|file| (file.relative_path.as_str(), file.content_hash.as_str()))
-        .collect::<Vec<_>>();
-    expected.sort();
-    if expected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return false;
-    }
-    payload
-        .files
-        .iter()
-        .zip(expected.iter())
-        .all(|(actual, (path, hash))| actual.relative_path == *path && actual.content_hash == *hash)
-}
-
-fn parse_go_source_files(
-    files: &[&SourceFile],
-    batch: &dyn FileCacheBatch,
-    shared_source_digests: Option<&[Digest]>,
-    parallel: bool,
-) -> Vec<GoFileAnalysis> {
-    let shared_hash_at = |index: usize| {
-        shared_source_digests
-            .and_then(|digests| digests.get(index))
-            .map(|digest| digest.value.as_str())
-    };
-    if parallel && files.len() > 1 {
-        files
-            .par_iter()
-            .enumerate()
-            .map(|(index, file)| analyze_go_source_file(file, batch, shared_hash_at(index)))
-            .collect()
-    } else {
-        files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| analyze_go_source_file(file, batch, shared_hash_at(index)))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 fn parse_go_syntax_layer_payload(
     files: &[&SourceFile],
@@ -747,97 +255,14 @@ fn parse_go_syntax_layer_payload(
     parallel: bool,
 ) -> SyntaxLayerPayload {
     let batch = cache.open_file_cache_batch();
-    parse_go_syntax_layer_payload_with_batch(
+    parse_syntax_shard_payload_with_batch(
+        &GoSyntaxShardDriver,
         files,
         shard,
         batch.as_ref(),
         shared_source_digests,
         parallel,
     )
-}
-
-fn parse_go_syntax_layer_payload_with_batch(
-    files: &[&SourceFile],
-    shard: LayerShard,
-    batch: &dyn FileCacheBatch,
-    shared_source_digests: Option<&[Digest]>,
-    parallel: bool,
-) -> SyntaxLayerPayload {
-    let mut results = parse_go_source_files(files, batch, shared_source_digests, parallel);
-    if !results
-        .windows(2)
-        .all(|pair| pair[0].relative_path <= pair[1].relative_path)
-    {
-        results.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    }
-
-    let bucket = shard.bucket;
-    let output_digest = results
-        .iter()
-        .map(|result| result.output_digest.clone())
-        .collect::<Option<Vec<_>>>()
-        .map(|file_digests| go_syntax_shard_output_digest(bucket, &file_digests));
-
-    SyntaxLayerPayload {
-        schema: GO_SYNTAX_LAYER_SCHEMA.to_string(),
-        shard: Some(shard),
-        output_digest,
-        files: results
-            .into_iter()
-            .map(|result| SyntaxLayerFile {
-                relative_path: result.relative_path,
-                content_hash: result.content_hash,
-                diagnostics: result.diagnostics,
-                facts: result.facts,
-            })
-            .collect(),
-    }
-}
-
-fn restore_syntax_slots(
-    db: &mut dyn FactDatabase,
-    canonical_files: &[&SourceFile],
-    slots: Vec<Option<SyntaxLayerFile>>,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for (slot, layer_file) in slots.into_iter().enumerate() {
-        let Some(layer_file) = layer_file else {
-            continue;
-        };
-        let target = canonical_files[slot];
-        let file_id = if db
-            .file(target.id)
-            .is_some_and(|source| source.relative_path == target.relative_path)
-        {
-            Some(target.id)
-        } else {
-            db.files()
-                .iter()
-                .find(|source| source.relative_path == target.relative_path)
-                .map(|source| source.id)
-        };
-        let Some(file_id) = file_id else {
-            continue;
-        };
-        if let Some(facts) = layer_file.facts {
-            db.restore_file_facts(file_id, facts);
-        }
-        diagnostics.extend(layer_file.diagnostics);
-    }
-    diagnostics
-}
-
-impl SyntaxLayerPayload {
-    fn is_portable(&self) -> bool {
-        self.files.iter().all(|file| {
-            file.facts.is_some()
-                && crate::analysis_api::portable_parser_diagnostics(
-                    "parser/go",
-                    &file.relative_path,
-                    &file.diagnostics,
-                )
-        })
-    }
 }
 
 #[cfg(test)]
@@ -850,6 +275,7 @@ fn write_syntax_layer_payload(
 ) -> Option<Digest> {
     let batch = cache.open_layer_cache_batch();
     let result = write_syntax_layer_payload_to_batch(
+        &GoSyntaxShardDriver,
         batch.as_ref(),
         cache,
         layer_key,
@@ -859,68 +285,6 @@ fn write_syntax_layer_payload(
     );
     batch.finish();
     result
-}
-
-fn write_syntax_layer_payload_to_batch(
-    layer_batch: &dyn LayerCacheBatch,
-    cache: &dyn AnalysisCache,
-    layer_key: &LayerCacheKeyParts,
-    payload: &SyntaxLayerPayload,
-    stats: &mut CacheStats,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Digest> {
-    let output_digest = payload.output_digest.clone()?;
-    if cache.shares_syntax() && !payload.is_portable() {
-        return Some(output_digest);
-    }
-    let payload_bytes = match encode_syntax_layer_payload(payload) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            diagnostics.push(cache_write_diagnostic(
-                "go syntax layer",
-                anyhow::anyhow!(error),
-            ));
-            return None;
-        }
-    };
-    let payload_digest = if cache.shares_syntax() {
-        Digest::absent(DigestKind::LayerOutput, "shared_syntax_checksummed")
-    } else {
-        match cache.payload_digest_for_json_bytes(&payload_bytes) {
-            Ok(digest) => digest,
-            Err(error) => {
-                diagnostics.push(cache_write_diagnostic(
-                    "go syntax layer",
-                    anyhow::anyhow!(error),
-                ));
-                return None;
-            }
-        }
-    };
-    match layer_batch.write_layer_json(
-        layer_key,
-        &output_digest,
-        &payload_digest,
-        LayerCachePrecision::Syntax,
-        "native_trusted",
-        &payload_bytes,
-    ) {
-        Ok(LayerCacheWriteStatus::Written) => {
-            stats.record_write();
-            Some(output_digest)
-        }
-        Ok(LayerCacheWriteStatus::BypassedDisabled) => {
-            stats.record_disabled_bypass();
-            Some(output_digest)
-        }
-        Err(error) => {
-            diagnostics.push(cache_write_diagnostic(
-                "go syntax layer",
-                anyhow::anyhow!(error),
-            ));
-            None
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -1000,30 +364,6 @@ fn go_file_output_digest(
     ))
 }
 
-fn go_syntax_shard_output_digest(bucket: u8, file_digests: &[Digest]) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "go-syntax-shard-output-v1");
-    digest.field("schema", GO_SYNTAX_LAYER_SCHEMA);
-    digest.field("layout", SYNTAX_SHARD_LAYOUT);
-    digest.u64_field("bucket", u64::from(bucket));
-    digest.u64_field("file-count", file_digests.len() as u64);
-    for file_digest in file_digests {
-        digest.field("file", &file_digest.to_string());
-    }
-    digest.finish()
-}
-
-fn go_syntax_provider_output_digest(shard_digests: &[(u8, Digest)]) -> Digest {
-    let mut digest = Digest::builder(DigestKind::ProviderOutput, "go-syntax-output-v2");
-    digest.field("schema", GO_SYNTAX_LAYER_SCHEMA);
-    digest.field("layout", SYNTAX_SHARD_LAYOUT);
-    digest.u64_field("shard-count", shard_digests.len() as u64);
-    for (bucket, shard_digest) in shard_digests {
-        digest.u64_field("bucket", u64::from(*bucket));
-        digest.field("shard", &shard_digest.to_string());
-    }
-    digest.finish()
-}
-
 #[cfg(test)]
 fn go_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<Digest> {
     let bucket = payload.shard.as_ref()?.bucket;
@@ -1039,14 +379,19 @@ fn go_syntax_output_digest_for_payload(payload: &SyntaxLayerPayload) -> Option<D
             )
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(go_syntax_shard_output_digest(bucket, &file_digests))
+    Some(syntax_shard_output_digest(
+        GO_SHARD_OUTPUT_DOMAIN,
+        GO_SYNTAX_LAYER_SCHEMA,
+        bucket,
+        &file_digests,
+    ))
 }
 
 fn analyze_go_source_file(
     file: &SourceFile,
     cache: &dyn FileCacheBatch,
     precomputed_shared_hash: Option<&str>,
-) -> GoFileAnalysis {
+) -> SyntaxFileAnalysis {
     let mut key = go_file_cache_key(file);
     if cache.shares_syntax() {
         key.content_hash = precomputed_shared_hash
@@ -1070,7 +415,7 @@ fn analyze_go_source_file(
             &file.content_hash,
             &bytes,
         ));
-        return GoFileAnalysis {
+        return SyntaxFileAnalysis {
             relative_path: file.relative_path.clone(),
             content_hash: file.content_hash.clone(),
             diagnostics,
@@ -1092,7 +437,7 @@ fn analyze_go_source_file(
             )];
             let output_digest =
                 go_file_output_digest(&file.relative_path, &file.content_hash, &diagnostics, None);
-            return GoFileAnalysis {
+            return SyntaxFileAnalysis {
                 relative_path: file.relative_path.clone(),
                 content_hash: file.content_hash.clone(),
                 diagnostics,
@@ -1124,7 +469,7 @@ fn analyze_go_source_file(
             output_digest = None;
         }
     };
-    GoFileAnalysis {
+    SyntaxFileAnalysis {
         relative_path: file.relative_path.clone(),
         content_hash: file.content_hash.clone(),
         diagnostics,
@@ -2947,29 +2292,37 @@ mod parser_identity_tests {
                 Ok(())
             }
 
-            fn read_layer_json(
-                &self,
-                _key: &LayerCacheKeyParts,
-                _validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-            ) -> crate::analysis_api::LayerCacheReadOutcome {
-                crate::analysis_api::LayerCacheReadOutcome {
-                    status: LayerCacheReadStatus::Miss,
-                    output_digest: None,
-                    payload_digest: None,
-                    value: None,
-                }
-            }
+            fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+                struct AlwaysMissBatch;
 
-            fn write_layer_json(
-                &self,
-                _key: &LayerCacheKeyParts,
-                _output_digest: &Digest,
-                _payload_digest: &Digest,
-                _precision: LayerCachePrecision,
-                _validation: &str,
-                _payload: &[u8],
-            ) -> Result<LayerCacheWriteStatus, String> {
-                Ok(LayerCacheWriteStatus::Written)
+                impl LayerCacheBatch for AlwaysMissBatch {
+                    fn read_layer_json(
+                        &self,
+                        _key: &LayerCacheKeyParts,
+                        _validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+                    ) -> crate::analysis_api::LayerCacheReadOutcome {
+                        crate::analysis_api::LayerCacheReadOutcome {
+                            status: LayerCacheReadStatus::Miss,
+                            output_digest: None,
+                            payload_digest: None,
+                            value: None,
+                        }
+                    }
+
+                    fn write_layer_json(
+                        &self,
+                        _key: &LayerCacheKeyParts,
+                        _output_digest: &Digest,
+                        _payload_digest: &Digest,
+                        _precision: LayerCachePrecision,
+                        _validation: &str,
+                        _payload: &[u8],
+                    ) -> Result<LayerCacheWriteStatus, String> {
+                        Ok(LayerCacheWriteStatus::Written)
+                    }
+                }
+
+                Box::new(AlwaysMissBatch)
             }
 
             fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
@@ -3203,7 +2556,8 @@ mod layer_digest_tests {
                     &files,
                 )
             };
-            cache.read_layer_json(&layer_key, &mut validate)
+            let batch = cache.open_layer_cache_batch();
+            batch.read_layer_json(&layer_key, &mut validate)
         };
 
         assert_eq!(read.status, LayerCacheReadStatus::Hit);
@@ -3265,7 +2619,8 @@ mod layer_digest_tests {
                     &files,
                 )
             };
-            cache.read_layer_json(&layer_key, &mut validate)
+            let batch = cache.open_layer_cache_batch();
+            batch.read_layer_json(&layer_key, &mut validate)
         };
 
         assert_eq!(read.status, LayerCacheReadStatus::InvalidEvicted);
@@ -3595,6 +2950,241 @@ mod syntax_shard_matrix_tests {
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, vec!["Escape", "FirstDup", "SecondDup"]);
+    }
+
+    #[test]
+    fn go_legacy_v3_unsharded_manifest_rolls_over_and_reuses_per_file_cache() {
+        use crate::analysis_api::{FileCacheReadOutcome, LayerKind, PrecisionTier};
+        use crate::analysis_kernel::incremental::{
+            CacheNode, DEPENDENCY_INDEX_SCHEMA, DependencyKind, LayerCacheManifest,
+            LayerCacheStore, ShapeKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Serialize)]
+        struct LegacyV3LayerKey {
+            layer_kind: LayerKind,
+            provider_id: String,
+            provider_version: String,
+            schema_version: String,
+            parameter_digest: Digest,
+            lifecycle_digest: Digest,
+            config_digest: Digest,
+            toolchain_digest: Digest,
+            input_digests: Vec<Digest>,
+            dependency_layer_digests: Vec<Digest>,
+            extension_digests: Vec<Digest>,
+        }
+
+        #[derive(Serialize)]
+        struct LegacyV3DependencyRow {
+            to: CacheNode,
+            kind: DependencyKind,
+            required_shape: ShapeKind,
+        }
+
+        #[derive(Serialize)]
+        struct LegacyV3LayerCacheManifest {
+            manifest_schema: String,
+            dependency_index_schema: String,
+            key: LegacyV3LayerKey,
+            output_digest: Digest,
+            payload_digest: Digest,
+            created_by_polint: String,
+            dependencies: Vec<LegacyV3DependencyRow>,
+            precision: PrecisionTier,
+            validation: String,
+            warnings: Vec<String>,
+        }
+
+        struct CountingFileCache {
+            inner: Arc<CacheAnalysisCache>,
+            file_hits: AtomicUsize,
+            file_writes: AtomicUsize,
+        }
+
+        impl CountingFileCache {
+            fn new(inner: Arc<CacheAnalysisCache>) -> Self {
+                Self {
+                    inner,
+                    file_hits: AtomicUsize::new(0),
+                    file_writes: AtomicUsize::new(0),
+                }
+            }
+
+            fn take_counts(&self) -> (usize, usize) {
+                (
+                    self.file_hits.swap(0, Ordering::SeqCst),
+                    self.file_writes.swap(0, Ordering::SeqCst),
+                )
+            }
+        }
+
+        struct CountingFileBatch<'a> {
+            inner: Box<dyn FileCacheBatch + 'a>,
+            file_hits: &'a AtomicUsize,
+            file_writes: &'a AtomicUsize,
+        }
+
+        impl FileCacheBatch for CountingFileBatch<'_> {
+            fn shares_syntax(&self) -> bool {
+                self.inner.shares_syntax()
+            }
+
+            fn read_file(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+                let outcome = self.inner.read_file(key);
+                if outcome.status == FileCacheReadStatus::Hit {
+                    self.file_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                outcome
+            }
+
+            fn write_file(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String> {
+                self.file_writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.write_file(key, bytes)
+            }
+        }
+
+        impl AnalysisCache for CountingFileCache {
+            fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+                self.inner.read_file_json(key)
+            }
+
+            fn write_file_json(&self, key: &FileCacheKeyParts, bytes: &[u8]) -> Result<(), String> {
+                self.inner.write_file_json(key, bytes)
+            }
+
+            fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
+                Box::new(CountingFileBatch {
+                    inner: self.inner.open_file_cache_batch(),
+                    file_hits: &self.file_hits,
+                    file_writes: &self.file_writes,
+                })
+            }
+
+            fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+                self.inner.open_layer_cache_batch()
+            }
+
+            fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
+                self.inner.payload_digest_for_json_bytes(payload)
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("cache");
+        let inner = CacheAnalysisCache::local_only(Cache::new(cache_root.join("analysis"), true));
+        let counting = CountingFileCache::new(inner);
+        let manifests_dir = cache_root.join("layers/manifests");
+        let blobs_dir = cache_root.join("layers/blobs");
+
+        let entries = full_32_bucket_go_sources();
+        assert_eq!(entries.len(), 33);
+
+        // Populate valid per-file `.bin` records first.
+        let (baseline_db, baseline) = run_go(&entries, &counting, true);
+        assert!(baseline.diagnostics.is_empty());
+        assert_eq!(baseline.cache_stats.misses, 32);
+        assert_eq!(baseline.cache_stats.writes, 32);
+        assert_eq!(counting.take_counts(), (0, 33));
+
+        // Replace the sharded layer store with one genuine pre-sharding v3 manifest & blob
+        // stored under the legacy `stable_hash(serde_json::to_string(&key))` filename.
+        std::fs::remove_dir_all(&manifests_dir).expect("clear manifests");
+        std::fs::remove_dir_all(&blobs_dir).expect("clear blobs");
+        std::fs::create_dir_all(&manifests_dir).expect("recreate manifests");
+        std::fs::create_dir_all(&blobs_dir).expect("recreate blobs");
+
+        let legacy_key = LegacyV3LayerKey {
+            layer_kind: LayerKind::GoSyntax,
+            provider_id: GO_PROVIDER_ID.to_string(),
+            provider_version: env!("CARGO_PKG_VERSION").to_string(),
+            schema_version: GO_CACHE_SCHEMA.to_string(),
+            parameter_digest: Digest::absent(DigestKind::ProviderParameters, "legacy-v3"),
+            lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "go_syntax_lifecycle_absent"),
+            config_digest: Digest::absent(DigestKind::Config, GO_SYNTAX_CONFIG_ABSENT),
+            toolchain_digest: go_parser_toolchain_digest(GO_PARSER_BACKEND, GO_PARSER_GRAMMAR),
+            input_digests: vec![Digest::from_parts(
+                DigestKind::SourceText,
+                "legacy-v3-source-set",
+                &["all-33-files"],
+            )],
+            dependency_layer_digests: Vec::new(),
+            extension_digests: Vec::new(),
+        };
+        let legacy_payload_bytes = b"legacy-v3-unsharded-go-syntax-payload";
+        let legacy_payload_digest =
+            LayerCacheStore::payload_digest_for_json_bytes(legacy_payload_bytes)
+                .expect("legacy payload digest");
+        let legacy_manifest = LegacyV3LayerCacheManifest {
+            manifest_schema: "polint-layer-cache-manifest-3".to_string(),
+            dependency_index_schema: DEPENDENCY_INDEX_SCHEMA.to_string(),
+            key: legacy_key,
+            output_digest: Digest::from_parts(
+                DigestKind::ProviderOutput,
+                "legacy-v3-output",
+                &["unsharded"],
+            ),
+            payload_digest: legacy_payload_digest.clone(),
+            created_by_polint: env!("CARGO_PKG_VERSION").to_string(),
+            dependencies: vec![LegacyV3DependencyRow {
+                to: CacheNode::Input("syntax-input:legacy".to_string()),
+                kind: DependencyKind::SourceText,
+                required_shape: ShapeKind::Content,
+            }],
+            precision: PrecisionTier::Syntax,
+            validation: "native_trusted".to_string(),
+            warnings: Vec::new(),
+        };
+        let legacy_manifest_bytes =
+            crate::bin_codec::to_vec(&legacy_manifest).expect("encode v3 manifest");
+        let decoded_v3: LayerCacheManifest =
+            crate::bin_codec::from_slice(&legacy_manifest_bytes).expect("v3 manifest decodes");
+        assert_eq!(decoded_v3.manifest_schema, "polint-layer-cache-manifest-3");
+        assert_eq!(decoded_v3.key.shard, None);
+        let legacy_key_json = serde_json::to_string(&legacy_manifest.key).unwrap();
+        let legacy_manifest_path = manifests_dir.join(format!(
+            "{}.bin",
+            crate::cache::stable_hash(&[&legacy_key_json])
+        ));
+        let legacy_blob_path = blobs_dir.join(format!("{}.bin", legacy_payload_digest.value));
+        std::fs::write(&legacy_manifest_path, &legacy_manifest_bytes).expect("write v3 manifest");
+        std::fs::write(&legacy_blob_path, legacy_payload_bytes).expect("write v3 blob");
+        assert!(legacy_manifest_path.exists());
+        assert!(legacy_blob_path.exists());
+
+        // Rollover must cold-miss all 32 v4 shards, reuse all 33 per-file `.bin` entries without
+        // reparsing/rewriting, evict the legacy v3 manifest & blob, and match baseline output.
+        let (rolled_db, rolled) = run_go(&entries, &counting, true);
+        assert_eq!(rolled.cache_stats.hits, 0);
+        assert_eq!(rolled.cache_stats.misses, 32);
+        assert_eq!(rolled.cache_stats.writes, 32);
+        assert_eq!(counting.take_counts(), (33, 0));
+        assert!(
+            !legacy_manifest_path.exists(),
+            "legacy v3 unsharded manifest must be evicted on rollover"
+        );
+        assert!(
+            !legacy_blob_path.exists(),
+            "legacy v3 unsharded blob must be evicted on rollover"
+        );
+        assert_eq!(bin_entries(&manifests_dir).len(), 32);
+        assert_eq!(bin_entries(&blobs_dir).len(), 32);
+        assert_eq!(
+            snapshot_go_db(&rolled_db, &rolled),
+            snapshot_go_db(&baseline_db, &baseline)
+        );
+
+        // Next run hits all 32 v4 shards directly without touching per-file records.
+        let (warm_db, warm) = run_go(&entries, &counting, true);
+        assert_eq!(warm.cache_stats.hits, 32);
+        assert_eq!(warm.cache_stats.misses, 0);
+        assert_eq!(warm.cache_stats.writes, 0);
+        assert_eq!(counting.take_counts(), (0, 0));
+        assert_eq!(
+            snapshot_go_db(&warm_db, &warm),
+            snapshot_go_db(&baseline_db, &baseline)
+        );
     }
 }
 

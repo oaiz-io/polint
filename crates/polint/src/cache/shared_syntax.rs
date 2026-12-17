@@ -315,23 +315,6 @@ impl SharedSyntax {
     pub(super) fn layer_batch(&self) -> SharedLayers<'_> {
         SharedLayers(self.batch("layers"))
     }
-
-    pub(super) fn read_layer(
-        &self,
-        key: &LayerKey,
-        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-    ) -> LayerCacheReadOutcome {
-        self.layer_batch().read_layer(key, validate)
-    }
-
-    pub(super) fn write_layer(
-        &self,
-        key: &LayerKey,
-        output: &Digest,
-        payload: &[u8],
-    ) -> LayerCacheWriteStatus {
-        self.layer_batch().write_layer(key, output, payload)
-    }
 }
 
 pub(super) struct SharedLayers<'a>(Option<Batch<'a>>);

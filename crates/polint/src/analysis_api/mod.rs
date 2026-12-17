@@ -29,8 +29,12 @@ pub use cache_api::{
 };
 #[cfg(feature = "engine")]
 pub(crate) use cache_api::{
-    LayerCacheBatch, LayerShard, SYNTAX_SHARD_COUNT, SYNTAX_SHARD_LAYOUT,
-    is_portable_relative_path, portable_parser_diagnostics, syntax_shard_bucket,
+    LayerCacheBatch, LayerShard, SYNTAX_SHARD_COUNT, SYNTAX_SHARD_LAYOUT, SyntaxFileAnalysis,
+    SyntaxLayerFile, SyntaxLayerPayload, SyntaxShardDriver, decode_syntax_layer_payload,
+    encode_syntax_layer_payload, is_portable_relative_path, parse_syntax_shard_payload_with_batch,
+    portable_parser_diagnostics, run_sharded_syntax_provider, syntax_provider_output_digest,
+    syntax_shard_bucket, syntax_shard_output_digest, validate_syntax_layer_payload,
+    write_syntax_layer_payload_to_batch,
 };
 #[cfg(feature = "engine")]
 pub use callable_names::{

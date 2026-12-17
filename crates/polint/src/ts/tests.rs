@@ -344,8 +344,7 @@ fn ts_syntax_layer_cache_payload_excludes_source_and_temp_paths() {
 fn ts_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_changes() {
     use crate::analysis_api::{
         AnalysisCache, Digest, DisabledAnalysisCache, FileCacheKeyParts, FileCacheReadOutcome,
-        FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCachePrecision,
-        LayerCacheReadOutcome, LayerCacheWriteStatus,
+        FileCacheReadStatus, LayerCacheBatch,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -395,31 +394,8 @@ fn ts_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
             self.inner.write_file_json(key, bytes)
         }
 
-        fn read_layer_json(
-            &self,
-            key: &LayerCacheKeyParts,
-            validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
-        ) -> LayerCacheReadOutcome {
-            self.inner.read_layer_json(key, validate)
-        }
-
-        fn write_layer_json(
-            &self,
-            key: &LayerCacheKeyParts,
-            output_digest: &Digest,
-            payload_digest: &Digest,
-            precision: LayerCachePrecision,
-            validation: &str,
-            payload: &[u8],
-        ) -> Result<LayerCacheWriteStatus, String> {
-            self.inner.write_layer_json(
-                key,
-                output_digest,
-                payload_digest,
-                precision,
-                validation,
-                payload,
-            )
+        fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+            self.inner.open_layer_cache_batch()
         }
 
         fn payload_digest_for_json_bytes(&self, payload: &[u8]) -> Result<Digest, String> {
