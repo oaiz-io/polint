@@ -4335,7 +4335,10 @@ export function App(){return <button onClick={()=>{
 }}/>}"#,
         &[],
     );
-    assert!(calls.iter().any(|c| c.starts_with("custom ")), "{calls:?}");
+    assert!(
+        calls.iter().any(|c| c == "custom Conservative PointsTo"),
+        "{calls:?}"
+    );
     assert!(
         !calls.iter().any(|c| c.starts_with("unrelated ")),
         "{calls:?}"
@@ -4353,6 +4356,48 @@ export function App(){return <button onClick={()=>{
     );
     assert!(copy.iter().any(|c| c.starts_with("first ")), "{copy:?}");
     assert!(!copy.iter().any(|c| c.starts_with("second ")), "{copy:?}");
+}
+
+#[test]
+fn shared_symbol_keys_cannot_prove_which_method_runs() {
+    let calls = edges(
+        r#"function sync(){} function asyncMethod(){} function other(){}
+export function App(){return <button onClick={()=>{
+    const a={[Symbol.asyncIterator]:asyncMethod}; a[Symbol.iterator]?.();
+    const b={[Symbol.iterator]:sync}; const next=b[Symbol.asyncIterator]; next?.();
+    const c={[Symbol.toPrimitive]:other}; try{c[Symbol.iterator]()}catch{}
+}}/>}"#,
+        &[],
+    );
+    for name in ["sync", "asyncMethod", "other"] {
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with(&format!("{name} Exact"))),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_array_overrides_leave_the_inherited_method_possible() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function visit(){}
+export function App(flag){return <>
+<button onClick={()=>{const a=[1];if(flag)a[Symbol.iterator]=localGuard;a[Symbol.iterator]();save()}}/>
+<button onClick={()=>{const a=[1];if(flag)a.values=localGuard;a.values();save()}}/>
+<button onClick={()=>{const a=[1];if(flag)a.map=localGuard;a.map(visit);save()}}/>
+<button onClick={()=>{const a=[1];const b=a;if(flag)b.keys=localGuard;a.keys();save()}}/>
+<button onClick={()=>{function replace(x){if(flag)x.slice=localGuard}const a=[1];replace(a);a.slice();save()}}/>
+</>}"#;
+    assert_uncertain_handler_guards(source, 4..=8);
+    let calls = edges(source, &[]);
+    assert!(
+        calls.iter().any(|c| c == "visit Conservative PointsTo"),
+        "{calls:?}"
+    );
+    let own = edges("function local(){} const o={values:local}; o.values()", &[]);
+    assert!(own.iter().any(|c| c == "local Exact PointsTo"), "{own:?}");
 }
 
 #[test]

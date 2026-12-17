@@ -204,9 +204,12 @@ impl Lowerer<'_> {
             let fields = self.known_fields(receiver);
             let mutates = matches!(selector.operation, Some(Operation::ArrayMutation));
             // An own write on an array might be conditional or store the
-            // built-in itself. Keep both the ordinary call and its possible
-            // mutation effect, including on the method lookup.
-            if !symbol && !mutates && fields.contains_key(format!("exact:{name}").as_str()) {
+            // built-in itself. Keep the platform behavior alongside the
+            // ordinary call, including callbacks and mutation effects.
+            let inherited = symbol
+                || mutates
+                || (fields.contains_key("$array") && embedded()?.array_prototype.contains(&name));
+            if !inherited && fields.contains_key(format!("exact:{name}").as_str()) {
                 return Some(self.ordinary_member_call(call, receiver, &name));
             }
             if mutates {

@@ -468,6 +468,11 @@ impl Lowerer<'_> {
     fn load(&mut self, base: FlowVar, field: Box<str>) -> FlowVar {
         let dst = self.temp();
         self.track_intrinsic_read(dst, base, &field);
+        // All symbol keys share a slot. Even a single stored function
+        // can belong to a different symbol than the one being read.
+        if &*field == SYMBOL_KEY {
+            self.copy(dst, FlowVar::Open);
+        }
         if &*field == "exact:__proto__" {
             // The inherited accessor returns the receiver's prototype.
             // An own data property can shadow it, so keep both paths open.

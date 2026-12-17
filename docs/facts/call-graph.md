@@ -454,6 +454,10 @@ For an explicit `rows[Symbol.iterator]().next().value`, the graph follows
 possible elements and key-value pairs. Arrays and sets yield elements,
 while maps yield pairs. Without a receiver type the graph allows both.
 A local iterator method can still contribute its own return value.
+Assigning an array method such as `values` or `map` can leave the inherited
+method in place. The graph keeps this possibility even for an unconditional
+assignment because it combines writes across paths. A modeled method such
+as `map` can still reach its callback.
 Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a
@@ -615,6 +619,10 @@ with values of its own. Evaluating a symbol's arguments can still mutate
 the object. Ordinary properties such as `Symbol.length` need not hold a
 symbol and may select an array index. String property names remain
 distinct from symbols even when the string contains a NUL character.
+The analysis groups symbol keys together. A function stored under
+`Symbol.asyncIterator` can appear as a conservative candidate for a call
+through `Symbol.iterator`. Even a single candidate cannot prove which
+symbol was read.
 
 A function installed on an object under a key the analysis cannot fold
 (`methods.forEach(m => { app[m] = function () { ... } })`) is a method of

@@ -11,6 +11,8 @@ pub(crate) use crate::analysis_neutral::adaptation::platform::{SOURCE, digest};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Platform {
     schema_version: u32,
+    #[serde(default)]
+    pub(super) array_prototype: BTreeSet<String>,
     pub(crate) methods: Vec<Method>,
     pub(crate) app: Option<App>,
 }

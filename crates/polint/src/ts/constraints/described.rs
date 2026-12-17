@@ -3017,6 +3017,7 @@ impl<'a> Solve<'a> {
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
+        self.open_array_overrides(open);
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
         for node in prototypes {
@@ -3064,6 +3065,32 @@ impl<'a> Solve<'a> {
             }
         }
         changed
+    }
+
+    // Array.prototype has no allocation in the graph. A possible store
+    // through any alias can leave its inherited method as an alternative.
+    fn open_array_overrides(&mut self, open: usize) {
+        let (Some(&array), Some(platform)) =
+            (self.fields.get("$array"), super::platform::embedded())
+        else {
+            return;
+        };
+        let methods = platform
+            .array_prototype
+            .iter()
+            .filter_map(|name| self.fields.get(format!("exact:{name}").as_str()).copied())
+            .collect::<BTreeSet<_>>();
+        let slots = self
+            .open_fields
+            .iter()
+            .filter(|&&(token, field)| {
+                methods.contains(&field) && self.stored.contains(&(token, array))
+            })
+            .filter_map(|key| self.slots.get(key).copied())
+            .collect::<BTreeSet<_>>();
+        for slot in slots {
+            self.edge(open, slot);
+        }
     }
 
     // An accessor on a built-in prototype can intercept even the

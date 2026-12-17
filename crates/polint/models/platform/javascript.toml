@@ -1,5 +1,15 @@
 schema_version = 1
 
+# A conditional assignment can leave the inherited method in place.
+array_prototype = [
+    "at", "concat", "copyWithin", "entries", "every", "fill", "filter",
+    "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap",
+    "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map",
+    "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice",
+    "some", "sort", "splice", "toLocaleString", "toReversed", "toSorted",
+    "toSpliced", "toString", "unshift", "values", "with",
+]
+
 [[methods]]
 names = ["member:forEach", "member:some", "member:every", "member:findIndex", "member:findLastIndex"]
 calls = [{ param = 0, args = ["$this.$elements", "$this.$keys", "$this"], this = "$param1" }]
