@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "engine")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -92,7 +93,7 @@ pub(crate) fn encode_host_environment(
 /// Reads [`encode_host_environment`]'s output; `None` when it is malformed. A
 /// key may start with `=` (Windows keeps per-drive directories that way), so
 /// the separator is the first `=` after the key's first byte.
-#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+#[cfg(any(feature = "engine", test))]
 pub(crate) fn decode_host_environment(
     bytes: &[u8],
 ) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
@@ -117,19 +118,20 @@ fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
     value.to_string_lossy().into_owned().into_bytes()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "engine", test)))]
 fn os_string(bytes: &[u8]) -> Option<std::ffi::OsString> {
     use std::os::unix::ffi::OsStrExt;
     Some(std::ffi::OsStr::from_bytes(bytes).to_os_string())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), any(feature = "engine", test)))]
 fn os_string(bytes: &[u8]) -> Option<std::ffi::OsString> {
     String::from_utf8(bytes.to_vec()).ok().map(Into::into)
 }
 
 /// What an engine binary reports about the snapshot protocol it speaks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct EngineInfo {
     pub(crate) magic: String,
     pub(crate) protocol_version: u32,
@@ -137,7 +139,7 @@ pub(crate) struct EngineInfo {
 }
 
 impl EngineInfo {
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    #[cfg(feature = "engine")]
     pub(crate) fn current() -> Self {
         Self {
             magic: ENGINE_INFO_MAGIC.to_string(),
@@ -147,7 +149,7 @@ impl EngineInfo {
     }
 
     /// Whether this engine runs hosts built against this SDK's protocol.
-    #[cfg_attr(feature = "engine", allow(dead_code))]
+    #[cfg(not(feature = "engine"))]
     pub(crate) fn runs_this_sdk(&self) -> bool {
         self.magic == ENGINE_INFO_MAGIC && self.protocol_version == SNAPSHOT_PROTOCOL_VERSION
     }
@@ -205,13 +207,15 @@ const SEC_GO_SEM_IMPLEMENTS: u8 = 32;
 const SEC_GO_SEM_ROUTES: u8 = 33;
 const SEC_GO_SEM_ROUTE_SERVES: u8 = 34;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) enum HostExecutionMode {
     Embedded,
     ThinSdk,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) enum HostRuleEntry {
     Rule {
         meta: RuleMeta,
@@ -225,7 +229,8 @@ pub(crate) enum HostRuleEntry {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) struct HostInfo {
     pub(crate) magic: String,
     pub(crate) protocol_version: u32,
@@ -267,7 +272,8 @@ impl HostInfo {
 
 /// Lossless wire representation of [`toml::Value`] so thin-SDK rule hosts can
 /// decode [`RuleOptions::settings`] without compiling `toml`'s parser or writer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) enum WireTomlValue {
     String(String),
     Integer(i64),
@@ -275,7 +281,14 @@ pub(crate) enum WireTomlValue {
     Boolean(bool),
     /// Carried as its TOML text: `Datetime`'s own encoding is a private
     /// single-field struct, which the binary codec cannot frame.
-    Datetime(#[serde(with = "wire_datetime")] toml::value::Datetime),
+    Datetime(
+        #[serde(deserialize_with = "wire_datetime::deserialize")]
+        #[cfg_attr(
+            any(feature = "engine", test),
+            serde(serialize_with = "wire_datetime::serialize")
+        )]
+        toml::value::Datetime,
+    ),
     Array(Vec<WireTomlValue>),
     Table(BTreeMap<String, WireTomlValue>),
 }
@@ -283,8 +296,11 @@ pub(crate) enum WireTomlValue {
 /// A TOML datetime as the text TOML writes it, which parses back to the same
 /// value (offset, precision and the date- or time-only forms included).
 mod wire_datetime {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+    #[cfg(any(feature = "engine", test))]
+    use serde::Serializer;
+    use serde::{Deserialize, Deserializer, de::Error as _};
 
+    #[cfg(any(feature = "engine", test))]
     pub(super) fn serialize<S: Serializer>(
         value: &toml::value::Datetime,
         serializer: S,
@@ -340,7 +356,8 @@ impl WireTomlValue {
 
 /// Serializable representation of [`RuleOptions`], preserving `toml::Value`
 /// settings losslessly (including TOML datetimes).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct WireRuleOptions {
     pub(crate) severity: Option<Severity>,
     pub(crate) files: Vec<String>,
@@ -396,10 +413,16 @@ impl WireRuleOptions {
 /// name need not be UTF-8, and as text elsewhere. A path that cannot be
 /// represented fails the snapshot instead of being altered.
 mod wire_path {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::path::{Path, PathBuf};
+    #[cfg(any(not(feature = "engine"), test))]
+    use serde::{Deserialize, Deserializer};
+    #[cfg(any(feature = "engine", test))]
+    use serde::{Serialize, Serializer};
+    #[cfg(any(feature = "engine", test))]
+    use std::path::Path;
+    #[cfg(any(not(feature = "engine"), test))]
+    use std::path::PathBuf;
 
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    #[cfg(any(feature = "engine", test))]
     pub(super) fn serialize<P: AsRef<Path>, S: Serializer>(
         path: &P,
         serializer: S,
@@ -418,7 +441,7 @@ mod wire_path {
         }
     }
 
-    #[cfg_attr(feature = "engine", allow(dead_code))]
+    #[cfg(any(not(feature = "engine"), test))]
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<PathBuf, D::Error> {
@@ -460,7 +483,8 @@ struct SnapshotFileMeta {
     source_len: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct SnapshotCallEdge {
     pub(crate) caller: FunctionId,
     pub(crate) function: Option<FunctionId>,
@@ -472,7 +496,8 @@ pub(crate) struct SnapshotCallEdge {
     pub(crate) algorithm: CallEdgeAlgorithm,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct SnapshotHeader {
     pub(crate) jobs_threads: usize,
     pub(crate) parallel: bool,
@@ -800,9 +825,20 @@ fn encode_section(
 
 /// Decodes a sectioned `PLSN` snapshot in parallel. Invokes `on_header`
 /// immediately after decoding the header so the caller can configure the
-/// worker pool before parallel section decoding begins.
+/// worker budget before parallel section decoding begins.
 #[cfg(not(feature = "engine"))]
 pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
+    bytes: &[u8],
+    on_header: F,
+) -> Result<(SnapshotHeader, SnapshotData)> {
+    decode_snapshot_bytes_with_jobs(bytes, |header| {
+        on_header(header);
+        crate::jobs::resolved_job_count()
+    })
+}
+
+#[cfg(not(feature = "engine"))]
+pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usize>(
     bytes: &[u8],
     on_header: F,
 ) -> Result<(SnapshotHeader, SnapshotData)> {
@@ -825,7 +861,7 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
     let header: SnapshotHeader = crate::bin_codec::from_slice(&bytes[12..header_end])
         .map_err(|error| anyhow::anyhow!("failed to decode snapshot header: {error}"))?;
 
-    on_header(&header);
+    let max_workers = on_header(&header).max(1);
 
     let count_end = header_end
         .checked_add(4)
@@ -879,6 +915,24 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
         bail!("trailing bytes in snapshot file");
     }
 
+    enum DecodeTask<'a> {
+        FilesMeta(&'a [u8]),
+        Section(u8, &'a [u8]),
+    }
+
+    impl DecodeTask<'_> {
+        fn byte_len(&self) -> usize {
+            match self {
+                Self::FilesMeta(slice) | Self::Section(_, slice) => slice.len(),
+            }
+        }
+    }
+
+    enum DecodedTask {
+        FilesMeta(Vec<SnapshotFileMeta>),
+        Section(DecodedSection),
+    }
+
     enum DecodedSection {
         PathContexts(PathContextIndex),
         Changeset(ReviewChangeset),
@@ -914,13 +968,37 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
         GoSemRouteServes(Vec<GoSemanticRouteServeFact>),
     }
 
-    let (files_result, sections_result) = rayon::join(
-        || hydrate_snapshot_files(files_meta_bytes, source_blob_bytes, header.has_source_text),
-        || {
-            other_sections
-                .into_par_iter()
-                .map(|(sec_id, slice)| -> Result<DecodedSection> {
-                    use crate::bin_codec::{fast_from_slice, from_slice};
+    let mut tasks: Vec<DecodeTask<'_>> =
+        Vec::with_capacity(usize::from(files_meta_bytes.is_some()) + other_sections.len());
+    if let Some(meta_bytes) = files_meta_bytes {
+        tasks.push(DecodeTask::FilesMeta(meta_bytes));
+    }
+    for (sec_id, slice) in other_sections {
+        tasks.push(DecodeTask::Section(sec_id, slice));
+    }
+
+    // Schedule largest sections first while preserving indexed output slots so
+    // heavy sections do not trail behind smaller ones and error order stays
+    // deterministic.
+    let mut dispatch_order: Vec<usize> = (0..tasks.len()).collect();
+    if tasks.len() > 1 && max_workers > 1 {
+        crate::internal_core::sort_by_dyn(&mut dispatch_order, |&left, &right| {
+            tasks[right].byte_len().cmp(&tasks[left].byte_len())
+        });
+    }
+
+    let decoded_tasks: Vec<Result<DecodedTask>> =
+        crate::jobs::run_bounded_in_order(&dispatch_order, max_workers, |task_idx| {
+            use crate::bin_codec::{fast_from_slice, from_slice};
+            match tasks[task_idx] {
+                DecodeTask::FilesMeta(meta_bytes) => {
+                    let metas: Vec<SnapshotFileMeta> =
+                        fast_from_slice(meta_bytes).map_err(|error| {
+                            anyhow::anyhow!("failed to decode snapshot file metadata: {error}")
+                        })?;
+                    Ok(DecodedTask::FilesMeta(metas))
+                }
+                DecodeTask::Section(sec_id, slice) => {
                     let decoded = match sec_id {
                         SEC_PATH_CONTEXTS => DecodedSection::PathContexts(fast_from_slice(slice)?),
                         SEC_CHANGESET => DecodedSection::Changeset(fast_from_slice(slice)?),
@@ -974,17 +1052,39 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
                         }
                         other => bail!("unknown snapshot section id {other}"),
                     };
-                    Ok(decoded)
-                })
-                .collect::<Result<Vec<_>>>()
-        },
-    );
+                    Ok(DecodedTask::Section(decoded))
+                }
+            }
+        });
+
+    let mut decoded_iter = decoded_tasks.into_iter();
+    let decoded_metas = if files_meta_bytes.is_some() {
+        match decoded_iter.next() {
+            Some(Ok(DecodedTask::FilesMeta(metas))) => Some(metas),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(DecodedTask::Section(_))) | None => {
+                bail!("snapshot file metadata slot missing")
+            }
+        }
+    } else {
+        None
+    };
+
+    let files = hydrate_snapshot_files(
+        decoded_metas,
+        source_blob_bytes,
+        header.has_source_text,
+        max_workers,
+    )?;
 
     let mut data = SnapshotData {
-        files: files_result?,
+        files,
         ..SnapshotData::default()
     };
-    for section in sections_result? {
+    for result in decoded_iter {
+        let DecodedTask::Section(section) = result? else {
+            bail!("unexpected file metadata task in section slots");
+        };
         match section {
             DecodedSection::PathContexts(v) => data.path_contexts = Some(v),
             DecodedSection::Changeset(v) => data.changeset = Some(v),
@@ -1025,16 +1125,33 @@ pub(crate) fn decode_snapshot_bytes<F: FnOnce(&SnapshotHeader)>(
 }
 
 #[cfg(not(feature = "engine"))]
+fn hydrate_one_snapshot_file(
+    meta: SnapshotFileMeta,
+    (start, end): (usize, usize),
+    source_blob: &[u8],
+) -> Result<SourceFile> {
+    let text = std::str::from_utf8(&source_blob[start..end])
+        .map_err(|error| anyhow::anyhow!("invalid UTF-8 in snapshot source: {error}"))?;
+    Ok(SourceFile::new_thin(
+        meta.id,
+        meta.path,
+        meta.relative_path,
+        meta.language,
+        Arc::from(text),
+        meta.content_hash,
+    ))
+}
+
+#[cfg(not(feature = "engine"))]
 fn hydrate_snapshot_files(
-    files_meta_bytes: Option<&[u8]>,
+    metas: Option<Vec<SnapshotFileMeta>>,
     source_blob: &[u8],
     has_source_text: bool,
+    max_workers: usize,
 ) -> Result<Vec<SourceFile>> {
-    let Some(meta_bytes) = files_meta_bytes else {
+    let Some(metas) = metas else {
         return Ok(Vec::new());
     };
-    let metas: Vec<SnapshotFileMeta> = crate::bin_codec::fast_from_slice(meta_bytes)
-        .map_err(|error| anyhow::anyhow!("failed to decode snapshot file metadata: {error}"))?;
     if !has_source_text {
         let empty: Arc<str> = Arc::from("");
         return Ok(metas
@@ -1067,22 +1184,90 @@ fn hydrate_snapshot_files(
         bail!("snapshot source blob length mismatch");
     }
 
-    metas
-        .into_par_iter()
-        .zip(ranges.into_par_iter())
-        .map(|(meta, (start, end))| {
-            let text = std::str::from_utf8(&source_blob[start..end])
-                .map_err(|error| anyhow::anyhow!("invalid UTF-8 in snapshot source: {error}"))?;
-            Ok(SourceFile::new_thin(
-                meta.id,
-                meta.path,
-                meta.relative_path,
-                meta.language,
-                Arc::from(text),
-                meta.content_hash,
-            ))
-        })
-        .collect()
+    if metas.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    const PARALLEL_HYDRATE_MIN_FILES: usize = 32;
+    const PARALLEL_HYDRATE_MIN_BYTES: usize = 64 * 1024;
+    if max_workers <= 1
+        || metas.len() < PARALLEL_HYDRATE_MIN_FILES
+        || source_blob.len() < PARALLEL_HYDRATE_MIN_BYTES
+    {
+        return metas
+            .into_iter()
+            .zip(ranges)
+            .map(|(meta, range)| hydrate_one_snapshot_file(meta, range, source_blob))
+            .collect();
+    }
+
+    const FILE_WEIGHT_OVERHEAD: usize = 256;
+    let total_files = metas.len();
+    let target_chunks = max_workers.saturating_mul(4).min(total_files).max(1);
+    let total_weight: usize = ranges
+        .iter()
+        .map(|(start, end)| (end - start).saturating_add(FILE_WEIGHT_OVERHEAD))
+        .sum();
+    let weight_per_chunk = total_weight.div_ceil(target_chunks).max(1);
+
+    struct HydrateChunk {
+        metas: Vec<SnapshotFileMeta>,
+        range_start: usize,
+    }
+
+    let mut chunks: Vec<std::sync::Mutex<Option<HydrateChunk>>> = Vec::with_capacity(target_chunks);
+    let mut current_metas = Vec::new();
+    let mut current_start = 0usize;
+    let mut current_weight = 0usize;
+    for (idx, meta) in metas.into_iter().enumerate() {
+        let (start, end) = ranges[idx];
+        let weight = (end - start).saturating_add(FILE_WEIGHT_OVERHEAD);
+        if !current_metas.is_empty()
+            && current_weight.saturating_add(weight) > weight_per_chunk
+            && chunks.len() + 1 < target_chunks
+        {
+            chunks.push(std::sync::Mutex::new(Some(HydrateChunk {
+                metas: std::mem::take(&mut current_metas),
+                range_start: current_start,
+            })));
+            current_start = idx;
+            current_weight = 0;
+        }
+        current_metas.push(meta);
+        current_weight = current_weight.saturating_add(weight);
+    }
+    if !current_metas.is_empty() {
+        chunks.push(std::sync::Mutex::new(Some(HydrateChunk {
+            metas: current_metas,
+            range_start: current_start,
+        })));
+    }
+
+    let chunk_results: Vec<Result<Vec<SourceFile>>> =
+        crate::jobs::run_bounded_indexed(chunks.len(), max_workers, |chunk_idx| {
+            let Some(chunk) = chunks[chunk_idx]
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::with_capacity(chunk.metas.len());
+            for (offset, meta) in chunk.metas.into_iter().enumerate() {
+                out.push(hydrate_one_snapshot_file(
+                    meta,
+                    ranges[chunk.range_start + offset],
+                    source_blob,
+                )?);
+            }
+            Ok(out)
+        });
+
+    let mut files = Vec::with_capacity(total_files);
+    for chunk in chunk_results {
+        files.extend(chunk?);
+    }
+    Ok(files)
 }
 
 /// Which fact families need to be materialized in a [`SnapshotRequest`] for a
@@ -1209,7 +1394,9 @@ impl SnapshotFactSelection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(any(not(feature = "engine"), test), derive(Serialize))]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) enum EngineQueryRequest {
     EventsMatching(EventPattern),
     CallsForbiddenReachable(ReachQuery),
@@ -1220,7 +1407,9 @@ pub(crate) enum EngineQueryRequest {
     DataFlowFlows(FlowSpec),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
+#[cfg_attr(any(not(feature = "engine"), test), derive(Deserialize))]
 pub(crate) enum EngineQueryResponse {
     Violations {
         items: Vec<PolicyViolation>,
@@ -1235,14 +1424,18 @@ pub(crate) enum EngineQueryResponse {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(any(not(feature = "engine"), test), derive(Serialize))]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) struct RuleRunWireResponse {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) observed_events: BTreeMap<String, u64>,
     pub(crate) timings_nanos: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(any(not(feature = "engine"), test), derive(Serialize))]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) enum ChildMessage {
     Query(EngineQueryRequest),
     Done(RuleRunWireResponse),
@@ -2305,6 +2498,157 @@ mod snapshot_decode_tests {
         let mut layout = valid_layout();
         layout.sections[1].1 = vec![0xff; 3];
         assert!(decode_snapshot_bytes(&snapshot_layout::build(&layout), |_| {}).is_err());
+    }
+
+    #[test]
+    fn parallel_hydration_and_sections_match_across_jobs_1_2_and_auto() {
+        use super::{SEC_IMPORTS, SEC_PACKAGES, decode_snapshot_bytes_with_jobs};
+        use crate::core::{ImportFact, ImportId, PackageFact, PackageId, Span};
+
+        // 64 files totaling > 128 KiB to exercise multi-chunk parallel hydration.
+        let file_count = 64usize;
+        let mut metas = Vec::with_capacity(file_count);
+        let mut blob_bytes = Vec::new();
+        let mut expected_sources = Vec::with_capacity(file_count);
+        let mut packages = Vec::with_capacity(file_count);
+        let mut imports = Vec::with_capacity(file_count);
+
+        for index in 0..file_count {
+            let file = FileId::from_raw(index as u32);
+            let relative = format!("src/mod_{index:03}.ts");
+            let repeats = if index % 11 == 0 { 160 } else { 40 };
+            let source = format!(
+                "// file {index} caf\u{e9}\n{}",
+                "const x = 1;\n".repeat(repeats)
+            );
+            blob_bytes.extend_from_slice(source.as_bytes());
+            metas.push(FileMeta {
+                id: file,
+                path: format!("/repo/{relative}").into(),
+                relative_path: relative,
+                language: Language::TypeScript,
+                content_hash: format!("h-{index}"),
+                source_len: source.len() as u64,
+            });
+            expected_sources.push(source);
+            packages.push(PackageFact::new(
+                PackageId::from_raw(index as u64),
+                file,
+                format!("pkg_{index}"),
+                Span::point(file, 1, 1),
+                Language::TypeScript,
+            ));
+            imports.push(ImportFact::new(
+                ImportId::from_raw(index as u64),
+                file,
+                None,
+                format!("./dep_{index}"),
+                Span::point(file, 1, 1),
+                Language::TypeScript,
+            ));
+        }
+
+        let layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: vec![
+                (
+                    SEC_FILES_META,
+                    crate::bin_codec::fast_to_vec_with_capacity(&metas, 4096).expect("metas"),
+                ),
+                (
+                    SEC_PACKAGES,
+                    crate::bin_codec::fast_to_vec_with_capacity(&packages, 4096).expect("packages"),
+                ),
+                (
+                    SEC_IMPORTS,
+                    crate::bin_codec::fast_to_vec_with_capacity(&imports, 4096).expect("imports"),
+                ),
+                (SEC_STABLE_KEYS, stable_keys()),
+                (SEC_SOURCE_BLOB, blob_bytes),
+            ],
+        };
+        let bytes = snapshot_layout::build(&layout);
+        let auto_jobs = crate::jobs::resolve_job_count(
+            crate::jobs::JobsSpec::Auto,
+            crate::jobs::available_cpus(),
+        );
+
+        for _round in 0..4 {
+            for jobs in [1usize, 2, 4, auto_jobs] {
+                let (_, data) =
+                    decode_snapshot_bytes_with_jobs(&bytes, |_| jobs).expect("decode snapshot");
+                assert_eq!(data.files.len(), file_count);
+                assert_eq!(data.packages.len(), file_count);
+                assert_eq!(data.imports.len(), file_count);
+                assert_eq!(data.stable_keys, vec!["k0", "k1"]);
+                for (index, file) in data.files.iter().enumerate() {
+                    assert_eq!(file.id, FileId::from_raw(index as u32));
+                    assert_eq!(&*file.source, expected_sources[index]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_hydration_rejects_invalid_utf8_in_later_chunk() {
+        use super::decode_snapshot_bytes_with_jobs;
+
+        let file_count = 48usize;
+        let mut metas = Vec::with_capacity(file_count);
+        let mut blob_bytes = Vec::new();
+        for index in 0..file_count {
+            let chunk = "a".repeat(2048);
+            if index == file_count - 2 {
+                blob_bytes.extend_from_slice(&[0xff; 2048]);
+            } else {
+                blob_bytes.extend_from_slice(chunk.as_bytes());
+            }
+            metas.push(FileMeta {
+                id: FileId::from_raw(index as u32),
+                path: format!("/repo/f{index}.ts").into(),
+                relative_path: format!("f{index}.ts"),
+                language: Language::TypeScript,
+                content_hash: format!("h-{index}"),
+                source_len: 2048,
+            });
+        }
+        let layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: vec![
+                (
+                    SEC_FILES_META,
+                    crate::bin_codec::fast_to_vec_with_capacity(&metas, 2048).expect("metas"),
+                ),
+                (SEC_SOURCE_BLOB, blob_bytes),
+            ],
+        };
+        let bytes = snapshot_layout::build(&layout);
+        for jobs in [1usize, 2, 4] {
+            let error = match decode_snapshot_bytes_with_jobs(&bytes, |_| jobs) {
+                Ok(_) => panic!("invalid UTF-8 chunk must fail"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(error.contains("UTF-8"), "{error}");
+        }
+    }
+
+    #[test]
+    fn empty_snapshot_decodes_cleanly_across_job_counts() {
+        use super::decode_snapshot_bytes_with_jobs;
+
+        let layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: Vec::new(),
+        };
+        let bytes = snapshot_layout::build(&layout);
+        for jobs in [1usize, 2] {
+            let (_, data) = decode_snapshot_bytes_with_jobs(&bytes, |_| jobs).expect("decode");
+            assert!(data.files.is_empty());
+            assert!(data.packages.is_empty());
+        }
     }
 }
 

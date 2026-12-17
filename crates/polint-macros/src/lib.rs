@@ -263,11 +263,11 @@ fn expand_rule(args: Vec<Meta>, input: RuleFn) -> syn::Result<proc_macro2::Token
         let view_type = &param.view_type;
         if param.optional {
             quote! {
-                let #ident: #ty = <::polint::sdk::facts::#view_type<'_> as ::polint::sdk::__private::FactView<'_>>::build_optional(db);
+                let #ident: #ty = <::polint::sdk::facts::#view_type<'_> as ::polint::sdk::__private::FactView<'_>>::build_optional(__polint_db);
             }
         } else {
             quote! {
-                let #ident: #ty = <::polint::sdk::facts::#view_type<'_> as ::polint::sdk::__private::FactView<'_>>::build(db);
+                let #ident: #ty = <::polint::sdk::facts::#view_type<'_> as ::polint::sdk::__private::FactView<'_>>::build(__polint_db);
             }
         }
     });
@@ -297,25 +297,36 @@ fn expand_rule(args: Vec<Meta>, input: RuleFn) -> syn::Result<proc_macro2::Token
 
     Ok(quote! {
         #vis fn #fn_name() -> ::polint::sdk::prelude::Rule {
+            fn __polint_meta() -> ::polint::sdk::__private::RuleMeta {
+                ::polint::sdk::__private::RuleMeta {
+                    id: #id.to_string(),
+                    description: #description.to_string(),
+                    severity: ::polint::sdk::prelude::Severity::#severity,
+                    kind: ::polint::sdk::__private::RuleKind::#kind,
+                }
+            }
+            fn __polint_capabilities() -> ::polint::sdk::__private::Capabilities {
+                ::polint::sdk::__private::Capabilities::new()#(.#capability_methods())*
+            }
+            fn __polint_exec(
+                __polint_db: &::polint::sdk::__private::AnalysisDb,
+                #ctx_ident: &mut ::polint::sdk::prelude::RuleCtx<'_>,
+            ) -> ::polint::sdk::prelude::RuleResult {
+                #(#view_bindings)*
+                #run_name(#ctx_ident, #(#view_idents),*)
+            }
+            let __polint_meta_fn: fn() -> ::polint::sdk::__private::RuleMeta = __polint_meta;
+            let __polint_capabilities_fn: fn() -> ::polint::sdk::__private::Capabilities =
+                __polint_capabilities;
+            let __polint_run_fn: fn(
+                &::polint::sdk::__private::AnalysisDb,
+                &mut ::polint::sdk::prelude::RuleCtx<'_>,
+            ) -> ::polint::sdk::prelude::RuleResult = __polint_exec;
             ::polint::sdk::__private::make_rule_with_manifest(
-                || {
-                    ::polint::sdk::__private::RuleMeta {
-                        id: #id.to_string(),
-                        description: #description.to_string(),
-                        severity: ::polint::sdk::prelude::Severity::#severity,
-                        kind: ::polint::sdk::__private::RuleKind::#kind,
-                    }
-                },
-                || {
-                    ::polint::sdk::__private::Capabilities::new()#(.#capability_methods())*
-                },
+                __polint_meta_fn,
+                __polint_capabilities_fn,
                 vec![#(#fact_view_requirements),*],
-                |db: &::polint::sdk::__private::AnalysisDb,
-                 #ctx_ident: &mut ::polint::sdk::prelude::RuleCtx<'_>|
-                 -> ::polint::sdk::prelude::RuleResult {
-                    #(#view_bindings)*
-                    #run_name(#ctx_ident, #(#view_idents),*)
-                },
+                __polint_run_fn,
             )
         }
 
@@ -963,5 +974,93 @@ mod tests {
 
         let value_return = validate_return_type(&return_type("-> RuleResult<usize>")).unwrap_err();
         assert!(value_return.to_string().contains("RuleResult<()>"));
+    }
+
+    fn expand(args_src: &str, fn_src: &str) -> syn::Result<String> {
+        use syn::parse::Parser as _;
+        let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+        let metas = parser.parse_str(args_src)?;
+        let rule_fn = syn::parse_str::<RuleFn>(fn_src)?;
+        expand_rule(metas.into_iter().collect(), rule_fn).map(|tokens| tokens.to_string())
+    }
+
+    #[test]
+    fn expand_rule_coerces_callbacks_to_function_pointers_via_existing_manifest_bridge() {
+        let expanded = expand(
+            r#"id = "local/fn-ptr", description = "Uses fn pointers", severity = "warn""#,
+            r#"pub fn check_rule(
+                ctx: &mut RuleCtx<'_>,
+                db: SourceFiles<'_>,
+                graph: Option<CallGraph<'_>>,
+            ) -> RuleResult {
+                let _ = (ctx, db, graph);
+                Ok(())
+            }"#,
+        )
+        .expect("expansion succeeds");
+
+        assert!(
+            expanded.contains(":: polint :: sdk :: __private :: make_rule_with_manifest"),
+            "must preserve existing manifest constructor for version-skew compatibility: {expanded}"
+        );
+        assert!(
+            expanded.contains(":: polint :: sdk :: __private :: FactViewRequirement :: generated"),
+            "must preserve ordinary manifest metadata construction: {expanded}"
+        );
+        assert!(
+            expanded.contains("fn __polint_meta () -> :: polint :: sdk :: __private :: RuleMeta"),
+            "metadata callback must be a plain fn item: {expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "let __polint_meta_fn : fn () -> :: polint :: sdk :: __private :: RuleMeta = __polint_meta"
+            ),
+            "metadata callback must coerce to a fn pointer: {expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "let __polint_capabilities_fn : fn () -> :: polint :: sdk :: __private :: Capabilities = __polint_capabilities"
+            ),
+            "capabilities callback must coerce to a fn pointer: {expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "let __polint_run_fn : fn (& :: polint :: sdk :: __private :: AnalysisDb , & mut :: polint :: sdk :: prelude :: RuleCtx < '_ > ,) -> :: polint :: sdk :: prelude :: RuleResult = __polint_exec"
+            ),
+            "run callback must coerce to a higher-ranked fn pointer: {expanded}"
+        );
+        assert!(
+            !expanded.contains("||"),
+            "expanded constructor must not emit closure literals: {expanded}"
+        );
+        assert!(
+            expanded.contains("build_optional (__polint_db)"),
+            "optional view must bind using internal db identifier without colliding with `db` param: {expanded}"
+        );
+    }
+
+    #[test]
+    fn expand_rule_supports_zero_view_and_review_rules_and_rejects_invalid_signatures() {
+        let zero_views = expand(
+            r#"id = "review/no-views", description = "Zero views", severity = "info", kind = "review""#,
+            r#"fn no_views(ctx: &mut RuleCtx<'_>) -> RuleResult<()> {
+                let _ = ctx;
+                Ok(())
+            }"#,
+        )
+        .expect("zero-view review rule expands");
+        assert!(zero_views.contains("RuleKind :: Review"));
+        assert!(zero_views.contains("vec ! []"));
+
+        let missing_ctx = expand(
+            r#"id = "local/bad", description = "Bad", severity = "error""#,
+            r#"fn bad() -> RuleResult { Ok(()) }"#,
+        )
+        .unwrap_err();
+        assert!(
+            missing_ctx
+                .to_string()
+                .contains("mutable RuleCtx reference")
+        );
     }
 }

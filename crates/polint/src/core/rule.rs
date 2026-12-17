@@ -9,14 +9,20 @@ use super::ids::FileId;
 use super::span::Span;
 use crate::diagnostics::{Diagnostic, Severity, TextRange as DiagnosticRange, dedupe_diagnostics};
 use crate::rule_error::RuleResult;
-use crate::rule_manifest::{FactViewRequirement, RuleManifest};
+use crate::rule_manifest::FactViewRequirement;
+#[cfg(any(feature = "engine", test))]
+use crate::rule_manifest::RuleManifest;
+#[cfg(feature = "engine")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+#[cfg(feature = "engine")]
+use std::sync::OnceLock;
+#[cfg(feature = "engine")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Arbitrary per-rule configuration value from `.polint.toml`.
@@ -51,9 +57,9 @@ pub struct RuleMeta {
     pub kind: RuleKind,
 }
 
-type RuleMetaFn = dyn Fn() -> RuleMeta + Send + Sync;
-type RuleCapabilitiesFn = dyn Fn() -> Capabilities + Send + Sync;
-type RuleRunFn = dyn Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync;
+pub(crate) type RuleMetaFn = dyn Fn() -> RuleMeta + Send + Sync;
+pub(crate) type RuleCapabilitiesFn = dyn Fn() -> Capabilities + Send + Sync;
+pub(crate) type RuleRunFn = dyn Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync;
 
 /// Opaque static-analysis rule registered with the runner.
 ///
@@ -70,20 +76,36 @@ pub struct Rule {
 }
 
 impl Rule {
+    pub(crate) fn from_erased_parts(
+        meta: Arc<RuleMetaFn>,
+        capabilities: Arc<RuleCapabilitiesFn>,
+        fact_views: Arc<[FactViewRequirement]>,
+        run: Arc<RuleRunFn>,
+    ) -> Self {
+        Self {
+            meta,
+            capabilities,
+            fact_views,
+            run,
+        }
+    }
+
+    #[cfg(all(test, feature = "engine"))]
     pub(crate) fn from_parts<M, C, R>(meta: M, capabilities: C, run: R) -> Self
     where
         M: Fn() -> RuleMeta + Send + Sync + 'static,
         C: Fn() -> Capabilities + Send + Sync + 'static,
         R: Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync + 'static,
     {
-        Self {
-            meta: Arc::new(meta),
-            capabilities: Arc::new(capabilities),
-            fact_views: Arc::from(Vec::new().into_boxed_slice()),
-            run: Arc::new(run),
-        }
+        Self::from_erased_parts(
+            Arc::new(meta),
+            Arc::new(capabilities),
+            Arc::from([]),
+            Arc::new(run),
+        )
     }
 
+    #[cfg(all(test, feature = "engine"))]
     pub(crate) fn from_parts_with_fact_views<M, C, R>(
         meta: M,
         capabilities: C,
@@ -95,12 +117,12 @@ impl Rule {
         C: Fn() -> Capabilities + Send + Sync + 'static,
         R: Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync + 'static,
     {
-        Self {
-            meta: Arc::new(meta),
-            capabilities: Arc::new(capabilities),
-            fact_views: Arc::from(fact_views.into_boxed_slice()),
-            run: Arc::new(run),
-        }
+        Self::from_erased_parts(
+            Arc::new(meta),
+            Arc::new(capabilities),
+            Arc::from(fact_views.into_boxed_slice()),
+            Arc::new(run),
+        )
     }
 
     pub(crate) fn meta(&self) -> RuleMeta {
@@ -111,7 +133,7 @@ impl Rule {
         (self.capabilities)()
     }
 
-    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    #[cfg(any(feature = "engine", test))]
     pub(crate) fn manifest(&self, options: Option<&RuleOptions>) -> RuleManifest {
         RuleManifest::from_parts(
             self.meta(),
@@ -133,7 +155,7 @@ impl Rule {
 thread_local! {
     /// Operations policy queries on this thread have examined.
     ///
-    /// Rules run one at a time per rayon worker, so a thread-local counter
+    /// Rules run one at a time per worker, so a thread-local counter
     /// attributes observations to the rule that made them without threading a
     /// counter through every fact view. The runner resets it before each rule
     /// and reads it after.
@@ -447,6 +469,66 @@ pub(crate) fn run_rules_observed(
     runtime: &RuleRuntimeViews<'_>,
     timings: Option<&RuleTimings>,
 ) -> RuleRunOutput {
+    #[cfg(feature = "engine")]
+    {
+        run_rules_observed_impl(db, rules, options, enabled, parallel, runtime, timings, 0)
+    }
+    #[cfg(not(feature = "engine"))]
+    {
+        run_rules_observed_with_jobs(
+            db,
+            rules,
+            options,
+            enabled,
+            parallel,
+            runtime,
+            timings,
+            crate::jobs::resolved_job_count(),
+        )
+    }
+}
+
+#[cfg(not(feature = "engine"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Thin-SDK dispatch helper mirrors run_rules_observed with an explicit worker budget for tests."
+)]
+pub(crate) fn run_rules_observed_with_jobs(
+    db: &AnalysisDb,
+    rules: &[Rule],
+    options: &BTreeMap<String, RuleOptions>,
+    enabled: Option<&BTreeSet<String>>,
+    parallel: bool,
+    runtime: &RuleRuntimeViews<'_>,
+    timings: Option<&RuleTimings>,
+    max_workers: usize,
+) -> RuleRunOutput {
+    run_rules_observed_impl(
+        db,
+        rules,
+        options,
+        enabled,
+        parallel,
+        runtime,
+        timings,
+        max_workers,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared rule-execution body parameterized by execution mode and worker budget."
+)]
+fn run_rules_observed_impl(
+    db: &AnalysisDb,
+    rules: &[Rule],
+    options: &BTreeMap<String, RuleOptions>,
+    enabled: Option<&BTreeSet<String>>,
+    parallel: bool,
+    runtime: &RuleRuntimeViews<'_>,
+    timings: Option<&RuleTimings>,
+    #[cfg_attr(feature = "engine", allow(unused_variables))] max_workers: usize,
+) -> RuleRunOutput {
     let run_one = |rule: &Rule| -> RuleRunRow {
         let meta = match catch_unwind(AssertUnwindSafe(|| rule.meta())) {
             Ok(meta) => meta,
@@ -515,14 +597,24 @@ pub(crate) fn run_rules_observed(
         .filter(|_| parallel)
         .and_then(|timings| longest_first_order(rules, timings));
     let (runs, start_order): (Vec<RuleRunRow>, RuleStartOrder) = match longest_first {
-        Some(order) => (
-            run_in_order(rules, &order, &run_one),
-            RuleStartOrder::LongestFirst,
-        ),
-        None if parallel => (
-            rules.par_iter().map(run_one).collect(),
-            RuleStartOrder::Registration,
-        ),
+        Some(order) => {
+            #[cfg(feature = "engine")]
+            let rows = run_in_order(rules, &order, &run_one);
+            #[cfg(not(feature = "engine"))]
+            let rows = crate::jobs::run_bounded_in_order(&order, max_workers, |index| {
+                run_one(&rules[index])
+            });
+            (rows, RuleStartOrder::LongestFirst)
+        }
+        None if parallel => {
+            #[cfg(feature = "engine")]
+            let rows = rules.par_iter().map(run_one).collect();
+            #[cfg(not(feature = "engine"))]
+            let rows = crate::jobs::run_bounded_indexed(rules.len(), max_workers, |index| {
+                run_one(&rules[index])
+            });
+            (rows, RuleStartOrder::Registration)
+        }
         None => (
             rules.iter().map(run_one).collect(),
             RuleStartOrder::Registration,
@@ -583,6 +675,7 @@ fn longest_first_order(rules: &[Rule], timings: &RuleTimings) -> Option<Vec<usiz
 /// split the rule list in halves, and which half a worker steals would decide
 /// when a long rule starts. A worker still runs one rule at a time, which the
 /// thread-local observation counter relies on.
+#[cfg(feature = "engine")]
 fn run_in_order<F>(rules: &[Rule], order: &[usize], run_one: &F) -> Vec<RuleRunRow>
 where
     F: Fn(&Rule) -> RuleRunRow + Sync,
@@ -693,5 +786,219 @@ mod rule_config_value_tests {
         let value = RuleConfigValue::from("strict");
         assert_eq!(format!("{value}"), "\"strict\"");
         assert_eq!(format!("{}", RuleConfigValue::from(3)), "3");
+    }
+}
+
+#[cfg(all(test, not(feature = "engine")))]
+mod thin_rule_dispatch_tests {
+    use super::*;
+    use crate::core::Capabilities;
+    use std::sync::Mutex;
+
+    fn test_meta(id: &'static str) -> RuleMeta {
+        RuleMeta {
+            id: id.to_string(),
+            description: format!("Thin dispatch test rule {id}"),
+            severity: Severity::Warn,
+            kind: RuleKind::Check,
+        }
+    }
+
+    fn make_logged_rule(
+        id: &'static str,
+        events: u64,
+        log: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> Rule {
+        let log = Arc::clone(log);
+        Rule::from_erased_parts(
+            Arc::new(move || test_meta(id)),
+            Arc::new(Capabilities::new),
+            Arc::from([]),
+            Arc::new(move |_db, ctx| {
+                log.lock().unwrap().push(id);
+                observe_events(events);
+                ctx.report(
+                    Diagnostic::new(
+                        id,
+                        Severity::Warn,
+                        "src/sample.ts",
+                        DiagnosticRange::point(1, 1),
+                        format!("finding from {id}"),
+                    )
+                    .with_fingerprint(id),
+                );
+                Ok(())
+            }),
+        )
+    }
+
+    fn make_panicking_rule(id: &'static str) -> Rule {
+        Rule::from_erased_parts(
+            Arc::new(move || test_meta(id)),
+            Arc::new(Capabilities::new),
+            Arc::from([]),
+            Arc::new(move |_db, _ctx| {
+                observe_events(9);
+                panic!("deliberate thin rule panic");
+            }),
+        )
+    }
+
+    fn make_meta_panic_rule() -> Rule {
+        Rule::from_erased_parts(
+            Arc::new(|| panic!("deliberate metadata panic")),
+            Arc::new(Capabilities::new),
+            Arc::from([]),
+            Arc::new(|_db, _ctx| Ok(())),
+        )
+    }
+
+    fn make_tied_rule(id: &'static str, severity: Severity) -> Rule {
+        Rule::from_erased_parts(
+            Arc::new(move || test_meta(id)),
+            Arc::new(Capabilities::new),
+            Arc::from([]),
+            Arc::new(move |_db, ctx| {
+                ctx.report(
+                    Diagnostic::new(
+                        "local/tied",
+                        severity,
+                        "src/sample.ts",
+                        DiagnosticRange::point(2, 1),
+                        "tied report",
+                    )
+                    .with_fingerprint("tied-fp"),
+                );
+                Ok(())
+            }),
+        )
+    }
+
+    fn run_pass(
+        rules: &[Rule],
+        parallel: bool,
+        timings: Option<&RuleTimings>,
+        jobs: usize,
+    ) -> RuleRunOutput {
+        let db = AnalysisDb::new();
+        let support = CapabilitySupportView::empty();
+        let completeness = CompletenessView::unknown();
+        let blocked = BTreeSet::new();
+        let runtime = RuleRuntimeViews::new(&support, &completeness, &blocked);
+        run_rules_observed_with_jobs(
+            &db,
+            rules,
+            &BTreeMap::new(),
+            None,
+            parallel,
+            &runtime,
+            timings,
+            jobs,
+        )
+    }
+
+    #[test]
+    fn thin_dispatch_orders_unknown_then_longest_with_stable_ties() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let rules = vec![
+            make_logged_rule("local/a", 1, &log),
+            make_logged_rule("local/b", 2, &log),
+            make_logged_rule("local/c", 3, &log),
+            make_logged_rule("local/d", 4, &log),
+            make_logged_rule("local/e", 5, &log),
+        ];
+        // a and d are unknown (must start first in registration order),
+        // c (30ms) > b (10ms) == e (10ms, tie keeps b before e).
+        let recorded = RuleTimings::from([
+            ("local/b".to_string(), Duration::from_millis(10)),
+            ("local/c".to_string(), Duration::from_millis(30)),
+            ("local/e".to_string(), Duration::from_millis(10)),
+        ]);
+
+        let output = run_pass(&rules, true, Some(&recorded), 1);
+        assert_eq!(output.start_order, RuleStartOrder::LongestFirst);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["local/a", "local/d", "local/c", "local/b", "local/e"]
+        );
+
+        // Sequential mode ignores timings and preserves registration order.
+        log.lock().unwrap().clear();
+        let seq = run_pass(&rules, false, Some(&recorded), 4);
+        assert_eq!(seq.start_order, RuleStartOrder::Registration);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["local/a", "local/b", "local/c", "local/d", "local/e"]
+        );
+        assert_eq!(output.diagnostics, seq.diagnostics);
+        assert_eq!(output.observed_events, seq.observed_events);
+    }
+
+    #[test]
+    fn thin_dispatch_isolates_panics_and_preserves_registration_dedupe_and_stress_parity() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let rules = vec![
+            make_logged_rule("local/first", 3, &log),
+            make_tied_rule("local/tied-warn", Severity::Warn),
+            make_panicking_rule("local/panics"),
+            make_meta_panic_rule(),
+            make_logged_rule("local/second", 5, &log),
+            make_tied_rule("local/tied-error", Severity::Error),
+            make_logged_rule("local/first", 2, &log),
+        ];
+        let expected = run_pass(&rules, false, None, 1);
+        assert!(
+            expected
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "internal/local/panics")
+        );
+        assert!(
+            expected
+                .diagnostics
+                .iter()
+                .any(|d| d.rule_id == "internal/unknown")
+        );
+        assert_eq!(expected.observed_events.get("local/first"), Some(&5));
+        assert_eq!(expected.observed_events.get("local/second"), Some(&5));
+        assert_eq!(expected.observed_events.get("local/panics"), Some(&9));
+
+        let recorded = RuleTimings::from([
+            ("local/panics".to_string(), Duration::from_millis(50)),
+            ("local/second".to_string(), Duration::from_millis(25)),
+            ("local/first".to_string(), Duration::from_millis(10)),
+        ]);
+        let auto_jobs = crate::jobs::resolve_job_count(
+            crate::jobs::JobsSpec::Auto,
+            crate::jobs::available_cpus(),
+        );
+
+        for _round in 0..8 {
+            for jobs in [1usize, 2, 4, auto_jobs] {
+                let untimed = run_pass(&rules, true, None, jobs);
+                assert_eq!(untimed.diagnostics, expected.diagnostics);
+                assert_eq!(untimed.observed_events, expected.observed_events);
+                assert_eq!(untimed.start_order, RuleStartOrder::Registration);
+
+                let timed = run_pass(&rules, true, Some(&recorded), jobs);
+                assert_eq!(timed.diagnostics, expected.diagnostics);
+                assert_eq!(timed.observed_events, expected.observed_events);
+                assert_eq!(timed.start_order, RuleStartOrder::LongestFirst);
+                assert!(timed.timings.contains_key("local/first"));
+                assert!(timed.timings.contains_key("local/panics"));
+            }
+        }
+    }
+
+    #[test]
+    fn thin_dispatch_handles_empty_and_single_rule_lists() {
+        let empty = run_pass(&[], true, None, 2);
+        assert!(empty.diagnostics.is_empty());
+        assert!(empty.observed_events.is_empty());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let single = run_pass(&[make_logged_rule("local/only", 7, &log)], true, None, 4);
+        assert_eq!(single.diagnostics.len(), 1);
+        assert_eq!(single.observed_events.get("local/only"), Some(&7));
     }
 }

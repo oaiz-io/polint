@@ -75,15 +75,21 @@ pub use provider::{
 pub use source_file::SourceFile;
 pub use symbol_facts::{
     ComplexityMetricFact, DefinitionFact, DefinitionKind, FileMetricFact, FunctionMetricFact,
-    ReferenceFact, ReferenceKind, ScopeId, SemanticImportFact, SemanticImportId,
-    SemanticImportKind, SemanticStatus, SymbolFact, SymbolKind, SymbolNamespace, SymbolPrecision,
+    ReferenceFact, ReferenceKind, SymbolFact, SymbolKind, SymbolNamespace, SymbolPrecision,
     SymbolResolutionStatus,
+};
+#[cfg(feature = "engine")]
+pub use symbol_facts::{
+    ScopeId, SemanticImportFact, SemanticImportId, SemanticImportKind, SemanticStatus,
 };
 pub(crate) use syntax_facts::ImportSyntax;
 pub use syntax_facts::{
-    BranchObligation, CachedFileAnalysis, CachedFileFacts, CoverageFact, FunctionFact,
-    GoTypeDeclFact, GoTypeDeclKind, ImportFact, JsxAttributeFact, PackageFact, StringLiteralFact,
-    TS_JS_MODULE_FUNCTION_NAME, TestFact, TsClassFact, TsComponentFact,
+    BranchObligation, CoverageFact, FunctionFact, GoTypeDeclFact, GoTypeDeclKind, ImportFact,
+    JsxAttributeFact, PackageFact, StringLiteralFact, TestFact, TsClassFact, TsComponentFact,
+};
+#[cfg(feature = "engine")]
+pub use syntax_facts::{
+    CachedFileAnalysis, CachedFileFacts, TS_JS_MODULE_FUNCTION_NAME,
     is_synthetic_ts_js_module_function,
 };
 

@@ -23,7 +23,8 @@ pub enum ChangeStatus {
 ///
 /// Crate-internal: rule authors read changed files through the `ChangedFiles`
 /// fact view and its `ChangedFileRef` items, never this struct directly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct ChangedFile {
     /// Repo-relative, `/`-normalized path, identical in form to `Diagnostic.file`.
     pub(crate) path: String,
@@ -38,7 +39,8 @@ pub(crate) struct ChangedFile {
 /// Injected on the [`AnalysisDb`] by the host runner; read through the
 /// `ChangedFiles` SDK fact view. Empty under `polint check`. Crate-internal:
 /// it travels outer→host as a JSON cache file, so it derives `Serialize`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct ReviewChangeset {
     /// Changed files, sorted by `path` for deterministic output.
     pub(crate) files: Vec<ChangedFile>,

@@ -2,47 +2,60 @@
 //! (`GoTypes` and `Routes`).
 
 use crate::internal_core::{FileId, Span, StableKeyId};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(any(feature = "engine", test))]
+use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticFunctionId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticMethodSetId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticImplementsId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticInstantiationId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticFieldId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticParamId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticRouteId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticRouteServeId(pub(crate) u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) enum GoSemanticFunctionKind {
     Function,
     Method,
     Init,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) enum GoGenericKind {
     Type,
     Func,
 }
 
 /// How a route's handler or middleware was identified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) enum GoRouteFunctionKind {
     /// A declared function or method, passed by name or as a method value.
     Function,
@@ -57,7 +70,8 @@ pub(crate) enum GoRouteFunctionKind {
 }
 
 /// One handler or middleware of a route, as the route interpreter named it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoRouteFunction {
     pub(crate) name: String,
     pub(crate) kind: GoRouteFunctionKind,
@@ -66,7 +80,8 @@ pub(crate) struct GoRouteFunction {
 }
 
 /// What a route serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) enum GoRouteTransport {
     /// An HTTP route: a method and a path.
     Http,
@@ -77,7 +92,8 @@ pub(crate) enum GoRouteTransport {
 /// A route the program registers with a modelled framework: where it is
 /// registered, what it serves, its handler, and the middleware a request
 /// passes through first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticRouteFact {
     pub(crate) id: GoSemanticRouteId,
     pub(crate) stable_key: StableKeyId,
@@ -112,7 +128,8 @@ pub(crate) struct GoSemanticRouteFact {
 /// A call that dispatches requests to a router (an `http.Handler` serve call,
 /// a test server): every route below one of `router_roots` is reachable from
 /// `function`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticRouteServeFact {
     pub(crate) id: GoSemanticRouteServeId,
     pub(crate) stable_key: StableKeyId,
@@ -123,7 +140,8 @@ pub(crate) struct GoSemanticRouteServeFact {
     pub(crate) span: Option<Span>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticFunctionFact {
     pub(crate) id: GoSemanticFunctionId,
     pub(crate) stable_key: StableKeyId,
@@ -141,7 +159,8 @@ pub(crate) struct GoSemanticFunctionFact {
 
 /// A concrete type of a loaded package that implements an interface, directly
 /// or (`via_pointer`) only through a pointer to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticImplementsFact {
     pub(crate) id: GoSemanticImplementsId,
     pub(crate) stable_key: StableKeyId,
@@ -152,7 +171,8 @@ pub(crate) struct GoSemanticImplementsFact {
 }
 
 /// A generic type or function instantiation written in source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticInstantiationFact {
     pub(crate) id: GoSemanticInstantiationId,
     pub(crate) stable_key: StableKeyId,
@@ -167,7 +187,8 @@ pub(crate) struct GoSemanticInstantiationFact {
 }
 
 /// A field of a struct type declared in a loaded package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticFieldFact {
     pub(crate) id: GoSemanticFieldId,
     pub(crate) stable_key: StableKeyId,
@@ -184,7 +205,8 @@ pub(crate) struct GoSemanticFieldFact {
 }
 
 /// A declared parameter of a function with source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticParamFact {
     pub(crate) id: GoSemanticParamId,
     pub(crate) stable_key: StableKeyId,
@@ -199,7 +221,8 @@ pub(crate) struct GoSemanticParamFact {
     pub(crate) span: Option<Span>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct GoSemanticMethodSetFact {
     pub(crate) id: GoSemanticMethodSetId,
     pub(crate) stable_key: StableKeyId,
