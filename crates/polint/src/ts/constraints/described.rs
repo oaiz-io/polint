@@ -89,6 +89,9 @@ pub(crate) struct Described {
     pub(crate) external: BTreeMap<usize, BTreeSet<(String, ExternalOrigin)>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
     pub(crate) identities: BTreeSet<usize>,
+    /// Targets reached through bind. The ordinary callee copy keeps
+    /// the target but cannot establish positional argument identity.
+    pub(crate) bound_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -2618,6 +2621,7 @@ impl<'a> Solve<'a> {
                 // capture a mutator receiver or part of a writer's prefix.
                 // Propagate only the remaining destination positions.
                 for &(method, call, start) in &bindings {
+                    pending.push((call.result, Intrinsic::BoundTarget(method)));
                     // Binding bind itself captures the method to bind on
                     // the next call. Process newly discovered bindings
                     // until no new intrinsic reaches a call.
@@ -2829,6 +2833,22 @@ impl<'a> Solve<'a> {
                 match kind {
                     Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
                         installers.extend(call.receiver);
+                    }
+                    Intrinsic::BoundTarget(method) => {
+                        let (file, index) = call.origin;
+                        if self.files[file].calls[index].model.is_none() {
+                            // A join can also contain unrelated direct targets.
+                            // Only annotate values found on both paths.
+                            let bound = self.descriptions[file]
+                                .bound_targets
+                                .entry(index)
+                                .or_default();
+                            for token in self.sets[method].iter() {
+                                if self.sets[node].contains(token) {
+                                    bound.insert(self.tokens[token as usize]);
+                                }
+                            }
+                        }
                     }
                     Intrinsic::ArrayMutation => array_targets.extend(call.receiver),
                     Intrinsic::ArrayInsert(first) => {

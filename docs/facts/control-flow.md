@@ -27,7 +27,11 @@ invocation of `visit`. Its second argument is an index. Comparing it with
 `context` would give a false identity proof. When either side of an
 `ArgumentBinding` uses modeled arguments, the query reports `Unknown`
 for that comparison. This also applies to `call`, `apply`, `Reflect.apply`
-and invocations of bound functions recognized by the model.
+and invocations of bound functions recognized by the model. A bound
+function can reach its call through a property, array element, argument
+or return value. A separate direct call to that function keeps its own
+arguments. Imported values share an unknown token, so a call that can
+reach both direct and bound imports can lose identity for both.
 
 If a protected target matches both the direct call and a scheduled
 callback at one site, `guard_outcomes` and `missing_guard` each count the

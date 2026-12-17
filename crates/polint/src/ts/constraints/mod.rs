@@ -142,6 +142,8 @@ pub(crate) enum Intrinsic {
     /// Binding bind to a forwarding method creates a function that can
     /// bind the method supplied to its next call.
     BoundBind(usize),
+    /// The node supplying the original function to a bound wrapper.
+    BoundTarget(usize),
     /// A bound call or apply can capture the method and its receiver.
     BoundForward {
         method: usize,

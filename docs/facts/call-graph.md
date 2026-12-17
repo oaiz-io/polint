@@ -461,7 +461,14 @@ as `map` can still reach its callback through a rest parameter, a property
 read or a call result. An object literal with its own `map` method can
 suppress the array model. An uncertain receiver can add a callback even
 if the actual receiver is an unrelated object. A stored override can also
-forward calls through `Reflect.apply` or a bound function.
+forward calls through `Reflect.apply` or a bound function. The graph can
+follow a bound function through properties, parameters and returns.
+The target can be known even when its argument positions are uncertain.
+The graph can miss the target of an indirect bind such as
+`Function.prototype.bind.call(f, null, x)`. It can also miss a callback
+passed to a helper-installed wrapper around `Array.prototype.map` even
+when it can track a mutation through the same kind of wrapper.
+
 Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a

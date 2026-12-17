@@ -4465,6 +4465,13 @@ export function App(){ return <button onClick={()=>{
     Reflect.apply(visit,token,[1,2]);
     visit.call(null,token,0);
     const bound=visit.bind(null,0);bound(1,token);
+    const o={f:visit.bind(null,0)};o.f(1,token);
+    const mk=()=>visit.bind(null,0);mk()(1,token);
+    const arr=[visit.bind(null,0)];arr[0](1,token);
+    const copy={...o};copy.f(1,token);
+    const m=new Map();m.set(1,visit.bind(null,0));m.get(1)(1,token);
+    const getter={get f(){return visit.bind(null,0)}};getter.f(1,token);
+    const direct=[visit.bind(null,0),visit];direct[1](1,token);
 }}/>}"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -4483,13 +4490,13 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, data: DataFlow<'_>, _graph: CallGr
         .into_iter()
         .map(|d| d["range"]["start_line"].as_u64().unwrap())
         .collect();
-    assert_eq!(lines, [8]);
+    assert_eq!(lines, [8, 20]);
 }
 
 #[test]
 fn forwarded_calls_preserve_order_without_proving_argument_identity() {
     let report = check_report(
-        r#"function guard(x,y){} function visit(x,y){} function replacement(){}
+        r#"import {save} from "pkg"; function guard(x,y){} function visit(x,y){} function replacement(){}
 export function App(){return <button onClick={()=>{
     const token=5;
     const a={xs:[1]}.xs;queueMicrotask(()=>a.map=replacement);
@@ -4499,18 +4506,29 @@ export function App(){return <button onClick={()=>{
     b.values(visit,token,[1,2]);
     visit.call(null,token,0);
     const bound=visit.bind(null,0);bound(1,token);
+    const o={f:visit.bind(null,0)};o.f(1,token);
+    const mk=()=>visit.bind(null,0);mk()(1,token);
+    const arr=[visit.bind(null,0)];arr[0](1,token);
+    const copy={...o};copy.f(1,token);
+    const m=new Map();m.set(1,visit.bind(null,0));m.get(1)(1,token);
+    const getter={get f(){return visit.bind(null,0)}};getter.f(1,token);
+    const direct=[visit.bind(null,0),visit];direct[1](1,token);
     visit(0,token);
+    const external={f:save.bind(null,0)};external.f(1,token);
+    save(1,token);
 }}/>}"#,
         &[],
         r#"use polint::sdk::prelude::*;
 #[polint::rule(id = "local/boundary", description = "Check invocation identity", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
-    let mut query = GuardQuery::new(EventPattern::call("visit"), GuardPattern::call_any(["guard"]));
-    for (kind,binding) in [("order", None), ("identity", Some(ArgumentBinding::new(1,1)))] {
-        query.argument_binding = binding;
-        for result in control.guard_outcomes(query.clone()) {
-            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
-                format!("{kind} {:?}", result.outcome())));
+    for target in ["visit", "pkg#save"] {
+        let mut query = GuardQuery::new(EventPattern::call(target), GuardPattern::call_any(["guard"]));
+        for (kind,binding) in [("order", None), ("identity", Some(ArgumentBinding::new(1,1)))] {
+            query.argument_binding = binding;
+            for result in control.guard_outcomes(query.clone()) {
+                ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+                    format!("{kind} {:?}", result.outcome())));
+            }
         }
     }
     Ok(())
@@ -4518,14 +4536,14 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 "#,
     );
     let rows = diagnostics_for_rule(&report, "local/boundary");
-    for line in 7..=11 {
+    for line in 7..=20 {
         let mut outcomes: Vec<_> = rows
             .iter()
             .filter(|d| d["range"]["start_line"] == line)
             .map(|d| d["message"].as_str().unwrap())
             .collect();
         outcomes.sort_unstable();
-        let identity = if line == 11 {
+        let identity = if matches!(line, 17 | 18 | 20) {
             "identity Covered"
         } else {
             "identity Unknown"
