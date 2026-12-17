@@ -131,10 +131,10 @@ the standing commentary a reader needs alongside them.
   repository root only. A repository under test that nests every source in a
   subdirectory fails those two cells rather than measuring the wrong thing.
 - The scratch tree lives under `target/`, inside this checkout, so Cargo
-  discovers this repository's `.cargo/config.toml` when it builds the rule pack.
-  Its `[build] incremental = false` is already the `release` default, so a
-  release cell is unaffected, but a cell run under another profile is not a clean
-  consumer's build. Pass `--scratch` a path outside the checkout to remove it.
+  discovers this repository's `.cargo/config.toml` when it builds the rule pack
+  (the `aarch64-unknown-linux-gnu` linker and the two `SCCACHE_*` `[env]`
+  entries). Pass `--scratch` a path outside the checkout for a build that
+  inherits no Cargo configuration from this repository.
 - Wall-clock is the load-sensitive metric; the counts are not. In the committed
   baseline every cell's Cargo starts, `rustc` starts, compiled units, retained
   bytes, and retained file count are identical across all three runs, while
