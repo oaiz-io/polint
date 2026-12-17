@@ -996,6 +996,7 @@ mod tests {
             src
         };
         let call = Call {
+            local_inputs: None,
             origin: (0, 0),
             receiver: Some(input(receiver)),
             arguments: vec![input(left), input(right), input(tail)],

@@ -483,19 +483,24 @@ preserve that tier too. Separate model edges through `call`, `Reflect.apply`
 or array callbacks can still report conservative candidates.
 For a package callback passed through bound forwarders, the model can
 skip two receivers and read up to two nested argument lists. Deeper
-wrappers can leave the callback unidentified. An indexed getter on an
-argument list can supply a callback, including through a prototype.
+wrappers can leave the callback unidentified. An indexed or computed getter on
+an argument list can supply a callback, including through a prototype.
+For `Array.from`, an indexed getter can expose an object to mutation.
+This can weaken an indexed target even when the graph cannot identify
+the function that took its place.
 
 When a bound local function passes through a hook or a property, the
 solver can recover the arguments captured by each successive `bind`.
 It places written arguments after the full prefix, including literals.
 A stored spread leaves positions uncertain from the spread onward.
 If a chain of bindings branches or cycles, the solver keeps the values
-but can lose all positional precision. A captured callback can itself be a bound
-dispatcher. The solver repeats parameter binding until it finds no new
-argument sources. Each newly discovered nesting level can cost another
-solve. Combining alternatives at a shared call can send extra values
-to a parameter, including values from an earlier pass.
+but can lose all positional precision. A captured callback can itself
+call another bound function. The solver repeats parameter binding until
+the argument sources stabilize. Each newly discovered nesting level
+can cost another solve. When the same inputs keep changing, the solver
+combines alternatives, which can add values from earlier passes.
+Forwarded calls and platform callbacks also receive captured arguments.
+An alternative built-in or package call keeps its own argument mapping.
 Both `f.call.bind(f)` and
 `Function.prototype.bind.call(f, null, x)` can produce a wrapper that
 reaches `f`. The graph can still miss a callback

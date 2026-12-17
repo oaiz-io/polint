@@ -53,6 +53,7 @@ impl Solve<'_> {
         (file, index): (usize, usize),
         sources: BTreeSet<(Tok, usize)>,
         previous: &Previous,
+        direct: bool,
     ) {
         let call = &self.files[file].calls[index];
         let mut lengths = BTreeSet::new();
@@ -100,9 +101,7 @@ impl Solve<'_> {
         let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
         if self.sets[callee].iter().any(|id| {
             matches!(self.tokens[id as usize], Token::Function(..)) && !bound.contains(&id)
-        }) || self.descriptions[file].bound_targets[&index]
-            .values()
-            .any(|paths| paths.direct)
+        }) || direct
         {
             lengths.insert(0);
         }
@@ -132,6 +131,7 @@ impl Solve<'_> {
             .into_iter()
             .map(|description| description.bound_inputs)
             .collect();
+        let mut revised = HashSet::new();
         let mut result = loop {
             let mut solve = Self::new(files, substitutions);
             solve.seed(&has_node, &request_target);
@@ -159,8 +159,7 @@ impl Solve<'_> {
                         .iter_mut()
                         .find(|call| call.origin == (file, index))
                     {
-                        call.arguments = arguments;
-                        call.spread_from = inputs.spread_from;
+                        call.local_inputs = Some(Box::new((arguments, inputs.spread_from)));
                     }
                 }
             }
@@ -169,18 +168,35 @@ impl Solve<'_> {
             let mut changed = false;
             for (file, description) in result.iter_mut().enumerate() {
                 let bindings = &mut recovered[file];
-                for (&index, inputs) in bindings.iter_mut() {
-                    if !description.bound_inputs.contains_key(&index) {
-                        // A former bound alternative can disappear after
-                        // parameter links change. Allow an ordinary call.
-                        let call = &files[file].calls[index];
-                        let mut written = BoundInputs::default();
-                        written.add(0, file, &call.arguments, call.spread_from);
-                        changed |= inputs.include(written);
+                // A provisional prefix can belong to a different callee.
+                // Discard it on the first revision. If the same site keeps
+                // changing, join alternatives to terminate even on cycles.
+                bindings.retain(|&index, inputs| {
+                    if description.bound_inputs.contains_key(&index) {
+                        return true;
                     }
-                }
+                    if revised.insert((file, index)) {
+                        changed = true;
+                        return false;
+                    }
+                    let call = &files[file].calls[index];
+                    let mut written = BoundInputs::default();
+                    written.add(0, file, &call.arguments, call.spread_from);
+                    changed |= inputs.include(written);
+                    true
+                });
                 for (index, args) in std::mem::take(&mut description.bound_inputs) {
-                    changed |= bindings.entry(index).or_default().include(args);
+                    if let Some(old) = bindings.get_mut(&index) {
+                        if *old != args && revised.insert((file, index)) {
+                            *old = args;
+                            changed = true;
+                        } else {
+                            changed |= old.include(args);
+                        }
+                    } else {
+                        bindings.insert(index, args);
+                        changed = true;
+                    }
                 }
             }
             if !changed {

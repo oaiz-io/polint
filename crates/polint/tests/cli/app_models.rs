@@ -4927,6 +4927,134 @@ export function make(f,v){return useCallback(f.bind(null,v),[])}"#,
 }
 
 #[test]
+fn mixed_binds_and_array_like_getters_preserve_mutation_effects() {
+    for effect in [
+        "function make(b){return b?noop.bind(null,other):Reflect.set} make(false)(a,0,fresh)",
+        "function make(b){return b?noop.bind(null,other):Reflect.apply.bind(null,Array.prototype.reverse)} make(false)(a,[])",
+        "Array.from({get 0(){return a},length:1})[0].reverse()",
+        "Array.from(Object.create({get 0(){return a},length:1}))[0].reverse()",
+        "let k=0; Array.from({get [k](){return a},length:1})[0].reverse()",
+    ] {
+        for jsx in [false, true] {
+            let body = format!("const a=[old,fresh]; {effect}; a[0]()");
+            let body = if jsx {
+                format!("return <button onClick={{()=>{{{body}}}}}/>")
+            } else {
+                body
+            };
+            let calls = edges(
+                &format!(
+                    "function old(){{}} function fresh(){{}} function noop(){{}} function other(){{}} export function App(){{{body}}}"
+                ),
+                &[],
+            );
+            assert!(
+                calls.iter().any(|c| c == "old Conservative PointsTo"),
+                "{body} {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|c| c.starts_with("old Exact")),
+                "{body} {calls:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forwarded_calls_use_the_captured_callback_and_discard_superseded_inputs() {
+    for (signature, body) in [
+        (
+            "f",
+            "const run=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);run.call(null,visit)",
+        ),
+        (
+            "f",
+            "const run=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);run.apply(null,[visit])",
+        ),
+        (
+            "f",
+            "const run=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);Reflect.apply(run,null,[visit])",
+        ),
+        (
+            "f",
+            "const run=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);[visit].forEach(run)",
+        ),
+        (
+            "f",
+            "const run=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);setTimeout(run,0,visit)",
+        ),
+        (
+            "f",
+            "const run=useCallback(pick.bind(null,dispatch),[]);run(dispatch.bind(null,visit))(visit.bind(null,0))",
+        ),
+        (
+            "key,f",
+            "useCallback(dispatch.bind(null,1),[])(visit.bind(null,0),visit)",
+        ),
+    ] {
+        let report = check_report(
+            &format!(
+                r#"import {{useCallback}} from "react";
+function guard(x){{}} function visit(x){{}} function pick(f){{return f}}
+function dispatch({signature}){{const token=5;guard(token);f(token)}}
+export function App(){{{body}}}"#
+            ),
+            &[],
+            HOOK_ARGUMENT_RULE,
+        );
+        let rows = diagnostics_for_rule(&report, "local/boundary");
+        let messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == 3)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages, ["visit Unknown"], "{body}: {rows:?}");
+    }
+}
+
+#[test]
+fn hook_alternatives_and_computed_getters_select_the_actual_callback() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+import {save} from "pkg";
+function guard(x){} function visit(x){} function other(x){} function pick(f){return f}
+function send(f){const token=5;guard(token);f(token)}
+export function App(flag){
+    const token=5;
+    const hook=flag?pick.bind(null,other):useCallback;
+    const cb=hook(visit.bind(null,0),[]);
+    const F=Function.prototype;
+    const apply=F.apply.bind(F.call.bind(useCallback));
+    let k=1;
+    const a=apply(null,Object.create({0:visit,get [k](){return visit.bind(null,0)},length:2}));
+    const b=apply(null,{0:visit,get 1(){return visit.bind(null,0)},length:2});
+    guard(token);
+    cb(token);
+    a(token);
+    b(token);
+    useCallback(send.bind(null,save),[])(visit);
+}"#,
+        &[],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in [4, 15, 16, 17] {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = match line {
+            4 => &["pkg#save Covered", "pkg#save flow"],
+            15 => &["other Covered", "other flow", "visit Unknown"],
+            _ => &["visit Unknown"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
 fn captured_dispatchers_can_reveal_more_bound_calls() {
     let report = check_report(
         r#"import {useCallback} from "react";

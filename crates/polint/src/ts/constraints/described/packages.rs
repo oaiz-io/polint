@@ -464,20 +464,37 @@ impl Solve<'_> {
                 }
                 // A getter supplies its return value, not the function
                 // object stored in the accessor slot.
-                if let Some(slot) = getter.and_then(|&field| self.slots.get(&(token, field))) {
-                    sources.extend(self.getter_results(*slot));
+                let keyed_getter = self.accessors.get(&self.keyed);
+                let mut has_getter = false;
+                for field in [getter, keyed_getter].into_iter().flatten() {
+                    if let Some(&slot) = self.slots.get(&(token, *field)) {
+                        has_getter = true;
+                        sources.extend(self.getter_results(slot));
+                    }
                 }
-                if let Some((&slot, field)) = position
-                    .filter(|_| !self.rewritten_objects[token as usize])
-                    .and_then(|field| self.slots.get(&(token, field)))
-                    .map(|slot| (slot, key))
-                    .or_else(|| {
-                        self.slots
-                            .get(&(token, self.elements))
-                            .map(|slot| (slot, "$elements"))
-                    })
+                // A getter on an array-like object does not move its other
+                // numeric fields. A rewritten array can still be reordered.
+                let array = self
+                    .fields
+                    .get("$array")
+                    .is_some_and(|&field| self.stored.contains(&(token, field)));
+                let indexed = position.and_then(|field| self.slots.get(&(token, field)));
+                if let Some(&slot) = indexed {
+                    captures.insert(Capture::Field(self.tokens[token as usize], key));
+                    sources.push(slot);
+                }
+                if (array || !has_getter)
+                    && (indexed.is_none() || self.rewritten_objects[token as usize])
+                    && let Some(&slot) = self.slots.get(&(token, self.elements))
                 {
-                    captures.insert(Capture::Field(self.tokens[token as usize], field));
+                    captures.insert(Capture::Field(self.tokens[token as usize], "$elements"));
+                    sources.push(slot);
+                }
+                if let Some(&slot) = self.slots.get(&(token, self.keyed)) {
+                    captures.insert(Capture::Field(
+                        self.tokens[token as usize],
+                        super::super::KEYED_MEMBER,
+                    ));
                     sources.push(slot);
                 }
                 if position.is_none_or(|field| self.may_inherit(token, field)) {

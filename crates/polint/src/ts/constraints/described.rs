@@ -611,6 +611,9 @@ struct Call {
     receiver: Option<usize>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
+    /// Only local function parameters consume the recovered prefix.
+    /// Intrinsic and package alternatives use their own argument mapping.
+    local_inputs: Option<Box<(Vec<usize>, Option<usize>)>>,
     /// The functions the call runs a copy of, each with its copy.
     copies: Vec<(Tok, Tok)>,
 }
@@ -1461,6 +1464,7 @@ impl<'a> Solve<'a> {
                         .collect()
                 };
                 let call = Call {
+                    local_inputs: None,
                     origin: (file, index),
                     copies,
                     result: self.var(file, call.result),
@@ -1741,7 +1745,13 @@ impl<'a> Solve<'a> {
             Some(receiver) => self.edge(receiver, this),
             None => self.add_unknown(this),
         }
-        let bound = call.spread_from.unwrap_or(call.arguments.len());
+        let (arguments, spread_from) = call
+            .local_inputs
+            .as_deref()
+            .map_or((&call.arguments, call.spread_from), |(args, spread)| {
+                (args, *spread)
+            });
+        let bound = spread_from.unwrap_or(arguments.len());
         let rest = self
             .rests
             .contains(&(file, span))
@@ -1750,7 +1760,7 @@ impl<'a> Solve<'a> {
         // parameter, or only `arguments`, which lets it escape. An argument
         // from a spread may fill any parameter from the spread on.
         let past = rest.unwrap_or(self.sink);
-        for (position, &arg) in call.arguments.iter().enumerate() {
+        for (position, &arg) in arguments.iter().enumerate() {
             if position < bound {
                 if position < usize::from(params) {
                     let param = self.var(file as usize, FlowVar::Param(span, position as u8));
@@ -3724,6 +3734,7 @@ impl<'a> Solve<'a> {
     fn bound_calls(&mut self) {
         let mut pending = Vec::new();
         let mut prefixes = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut direct = HashSet::new();
         let mut previous = bindings::Previous::default();
         let sources = self.bound_results.keys().chain(self.bound_links.keys());
         for &source in sources {
@@ -3779,6 +3790,14 @@ impl<'a> Solve<'a> {
             }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;
+                if let Some(source) = binding {
+                    prefixes
+                        .entry(call.origin)
+                        .or_default()
+                        .insert((id, source));
+                } else {
+                    direct.insert(call.origin);
+                }
                 if self.files[file].calls[index].model.is_some() {
                     if bound {
                         self.descriptions[file]
@@ -3788,12 +3807,6 @@ impl<'a> Solve<'a> {
                             .insert(token);
                     }
                     continue;
-                }
-                if let Some(source) = binding {
-                    prefixes
-                        .entry(call.origin)
-                        .or_default()
-                        .insert((id, source));
                 }
                 let paths = self.descriptions[file]
                     .bound_targets
@@ -3806,7 +3819,7 @@ impl<'a> Solve<'a> {
             }
         }
         for (origin, sources) in prefixes {
-            self.collect_bound_inputs(origin, sources, &previous);
+            self.collect_bound_inputs(origin, sources, &previous, direct.contains(&origin));
         }
         // Copies of a closure share one source site. A separate copy
         // can call the same target without going through a wrapper.

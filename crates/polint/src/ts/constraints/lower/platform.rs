@@ -792,7 +792,11 @@ impl Lowerer<'_> {
                 self.store(result, "$elements".into(), FlowVar::Open);
             }
             Some(Operation::ArrayFrom) => {
-                let elements = self.iteration_values(arg(0));
+                // Array.from also accepts array-like objects. Their indexed
+                // getters and computed fields can supply mutation receivers.
+                let elements = self.apply_elements(arg(0));
+                let marker = self.load(arg(0), "$array".into());
+                let elements = self.join(elements, marker);
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,

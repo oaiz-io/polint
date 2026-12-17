@@ -941,18 +941,14 @@ impl FileProjection<'_, '_> {
             let callsite = self.place(format!("platform#{}:{}#{index}", call.site.0, call.site.1));
             let callee = self.var(call.callee, false);
             let receiver = call.receiver.map(|var| self.var(var, false));
-            let arguments = call
-                .arguments
-                .iter()
-                .map(|var| self.var(*var, false))
-                .collect();
+            let (arguments, spread_from) = self.call_arguments(index, call, described);
             let result = self.var(call.result, true);
             self.push(ConstraintKind::CallConstraint {
                 callsite,
                 callee: Some(callee),
                 receiver,
                 arguments,
-                spread_from: call.spread_from,
+                spread_from,
                 result: Some(result),
             });
             return;
@@ -962,32 +958,7 @@ impl FileProjection<'_, '_> {
         }
         let callee = self.var(call.callee, false);
         let receiver = call.receiver.map(|receiver| self.var(receiver, false));
-        let (mut arguments, spread_from) = if let Some(inputs) = described.bound_inputs.get(&index)
-        {
-            let mut arguments = Vec::new();
-            for (position, sources) in inputs.positions.iter().enumerate() {
-                let dst = self.place(format!("bound#{index}#{position}"));
-                for &(file, var) in sources {
-                    if file == self.file_index || file == usize::MAX {
-                        let src = self.var(var, false);
-                        self.push(ConstraintKind::CopyEdge { dst, src });
-                    } else {
-                        let key = self.next_row_key();
-                        self.pending.capture_reads.push(((file, var), dst, key));
-                    }
-                }
-                arguments.push(dst);
-            }
-            (arguments, inputs.spread_from)
-        } else {
-            (
-                call.arguments
-                    .iter()
-                    .map(|argument| self.var(*argument, false))
-                    .collect::<Vec<_>>(),
-                call.spread_from,
-            )
-        };
+        let (mut arguments, spread_from) = self.call_arguments(index, call, described);
         let result = self.var(call.result, true);
         let named = described.named.get(&call.site).copied();
         if named.is_none() {
@@ -1111,6 +1082,40 @@ impl FileProjection<'_, '_> {
                     copy: copy.node,
                 });
             }
+        }
+    }
+
+    /// Both ordinary and modeled invocations can call a bound function.
+    fn call_arguments(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        described: &Described,
+    ) -> (Vec<SemanticNodeId>, Option<usize>) {
+        if let Some(inputs) = described.bound_inputs.get(&index) {
+            let mut arguments = Vec::new();
+            for (position, sources) in inputs.positions.iter().enumerate() {
+                let dst = self.place(format!("bound#{index}#{position}"));
+                for &(file, var) in sources {
+                    if file == self.file_index || file == usize::MAX {
+                        let src = self.var(var, false);
+                        self.push(ConstraintKind::CopyEdge { dst, src });
+                    } else {
+                        let key = self.next_row_key();
+                        self.pending.capture_reads.push(((file, var), dst, key));
+                    }
+                }
+                arguments.push(dst);
+            }
+            (arguments, inputs.spread_from)
+        } else {
+            (
+                call.arguments
+                    .iter()
+                    .map(|argument| self.var(*argument, false))
+                    .collect::<Vec<_>>(),
+                call.spread_from,
+            )
         }
     }
 
