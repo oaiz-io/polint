@@ -705,8 +705,8 @@ mod tests {
     /// to refresh the committed reference:
     ///
     /// ```text
-    /// POLINT_WRITE_STORE_DISABLED_BASELINE=1 cargo test -p polint --lib \
-    ///   eval::baseline::tests::regenerate_committed_store_disabled_baselines --exact
+    /// POLINT_WRITE_STORE_DISABLED_BASELINE=1 cargo test -p polint --lib --features eval \
+    ///   eval::baseline::tests::regenerate_committed_store_disabled_baselines -- --exact
     /// ```
     #[test]
     fn regenerate_committed_store_disabled_baselines() {
