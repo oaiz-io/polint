@@ -171,12 +171,11 @@ impl BaselineScope {
         {
             return false;
         }
-        if let Some(lang) = entry.rule_id.strip_prefix("parser/") {
-            if self.has_rule_telemetry || self.has_provider_telemetry || self.is_rule_filtered {
-                let provider_id = format!("polint.{lang}.syntax");
-                if !self.succeeded_providers.contains(&provider_id) {
-                    return false;
-                }
+        if let Some(provider_id) = parser_syntax_provider_id(&entry.rule_id) {
+            if (self.has_rule_telemetry || self.has_provider_telemetry || self.is_rule_filtered)
+                && !self.succeeded_providers.contains(&provider_id)
+            {
+                return false;
             }
         } else {
             let is_engine_rule = is_non_parser_engine_rule(&entry.rule_id);
@@ -212,6 +211,18 @@ impl BaselineScope {
 
 fn is_non_parser_engine_rule(rule_id: &str) -> bool {
     rule_id.starts_with("polint/") || rule_id.starts_with("internal/")
+}
+
+/// Maps a language parser diagnostic rule id (`parser/<lang>`) to the syntax
+/// provider id that emits it (`polint.<lang>.syntax`, e.g. `parser/go` ->
+/// `polint.go.syntax`, `parser/ts` -> `polint.ts.syntax`).
+///
+/// Any new language frontend that emits `parser/<lang>` diagnostics must follow
+/// this provider naming convention (or extend this mapping) so scoped baseline
+/// updates know whether that parser ran.
+fn parser_syntax_provider_id(rule_id: &str) -> Option<String> {
+    let lang = rule_id.strip_prefix("parser/")?;
+    (!lang.is_empty()).then(|| format!("polint.{lang}.syntax"))
 }
 
 fn baseline_cli_include_set(patterns: &[String]) -> anyhow::Result<Option<GlobSet>> {

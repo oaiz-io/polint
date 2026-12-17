@@ -1016,3 +1016,74 @@ pub(crate) fn syntax_rule(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -
         .assert()
         .success();
 }
+
+#[cfg(unix)]
+#[test]
+fn older_embedded_host_rejecting_timings_degrades_on_ai_friendly_and_explains_upgrade_on_timings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    write_file(
+        &temp.path().join(".polint.toml"),
+        "[workspace]\ninclude = [\"src/**\"]\n",
+    );
+    write_file(&temp.path().join("src/a.ts"), "export const ok = 1;\n");
+
+    let host_script = temp.path().join("fake-old-embedded-host.sh");
+    write_file(
+        &host_script,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--polint-host-manifest" ]; then
+    echo "polint-local-rules: unexpected argument \`--polint-host-manifest\`" >&2
+    exit 2
+  fi
+  if [ "$arg" = "--timings" ]; then
+    echo "polint-local-rules: unexpected argument \`--timings\` for \`check\`" >&2
+    exit 2
+  fi
+done
+cat <<'EOF'
+{"version":2,"tool":{"name":"polint-local-rules","version":"0.6.2"},"diagnostics":[],"summary":{"rules":[{"rule_id":"local/old","planned":true,"capabilities_ok":true,"files_in_scope":1,"diagnostics_emitted":0,"outcome":"analyzed","observed_events":0}],"providers":[],"budgets":[]}}
+EOF
+"#,
+    );
+    let mut perms = fs::metadata(&host_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&host_script, perms).unwrap();
+
+    // Plain JSON succeeds without passing `--timings`.
+    let json = stdout_json(
+        polint_cmd()
+            .current_dir(temp.path())
+            .env("POLINT_DELEGATED_HOST_BIN", &host_script)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(json["summary"]["rules"][0]["rule_id"], "local/old");
+
+    // `--format ai-friendly` transparently retries without `--timings`.
+    polint_cmd()
+        .current_dir(temp.path())
+        .env("POLINT_DELEGATED_HOST_BIN", &host_script)
+        .args(["check", "--format", "ai-friendly", "--fail-on", "none"])
+        .assert()
+        .success();
+    let latest_raw = fs::read_to_string(temp.path().join(".polint/output/latest.json")).unwrap();
+    let latest: serde_json::Value = serde_json::from_str(&latest_raw).unwrap();
+    assert_eq!(latest["summary"]["rules"][0]["rule_id"], "local/old");
+
+    // Explicit `--timings` surfaces an actionable upgrade error instead of a raw flag failure.
+    let assert = polint_cmd()
+        .current_dir(temp.path())
+        .env("POLINT_DELEGATED_HOST_BIN", &host_script)
+        .args(["check", "--timings", "--fail-on", "none"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(
+        stderr.contains("does not support `--timings`") && stderr.contains("thin SDK"),
+        "expected upgrade hint on explicit --timings against old embedded host:\n{stderr}"
+    );
+}

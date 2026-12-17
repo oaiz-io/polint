@@ -53,7 +53,14 @@ because a required capability is unavailable):
 - `polint baseline update` removes only genuinely fixed in-scope entries and
   preserves all out-of-scope entries untouched (including `parser/*` entries whose
   language parser did not run in the active profile and unmatched `polint/*`
-  entries on rule-filtered runs).
+  entries on rule-filtered runs). Unscoped `polint baseline update` (no
+  `--profile`, `--only-rule`, or CLI target paths) evaluates the full configured
+  workspace, so stale entries outside `workspace.include`, inside
+  `workspace.exclude`, or on `<workspace>` can still be pruned.
+- When a rule panics or fails, its baseline entries remain `out_of_scope` rather
+  than `fixed` (under `--only-rule`, this requires a thin-SDK rule host or an
+  embedded rule host built on a current `polint` release that retains
+  `internal/<rule_id>` diagnostics).
 - `polint baseline update` preserves existing YAML comments, blank lines, entry
   ordering, and quote styles for untouched entries when updating standard block
   sequences in `.polint/baseline.yaml` (falling back to canonical rendering only

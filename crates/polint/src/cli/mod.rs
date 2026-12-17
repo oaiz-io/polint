@@ -5324,14 +5324,18 @@ fn run_local_rule_host_binary(
     apply_local_rule_host_env(&mut command, cache_layout);
     let output = command.output().ok()?;
     if !output.status.success() {
-        if !timings_explicit && embedded_host_rejected_timings(host_args, &output.stderr) {
-            let fallback_args = host_args_without_timings(host_args);
-            let mut retry = ProcessCommand::new(binary);
-            retry.current_dir(root).args(&fallback_args);
-            apply_local_rule_host_env(&mut retry, cache_layout);
-            let retry_output = retry.output().ok()?;
-            if retry_output.status.success() {
-                return Some(local_rule_host_report(manifest, &retry_output));
+        if embedded_host_rejected_timings(host_args, &output.stderr) {
+            if !timings_explicit {
+                let fallback_args = host_args_without_timings(host_args);
+                let mut retry = ProcessCommand::new(binary);
+                retry.current_dir(root).args(&fallback_args);
+                apply_local_rule_host_env(&mut retry, cache_layout);
+                let retry_output = retry.output().ok()?;
+                if retry_output.status.success() {
+                    return Some(local_rule_host_report(manifest, &retry_output));
+                }
+            } else {
+                return Some(Err(unsupported_timings_host_error(manifest)));
             }
         }
         // Cargo adds its own process-failure diagnostic when a host exits nonzero.
@@ -5383,12 +5387,16 @@ fn run_local_rule_host_through_cargo(
             let retry_output = run_once(&fallback_args)?;
             return local_rule_host_report(manifest, &retry_output);
         }
-        anyhow::bail!(
-            "local rule host `{}` does not support `--timings` (built against an older `polint` dependency); upgrade `polint` in its Cargo.toml or switch to the thin SDK (`default-features = false, features = [\"sdk\"]`)",
-            manifest.display()
-        );
+        return Err(unsupported_timings_host_error(manifest));
     }
     local_rule_host_report(manifest, &output)
+}
+
+fn unsupported_timings_host_error(manifest: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "local rule host `{}` does not support `--timings` (built against an older `polint` dependency); upgrade `polint` in its Cargo.toml or switch to the thin SDK (`default-features = false, features = [\"sdk\"]`)",
+        manifest.display()
+    )
 }
 
 fn embedded_host_rejected_timings(host_args: &[OsString], stderr: &[u8]) -> bool {
@@ -5396,9 +5404,13 @@ fn embedded_host_rejected_timings(host_args: &[OsString], stderr: &[u8]) -> bool
         return false;
     }
     let stderr = String::from_utf8_lossy(stderr);
-    stderr.contains("unexpected argument '--timings'")
-        || stderr.contains("unknown option '--timings'")
-        || stderr.contains("unknown argument '--timings'")
+    ["`--timings`", "'--timings'", "\"--timings\""]
+        .iter()
+        .any(|flag| {
+            stderr.contains(&format!("unexpected argument {flag}"))
+                || stderr.contains(&format!("unknown option {flag}"))
+                || stderr.contains(&format!("unknown argument {flag}"))
+        })
 }
 
 fn host_args_without_timings(host_args: &[OsString]) -> Vec<OsString> {
@@ -6372,5 +6384,30 @@ mod tests {
                 .is_none(),
             "symlink target must remain untouched"
         );
+    }
+
+    #[test]
+    fn embedded_host_rejected_timings_matches_runner_and_clap_messages() {
+        use super::embedded_host_rejected_timings;
+        use std::ffi::OsString;
+
+        let with_timings = vec![OsString::from("check"), OsString::from("--timings")];
+        let without_timings = vec![OsString::from("check")];
+
+        // Exact format emitted by `polint::runner::parse_check_args`.
+        let runner_stderr = b"polint-local-rules: unexpected argument `--timings` for `check`\n";
+        assert!(embedded_host_rejected_timings(&with_timings, runner_stderr));
+        assert!(!embedded_host_rejected_timings(
+            &without_timings,
+            runner_stderr
+        ));
+
+        // Clap-style single-quoted format.
+        let clap_stderr = b"error: unexpected argument '--timings' found\n";
+        assert!(embedded_host_rejected_timings(&with_timings, clap_stderr));
+
+        // Unrelated failure must not trigger fallback.
+        let other_stderr = b"polint-local-rules: failed to read config\n";
+        assert!(!embedded_host_rejected_timings(&with_timings, other_stderr));
     }
 }
