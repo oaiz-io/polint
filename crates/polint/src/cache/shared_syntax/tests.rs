@@ -649,6 +649,7 @@ fn exclusive_gate_during_file_batch_allows_layer_publication_and_recovers_after_
         provider_id: "go_syntax".into(),
         provider_version: "1".into(),
         schema_version: "1".into(),
+        shard: Some(crate::analysis_api::LayerShard::syntax(0)),
         parameter_digest: digest(DigestKind::ProviderParameters, "params"),
         lifecycle_digest: digest(DigestKind::GoLifecycle, "lifecycle"),
         config_digest: digest(DigestKind::Config, "config"),

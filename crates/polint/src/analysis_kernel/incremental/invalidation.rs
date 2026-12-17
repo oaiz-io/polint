@@ -564,4 +564,53 @@ mod tests {
     fn dependency_index_schema_constant_matches_expected_value() {
         assert_eq!(DEPENDENCY_INDEX_SCHEMA, "polint-dependency-index-1");
     }
+
+    #[test]
+    fn sharded_syntax_invalidation_only_affects_the_changed_bucket() {
+        use crate::analysis_api::LayerShard;
+
+        let source_a = CacheNode::Input("src/a.ts".to_string());
+        let source_b = CacheNode::Input("src/b.ts".to_string());
+        let shard_0 = CacheNode::Layer(
+            layer("polint.ts.syntax", "a", None).with_shard(Some(LayerShard::syntax(0))),
+        );
+        let shard_1 = CacheNode::Layer(
+            layer("polint.ts.syntax", "b", None).with_shard(Some(LayerShard::syntax(1))),
+        );
+        let index = DependencyIndex::from_edges(vec![
+            edge(
+                shard_0.clone(),
+                source_a.clone(),
+                DependencyKind::SourceText,
+                ShapeKind::Content,
+            ),
+            edge(
+                shard_1.clone(),
+                source_b,
+                DependencyKind::SourceText,
+                ShapeKind::Content,
+            ),
+        ]);
+
+        let plan = InvalidationPlan::from_change_set(
+            &index,
+            &change(
+                source_a,
+                ChangeKind::ContentOnly,
+                digest(DigestKind::SourceText, "a"),
+            ),
+        );
+
+        assert!(matches!(
+            plan.action_for(&shard_0),
+            Some(InvalidationAction::Verify(
+                _,
+                VerifyReason::SourceContentChanged
+            ))
+        ));
+        assert!(matches!(
+            plan.action_for(&shard_1),
+            Some(InvalidationAction::Reuse(_))
+        ));
+    }
 }

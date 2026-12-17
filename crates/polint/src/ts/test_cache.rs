@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis_api::{
     AnalysisCache, Digest, DigestKind, FileCacheKeyParts, FileCacheReadOutcome,
-    FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
-    LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
+    FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCachePrecision,
+    LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,10 @@ impl FsAnalysisCache {
 }
 
 impl AnalysisCache for FsAnalysisCache {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
         if !self.enabled {
             return FileCacheReadOutcome {
@@ -244,19 +248,6 @@ struct LayerManifest {
     payload_digest: Digest,
 }
 
-#[derive(Serialize)]
-struct LayerKeySerializable<'a> {
-    layer_kind: &'a str,
-    provider_id: &'a str,
-    provider_version: &'a str,
-    schema_version: &'a str,
-    parameter_digest: &'a Digest,
-    lifecycle_digest: &'a Digest,
-    config_digest: &'a Digest,
-    toolchain_digest: &'a Digest,
-    input_digests: &'a [Digest],
-}
-
 fn file_stable_id(key: &FileCacheKeyParts) -> String {
     let file_hash = stable_hash(&[key.relative_path.as_str(), key.content_hash.as_str()]);
     stable_hash(&[
@@ -271,23 +262,7 @@ fn file_stable_id(key: &FileCacheKeyParts) -> String {
 }
 
 fn layer_key_hash(key: &LayerCacheKeyParts) -> String {
-    let layer_kind = match key.layer_kind {
-        LayerCacheKind::GoSyntax => "go_syntax",
-        LayerCacheKind::TsSyntax => "ts_syntax",
-    };
-    let serializable = LayerKeySerializable {
-        layer_kind,
-        provider_id: &key.provider_id,
-        provider_version: &key.provider_version,
-        schema_version: &key.schema_version,
-        parameter_digest: &key.parameter_digest,
-        lifecycle_digest: &key.lifecycle_digest,
-        config_digest: &key.config_digest,
-        toolchain_digest: &key.toolchain_digest,
-        input_digests: &key.input_digests,
-    };
-    let json = serde_json::to_string(&serializable).expect("layer key serializes");
-    stable_hash(&[json.as_str()])
+    key.streaming_sha256_hex()
 }
 
 enum ReadBytes {

@@ -213,11 +213,11 @@ fn layer_name(key: &LayerKey) -> Option<String> {
             .input_digests
             .iter()
             .any(|input| input.value.len() != 64)
+        || key.shard.as_ref().is_some_and(|shard| !shard.is_valid())
     {
         return None;
     }
-    let bytes = crate::bin_codec::to_vec(key).ok()?;
-    Some(format!("{:x}.bin", Sha256::digest(bytes)))
+    Some(format!("{}.bin", key.streaming_sha256_hex()))
 }
 
 fn file_name(key: &FileCacheKeyParts) -> Option<String> {
@@ -312,6 +312,31 @@ impl SharedSyntax {
         Box::new(SharedFiles(self.batch("analysis")))
     }
 
+    pub(super) fn layer_batch(&self) -> SharedLayers<'_> {
+        SharedLayers(self.batch("layers"))
+    }
+
+    pub(super) fn read_layer(
+        &self,
+        key: &LayerKey,
+        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+    ) -> LayerCacheReadOutcome {
+        self.layer_batch().read_layer(key, validate)
+    }
+
+    pub(super) fn write_layer(
+        &self,
+        key: &LayerKey,
+        output: &Digest,
+        payload: &[u8],
+    ) -> LayerCacheWriteStatus {
+        self.layer_batch().write_layer(key, output, payload)
+    }
+}
+
+pub(super) struct SharedLayers<'a>(Option<Batch<'a>>);
+
+impl SharedLayers<'_> {
     pub(super) fn read_layer(
         &self,
         key: &LayerKey,
@@ -327,7 +352,8 @@ impl SharedSyntax {
             return miss;
         };
         let Some((bytes, Some(output), checksum_hex)) = self
-            .batch("layers")
+            .0
+            .as_ref()
             .and_then(|batch| batch.read(&name, LAYER_LIMIT))
         else {
             return miss;
@@ -362,7 +388,7 @@ impl SharedSyntax {
         payload: &[u8],
     ) -> LayerCacheWriteStatus {
         if let Some(name) = layer_name(key)
-            && let Some(batch) = self.batch("layers")
+            && let Some(batch) = &self.0
             && batch
                 .write(&name, payload, Some(output), LAYER_LIMIT)
                 .is_some()

@@ -1604,22 +1604,20 @@ fn module_topology_output_digest_for_payload(
 }
 
 fn module_graph_output_digest(layer_key: &LayerKey, payload_digest: &Digest) -> Digest {
-    let layer_key_json =
-        serde_json::to_string(layer_key).unwrap_or_else(|_| "unserializable_layer_key".to_string());
+    let layer_key_hash = layer_key.streaming_sha256_hex();
     Digest::from_parts(
         DigestKind::ProviderOutput,
         "module_graph_layer_output",
-        &[&payload_digest.to_string(), &layer_key_json],
+        &[&payload_digest.to_string(), &layer_key_hash],
     )
 }
 
 fn module_topology_output_digest(layer_key: &LayerKey, payload_digest: &Digest) -> Digest {
-    let layer_key_json =
-        serde_json::to_string(layer_key).unwrap_or_else(|_| "unserializable_layer_key".to_string());
+    let layer_key_hash = layer_key.streaming_sha256_hex();
     Digest::from_parts(
         DigestKind::ProviderOutput,
         "module_topology_layer_output",
-        &[&payload_digest.to_string(), &layer_key_json],
+        &[&payload_digest.to_string(), &layer_key_hash],
     )
 }
 
@@ -5564,6 +5562,7 @@ mod module_topology_layer_cache {
             module_digest.clone(),
             symbol_digest.clone(),
         );
+        assert_eq!(key.shard, None);
         let dependencies = module_topology_layer_dependency_edges(
             &first,
             &key,

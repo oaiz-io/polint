@@ -22,12 +22,15 @@ mod symbol_facts;
 mod syntax_facts;
 
 #[cfg(feature = "engine")]
-pub(crate) use cache_api::portable_parser_diagnostics;
-#[cfg(feature = "engine")]
 pub use cache_api::{
     AnalysisCache, DisabledAnalysisCache, FileCacheBatch, FileCacheKeyParts, FileCacheReadOutcome,
     FileCacheReadStatus, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCacheKind,
     LayerCachePrecision, LayerCacheReadOutcome, LayerCacheReadStatus, LayerCacheWriteStatus,
+};
+#[cfg(feature = "engine")]
+pub(crate) use cache_api::{
+    LayerCacheBatch, LayerShard, SYNTAX_SHARD_COUNT, SYNTAX_SHARD_LAYOUT,
+    is_portable_relative_path, portable_parser_diagnostics, syntax_shard_bucket,
 };
 #[cfg(feature = "engine")]
 pub use callable_names::{

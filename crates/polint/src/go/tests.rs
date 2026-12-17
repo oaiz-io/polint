@@ -467,7 +467,15 @@ fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
         true,
     ));
 
-    // Cold run populates both the syntax layer and both per-file records.
+    let expected_shards = [
+        crate::analysis_api::syntax_shard_bucket("src/a.go"),
+        crate::analysis_api::syntax_shard_bucket("src/b.go"),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>()
+    .len() as u64;
+
+    // Cold run populates both the syntax shards and both per-file records.
     let mut cold_db = db_for(source_b_v1);
     let cold = analyze_with_plan_options_and_cache_stats(
         &mut cold_db,
@@ -480,13 +488,13 @@ fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
     assert_eq!(cold.diagnostics, baseline_v1.diagnostics);
     assert_eq!(cold.output_digest, baseline_v1.output_digest);
     assert_eq!(snapshot(&cold_db), baseline_v1_facts);
-    assert_eq!(cold.cache_stats.misses, 1);
-    assert_eq!(cold.cache_stats.writes, 1);
+    assert_eq!(cold.cache_stats.misses, expected_shards);
+    assert_eq!(cold.cache_stats.writes, expected_shards);
     assert_eq!(cache.take_counts(), (0, 2, 2));
     let initial_file_records = collect_files(&cache_root.join("analysis"));
     assert_eq!(initial_file_records.len(), 2);
 
-    // Changing config, rule, and plan hits the syntax layer directly.
+    // Changing config, rule, and plan hits the syntax shards directly.
     let mut warm_db = db_for(source_b_v1);
     let warm = analyze_with_plan_options_and_cache_stats(
         &mut warm_db,
@@ -499,7 +507,7 @@ fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
     assert_eq!(warm.diagnostics, baseline_v1.diagnostics);
     assert_eq!(warm.output_digest, baseline_v1.output_digest);
     assert_eq!(snapshot(&warm_db), baseline_v1_facts);
-    assert_eq!(warm.cache_stats.hits, 1);
+    assert_eq!(warm.cache_stats.hits, expected_shards);
     assert_eq!(warm.cache_stats.writes, 0);
     assert_eq!(cache.take_counts(), (0, 0, 0));
 
@@ -517,15 +525,15 @@ fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
     assert_eq!(forced_miss.diagnostics, baseline_v1.diagnostics);
     assert_eq!(forced_miss.output_digest, baseline_v1.output_digest);
     assert_eq!(snapshot(&forced_miss_db), baseline_v1_facts);
-    assert_eq!(forced_miss.cache_stats.misses, 1);
-    assert_eq!(forced_miss.cache_stats.writes, 1);
+    assert_eq!(forced_miss.cache_stats.misses, expected_shards);
+    assert_eq!(forced_miss.cache_stats.writes, expected_shards);
     assert_eq!(cache.take_counts(), (2, 0, 0));
     assert_eq!(
         collect_files(&cache_root.join("analysis")),
         initial_file_records
     );
 
-    // Editing one source file invalidates the layer and only the edited file's record.
+    // Editing one source file invalidates only its shard and per-file record.
     let mut disabled_v2 = db_for(source_b_v2);
     let baseline_v2 = analyze_with_plan_options_and_cache_stats(
         &mut disabled_v2,
@@ -550,9 +558,11 @@ fn go_forced_layer_miss_reuses_per_file_cache_across_config_rule_and_plan_change
     assert_eq!(edited.diagnostics, baseline_v2.diagnostics);
     assert_eq!(edited.output_digest, baseline_v2.output_digest);
     assert_eq!(snapshot(&edited_db), baseline_v2_facts);
+    assert_eq!(edited.cache_stats.hits, expected_shards - 1);
     assert_eq!(edited.cache_stats.misses, 1);
     assert_eq!(edited.cache_stats.writes, 1);
-    assert_eq!(cache.take_counts(), (1, 1, 1));
+    let expected_file_hits = if expected_shards == 1 { 1 } else { 0 };
+    assert_eq!(cache.take_counts(), (expected_file_hits, 1, 1));
     assert_eq!(collect_files(&cache_root.join("analysis")).len(), 3);
 
     fs::remove_dir_all(cache_root).ok();

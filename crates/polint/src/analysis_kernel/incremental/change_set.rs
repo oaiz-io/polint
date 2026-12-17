@@ -90,4 +90,26 @@ mod tests {
 
         assert_eq!(change_set.rows(), &[second, first]);
     }
+
+    #[test]
+    fn from_rows_preserves_distinct_sibling_syntax_shards_in_order() {
+        use crate::analysis_api::LayerShard;
+
+        let shard_a = CacheNode::Layer(layer().with_shard(Some(LayerShard::syntax(1))));
+        let shard_b = CacheNode::Layer(layer().with_shard(Some(LayerShard::syntax(2))));
+        let row_b = ChangeSetRow {
+            node: shard_b,
+            kind: ChangeKind::ContentOnly,
+            digest: digest("b"),
+        };
+        let row_a = ChangeSetRow {
+            node: shard_a,
+            kind: ChangeKind::ContentOnly,
+            digest: digest("a"),
+        };
+
+        let change_set = ChangeSet::from_rows(vec![row_b.clone(), row_a.clone(), row_a.clone()]);
+
+        assert_eq!(change_set.rows(), &[row_a, row_b]);
+    }
 }

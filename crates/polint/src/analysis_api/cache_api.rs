@@ -7,7 +7,83 @@ use crate::analysis_api::digest::Digest;
 use crate::analysis_api::{DigestKind, SourceFile};
 use crate::internal_core::{Diagnostic, Language};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
+
+/// Number of deterministic path-based syntax cache shards per language.
+pub(crate) const SYNTAX_SHARD_COUNT: usize = 32;
+
+/// Versioned layout identifier for deterministic 32-way path sharding of syntax layers.
+pub(crate) const SYNTAX_SHARD_LAYOUT: &str = "syntax-path-sha256-32-v1";
+
+/// Explicit shard identity carried by sharded syntax layer keys.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LayerShard {
+    pub layout: String,
+    pub bucket: u8,
+}
+
+impl LayerShard {
+    pub(crate) fn syntax(bucket: u8) -> Self {
+        debug_assert!((bucket as usize) < SYNTAX_SHARD_COUNT);
+        Self {
+            layout: SYNTAX_SHARD_LAYOUT.to_string(),
+            bucket,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.layout.is_empty()
+            && (self.layout != SYNTAX_SHARD_LAYOUT || (self.bucket as usize) < SYNTAX_SHARD_COUNT)
+    }
+}
+
+pub(crate) fn is_portable_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', ':', '\0', '\u{fffd}'])
+        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+fn normalize_shard_path(relative_path: &str) -> Cow<'_, str> {
+    if is_portable_relative_path(relative_path) {
+        return Cow::Borrowed(relative_path);
+    }
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.starts_with('\\')
+        || relative_path.contains([':', '\0', '\u{fffd}'])
+    {
+        return Cow::Borrowed(relative_path);
+    }
+    let replaced = relative_path.replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return Cow::Borrowed(relative_path),
+            part => segments.push(part),
+        }
+    }
+    if segments.is_empty() {
+        Cow::Borrowed(relative_path)
+    } else {
+        Cow::Owned(segments.join("/"))
+    }
+}
+
+/// Deterministically maps a normalized repo-relative path to one of 32 buckets
+/// using the low 5 bits of a domain-separated SHA-256 digest of the path alone.
+pub(crate) fn syntax_shard_bucket(relative_path: &str) -> u8 {
+    let normalized = normalize_shard_path(relative_path);
+    let mut hasher = Sha256::new();
+    hasher.update((SYNTAX_SHARD_LAYOUT.len() as u64).to_le_bytes());
+    hasher.update(SYNTAX_SHARD_LAYOUT.as_bytes());
+    hasher.update((normalized.len() as u64).to_le_bytes());
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    digest[0] & 0x1f
+}
 
 impl SourceFile {
     pub(crate) fn shared_syntax_hash(&self) -> Option<String> {
@@ -81,6 +157,7 @@ pub struct LayerCacheKeyParts {
     pub provider_id: String,
     pub provider_version: String,
     pub schema_version: String,
+    pub shard: Option<LayerShard>,
     pub parameter_digest: Digest,
     pub lifecycle_digest: Digest,
     pub config_digest: Digest,
@@ -151,6 +228,60 @@ impl LayerCacheKeyParts {
         } else {
             None
         }
+    }
+
+    /// Computes a domain-separated streaming SHA-256 hex digest over every
+    /// field of this syntax layer key, independent of input digest order.
+    #[cfg(test)]
+    pub(crate) fn streaming_sha256_hex(&self) -> String {
+        fn update_str(hasher: &mut Sha256, value: &str) {
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+        fn update_tag_str(hasher: &mut Sha256, tag: &str, value: &str) {
+            update_str(hasher, tag);
+            update_str(hasher, value);
+        }
+        fn update_digest(hasher: &mut Sha256, tag: &str, digest: &Digest) {
+            update_str(hasher, tag);
+            update_str(hasher, digest.kind.as_str());
+            update_str(hasher, &digest.value);
+        }
+
+        let mut hasher = Sha256::new();
+        update_str(&mut hasher, "polint-layer-key-parts-sha256-v1");
+        let layer_kind = match self.layer_kind {
+            LayerCacheKind::GoSyntax => "go_syntax",
+            LayerCacheKind::TsSyntax => "ts_syntax",
+        };
+        update_tag_str(&mut hasher, "layer_kind", layer_kind);
+        update_tag_str(&mut hasher, "provider_id", &self.provider_id);
+        update_tag_str(&mut hasher, "provider_version", &self.provider_version);
+        update_tag_str(&mut hasher, "schema_version", &self.schema_version);
+        update_str(&mut hasher, "shard");
+        match &self.shard {
+            None => hasher.update([0u8]),
+            Some(shard) => {
+                hasher.update([1u8]);
+                update_str(&mut hasher, &shard.layout);
+                hasher.update([shard.bucket]);
+            }
+        }
+        update_digest(&mut hasher, "parameter_digest", &self.parameter_digest);
+        update_digest(&mut hasher, "lifecycle_digest", &self.lifecycle_digest);
+        update_digest(&mut hasher, "config_digest", &self.config_digest);
+        update_digest(&mut hasher, "toolchain_digest", &self.toolchain_digest);
+
+        let mut sorted_inputs: Vec<&Digest> = self.input_digests.iter().collect();
+        sorted_inputs.sort();
+        update_str(&mut hasher, "input_digests");
+        hasher.update((sorted_inputs.len() as u64).to_le_bytes());
+        for digest in sorted_inputs {
+            update_str(&mut hasher, digest.kind.as_str());
+            update_str(&mut hasher, &digest.value);
+        }
+
+        format!("{:x}", hasher.finalize())
     }
 }
 
@@ -245,8 +376,67 @@ impl<C: AnalysisCache + ?Sized> FileCacheBatch for FallbackFileCacheBatch<'_, C>
     }
 }
 
+/// Batch handle for repeated layer cache operations inside a single provider
+/// execution. Implementations may open/verify cache directories once, reuse a
+/// shared handle across parallel shard reads and writes, and reconcile stale
+/// manifests once at batch completion.
+pub trait LayerCacheBatch: Send + Sync {
+    fn read_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+    ) -> LayerCacheReadOutcome;
+
+    fn write_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        output_digest: &Digest,
+        payload_digest: &Digest,
+        precision: LayerCachePrecision,
+        validation: &str,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus, String>;
+
+    fn finish(self: Box<Self>) {}
+}
+
+struct FallbackLayerCacheBatch<'a, C: AnalysisCache + ?Sized>(&'a C);
+
+impl<C: AnalysisCache + ?Sized> LayerCacheBatch for FallbackLayerCacheBatch<'_, C> {
+    fn read_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+    ) -> LayerCacheReadOutcome {
+        self.0.read_layer_json(key, validate)
+    }
+
+    fn write_layer_json(
+        &self,
+        key: &LayerCacheKeyParts,
+        output_digest: &Digest,
+        payload_digest: &Digest,
+        precision: LayerCachePrecision,
+        validation: &str,
+        payload: &[u8],
+    ) -> Result<LayerCacheWriteStatus, String> {
+        self.0.write_layer_json(
+            key,
+            output_digest,
+            payload_digest,
+            precision,
+            validation,
+            payload,
+        )
+    }
+}
+
 /// Object-safe analysis cache used by language frontends.
 pub trait AnalysisCache: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     fn shares_syntax(&self) -> bool {
         false
     }
@@ -256,6 +446,10 @@ pub trait AnalysisCache: Send + Sync {
 
     fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
         Box::new(FallbackFileCacheBatch(self))
+    }
+
+    fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+        Box::new(FallbackLayerCacheBatch(self))
     }
 
     fn read_layer_json(
@@ -282,6 +476,10 @@ pub trait AnalysisCache: Send + Sync {
 pub struct DisabledAnalysisCache;
 
 impl AnalysisCache for DisabledAnalysisCache {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     fn read_file_json(&self, _key: &FileCacheKeyParts) -> FileCacheReadOutcome {
         FileCacheReadOutcome {
             status: FileCacheReadStatus::Disabled,
@@ -350,6 +548,7 @@ mod tests {
             provider_id: "polint.go.syntax".to_string(),
             provider_version: "0.0.0".to_string(),
             schema_version: "go-facts-test".to_string(),
+            shard: Some(LayerShard::syntax(0)),
             parameter_digest: Digest::absent(DigestKind::ProviderParameters, "params"),
             lifecycle_digest: Digest::absent(DigestKind::GoLifecycle, "lifecycle"),
             config_digest: Digest::absent(DigestKind::Config, "config"),
@@ -404,5 +603,52 @@ mod tests {
                 assert!(key.shared_source_digests(true, files.len()).is_none());
             }
         }
+    }
+
+    #[test]
+    fn syntax_shard_bucket_depends_only_on_normalized_relative_path() {
+        // Fixed test vectors pinned against the domain-separated SHA-256 layout.
+        let pinned_vectors: [(&str, u8); 9] = [
+            ("src/a.go", 13),
+            ("src/b.go", 31),
+            ("src/main.go", 23),
+            ("src/broken.go", 14),
+            ("src/app.ts", 0),
+            ("src/b.tsx", 15),
+            ("src/broken.ts", 16),
+            ("internal/service/handler.go", 21),
+            ("apps/web/src/lib/utils.ts", 26),
+        ];
+        for (path, expected_bucket) in pinned_vectors {
+            let bucket = syntax_shard_bucket(path);
+            assert!((bucket as usize) < SYNTAX_SHARD_COUNT);
+            assert_eq!(bucket, expected_bucket, "pinned vector drifted for {path}");
+        }
+
+        // Equivalent relative path spellings map to the identical bucket.
+        assert_eq!(syntax_shard_bucket("./src/main.go"), 23);
+        assert_eq!(syntax_shard_bucket("src\\main.go"), 23);
+        assert_eq!(syntax_shard_bucket("src//./main.go"), 23);
+
+        // Content, absolute checkout root, and FileId never influence bucket choice.
+        let file_a = sample_file(0, "/checkout-one/src/main.go", "src/main.go", "package a\n");
+        let file_b = sample_file(
+            999,
+            "/checkout-two/nested/src/main.go",
+            "src/main.go",
+            "package b\nfunc changed() {}\n",
+        );
+        assert_eq!(
+            syntax_shard_bucket(&file_a.relative_path),
+            syntax_shard_bucket(&file_b.relative_path)
+        );
+
+        // Covers all 32 buckets cleanly across a small deterministic path set.
+        let mut seen = [false; SYNTAX_SHARD_COUNT];
+        for index in 0..256 {
+            let bucket = syntax_shard_bucket(&format!("pkg/file_{index:03}.go")) as usize;
+            seen[bucket] = true;
+        }
+        assert!(seen.iter().all(|present| *present));
     }
 }
