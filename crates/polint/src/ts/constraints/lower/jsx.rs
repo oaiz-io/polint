@@ -85,10 +85,18 @@ impl Lowerer<'_> {
         path: &str,
     ) -> Option<(FlowVar, Option<FlowVar>)> {
         use crate::ts::jsx::Binding;
-        let mut value = match crate::ts::jsx::binding(path, self.scoping, self.nodes, node)? {
-            Binding::Receiver => self.this(),
-            Binding::Local(symbol) => self.local(symbol),
-        };
+        let mut root = None;
+        for binding in crate::ts::jsx::bindings(path, self.scoping, self.nodes, node) {
+            let candidate = match binding {
+                Binding::Receiver => self.this(),
+                Binding::Local(symbol) => self.local(symbol),
+            };
+            root = Some(match root {
+                Some(other) => self.join(other, candidate),
+                None => candidate,
+            });
+        }
+        let mut value = root?;
         let mut receiver = None;
         for name in path.split('.').skip(1) {
             receiver = Some(value);

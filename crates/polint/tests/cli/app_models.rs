@@ -4650,6 +4650,9 @@ fn jsx_factory_lookup_uses_the_runtime_scope_of_each_site() {
         "function Other() {interface React {} return <div>{fresh}</div>}",
         "function Other() {type React=string; return <div>{fresh}</div>}",
         "function Other<React>() {return <div>{fresh}</div>}",
+        "function Other() {const enum React { X } return <div>{fresh}</div>}",
+        "function Other() {const enum React { X } {const enum React { Y } return <div>{fresh}</div>}}",
+        "function Other() {function React():void; return <div>{fresh}</div>}",
         "function Other(x=<div>{fresh}</div>) {const React={createElement(){}}}",
         "const Other=(x=<div>{fresh}</div>)=>{const React={createElement(){}}}",
     ] {
@@ -4676,6 +4679,42 @@ function Other(){interface React {} return <div>{fresh}</div>}
 export function App(){<div>{clean}</div>; Other()}"#,
     );
     assert_eq!(findings, ["unsanitized"]);
+}
+
+#[test]
+fn jsx_factory_lookup_stops_at_runtime_values_and_keeps_erasable_fragment_alternatives() {
+    for binding in ["enum React { X }", "const React={createElement(){}};"] {
+        let source = format!(
+            r#"function first() {{}} function second() {{}}
+const React={{createElement(t,p,cb){{cb()}}}};
+function Other() {{{binding} return <div>{{second}}</div>}}
+export function App(){{<div>{{first}}</div>; Other()}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|c| c == "first Exact PointsTo"),
+            "{binding} {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("second ")),
+            "{binding} {calls:?}"
+        );
+    }
+
+    let source = r#"/** @jsx h */
+/** @jsxFrag F */
+import {save} from "pkg";
+function localGuard() {} function fresh() {}
+function h(tag){tag();save()}
+const F=fresh;
+function Other(){const enum F { X } return <></>}
+export function App(){h(localGuard); Other()}"#;
+    assert_uncertain_handler_guards(source, 5..=5);
+    let calls = edges(source, &[]);
+    assert!(
+        calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+        "{calls:?}"
+    );
 }
 
 #[test]

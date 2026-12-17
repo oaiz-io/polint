@@ -710,13 +710,13 @@ impl TsMirLowering {
             local_factory: &|node| {
                 parsed.fully_parsed
                     && jsx.factories.iter().any(|path| {
-                        crate::ts::jsx::binding(
+                        !crate::ts::jsx::bindings(
                             path,
                             semantic.scoping(),
                             semantic.nodes(),
                             node.get(),
                         )
-                        .is_some()
+                        .is_empty()
                     })
             },
         };

@@ -298,6 +298,11 @@ or after the JSX itself. TypeScript reads leading comments only.
 A factory such as `this.make` uses the enclosing receiver. Lookup skips
 type-only names. A default parameter can use an outer factory even if
 the function body declares a local factory with the same name.
+TypeScript can erase a `const enum` that shadows a factory or fragment
+name. The graph keeps both bindings because the build can also preserve
+the enum. An ordinary enum or local variable still shadows the outer name.
+For namespace declarations alone, lookup conservatively keeps an outer
+candidate because the namespace may contain only erased declarations.
 
 Ordinary indentation between lines is ignored and a space on the same
 line is a text child. Unicode whitespace and character references can

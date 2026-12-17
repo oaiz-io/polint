@@ -125,19 +125,20 @@ pub(super) enum Binding {
     Local(oxc_semantic::SymbolId),
 }
 
-pub(super) fn binding(
+pub(super) fn bindings(
     path: &str,
     scoping: &oxc_semantic::Scoping,
     nodes: &oxc_semantic::AstNodes<'_>,
     node: oxc_semantic::NodeId,
-) -> Option<Binding> {
+) -> Vec<Binding> {
     use oxc_ast::AstKind;
     use oxc_span::GetSpan;
 
-    let name = path.split('.').next()?;
+    let name = path.split_once('.').map_or(path, |(root, _)| root);
     if name == "this" {
-        return Some(Binding::Receiver);
+        return vec![Binding::Receiver];
     }
+    let mut bindings = Vec::new();
     let site = nodes.get_node(node);
     // The transform inserts a value reference. Type declarations have no
     // runtime binding, and parameter defaults run outside the body scope.
@@ -164,9 +165,25 @@ pub(super) fn binding(
             }
             _ => false,
         };
-        if !hidden {
-            return Some(Binding::Local(symbol));
+        if hidden {
+            continue;
+        }
+        bindings.push(Binding::Local(symbol));
+        // TypeScript can erase const enums and namespaces containing only
+        // such enums. Oxc counts both as values even without preservation.
+        // Keep the outer candidate too unless a runtime binding stops lookup.
+        let may_disappear = flags.is_const_enum()
+            || ((flags.is_value_module() || flags.is_function())
+                && scoping
+                    .symbol_declarations(symbol)
+                    .all(|id| match nodes.kind(id) {
+                        AstKind::TSModuleDeclaration(_) => true,
+                        AstKind::Function(f) => f.body.is_none(),
+                        _ => false,
+                    }));
+        if !may_disappear {
+            break;
         }
     }
-    None
+    bindings
 }
