@@ -15653,3 +15653,71 @@ fn scaffolded_pack_supports_direct_cargo_test_release_and_release_polint_check()
         "generated public-SDK rule must emit real diagnostic through release polint check: {report}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn polint_test_real_thin_sdk_pack_builds_once_across_multiple_fixtures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_polint_test_rule_repo(root, "design token");
+
+    // Add two more fixtures alongside `basic` (a clean case and a failing expectation case).
+    write_file(
+        &root.join(".polint/tests/rules/no_raw_colors/clean/polint-test.toml"),
+        "rule = \"local/no-raw-colors\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/no_raw_colors/clean/src/ok.ts"),
+        "export const color = \"var(--brand)\";\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/no_raw_colors/mismatch/polint-test.toml"),
+        "rule = \"local/no-raw-colors\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/no-raw-colors\"\nfile = \"src/example.ts\"\nseverity = \"error\"\nmessage_contains = \"does not match\"\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/no_raw_colors/mismatch/src/example.ts"),
+        "export const color = \"#ff0000\";\n",
+    );
+
+    let tools = tempfile::tempdir().unwrap();
+    let rec_log = tools.path().join("cargo-invocations");
+    let rec_cargo = tools.path().join("recording-cargo");
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    write_file(
+        &rec_cargo,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"-V\" ]; then echo \"$*\" >> {}; fi\n\
+             exec {real_cargo} \"$@\"\n",
+            rec_log.display()
+        ),
+    );
+    fs::set_permissions(&rec_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stdout = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CARGO", &rec_cargo)
+            .args(["test", "--format", "json"])
+            .assert()
+            .failure(),
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("stdout was not test JSON: {error}\n{stdout}"));
+    assert_eq!(report["summary"]["total"], 3, "{stdout}");
+    assert_eq!(report["summary"]["passed"], 2, "{stdout}");
+    assert_eq!(report["summary"]["failed"], 1, "{stdout}");
+    assert_rule_test_json_is_public(&stdout, root);
+
+    let recorded = fs::read_to_string(&rec_log).expect("cargo invocations recorded");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "real thin-SDK pack across 3 fixtures must perform exactly 1 Cargo build: {lines:?}"
+    );
+    assert!(lines[0].starts_with("build "), "{lines:?}");
+}

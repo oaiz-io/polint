@@ -5,7 +5,8 @@ use crate::diagnostics::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -191,10 +192,31 @@ pub(crate) fn discover_cases(
 
 pub(crate) fn run_rule_tests(root: &Path, options: RuleTestOptions) -> Result<RuleTestReport> {
     let cases = discover_cases(root, options.rule.as_deref(), options.case.as_deref())?;
-    let mut results = Vec::new();
-    for case in cases {
-        results.push(run_case(root, &case, &options)?);
+    if cases.is_empty() {
+        return Ok(RuleTestReport::new(
+            "polint",
+            env!("CARGO_PKG_VERSION"),
+            Vec::new(),
+        ));
     }
+    if options.rule_host_manifests.is_empty() {
+        let results = cases
+            .iter()
+            .map(|case| failed_case(case, Vec::new(), "no repo-local rule hosts were discovered"))
+            .collect();
+        return Ok(RuleTestReport::new(
+            "polint",
+            env!("CARGO_PKG_VERSION"),
+            results,
+        ));
+    }
+
+    let host_cache = CacheLayout::for_repo(root);
+    let results = if manifests_have_colliding_package_names(&options.rule_host_manifests) {
+        run_cases_per_manifest_serialized(root, &cases, &options, &host_cache)?
+    } else {
+        run_cases_with_shared_prepared_hosts(root, &cases, &options, &host_cache)?
+    };
     Ok(RuleTestReport::new(
         "polint",
         env!("CARGO_PKG_VERSION"),
@@ -249,42 +271,295 @@ pub(crate) fn render_rule_test_human(report: &RuleTestReport) -> String {
     out
 }
 
-fn run_case(
+/// Compatibility key identifying a rule-host build decision shared across
+/// fixtures within one `polint test` invocation.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HostGroupKey {
+    canonical_manifest: PathBuf,
+    canonical_root: PathBuf,
+    canonical_target_dir: PathBuf,
+    profile: String,
+    cargo: String,
+    toolchain: Option<String>,
+}
+
+fn host_group_key(root: &Path, manifest: &Path, host_cache: &CacheLayout) -> HostGroupKey {
+    let canonical_manifest = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target_dir = host_cache.rules_target_dir();
+    let canonical_target_dir = fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    let profile = crate::cache::rules_store::LocalRuleHostProfile::from_env().name();
+    let cargo = std::env::var("POLINT_CARGO")
+        .or_else(|_| std::env::var("CARGO"))
+        .unwrap_or_else(|_| "cargo".to_string());
+    let toolchain = std::env::var("POLINT_RULES_TOOLCHAIN")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    HostGroupKey {
+        canonical_manifest,
+        canonical_root,
+        canonical_target_dir,
+        profile,
+        cargo,
+        toolchain,
+    }
+}
+
+/// Whether two distinct manifests in the same rules target directory declare
+/// the same Cargo package name and therefore would clobber each other's output
+/// binary if built up front together.
+fn manifests_have_colliding_package_names(manifests: &[PathBuf]) -> bool {
+    let mut seen_packages: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for manifest in manifests {
+        if crate::cli::is_delegated_host_binary(manifest) {
+            continue;
+        }
+        let canonical = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
+        if let Some(package) = crate::cache::rules_budget::manifest_package_name(manifest)
+            && let Some(existing) = seen_packages.insert(package, canonical.clone())
+            && existing != canonical
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct PreparedTestHost {
+    binary: Option<PathBuf>,
+    through_cargo: bool,
+    cargo: String,
+    cargo_env: Option<Vec<(OsString, OsString)>>,
+    is_thin_sdk: bool,
+    protocol_error: Option<String>,
+}
+
+fn prepare_test_host(root: &Path, manifest: &Path, host_cache: &CacheLayout) -> PreparedTestHost {
+    let resolved = crate::cli::resolve_local_rule_host(root, manifest, host_cache, false);
+    let mut cargo_env = None;
+    let mut is_thin_sdk = false;
+    let mut protocol_error = None;
+
+    if let Some(binary) = resolved.binary.as_deref() {
+        if resolved.through_cargo {
+            cargo_env = crate::cli::capture_cargo_run_environment(root, manifest, host_cache);
+        }
+        if !resolved.through_cargo || cargo_env.is_some() {
+            match crate::cli::probe_rule_host_thin_sdk(
+                root,
+                binary,
+                host_cache,
+                cargo_env.as_deref(),
+            ) {
+                Ok(thin) => is_thin_sdk = thin,
+                Err(error) => protocol_error = Some(error.to_string()),
+            }
+        }
+    }
+
+    PreparedTestHost {
+        binary: resolved.binary,
+        through_cargo: resolved.through_cargo,
+        cargo: resolved.cargo,
+        cargo_env,
+        is_thin_sdk,
+        protocol_error,
+    }
+}
+
+fn run_cases_with_shared_prepared_hosts(
     root: &Path,
-    case: &RuleTestCase,
+    cases: &[RuleTestCase],
     options: &RuleTestOptions,
-) -> Result<RuleTestCaseResult> {
-    if options.rule_host_manifests.is_empty() {
-        return Ok(failed_case(
+    host_cache: &CacheLayout,
+) -> Result<Vec<RuleTestCaseResult>> {
+    let rules_target_dir = host_cache.rules_target_dir();
+    let mut leases = Vec::new();
+    let mut seen_lease_manifests = BTreeSet::new();
+    let mut any_non_delegated = false;
+
+    for manifest in &options.rule_host_manifests {
+        if crate::cli::is_delegated_host_binary(manifest) {
+            continue;
+        }
+        any_non_delegated = true;
+        let canonical = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
+        if seen_lease_manifests.insert(canonical)
+            && let Some(lease) =
+                crate::cache::rules_budget::HostLease::acquire(&rules_target_dir, manifest)
+        {
+            leases.push(lease);
+        }
+    }
+
+    let target_lock = if any_non_delegated {
+        crate::cache::rules_store::TargetLock::acquire(&rules_target_dir)
+    } else {
+        None
+    };
+
+    let mut prepared_by_group: BTreeMap<HostGroupKey, PreparedTestHost> = BTreeMap::new();
+    for manifest in &options.rule_host_manifests {
+        let key = host_group_key(root, manifest, host_cache);
+        prepared_by_group
+            .entry(key)
+            .or_insert_with(|| prepare_test_host(root, manifest, host_cache));
+    }
+
+    let mut results = Vec::with_capacity(cases.len());
+    for case in cases {
+        let temp = tempfile::tempdir().context("failed to create rule test temp repo")?;
+        copy_fixture_tree(&case.dir, temp.path())?;
+        ensure_case_config(temp.path(), &case.manifest)?;
+
+        let mut diagnostics = Vec::new();
+        let mut failed_error = None;
+        for manifest in &options.rule_host_manifests {
+            let key = host_group_key(root, manifest, host_cache);
+            let Some(prepared) = prepared_by_group.get(&key) else {
+                continue;
+            };
+            match run_prepared_host_for_fixture(
+                temp.path(),
+                manifest,
+                prepared,
+                &case.rule,
+                options.no_cache,
+                host_cache,
+            ) {
+                Ok(mut observed) => diagnostics.append(&mut observed),
+                Err(error) => {
+                    failed_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        results.push(finalize_case_result(
             case,
-            Vec::new(),
-            "no repo-local rule hosts were discovered",
+            diagnostics,
+            failed_error,
+            temp,
+            options.keep_temp,
         ));
     }
 
-    let temp = tempfile::tempdir().context("failed to create rule test temp repo")?;
-    copy_fixture_tree(&case.dir, temp.path())?;
-    ensure_case_config(temp.path(), &case.manifest)?;
+    drop(target_lock);
+    if !leases.is_empty()
+        && let Some(budget) = crate::cache::rules_budget::rules_target_budget()
+    {
+        let _ = crate::cache::rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
+    }
+    drop(leases);
 
-    let mut diagnostics = Vec::new();
+    Ok(results)
+}
+
+fn run_cases_per_manifest_serialized(
+    root: &Path,
+    cases: &[RuleTestCase],
+    options: &RuleTestOptions,
+    host_cache: &CacheLayout,
+) -> Result<Vec<RuleTestCaseResult>> {
+    struct ActiveCase<'a> {
+        case: &'a RuleTestCase,
+        temp: tempfile::TempDir,
+        diagnostics: Vec<Diagnostic>,
+        failed_error: Option<String>,
+    }
+
+    let mut active_cases = Vec::with_capacity(cases.len());
+    for case in cases {
+        let temp = tempfile::tempdir().context("failed to create rule test temp repo")?;
+        copy_fixture_tree(&case.dir, temp.path())?;
+        ensure_case_config(temp.path(), &case.manifest)?;
+        active_cases.push(ActiveCase {
+            case,
+            temp,
+            diagnostics: Vec::new(),
+            failed_error: None,
+        });
+    }
+
+    let rules_target_dir = host_cache.rules_target_dir();
     for manifest in &options.rule_host_manifests {
-        match run_rule_host_check(root, temp.path(), manifest, &case.rule, options.no_cache) {
-            Ok(mut observed) => diagnostics.append(&mut observed),
-            Err(error) => {
-                let mut result = failed_case(
-                    case,
-                    normalize_diagnostics(&diagnostics),
-                    "local rule host check failed",
-                );
-                result.failures.push(RuleTestFailure {
-                    message: error.to_string(),
-                });
-                if options.keep_temp {
-                    result.kept_temp_path = Some(temp.keep());
-                }
-                return Ok(result);
+        let delegated = crate::cli::is_delegated_host_binary(manifest);
+        let lease = if delegated {
+            None
+        } else {
+            crate::cache::rules_budget::HostLease::acquire(&rules_target_dir, manifest)
+        };
+        let target_lock = if delegated {
+            None
+        } else {
+            crate::cache::rules_store::TargetLock::acquire(&rules_target_dir)
+        };
+        let prepared = prepare_test_host(root, manifest, host_cache);
+
+        for active in &mut active_cases {
+            if active.failed_error.is_some() {
+                continue;
+            }
+            match run_prepared_host_for_fixture(
+                active.temp.path(),
+                manifest,
+                &prepared,
+                &active.case.rule,
+                options.no_cache,
+                host_cache,
+            ) {
+                Ok(mut observed) => active.diagnostics.append(&mut observed),
+                Err(error) => active.failed_error = Some(error.to_string()),
             }
         }
+
+        drop(target_lock);
+        if lease.is_some()
+            && let Some(budget) = crate::cache::rules_budget::rules_target_budget()
+        {
+            let _ = crate::cache::rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
+        }
+        drop(lease);
+    }
+
+    Ok(active_cases
+        .into_iter()
+        .map(|active| {
+            finalize_case_result(
+                active.case,
+                active.diagnostics,
+                active.failed_error,
+                active.temp,
+                options.keep_temp,
+            )
+        })
+        .collect())
+}
+
+fn finalize_case_result(
+    case: &RuleTestCase,
+    diagnostics: Vec<Diagnostic>,
+    failed_error: Option<String>,
+    temp: tempfile::TempDir,
+    keep_temp: bool,
+) -> RuleTestCaseResult {
+    if let Some(error_message) = failed_error {
+        let mut result = failed_case(
+            case,
+            normalize_diagnostics(&diagnostics),
+            "local rule host check failed",
+        );
+        result.failures.push(RuleTestFailure {
+            message: error_message,
+        });
+        if keep_temp {
+            result.kept_temp_path = Some(temp.keep());
+        }
+        return result;
     }
 
     let observed = normalize_diagnostics(&diagnostics);
@@ -304,10 +579,10 @@ fn run_case(
         failures: std::mem::take(&mut failures),
         kept_temp_path: None,
     };
-    if options.keep_temp {
+    if keep_temp {
         result.kept_temp_path = Some(temp.keep());
     }
-    Ok(result)
+    result
 }
 
 fn failed_case(
@@ -328,22 +603,141 @@ fn failed_case(
     }
 }
 
-fn run_rule_host_check(
-    root: &Path,
+fn run_prepared_host_for_fixture(
     temp_root: &Path,
     manifest: &Path,
+    prepared: &PreparedTestHost,
     rule_id: &str,
     no_cache: bool,
+    host_cache: &CacheLayout,
 ) -> Result<Vec<Diagnostic>> {
-    let cargo = std::env::var("POLINT_CARGO")
-        .or_else(|_| std::env::var("CARGO"))
-        .unwrap_or_else(|_| "cargo".to_string());
+    if let Some(error) = &prepared.protocol_error {
+        anyhow::bail!("{error}");
+    }
     let test_cache = CacheLayout::for_repo(temp_root);
-    let host_cache = CacheLayout::for_repo(root);
-    // Keeps a concurrent check from evicting this host while it builds and runs.
-    let _lease =
-        crate::cache::rules_budget::HostLease::acquire(&host_cache.rules_target_dir(), manifest);
-    let mut command = ProcessCommand::new(&cargo);
+    let fixture_through_cargo = manifest.parent().is_some_and(|rule_pkg_dir| {
+        crate::cache::rules_store::cargo_config_shapes_runtime(rule_pkg_dir, temp_root)
+    });
+
+    if let Some(binary) = prepared.binary.as_deref() {
+        if !prepared.through_cargo && !fixture_through_cargo {
+            let output = if prepared.is_thin_sdk
+                && let Ok(engine_exe) = std::env::current_exe()
+            {
+                let mut command = ProcessCommand::new(engine_exe);
+                apply_fixture_check_command(
+                    &mut command,
+                    temp_root,
+                    rule_id,
+                    no_cache,
+                    &test_cache,
+                    host_cache,
+                );
+                command.env("POLINT_DELEGATED_HOST_BIN", binary);
+                command.output()
+            } else {
+                let mut command = ProcessCommand::new(binary);
+                apply_fixture_check_command(
+                    &mut command,
+                    temp_root,
+                    rule_id,
+                    no_cache,
+                    &test_cache,
+                    host_cache,
+                );
+                command.output()
+            };
+            if let Ok(output) = output {
+                return parse_fixture_host_output(output);
+            }
+        } else if prepared.is_thin_sdk
+            && !fixture_through_cargo
+            && let Some(cargo_env) = prepared.cargo_env.as_deref()
+            && let Ok(engine_exe) = std::env::current_exe()
+        {
+            let mut command = ProcessCommand::new(engine_exe);
+            command
+                .current_dir(temp_root)
+                .env_clear()
+                .envs(cargo_env.iter().map(|(k, v)| (k, v)))
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--only-rule",
+                    rule_id,
+                    "--fail-on",
+                    "none",
+                ]);
+            if no_cache {
+                command.arg("--no-cache");
+            }
+            command
+                .env(POLINT_CACHE_DIR_ENV, test_cache.root())
+                .env("CARGO_TARGET_DIR", host_cache.rules_target_dir())
+                .env("POLINT_DELEGATED_HOST_BIN", binary);
+            crate::jobs::apply_to_command(&mut command);
+            crate::snapshot_protocol::point_host_at_this_engine(&mut command);
+            if let Ok(output) = command.output() {
+                return parse_fixture_host_output(output);
+            }
+        }
+    }
+
+    run_rule_host_through_cargo(
+        temp_root,
+        manifest,
+        &prepared.cargo,
+        rule_id,
+        no_cache,
+        host_cache,
+        &test_cache,
+    )
+}
+
+fn apply_fixture_check_command(
+    command: &mut ProcessCommand,
+    temp_root: &Path,
+    rule_id: &str,
+    no_cache: bool,
+    test_cache: &CacheLayout,
+    host_cache: &CacheLayout,
+) {
+    command.current_dir(temp_root).args([
+        "check",
+        "--format",
+        "json",
+        "--only-rule",
+        rule_id,
+        "--fail-on",
+        "none",
+    ]);
+    if no_cache {
+        command.arg("--no-cache");
+    }
+    command
+        .env(POLINT_CACHE_DIR_ENV, test_cache.root())
+        .env("CARGO_TARGET_DIR", host_cache.rules_target_dir());
+    crate::jobs::apply_to_command(command);
+    crate::snapshot_protocol::point_host_at_this_engine(command);
+    if let Ok(toolchain) = std::env::var("POLINT_RULES_TOOLCHAIN")
+        && !toolchain.is_empty()
+    {
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+}
+
+fn run_rule_host_through_cargo(
+    temp_root: &Path,
+    manifest: &Path,
+    cargo: &str,
+    rule_id: &str,
+    no_cache: bool,
+    host_cache: &CacheLayout,
+    test_cache: &CacheLayout,
+) -> Result<Vec<Diagnostic>> {
+    crate::cache::rules_budget::mark_rules_target_dirty(&host_cache.rules_target_dir());
+    let mut command = ProcessCommand::new(cargo);
     command.current_dir(temp_root).args(["run", "--quiet"]);
     crate::cache::rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
         &mut command,
@@ -379,6 +773,10 @@ fn run_rule_host_check(
     }
 
     let output = command.output().context("failed to run local rule host")?;
+    parse_fixture_host_output(output)
+}
+
+fn parse_fixture_host_output(output: std::process::Output) -> Result<Vec<Diagnostic>> {
     if !output.status.success() {
         anyhow::bail!("local rule host exited unsuccessfully");
     }
