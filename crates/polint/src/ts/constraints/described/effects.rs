@@ -198,6 +198,180 @@ impl Links {
     }
 }
 
+/// Keep the solved effect relation between passes. Ordinary sets, slots
+/// and successor lists only grow, so a change can be replayed without
+/// re-expanding every previously resolved computed read.
+#[derive(Default)]
+pub(super) struct Projections {
+    pub(super) dynamic: Vec<Vec<usize>>,
+    pub(super) aliases: HashMap<usize, Aliases>,
+    visited: HashMap<(usize, usize, bool), TokenSet>,
+    counts: Vec<(usize, usize)>,
+    shapes: Vec<usize>,
+}
+
+fn cardinality(set: &TokenSet) -> usize {
+    match set {
+        TokenSet::Few(tokens) => tokens.len(),
+        TokenSet::Sparse { len, .. } | TokenSet::Bits { len, .. } => *len,
+    }
+}
+
+impl Projections {
+    fn refresh(&mut self, solve: &Solve<'_>, pending: &mut VecDeque<usize>) -> Vec<Read> {
+        let universe = solve.tokens.len();
+        self.dynamic.resize_with(solve.sets.len(), Vec::new);
+        let initial = self.counts.is_empty();
+        self.counts.resize(solve.sets.len(), (0, 0));
+        for (src, (values, edges)) in self.counts.iter_mut().enumerate() {
+            let count = cardinality(&solve.sets[src]);
+            // Old projections gain the receiver's newly stored values.
+            if count != *values {
+                *values = count;
+                for &dst in &self.dynamic[src] {
+                    if self
+                        .aliases
+                        .entry(dst)
+                        .or_default()
+                        .extend(&solve.sets[src], universe)
+                    {
+                        pending.push_back(dst);
+                    }
+                }
+            }
+            // New ordinary copies also carry previously propagated aliases.
+            let added = &solve.successors[src][*edges..];
+            *edges += added.len();
+            if !added.is_empty()
+                && let Some(previous) = self.aliases.remove(&src)
+            {
+                for &dst in added {
+                    if dst != solve.sink
+                        && dst != solve.export
+                        && self
+                            .aliases
+                            .entry(dst)
+                            .or_default()
+                            .extend(&previous.values, universe)
+                    {
+                        pending.push_back(dst);
+                    }
+                }
+                self.aliases.insert(src, previous);
+            }
+        }
+        // A new own slot or new getter/prototype/copy target can change
+        // which sources an old read sees. Every traversed object is in
+        // visited, so subsequent hops are refreshed independently.
+        self.shapes.resize(universe, 0);
+        let mut changed = Vec::new();
+        for (token, slots) in solve.slots_of.iter().enumerate() {
+            let shape = slots.len()
+                + slots
+                    .iter()
+                    .filter(|&&slot| solve.chain_link[slot])
+                    .map(|&slot| cardinality(&solve.sets[slot]))
+                    .sum::<usize>()
+                + solve
+                    .getter_slots
+                    .get(&(token as Tok))
+                    .into_iter()
+                    .flatten()
+                    .map(|&slot| solve.getter_results(slot).count())
+                    .sum::<usize>();
+            if std::mem::replace(&mut self.shapes[token], shape) != shape {
+                changed.push(token as Tok);
+            }
+        }
+        let mut refresh = Vec::new();
+        if !initial && !changed.is_empty() {
+            for (&(dst, field, inherit), seen) in &self.visited {
+                let receivers: Vec<_> = if cardinality(seen) < changed.len() {
+                    seen.iter()
+                        .filter(|t| changed.binary_search(t).is_ok())
+                        .collect()
+                } else {
+                    changed
+                        .iter()
+                        .copied()
+                        .filter(|&t| seen.contains(t))
+                        .collect()
+                };
+                if !receivers.is_empty() {
+                    refresh.push(Read {
+                        dst,
+                        field,
+                        inherit,
+                        receivers,
+                    });
+                }
+            }
+        }
+        refresh
+    }
+}
+
+/// A group of callback targets acts like a single function for mutation
+/// effects. Each argument position has its own union, including rest.
+#[derive(Default)]
+pub(super) struct SetterTargets {
+    result: Option<usize>,
+    receiver: Option<usize>,
+    params: Vec<Option<usize>>,
+    rest: Option<usize>,
+}
+
+impl SetterTargets {
+    fn connect(&mut self, solve: &mut Solve<'_>, functions: &[Tok]) {
+        use super::{FlowVar, Token};
+
+        for &token in functions {
+            let Token::Function(file, span) = solve.tokens[token as usize] else {
+                continue;
+            };
+            let arity = solve.functions.get(&(file, span)).copied().unwrap_or(0);
+            let mut input = |var, join: &mut Option<usize>| {
+                if let Some(&dst) = solve.index.get(&(file as usize, var)) {
+                    let src = *join.get_or_insert_with(|| solve.node(None));
+                    solve.accessor_effects.insert((src, dst));
+                }
+            };
+            input(FlowVar::This(span), &mut self.receiver);
+            input(FlowVar::Rest(span), &mut self.rest);
+            for pos in 0..arity {
+                if self.params.len() == usize::from(pos) {
+                    self.params.push(None);
+                }
+                input(
+                    FlowVar::Param(span, pos),
+                    &mut self.params[usize::from(pos)],
+                );
+            }
+            if let Some(&ret) = solve.index.get(&(file as usize, FlowVar::Return(span))) {
+                let dst = *self.result.get_or_insert_with(|| solve.node(None));
+                solve.accessor_effects.insert((ret, dst));
+            }
+        }
+    }
+
+    fn link(&self, call: &super::Call, edges: &mut BTreeSet<(usize, usize)>) {
+        if let Some(ret) = self.result {
+            edges.insert((ret, call.result));
+        }
+        if let (Some(receiver), Some(this)) = (call.receiver, self.receiver) {
+            edges.insert((receiver, this));
+        }
+        for (pos, param) in self.params.iter().enumerate() {
+            if let Some(param) = *param {
+                edges.extend(call.candidates(pos).iter().map(|&arg| (arg, param)));
+            }
+        }
+        if let Some(rest) = self.rest {
+            edges.extend(call.arguments.iter().map(|&arg| (arg, rest)));
+        }
+    }
+}
+
 impl Solve<'_> {
     /// A runtime can hand nested props or fields of a yielded object to
     /// a mutator. Traverse the heap once across all such inputs, including
@@ -393,8 +567,11 @@ impl Solve<'_> {
         dynamic: &[Vec<usize>],
         aliases: &HashMap<usize, Aliases>,
     ) {
-        use super::{FlowVar, Token};
+        use super::Token;
         let mut visited = HashSet::new();
+        // Reconnect once per pass. New calls can introduce a previously
+        // absent parameter or return variable between passes.
+        let mut previous = std::mem::take(&mut self.setter_targets);
         while let Some(node) = inputs.pop() {
             if !visited.insert(node) {
                 continue;
@@ -416,33 +593,26 @@ impl Solve<'_> {
             let Some(values) = aliases.get(&node) else {
                 continue;
             };
-            for call in &self.calls_by_callee[node] {
-                inputs.push(call.result);
-                for token in values.values.iter() {
-                    let Token::Function(file, span) = self.tokens[token as usize] else {
-                        continue;
-                    };
-                    let var = |v| self.index.get(&(file as usize, v)).copied();
-                    if let Some(ret) = var(FlowVar::Return(span)) {
-                        self.accessor_effects.insert((ret, call.result));
-                    }
-                    if let (Some(receiver), Some(this)) = (call.receiver, var(FlowVar::This(span)))
-                    {
-                        self.accessor_effects.insert((receiver, this));
-                    }
-                    for pos in 0..self.functions.get(&(file, span)).copied().unwrap_or(0) {
-                        if let Some(param) = var(FlowVar::Param(span, pos)) {
-                            self.accessor_effects.extend(
-                                call.candidates(usize::from(pos))
-                                    .iter()
-                                    .map(|&arg| (arg, param)),
-                            );
-                        }
-                    }
-                    if let Some(rest) = var(FlowVar::Rest(span)) {
-                        self.accessor_effects
-                            .extend(call.arguments.iter().map(|&arg| (arg, rest)));
-                    }
+            if self.calls_by_callee[node].is_empty() {
+                continue;
+            }
+            inputs.extend(self.calls_by_callee[node].iter().map(|call| call.result));
+            // Partition by token range so a single additional function
+            // does not prevent sharing the rest of a large set.
+            let functions = values
+                .values
+                .iter()
+                .filter(|&t| matches!(self.tokens[t as usize], Token::Function(..)))
+                .collect::<Vec<_>>();
+            for group in functions.chunk_by(|a, b| a / 256 == b / 256) {
+                if !self.setter_targets.contains_key(group) {
+                    let mut targets = previous.remove(group).unwrap_or_default();
+                    targets.connect(self, group);
+                    self.setter_targets.insert(group.to_vec(), targets);
+                }
+                let targets = &self.setter_targets[group];
+                for call in &self.calls_by_callee[node] {
+                    targets.link(call, &mut self.accessor_effects);
                 }
             }
         }
@@ -532,7 +702,7 @@ impl Solve<'_> {
         visible
     }
 
-    pub(super) fn dynamic_sources(&self) -> (Vec<Vec<usize>>, HashMap<usize, Aliases>) {
+    pub(super) fn dynamic_sources(&self, state: &mut Projections) {
         let mut initial = BTreeMap::<usize, Vec<Tok>>::new();
         let callees = self
             .indexed_reads
@@ -569,14 +739,22 @@ impl Solve<'_> {
             }
         }
         if reads.is_empty() && self.accessor_effects.is_empty() {
-            return (Vec::new(), HashMap::new());
+            return;
         }
-        let mut dynamic = vec![Vec::new(); self.sets.len()];
-        let mut visited = HashMap::<(usize, usize, bool), TokenSet>::new();
-        let mut links = Links::default();
-        let mut aliases = HashMap::<usize, Aliases>::new();
         let mut pending = VecDeque::new();
+        let mut refresh = state.refresh(self, &mut pending);
+        let Projections {
+            dynamic,
+            visited,
+            aliases,
+            ..
+        } = state;
+        let mut links = Links::default();
+        let sorted = dynamic.iter().map(Vec::len).collect::<Vec<_>>();
         for &(src, dst) in &self.accessor_effects {
+            if dynamic[src][..sorted[src]].binary_search(&dst).is_ok() {
+                continue;
+            }
             dynamic[src].push(dst);
             if aliases
                 .entry(dst)
@@ -585,17 +763,33 @@ impl Solve<'_> {
             {
                 pending.push_back(dst);
             }
+            if src != dst
+                && let Some(prior) = aliases.remove(&src)
+            {
+                if aliases
+                    .entry(dst)
+                    .or_default()
+                    .extend(&prior.values, self.tokens.len())
+                {
+                    pending.push_back(dst);
+                }
+                aliases.insert(src, prior);
+            }
         }
         let mut slots = Vec::new();
         let mut delta = Vec::new();
         let mut combined = Vec::new();
         loop {
-            while let Some(read) = reads.pop() {
+            while let Some((read, repeat)) = refresh
+                .pop()
+                .map(|r| (r, true))
+                .or_else(|| reads.pop().map(|r| (r, false)))
+            {
                 let seen = visited
                     .entry((read.dst, read.field, read.inherit))
                     .or_default();
                 for &receiver in &read.receivers {
-                    if seen.insert(receiver, self.tokens.len()) {
+                    if repeat || seen.insert(receiver, self.tokens.len()) {
                         self.effect_slots(receiver, read.field, &mut slots);
                         // An unknown key can select the inherited __proto__
                         // getter. Own-field enumeration skips that accessor.
@@ -670,11 +864,13 @@ impl Solve<'_> {
                 });
             }
         }
-        for reads in &mut dynamic {
+        for (reads, prior) in dynamic.iter_mut().zip(sorted) {
+            if reads.len() == prior {
+                continue;
+            }
             reads.sort_unstable();
             reads.dedup();
         }
-        (dynamic, aliases)
     }
 
     pub(super) fn computed_mutations(
@@ -715,6 +911,119 @@ impl Solve<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_projections_and_aliases_match_a_fresh_solve_after_each_change() {
+        use super::super::{FlowVar, Token};
+
+        let mut solve = Solve::new(&[], &[]);
+        for i in 0..8 {
+            solve.functions.insert((0, (i, i + 1)), 0);
+        }
+        solve.number_tokens();
+        let token = |i| solve.tok(Token::Function(0, (i, i + 1)));
+        let [root, a, b, parent, source, getter, returned, extra] =
+            std::array::from_fn(|i| token(i as u32));
+        let key = solve.field("exact:k");
+        let slot = solve.slot(root, key);
+        solve.add(slot, a);
+        let read = solve.node(None);
+        solve.indirect_reads.insert((root, read));
+        let mut state = Projections::default();
+        let verify = |state: &mut Projections, solve: &Solve<'_>, dst: usize, token| {
+            solve.dynamic_sources(state);
+            let mut fresh = Projections::default();
+            solve.dynamic_sources(&mut fresh);
+            assert_eq!(state.dynamic, fresh.dynamic);
+            assert_eq!(state.aliases.len(), fresh.aliases.len());
+            for (node, values) in &fresh.aliases {
+                assert!(values.values.iter().eq(state.aliases[node].values.iter()));
+            }
+            assert!(state.aliases[&dst].values.contains(token));
+        };
+        verify(&mut state, &solve, read, a);
+        solve.add(slot, b);
+        verify(&mut state, &solve, read, b);
+        let copy = solve.node(None);
+        solve.edge(read, copy);
+        verify(&mut state, &solve, copy, a);
+        let result = solve.node(None);
+        solve.accessor_effects.insert((copy, result));
+        verify(&mut state, &solve, result, b);
+        let prototype = solve.slot(root, solve.proto);
+        solve.add(prototype, parent);
+        let inherited = solve.slot(parent, key);
+        solve.add(inherited, source);
+        verify(&mut state, &solve, result, source);
+        let snapshot = solve.slot(parent, solve.snapshot);
+        solve.add(snapshot, source);
+        let get = solve.field("$get:exact:k");
+        let accessor = solve.slot(source, get);
+        let ret = solve.var(0, FlowVar::Return((5, 6)));
+        solve.add(ret, returned);
+        verify(&mut state, &solve, result, a);
+        solve.add(accessor, getter);
+        verify(&mut state, &solve, result, returned);
+        let more = solve.field("exact:another");
+        let another = solve.slot(source, more);
+        solve.add(another, extra);
+        verify(&mut state, &solve, result, extra);
+        verify(&mut state, &solve, result, extra);
+    }
+
+    #[test]
+    fn grouped_callbacks_keep_receivers_positions_results_and_rest_separate() {
+        use super::super::{Call, FlowVar, Token};
+        let mut solve = Solve::new(&[], &[]);
+        for i in 0..8 {
+            solve.functions.insert((0, (i, i + 1)), 2);
+        }
+        solve.number_tokens();
+        let [first, second, receiver, left, right, tail, a, b] =
+            std::array::from_fn(|i| solve.tok(Token::Function(0, (i as u32, i as u32 + 1))));
+        let mut group = SetterTargets::default();
+        for (span, value) in [((0, 1), a), ((1, 2), b)] {
+            let result = solve.var(0, FlowVar::Return(span));
+            solve.add(result, value);
+            solve.var(0, FlowVar::This(span));
+            solve.var(0, FlowVar::Param(span, 0));
+            solve.var(0, FlowVar::Param(span, 1));
+        }
+        group.connect(&mut solve, &[first, second]);
+        let mut input = |value| {
+            let src = solve.node(None);
+            solve.add(src, value);
+            src
+        };
+        let call = Call {
+            origin: (0, 0),
+            receiver: Some(input(receiver)),
+            arguments: vec![input(left), input(right), input(tail)],
+            result: solve.node(None),
+            copies: Vec::new(),
+            spread_from: None,
+        };
+        group.link(&call, &mut solve.accessor_effects);
+        let mut state = Projections::default();
+        solve.dynamic_sources(&mut state);
+        let rest = solve.var(0, FlowVar::Rest((1, 2)));
+        group.connect(&mut solve, &[first, second]);
+        group.link(&call, &mut solve.accessor_effects);
+        solve.dynamic_sources(&mut state);
+        let values = |node| state.aliases[&node].values.iter().collect::<Vec<_>>();
+        assert_eq!(values(call.result), [a, b]);
+        assert_eq!(values(rest), [left, right, tail]);
+        for span in [(0, 1), (1, 2)] {
+            for (var, expected) in [
+                (FlowVar::This(span), receiver),
+                (FlowVar::Param(span, 0), left),
+                (FlowVar::Param(span, 1), right),
+            ] {
+                assert_eq!(values(solve.index[&(0, var)]), [expected]);
+            }
+        }
+        assert!(solve.sets[call.result].is_empty());
+    }
 
     #[test]
     fn merging_interleaved_updates_preserves_only_new_bits_across_replays() {

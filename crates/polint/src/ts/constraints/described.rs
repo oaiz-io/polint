@@ -642,6 +642,8 @@ struct Solve<'a> {
     accessor_effects: BTreeSet<(usize, usize)>,
     /// Each possible setter source shares one pair of input nodes.
     setter_inputs: BTreeMap<usize, (usize, usize)>,
+    /// Identical sets of callback targets share effect links across calls.
+    setter_targets: HashMap<Vec<Tok>, effects::SetterTargets>,
     /// Shared receiver and result nodes for each key on implicit prototypes.
     implicit_properties: BTreeMap<usize, (usize, usize)>,
     enumerated: HashSet<usize>,
@@ -784,6 +786,7 @@ impl<'a> Solve<'a> {
             indirect_reads: BTreeSet::new(),
             accessor_effects: BTreeSet::new(),
             setter_inputs: BTreeMap::new(),
+            setter_targets: HashMap::new(),
             implicit_properties: BTreeMap::new(),
             enumerated: HashSet::new(),
             snapshot_copies: HashMap::new(),
@@ -2517,7 +2520,7 @@ impl<'a> Solve<'a> {
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
-    fn apply_intrinsic_writes(&mut self) -> (bool, Vec<Vec<usize>>) {
+    fn apply_intrinsic_writes(&mut self, state: &mut effects::Projections) -> bool {
         let mut pending = Vec::new();
         let mut applied = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
@@ -2551,13 +2554,15 @@ impl<'a> Solve<'a> {
         let mut accessor_reads = BTreeSet::new();
         let mut installers = BTreeSet::new();
         let mut prototypes = BTreeSet::new();
-        let (dynamic, computed_receivers) = self.dynamic_sources();
-        let group = effects::read_groups(&dynamic);
+        self.dynamic_sources(state);
+        let dynamic = &state.dynamic;
+        let computed_receivers = &state.aliases;
+        let group = effects::read_groups(dynamic);
         let mut sent = HashSet::new();
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
         for (list, dst) in applied {
-            for src in self.list_sources(list, &computed_receivers) {
+            for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
         }
@@ -2569,7 +2574,7 @@ impl<'a> Solve<'a> {
                     // Propagate these results before finalizing its effects.
                     let writes = self.forwarded_effects(
                         &seen,
-                        &computed_receivers,
+                        computed_receivers,
                         &mut forwarded,
                         &mut pending,
                     );
@@ -2633,7 +2638,7 @@ impl<'a> Solve<'a> {
                             // its argument list, which may be stored.
                             if start > 0 {
                                 array_targets
-                                    .extend(self.list_sources(receiver, &computed_receivers));
+                                    .extend(self.list_sources(receiver, computed_receivers));
                             }
                         }
                     }
@@ -2642,7 +2647,7 @@ impl<'a> Solve<'a> {
                             // The same list can supply a writer's target
                             // or explicit receiver in the bound prefix.
                             for &list in call.candidates(start) {
-                                targets.extend(self.list_sources(list, &computed_receivers));
+                                targets.extend(self.list_sources(list, computed_receivers));
                             }
                         }
                         call.bind_destination(start, position, &mut targets, &mut pending);
@@ -2967,7 +2972,7 @@ impl<'a> Solve<'a> {
                     self.indirect_reads.insert((token, dst));
                 }
             }
-            if self.computed_writes(dst, &targets, &dynamic).is_none() {
+            if self.computed_writes(dst, &targets, dynamic).is_none() {
                 targets.insert(src);
             }
         }
@@ -2985,9 +2990,8 @@ impl<'a> Solve<'a> {
                 self.link_extracted_accessors(receivers, dst, field, inherited);
             }
         }
-        self.link_consumer_writes(&computed_receivers, &mut targets);
-        self.link_setter_writes(&prototypes, &dynamic, &computed_receivers);
-        drop(computed_receivers);
+        self.link_consumer_writes(computed_receivers, &mut targets);
+        self.link_setter_writes(&prototypes, dynamic, computed_receivers);
         for (receiver, src) in insertions {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
             for token in tokens {
@@ -3009,7 +3013,7 @@ impl<'a> Solve<'a> {
         self.computed_stores.extend(&targets);
         self.array_mutations.extend(&array_targets);
         targets.extend(array_targets);
-        let (aliases, fields) = self.computed_mutations(&dynamic, &targets);
+        let (aliases, fields) = self.computed_mutations(dynamic, &targets);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
@@ -3059,7 +3063,7 @@ impl<'a> Solve<'a> {
                 );
             }
         }
-        (changed, dynamic)
+        changed
     }
 
     // An accessor on a built-in prototype can intercept even the
@@ -3504,21 +3508,21 @@ impl<'a> Solve<'a> {
                 ))
             })
             .collect();
-        let dynamic = loop {
+        let mut projections = effects::Projections::default();
+        loop {
             // Imported names share an unknown token. A new link can
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             self.link_getter_receivers();
             let new_link = self.package_calls();
-            let (new_insertion, dynamic) = self.apply_intrinsic_writes();
+            let new_insertion = self.apply_intrinsic_writes(&mut projections);
             if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {
-                break dynamic;
+                break;
             }
-            drop(dynamic);
             self.run();
-        };
-        let plain = self.plain_unknown_nodes(&dynamic);
-        drop(dynamic);
+        }
+        let plain = self.plain_unknown_nodes(&projections.dynamic);
+        drop(projections);
         // Moving elements invalidates their positions, not the set of
         // candidates of a computed call. Check the contents of each array
         // independently, including stores through an unknown key.
