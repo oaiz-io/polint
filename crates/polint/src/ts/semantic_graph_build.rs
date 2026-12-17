@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 #[cfg(feature = "lang-typescript")]
 use oxc_allocator::Allocator;
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 use oxc_semantic::SemanticBuilder;
 #[cfg(feature = "lang-typescript")]
 use rayon::prelude::*;
 
 use crate::analysis_api::FactFamily;
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 use crate::analysis_api::SourceFile;
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::store::AdaptationModelStore;
@@ -47,7 +47,7 @@ use crate::ts::binding::facts::{TsDirectBindingFact, TsDirectBindingKind, TsDire
 use crate::ts::binding::store::TsDirectBindingOutput;
 #[cfg(all(test, feature = "lang-typescript"))]
 use crate::ts::inventory::extract::extract_ts_inventory;
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 use crate::ts::inventory::extract::{
     extract_ts_inventory_from_program, mark_inventory_partial_ast,
 };
@@ -59,7 +59,7 @@ use crate::ts::object_model::facts::{
 use crate::ts::object_model::store::TsObjectModelOutput;
 #[cfg(feature = "lang-typescript")]
 use crate::ts::parse::parse_ts_file;
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 use crate::ts::scope::extract::{extract_ts_scope_from_program, mark_scope_partial_ast};
 use crate::ts::scope::store::TsScopeOutput;
 
@@ -198,7 +198,7 @@ fn no_additional_projection(
 
 pub(crate) use crate::ts::semantic_graph::TsFileAnalysis;
 
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 struct TsBindingFileAnalysis {
     file: FileId,
     inventory: TsInventoryOutput,
@@ -225,7 +225,7 @@ impl TsDirectBindingAnalysis for TsFileAnalysis {
     }
 }
 
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 impl TsDirectBindingAnalysis for TsBindingFileAnalysis {
     fn file(&self) -> FileId {
         self.file
@@ -292,7 +292,7 @@ pub(crate) fn collect_ts_direct_binding_collection(
     }
 }
 
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 pub(crate) fn collect_ts_direct_bindings(db: &impl AnalysisHost) -> TsDirectBindingOutput {
     let analyses = collect_ts_binding_file_analyses(db);
     collect_ts_direct_bindings_from_analyses(db, &analyses)
@@ -344,7 +344,7 @@ fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalys
         .collect()
 }
 
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 fn collect_ts_binding_file_analyses(db: &impl AnalysisHost) -> Vec<TsBindingFileAnalysis> {
     let interner = db.stable_key_interner();
     db.files()
@@ -354,7 +354,7 @@ fn collect_ts_binding_file_analyses(db: &impl AnalysisHost) -> Vec<TsBindingFile
         .collect()
 }
 
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 fn analyze_ts_binding_file(
     interner: &StableKeyInterner,
     file: &SourceFile,

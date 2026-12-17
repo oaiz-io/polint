@@ -24,6 +24,8 @@ mod outcome;
 mod provider;
 pub(crate) mod resource;
 mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod ts_types_tests;
 pub(crate) mod validation;
@@ -33,7 +35,7 @@ pub(crate) use metadata::{
     ValidationStatus, resolution_metadata, resolution_status_metadata, stable_key_text_from_parts,
     symbol_metadata, write_stable_key_text,
 };
-#[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(all(test, feature = "eval"))]
 pub(crate) use outcome::hard_dependencies;
 pub(crate) use outcome::provider_outcome_rows;
 pub(crate) use outcome::{
@@ -1077,7 +1079,7 @@ impl AnalysisKernel {
         debug::metadata_debug_json_for_test(db)
     }
 
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn metadata_debug_json_for_output_for_test(
         output: &KernelOutput,
     ) -> serde_json::Value {
@@ -1104,7 +1106,7 @@ impl AnalysisKernel {
         output.run_report.provider_outputs.clone()
     }
 
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn semantic_store_schema_is_current_for_test(path: &std::path::Path) -> bool {
         store::current_schema_is_valid_for_test(path)
     }
@@ -2538,6 +2540,7 @@ mod tests {
                     sources: None,
                     rule_execution: &[],
                     run_summary: crate::diagnostics::EMPTY_RUN_SUMMARY,
+                    include_timings: false,
                 },
             );
 
@@ -4295,6 +4298,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_framework_markers("polint check --format json", &rendered, &markers);
@@ -4344,6 +4348,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_refined_call_markers("polint check --format json", &rendered, &markers);
@@ -4392,6 +4397,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_data_flow_markers("polint check --format json", &rendered, &markers);
@@ -4623,6 +4629,7 @@ function setup() {
                 outcome: crate::diagnostics::RULE_OUTCOME_ANALYZED.to_string(),
                 blocking_providers: Vec::new(),
                 observed_events: 0,
+                elapsed_us: None,
             }],
             providers: outcome::PUBLICLY_NAMED_PROVIDERS
                 .iter()

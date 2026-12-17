@@ -626,12 +626,14 @@ impl AnalysisPlan {
         file_paths: &[&str],
         diagnostics: &[Diagnostic],
         observed_events: &BTreeMap<String, u64>,
+        timings: &crate::core::RuleTimings,
     ) -> Vec<crate::diagnostics::RuleExecutionRow> {
         self.rule_execution_rows_with_jobs(
             options,
             file_paths,
             diagnostics,
             observed_events,
+            timings,
             crate::jobs::resolved_job_count(),
         )
     }
@@ -642,6 +644,7 @@ impl AnalysisPlan {
         file_paths: &[&str],
         diagnostics: &[Diagnostic],
         observed_events: &BTreeMap<String, u64>,
+        timings: &crate::core::RuleTimings,
         jobs: usize,
     ) -> Vec<crate::diagnostics::RuleExecutionRow> {
         if self.rules.is_empty() {
@@ -659,6 +662,7 @@ impl AnalysisPlan {
                         options,
                         file_paths,
                         observed_events,
+                        timings,
                         &lookup,
                         false,
                     )
@@ -673,6 +677,7 @@ impl AnalysisPlan {
                         options,
                         file_paths,
                         observed_events,
+                        timings,
                         &lookup,
                         parallelize_files,
                     )
@@ -1238,6 +1243,7 @@ fn build_rule_execution_row(
     options: &BTreeMap<String, RuleOptions>,
     file_paths: &[&str],
     observed_events: &BTreeMap<String, u64>,
+    timings: &crate::core::RuleTimings,
     lookup: &RowLookup<'_>,
     parallelize_files: bool,
 ) -> crate::diagnostics::RuleExecutionRow {
@@ -1277,6 +1283,9 @@ fn build_rule_execution_row(
     } else {
         crate::diagnostics::RULE_OUTCOME_ANALYZED
     };
+    let elapsed_us = timings
+        .get(&rule.id)
+        .map(|elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
     crate::diagnostics::RuleExecutionRow {
         rule_id: rule.id.clone(),
         planned,
@@ -1287,6 +1296,7 @@ fn build_rule_execution_row(
         outcome: outcome.to_string(),
         blocking_providers,
         observed_events: observed_events.get(&rule.id).copied().unwrap_or_default(),
+        elapsed_us,
     }
 }
 
@@ -2532,6 +2542,7 @@ mod tests {
             &["src/a.ts", "src/b.ts"],
             &diagnostics,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         let row = rows
             .iter()
@@ -2555,7 +2566,13 @@ mod tests {
         let plan = AnalysisPlan::from_rules(&rules, None, &BTreeMap::new());
         let observed = BTreeMap::from([("local/silent".to_string(), 0)]);
 
-        let rows = plan.rule_execution_rows(&BTreeMap::new(), &["src/a.ts"], &[], &observed);
+        let rows = plan.rule_execution_rows(
+            &BTreeMap::new(),
+            &["src/a.ts"],
+            &[],
+            &observed,
+            &BTreeMap::new(),
+        );
         let row = rows
             .iter()
             .find(|row| row.rule_id == "local/silent")
@@ -2577,7 +2594,13 @@ mod tests {
         let plan = AnalysisPlan::from_rules(&rules, None, &BTreeMap::new());
         let observed = BTreeMap::from([("local/busy".to_string(), 13)]);
 
-        let rows = plan.rule_execution_rows(&BTreeMap::new(), &["src/a.ts"], &[], &observed);
+        let rows = plan.rule_execution_rows(
+            &BTreeMap::new(),
+            &["src/a.ts"],
+            &[],
+            &observed,
+            &BTreeMap::new(),
+        );
 
         assert_eq!(rows[0].observed_events, 13);
     }
@@ -2606,6 +2629,7 @@ mod tests {
             &BTreeMap::new(),
             &["src/a.ts"],
             &diagnostics,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
 
@@ -2672,6 +2696,7 @@ mod tests {
             &["src/a.ts"],
             &diagnostics,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         let row = rows
             .iter()
@@ -2707,6 +2732,7 @@ mod tests {
             &options,
             &["src/a.ts", "src/b.ts"],
             &diagnostics,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
         let row = rows
@@ -2903,10 +2929,22 @@ mod tests {
             }
         );
 
-        let serial =
-            plan.rule_execution_rows_with_jobs(&options, &file_paths, &diagnostics, &observed, 1);
-        let parallel =
-            plan.rule_execution_rows_with_jobs(&options, &file_paths, &diagnostics, &observed, 4);
+        let serial = plan.rule_execution_rows_with_jobs(
+            &options,
+            &file_paths,
+            &diagnostics,
+            &observed,
+            &BTreeMap::new(),
+            1,
+        );
+        let parallel = plan.rule_execution_rows_with_jobs(
+            &options,
+            &file_paths,
+            &diagnostics,
+            &observed,
+            &BTreeMap::new(),
+            4,
+        );
 
         assert_eq!(parallel, serial);
 
@@ -3030,10 +3068,22 @@ mod tests {
             }
         );
 
-        let serial =
-            plan.rule_execution_rows_with_jobs(&options, &file_paths, &[], &BTreeMap::new(), 1);
-        let parallel =
-            plan.rule_execution_rows_with_jobs(&options, &file_paths, &[], &BTreeMap::new(), 4);
+        let serial = plan.rule_execution_rows_with_jobs(
+            &options,
+            &file_paths,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            1,
+        );
+        let parallel = plan.rule_execution_rows_with_jobs(
+            &options,
+            &file_paths,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            4,
+        );
 
         assert_eq!(parallel, serial);
         // Even indices (4,500) are under `src/*.ts`, minus multiples of 10 (900) skipped.
@@ -3085,7 +3135,13 @@ mod tests {
         let empty = AnalysisPlan::empty();
         assert!(
             empty
-                .rule_execution_rows(&BTreeMap::new(), &["src/a.ts"], &[], &BTreeMap::new())
+                .rule_execution_rows(
+                    &BTreeMap::new(),
+                    &["src/a.ts"],
+                    &[],
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
                 .is_empty()
         );
     }

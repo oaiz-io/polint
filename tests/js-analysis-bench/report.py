@@ -168,10 +168,45 @@ def build(args) -> tuple[Path, Path]:
     )
     test_binary = cargo_executable(
         ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", "--release", "--no-run"],
-        lambda message: message["profile"]["test"],
+        lambda message: "lib" in message["target"]["kind"] and message["profile"]["test"],
         "the polint lib-test binary",
     )
+    require_ignored_test(test_binary, DUMP_FILTER)
+    require_ignored_test(test_binary, STITCH_FILTER)
     return cli, test_binary
+
+
+_VALIDATED_TEST_FILTERS: set[tuple[Path, str]] = set()
+
+
+def require_ignored_test(test_binary: Path, test_name: str) -> None:
+    """Fail closed unless `test_binary` lists exactly `test_name` among its ignored tests."""
+    key = (test_binary.resolve(), test_name)
+    if key in _VALIDATED_TEST_FILTERS:
+        return
+    completed = subprocess.run(
+        [str(test_binary), test_name, "--exact", "--ignored", "--list"],
+        cwd=bench.REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise SystemExit(
+            f"failed to list ignored test {test_name!r} from {test_binary} "
+            f"(exit {completed.returncode}): {completed.stderr.strip()}"
+        )
+    listed = [
+        line.strip()[: -len(": test")]
+        for line in completed.stdout.splitlines()
+        if line.strip().endswith(": test")
+    ]
+    if listed != [test_name]:
+        raise SystemExit(
+            f"{test_binary} selected {len(listed)} ignored test(s) for {test_name!r} "
+            f"(found {listed!r}); rebuild with --all-features"
+        )
+    _VALIDATED_TEST_FILTERS.add(key)
 
 
 def cargo_executable(argv: list[str], wanted, what: str) -> Path:
@@ -315,6 +350,14 @@ def run_dump(
     that ran them, the run applies them to the package graph as corrections and
     writes the outcome beside the dump.
     The dump is not loaded here: see `load_dump` and `run` for why."""
+    require_ignored_test(test_binary, DUMP_FILTER)
+    out.unlink(missing_ok=True)
+    package_graph_path = out.with_suffix(".package-graph.json")
+    corrections_path = out.with_suffix(".corrections.json")
+    if package_graph:
+        package_graph_path.unlink(missing_ok=True)
+    if recording:
+        corrections_path.unlink(missing_ok=True)
     manifest = out.with_suffix(".manifest")
     if recording:
         manifest.write_text(f"{tree}\t{out}\t{recording[0]}\t{recording[1]}\n")
@@ -358,16 +401,21 @@ def run_dump(
     }
     if result.timed_out:
         return {"dump": None, "cost": cost, "error": f"timed out after {timeout} s"}
-    if result.exit_code != 0 or not out.exists():
+    if result.exit_code != 0 or not out.is_file() or out.stat().st_size == 0:
         tail = [
             line
             for line in result.stderr.splitlines()
             if "stage done" not in line and SOLVE_EVENT not in line and TYPE_JOIN_EVENT not in line
         ][-8:]
-        return {"dump": None, "cost": cost, "error": f"dump failed: {chr(10).join(tail)}"}
+        detail = chr(10).join(tail) or f"exit={result.exit_code}, fresh dump missing"
+        return {"dump": None, "cost": cost, "error": f"dump failed: {detail}"}
+    if package_graph and (not package_graph_path.is_file() or package_graph_path.stat().st_size == 0):
+        return {"dump": None, "cost": cost, "error": f"dump did not write fresh package graph: {package_graph_path}"}
+    if recording and (not corrections_path.is_file() or corrections_path.stat().st_size == 0):
+        return {"dump": None, "cost": cost, "error": f"dump did not write fresh corrections: {corrections_path}"}
     run_entry = {"dump": out, "cost": cost, "error": None, "ts_type_join": ts_type_join(result.stderr)}
     if recording:
-        run_entry["corrections"] = out.with_suffix(".corrections.json")
+        run_entry["corrections"] = corrections_path
     return run_entry
 
 
@@ -558,7 +606,10 @@ def stage_stitch_trees(scratch: Path, inputs: dict) -> dict:
 
 def run_stitch(test_binary: Path, tree: Path, out: Path, timeout: int) -> dict:
     """Analyse one tree whole and stitched; return where the answers are and the run's cost."""
+    require_ignored_test(test_binary, STITCH_FILTER)
     out.mkdir(parents=True)
+    answers_path = out / "answers.json"
+    answers_path.unlink(missing_ok=True)
     manifest = out.with_suffix(".manifest")
     manifest.write_text(f"{tree}\t{out}\n")
     env = dict(os.environ)
@@ -580,9 +631,10 @@ def run_stitch(test_binary: Path, tree: Path, out: Path, timeout: int) -> dict:
     }
     if result.timed_out:
         return {"out": None, "cost": cost, "error": f"timed out after {timeout} s"}
-    if result.exit_code != 0 or not (out / "answers.json").exists():
+    if result.exit_code != 0 or not answers_path.is_file() or answers_path.stat().st_size == 0:
         tail = result.stderr.splitlines()[-8:]
-        return {"out": None, "cost": cost, "error": f"stitch failed: {chr(10).join(tail)}"}
+        detail = chr(10).join(tail) or f"exit={result.exit_code}, fresh answers.json missing"
+        return {"out": None, "cost": cost, "error": f"stitch failed: {detail}"}
     return {"out": out, "cost": cost, "error": None}
 
 

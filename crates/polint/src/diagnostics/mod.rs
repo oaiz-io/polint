@@ -75,6 +75,11 @@ pub struct RenderOpts<'a> {
     /// Per-provider outcomes and per-budget trips for the same summary.
     #[cfg(feature = "engine")]
     pub(crate) run_summary: &'a RunSummary,
+    /// When `true`, `--format json` retains opt-in per-rule timing fields
+    /// (`elapsed_us`). Defaults to `false` so plain `--format json` remains
+    /// byte-stable across runs.
+    #[cfg(feature = "engine")]
+    pub(crate) include_timings: bool,
 }
 
 /// Tool identity in a [`PolintReport`].

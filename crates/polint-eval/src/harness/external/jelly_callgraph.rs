@@ -446,7 +446,9 @@ mod tests {
                 // overflow / abort). The kernel must also still produce a usable
                 // db rather than crashing — `leaf` is extracted even though Oxc
                 // flags the pathologically deep tail.
-                let output = crate::eval::observed::run_kernel_for_repo_for_test(root).unwrap();
+                let output =
+                    crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(root)
+                        .unwrap();
                 let db = &output.db;
                 let leaf_analyzed = db.functions().iter().any(|f| {
                     db.file(f.span.file).is_some_and(|file| {

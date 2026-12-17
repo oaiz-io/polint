@@ -1287,3 +1287,949 @@ fn release_incremental_directories_are_reclaimed_by_rules_target_budget() {
     // Re-checking the first workspace rebuilds cleanly with identical output.
     assert_eq!(check_release(first.path()), first_report);
 }
+
+/// A Cargo wrapper that logs every non-`-V` invocation and delegates to real Cargo.
+fn cargo_recording_invocations(directory: &Path) -> (PathBuf, PathBuf) {
+    let script = directory.join("recording-cargo");
+    let record = directory.join("recorded-invocations");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    write_file(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"-V\" ]; then echo \"$*\" >> {}; fi\n\
+             exec {real} \"$@\"\n",
+            record.display()
+        ),
+    );
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, record)
+}
+
+#[test]
+fn store_off_self_contained_pack_stamps_on_first_build_and_reuses_across_check_and_inspect() {
+    let workspace = fixture_workspace();
+    let root = workspace.path();
+    let target = tempfile::tempdir().expect("target");
+    let home = tempfile::tempdir().expect("cargo home");
+    let tools = tempfile::tempdir().expect("tools");
+    let (fake_cargo, invocations) = cargo_that_refuses_to_compile(tools.path());
+
+    // Replace static host so it answers both `check` and `inspect rule`.
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("inspect") {
+        println!("{{\"version\":1,\"schema\":\"https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-rule-inspect-v1.json\",\"tool\":{{\"name\":\"polint-local-rules\",\"version\":\"0.1.0\"}},\"rules\":[{{\"rule_id\":\"local/demo\",\"description\":\"demo rule\",\"severity\":\"error\",\"sdk_version\":\"0.1.0\",\"fact_views\":[],\"capabilities\":[],\"options\":{{\"common_fields\":[],\"custom_settings\":[],\"typed_schema\":null}},\"capability_support\":[]}}]}}");
+        return;
+    }
+    println!("{{\"version\":1,\"tool\":{{\"name\":\"polint-local-rules\",\"version\":\"0.1.0\"}},\"diagnostics\":[]}}");
+}
+"##,
+    );
+    assert!(
+        !root.join(".polint/rules/Cargo.lock").exists(),
+        "start without a lockfile to verify first-build lockfile handling"
+    );
+
+    // 1. First run with POLINT_CACHE_STORE=off compiles, generates Cargo.lock,
+    //    and writes a local stamp.
+    let first_check = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        root.join(".polint/rules/Cargo.lock").is_file(),
+        "first build must generate Cargo.lock"
+    );
+    let stamp_path = target.path().join("polint-store-stamp.json");
+    assert!(
+        stamp_path.is_file(),
+        "eligible self-contained pack with POLINT_CACHE_STORE=off must write a local stamp"
+    );
+
+    // 2. Second `check` hits local stamp without invoking Cargo.
+    let stamped_check = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        !invocations.exists(),
+        "warm store-off check must hit local stamp without Cargo: {}",
+        fs::read_to_string(&invocations).unwrap_or_default()
+    );
+    assert_eq!(stamped_check, first_check);
+
+    // 3. `inspect rule` reuses the exact same local stamp without invoking Cargo.
+    let inspect_stdout = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["inspect", "rule", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        !invocations.exists(),
+        "warm inspect rule must hit local stamp without Cargo: {}",
+        fs::read_to_string(&invocations).unwrap_or_default()
+    );
+    assert!(
+        inspect_stdout.contains("\"local/demo\""),
+        "{inspect_stdout}"
+    );
+
+    // 4. Corrupting the stamped binary in place (same length!) must fail SHA-256
+    //    verification and fall back to Cargo rather than running a modified binary.
+    let stamp_bytes = fs::read(&stamp_path).expect("read stamp");
+    let stamp: serde_json::Value = serde_json::from_slice(&stamp_bytes).expect("parse stamp");
+    let binary_path = target
+        .path()
+        .join(stamp["target_relative_path"].as_str().expect("target path"));
+    let original_binary = fs::read(&binary_path).expect("read binary");
+    let mut tampered = original_binary.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 0xff;
+    }
+    fs::write(&binary_path, &tampered).expect("write tampered binary");
+    polint_cmd()
+        .current_dir(root)
+        .env("POLINT_CACHE_STORE", "off")
+        .env("POLINT_RULES_TARGET_DIR", target.path())
+        .env("CARGO_HOME", home.path())
+        .env("POLINT_CARGO", &fake_cargo)
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .failure();
+    assert!(
+        invocations.exists(),
+        "same-length tampered binary must be rejected by SHA-256 stamp verification"
+    );
+    fs::write(&binary_path, &original_binary).expect("restore binary");
+    fs::remove_file(&invocations).expect("clear invocations");
+
+    // 5. Invalid stamp JSON and stamp missing `local_identity` must both be rejected.
+    for bad_stamp in [
+        b"{not valid json".to_vec(),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": stamp["schema"],
+            "fingerprint": stamp["fingerprint"],
+            "target_relative_path": stamp["target_relative_path"],
+            "sha256": stamp["sha256"],
+            "len": stamp["len"],
+        }))
+        .unwrap(),
+    ] {
+        let _ = fs::remove_file(&invocations);
+        fs::write(&stamp_path, &bad_stamp).expect("write invalid stamp");
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .failure();
+        assert!(invocations.exists(), "invalid stamp must invoke Cargo");
+    }
+    fs::write(&stamp_path, &stamp_bytes).expect("restore valid stamp");
+    let _ = fs::remove_file(&invocations);
+
+    // 6. Another checkout with an identical rule pack sharing the same target dir
+    //    must not collide on the first checkout's local stamp identity.
+    let second = tempfile::tempdir().expect("second checkout");
+    for rel in [
+        ".polint.toml",
+        ".polint/rules/Cargo.toml",
+        ".polint/rules/Cargo.lock",
+        ".polint/rules/src/main.rs",
+        "src/theme.ts",
+    ] {
+        let data = fs::read(root.join(rel)).expect("read file from first checkout");
+        let dest = second.path().join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, data).unwrap();
+    }
+    polint_cmd()
+        .current_dir(second.path())
+        .env("POLINT_CACHE_STORE", "off")
+        .env("POLINT_RULES_TARGET_DIR", target.path())
+        .env("CARGO_HOME", home.path())
+        .env("POLINT_CARGO", &fake_cargo)
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .failure();
+    assert!(
+        invocations.exists(),
+        "a different canonical checkout must not hit another checkout's local stamp"
+    );
+}
+
+#[test]
+fn external_path_dependency_edit_always_executes_new_code_in_check_and_inspect() {
+    let temp = tempfile::tempdir().expect("temp workspace");
+    let root = temp.path();
+    let target = tempfile::tempdir().expect("rules target");
+    let home = tempfile::tempdir().expect("cargo home");
+
+    write_file(
+        &root.join("ext-helper/Cargo.toml"),
+        "[package]\nname = \"ext-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &root.join("ext-helper/src/lib.rs"),
+        "pub fn version_tag() -> &'static str { \"external-v1\" }\n",
+    );
+    write_file(
+        &root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"ext-dep-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\next-helper = { path = \"../../ext-helper\" }\n\n[workspace]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let tag = ext_helper::version_tag();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("inspect") {
+        println!("{{\"version\":1,\"schema\":\"https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-rule-inspect-v1.json\",\"tool\":{{\"name\":\"ext-dep-pack\",\"version\":\"0.1.0\"}},\"rules\":[{{\"rule_id\":\"local/ext\",\"description\":\"{tag}\",\"severity\":\"error\",\"sdk_version\":\"0.1.0\",\"fact_views\":[],\"capabilities\":[],\"options\":{{\"common_fields\":[],\"custom_settings\":[],\"typed_schema\":null}},\"capability_support\":[]}}]}}");
+        return;
+    }
+    println!("{{\"version\":1,\"tool\":{{\"name\":\"ext-dep-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[{{\"rule_id\":\"local/ext\",\"file\":\"src/app.ts\",\"severity\":\"warn\",\"message\":\"{tag}\",\"range\":{{\"start_line\":1,\"start_col\":1,\"end_line\":1,\"end_col\":2}}}}]}}");
+}
+"##,
+    );
+    write_file(&root.join("src/app.ts"), "export const x = 1;\n");
+
+    let run = |args: &[&str]| {
+        stdout_string(
+            polint_cmd()
+                .current_dir(root)
+                .env("POLINT_CACHE_STORE", "off")
+                .env("POLINT_RULES_TARGET_DIR", target.path())
+                .env("CARGO_HOME", home.path())
+                .args(args)
+                .assert()
+                .success(),
+        )
+    };
+
+    let check_v1 = run(&["check", "--format", "json", "--fail-on", "none"]);
+    let inspect_v1 = run(&["inspect", "rule", "--format", "json"]);
+    assert!(check_v1.contains("external-v1"), "{check_v1}");
+    assert!(inspect_v1.contains("external-v1"), "{inspect_v1}");
+    assert!(
+        !target.path().join("polint-store-stamp.json").exists(),
+        "external path dependency pack must not write a local stamp"
+    );
+
+    // Even if the target directory already contains a pre-existing stamp file,
+    // an external path dependency must never consult it and must rebuild on edits.
+    write_file(
+        &target.path().join("polint-store-stamp.json"),
+        "{\"schema\":\"polint-rule-host-store-v1\",\"fingerprint\":\"dummy\",\"local_identity\":\"dummy\",\"target_relative_path\":\"debug/ext-dep-pack\",\"sha256\":\"00\",\"len\":0}",
+    );
+    write_file(
+        &root.join("ext-helper/src/lib.rs"),
+        "pub fn version_tag() -> &'static str { \"external-v2\" }\n",
+    );
+
+    let check_v2 = run(&["check", "--format", "json", "--fail-on", "none"]);
+    let inspect_v2 = run(&["inspect", "rule", "--format", "json"]);
+    assert!(
+        check_v2.contains("external-v2") && !check_v2.contains("external-v1"),
+        "check must observe edited external path dependency: {check_v2}"
+    );
+    assert!(
+        inspect_v2.contains("external-v2") && !inspect_v2.contains("external-v1"),
+        "inspect rule must observe edited external path dependency: {inspect_v2}"
+    );
+}
+
+#[test]
+fn positive_budget_lease_retry_budget_decrease_failed_removal_and_concurrent_checks() {
+    let target = tempfile::tempdir().expect("rules target");
+    let home = tempfile::tempdir().expect("cargo home");
+    let tools = tempfile::tempdir().expect("tools");
+    let (fake_cargo, invocations) = cargo_that_refuses_to_compile(tools.path());
+
+    // Create two self-contained packs whose compiled binaries are each >2 MiB
+    // so a positive budget of 3 MiB fits one host and exceeds with two hosts.
+    let make_padded_workspace = |tag: &str| {
+        let ws = fixture_workspace();
+        write_file(
+            &ws.path().join(".polint/rules/src/main.rs"),
+            &format!(
+                "#[used]\nstatic PAD: [u8; 2 * 1024 * 1024] = [0x5a; 2 * 1024 * 1024];\n\
+                 fn main() {{\n    std::hint::black_box(&PAD[0]);\n    println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"padded\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[]}}}}\");\n}}\n// {tag}\n"
+            ),
+        );
+        ws
+    };
+    let first = make_padded_workspace("first");
+    let second = make_padded_workspace("second");
+    let first_pkg = static_host_package(first.path());
+    let second_pkg = static_host_package(second.path());
+    let host_bin = |pkg: &str| target.path().join("debug").join(pkg);
+
+    let check_with = |root: &Path, budget_mb: &str, use_fake_cargo: bool| {
+        let mut cmd = polint_cmd();
+        cmd.current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("POLINT_RULES_TARGET_MAX_MB", budget_mb)
+            .env("CARGO_HOME", home.path());
+        if use_fake_cargo {
+            cmd.env("POLINT_CARGO", &fake_cargo);
+        }
+        stdout_string(
+            cmd.args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        )
+    };
+
+    // 1. Build first host under positive 4 MiB budget (fits cleanly).
+    let first_report = check_with(first.path(), "4", false);
+    assert!(host_bin(&first_pkg).is_file());
+
+    // 2. Hold a shared lease on first while checking second under 4 MiB budget:
+    //    both hosts together exceed 4 MiB, so first is skipped due to its lease
+    //    and pending_retry stays armed.
+    let lease = fs::File::open(
+        target
+            .path()
+            .join("polint-hosts")
+            .join(format!("{first_pkg}.lock")),
+    )
+    .expect("first host lease");
+    lease.lock_shared().expect("lock first host");
+    let second_report = check_with(second.path(), "4", false);
+    assert!(host_bin(&first_pkg).is_file());
+    assert!(host_bin(&second_pkg).is_file());
+
+    // 3. Drop lease and re-check second WITH fake cargo (pure stamp hit!):
+    //    pending_retry forces eviction scan, evicting first without rebuilding second.
+    drop(lease);
+    let second_stamped = check_with(second.path(), "4", true);
+    assert!(!invocations.exists(), "second check must be a stamp hit");
+    assert_eq!(second_stamped, second_report);
+    assert!(
+        !host_bin(&first_pkg).exists(),
+        "released host over positive budget must be evicted on subsequent stamp hit"
+    );
+    assert!(host_bin(&second_pkg).is_file());
+
+    // 4. Rebuild first under a large budget (32 MiB) so both hosts fit and target
+    //    certifies clean; then decrease budget to 4 MiB on a stamp hit for first.
+    assert_eq!(check_with(first.path(), "32", false), first_report);
+    assert!(host_bin(&first_pkg).is_file());
+    assert!(host_bin(&second_pkg).is_file());
+    // Confirm clean hit at 32 MiB leaves both intact.
+    assert_eq!(check_with(first.path(), "32", true), first_report);
+    assert!(!invocations.exists());
+    assert!(host_bin(&second_pkg).is_file());
+    // Budget decrease to 4 MiB on stamp hit must force scan and evict second.
+    assert_eq!(check_with(first.path(), "4", true), first_report);
+    assert!(!invocations.exists());
+    assert!(host_bin(&first_pkg).is_file());
+    assert!(
+        !host_bin(&second_pkg).exists(),
+        "budget decrease must trigger eviction even on a stamp hit"
+    );
+
+    // 5. Two concurrent processes checking the same workspace share the target
+    //    safely without errors.
+    let spawn_check = |root: &Path| {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("polint"));
+        cmd.current_dir(root)
+            .env(
+                "CARGO_TARGET_DIR",
+                repo_root().join("target/polint-cli-test-cargo"),
+            )
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("POLINT_RULES_PROFILE", "dev")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("POLINT_FACT_CACHE", "local")
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_MAX_MB", "4")
+            .env("CARGO_HOME", home.path())
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent polint")
+    };
+    let p1 = spawn_check(first.path());
+    let p2 = spawn_check(first.path());
+    let o1 = p1.wait_with_output().expect("wait p1");
+    let o2 = p2.wait_with_output().expect("wait p2");
+    assert!(
+        o1.status.success(),
+        "p1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "p2 failed: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    assert_eq!(String::from_utf8(o1.stdout).unwrap(), first_report);
+    assert_eq!(String::from_utf8(o2.stdout).unwrap(), first_report);
+}
+
+#[test]
+fn polint_test_builds_once_across_fixtures_and_packs_and_preserves_errors() {
+    let temp = tempfile::tempdir().expect("temp workspace");
+    let root = temp.path();
+    let target = tempfile::tempdir().expect("rules target");
+    let home = tempfile::tempdir().expect("cargo home");
+    let tools = tempfile::tempdir().expect("tools");
+    let (rec_cargo, rec_log) = cargo_recording_invocations(tools.path());
+    let (fake_cargo, fake_log) = cargo_that_refuses_to_compile(tools.path());
+
+    // Self-contained rule host emitting a diagnostic when `src/bad.ts` exists.
+    write_file(
+        &root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"multi-fixture-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let only_rule = args.windows(2).find(|w| w[0] == "--only-rule").map(|w| w[1].as_str()).unwrap_or("");
+    if only_rule == "local/bad-file" && std::path::Path::new("src/bad.ts").is_file() {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"multi-fixture-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[{{\"rule_id\":\"local/bad-file\",\"file\":\"src/bad.ts\",\"severity\":\"error\",\"message\":\"forbidden bad file\",\"range\":{{\"start_line\":1,\"start_col\":1,\"end_line\":1,\"end_col\":2}}}}]}}");
+    } else {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"multi-fixture-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[]}}");
+    }
+}
+"##,
+    );
+
+    // Create 4 fixtures: 3 passing (clean, violating_a, violating_b) and 1 failing.
+    write_file(
+        &root.join(".polint/tests/rules/bad_file/clean/polint-test.toml"),
+        "rule = \"local/bad-file\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/bad_file/clean/src/ok.ts"),
+        "export const ok = 1;\n",
+    );
+    for case in ["violating_a", "violating_b"] {
+        write_file(
+            &root.join(format!(
+                ".polint/tests/rules/bad_file/{case}/polint-test.toml"
+            )),
+            "rule = \"local/bad-file\"\npaths = [\"src/**\"]\n\n\
+             [[expect.diagnostic]]\nrule_id = \"local/bad-file\"\nfile = \"src/bad.ts\"\nseverity = \"error\"\nmessage_contains = \"forbidden\"\n",
+        );
+        write_file(
+            &root.join(format!(".polint/tests/rules/bad_file/{case}/src/bad.ts")),
+            "export const bad = 1;\n",
+        );
+    }
+    write_file(
+        &root.join(".polint/tests/rules/bad_file/failing_case/polint-test.toml"),
+        "rule = \"local/bad-file\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/bad-file\"\nfile = \"src/bad.ts\"\nseverity = \"error\"\nmessage_contains = \"wrong-message\"\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/bad_file/failing_case/src/bad.ts"),
+        "export const bad = 1;\n",
+    );
+
+    // 1. Cold `polint test` across 4 fixtures performs EXACTLY 1 Cargo build!
+    let cold_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &rec_cargo)
+            .args(["test", "--format", "json"])
+            .assert()
+            .failure(),
+    );
+    let cold_report: serde_json::Value = serde_json::from_str(&cold_out).expect("test json");
+    assert_eq!(cold_report["summary"]["total"], 4);
+    assert_eq!(cold_report["summary"]["passed"], 3);
+    assert_eq!(cold_report["summary"]["failed"], 1);
+    let logged = fs::read_to_string(&rec_log).expect("recorded cargo invocations");
+    let build_lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        build_lines.len(),
+        1,
+        "polint test must make exactly 1 Cargo build decision across 4 fixtures: {build_lines:?}"
+    );
+    assert!(build_lines[0].starts_with("build "), "{build_lines:?}");
+
+    // 2. Warm `polint test` hits the local stamp with ZERO Cargo invocations!
+    let warm_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["test", "--format", "json"])
+            .assert()
+            .failure(),
+    );
+    assert!(
+        !fake_log.exists(),
+        "warm polint test must hit local stamp without Cargo: {}",
+        fs::read_to_string(&fake_log).unwrap_or_default()
+    );
+    assert_eq!(warm_out, cold_out);
+
+    // 3. Multi-pack repo (2 packs across 3 passing fixtures): 1 build per pack!
+    let multi_temp = tempfile::tempdir().expect("multi-pack");
+    let multi_root = multi_temp.path();
+    let multi_target = tempfile::tempdir().expect("multi target");
+    let _ = fs::remove_file(&rec_log);
+    write_file(
+        &multi_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/pack-a\", \".polint/pack-b\"]\n",
+    );
+    for (dir, pkg, rule_id, file) in [
+        ("pack-a", "pack-a-host", "local/rule-a", "src/a.ts"),
+        ("pack-b", "pack-b-host", "local/rule-b", "src/b.ts"),
+    ] {
+        write_file(
+            &multi_root.join(format!(".polint/{dir}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"
+            ),
+        );
+        write_file(
+            &multi_root.join(format!(".polint/{dir}/src/main.rs")),
+            &format!(
+                "fn main() {{\n    \
+                 let args: Vec<String> = std::env::args().collect();\n    \
+                 let only_rule = args.windows(2).find(|w| w[0] == \"--only-rule\").map(|w| w[1].as_str()).unwrap_or(\"\");\n    \
+                 if only_rule == \"{rule_id}\" && std::path::Path::new(\"{file}\").is_file() {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[{{{{\\\"rule_id\\\":\\\"{rule_id}\\\",\\\"file\\\":\\\"{file}\\\",\\\"severity\\\":\\\"error\\\",\\\"message\\\":\\\"hit {pkg}\\\",\\\"range\\\":{{{{\\\"start_line\\\":1,\\\"start_col\\\":1,\\\"end_line\\\":1,\\\"end_col\\\":2}}}}}}}}]}}}}\");\n    \
+                 }} else {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[]}}}}\");\n    \
+                 }}\n\
+                 }}\n"
+            ),
+        );
+    }
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_a/case1/polint-test.toml"),
+        "rule = \"local/rule-a\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-a\"\nfile = \"src/a.ts\"\nseverity = \"error\"\nmessage_contains = \"hit pack-a-host\"\n",
+    );
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_a/case1/src/a.ts"),
+        "export const a = 1;\n",
+    );
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_b/case2/polint-test.toml"),
+        "rule = \"local/rule-b\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-b\"\nfile = \"src/b.ts\"\nseverity = \"error\"\nmessage_contains = \"hit pack-b-host\"\n",
+    );
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_b/case2/src/b.ts"),
+        "export const b = 1;\n",
+    );
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_b/case3/polint-test.toml"),
+        "rule = \"local/rule-b\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &multi_root.join(".polint/tests/rules/rule_b/case3/src/clean.ts"),
+        "export const c = 1;\n",
+    );
+
+    let multi_out = stdout_string(
+        polint_cmd()
+            .current_dir(multi_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", multi_target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &rec_cargo)
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let multi_report: serde_json::Value = serde_json::from_str(&multi_out).expect("multi json");
+    assert_eq!(multi_report["summary"]["total"], 3);
+    assert_eq!(multi_report["summary"]["passed"], 3);
+    assert_eq!(multi_report["summary"]["failed"], 0);
+    let multi_logged = fs::read_to_string(&rec_log).expect("multi cargo log");
+    assert_eq!(
+        multi_logged.lines().count(),
+        2,
+        "2 packs across 3 fixtures must perform exactly 2 Cargo builds: {multi_logged}"
+    );
+
+    // 4. Ambiguous multi-bin pack without `default-run` fails cleanly in `polint test`.
+    let ambig_temp = tempfile::tempdir().expect("ambig");
+    let ambig_root = ambig_temp.path();
+    let ambig_target = tempfile::tempdir().expect("ambig target");
+    write_file(
+        &ambig_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &ambig_root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"ambig-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &ambig_root.join(".polint/rules/src/main.rs"),
+        "fn main() { println!(\"{{\\\"version\\\":1,\\\"tool\\\":{{\\\"name\\\":\\\"ambig-pack\\\",\\\"version\\\":\\\"0.1.0\\\"}},\\\"diagnostics\\\":[]}}\"); }\n",
+    );
+    write_file(
+        &ambig_root.join(".polint/rules/src/bin/extra.rs"),
+        "fn main() { println!(\"{{\\\"version\\\":1,\\\"tool\\\":{{\\\"name\\\":\\\"ambig-pack\\\",\\\"version\\\":\\\"0.1.0\\\"}},\\\"diagnostics\\\":[]}}\"); }\n",
+    );
+    write_file(
+        &ambig_root.join(".polint/tests/rules/demo/clean/polint-test.toml"),
+        "rule = \"local/demo\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &ambig_root.join(".polint/tests/rules/demo/clean/src/ok.ts"),
+        "export const ok = 1;\n",
+    );
+    let ambig_out = stdout_string(
+        polint_cmd()
+            .current_dir(ambig_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", ambig_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .failure(),
+    );
+    let ambig_report: serde_json::Value = serde_json::from_str(&ambig_out).expect("ambig json");
+    assert_eq!(ambig_report["summary"]["failed"], 1);
+
+    // 5. Two packs sharing the same Cargo package name must still execute
+    //    both hosts accurately without one clobbering the other's binary.
+    let collide_temp = tempfile::tempdir().expect("colliding-pack");
+    let collide_root = collide_temp.path();
+    let collide_target = tempfile::tempdir().expect("colliding target");
+    write_file(
+        &collide_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/pack-a\", \".polint/pack-b\"]\n",
+    );
+    for (dir, version, rule_id, file, msg) in [
+        ("pack-a", "0.1.0", "local/rule-a", "src/a.ts", "from-pack-a"),
+        ("pack-b", "0.2.0", "local/rule-b", "src/b.ts", "from-pack-b"),
+    ] {
+        write_file(
+            &collide_root.join(format!(".polint/{dir}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"shared-pack-name\"\nversion = \"{version}\"\nedition = \"2024\"\n\n[workspace]\n"
+            ),
+        );
+        write_file(
+            &collide_root.join(format!(".polint/{dir}/src/main.rs")),
+            &format!(
+                "fn main() {{\n    \
+                 let args: Vec<String> = std::env::args().collect();\n    \
+                 let only_rule = args.windows(2).find(|w| w[0] == \"--only-rule\").map(|w| w[1].as_str()).unwrap_or(\"\");\n    \
+                 if only_rule == \"{rule_id}\" && std::path::Path::new(\"{file}\").is_file() {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"shared-pack-name\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[{{{{\\\"rule_id\\\":\\\"{rule_id}\\\",\\\"file\\\":\\\"{file}\\\",\\\"severity\\\":\\\"error\\\",\\\"message\\\":\\\"{msg}\\\",\\\"range\\\":{{{{\\\"start_line\\\":1,\\\"start_col\\\":1,\\\"end_line\\\":1,\\\"end_col\\\":2}}}}}}}}]}}}}\");\n    \
+                 }} else {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"shared-pack-name\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[]}}}}\");\n    \
+                 }}\n\
+                 }}\n"
+            ),
+        );
+    }
+    write_file(
+        &collide_root.join(".polint/tests/rules/rule_a/case1/polint-test.toml"),
+        "rule = \"local/rule-a\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-a\"\nfile = \"src/a.ts\"\nseverity = \"error\"\nmessage_contains = \"from-pack-a\"\n",
+    );
+    write_file(
+        &collide_root.join(".polint/tests/rules/rule_a/case1/src/a.ts"),
+        "export const a = 1;\n",
+    );
+    write_file(
+        &collide_root.join(".polint/tests/rules/rule_b/case2/polint-test.toml"),
+        "rule = \"local/rule-b\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-b\"\nfile = \"src/b.ts\"\nseverity = \"error\"\nmessage_contains = \"from-pack-b\"\n",
+    );
+    write_file(
+        &collide_root.join(".polint/tests/rules/rule_b/case2/src/b.ts"),
+        "export const b = 1;\n",
+    );
+    let collide_out = stdout_string(
+        polint_cmd()
+            .current_dir(collide_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", collide_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let collide_report: serde_json::Value = serde_json::from_str(&collide_out).expect("collide");
+    assert_eq!(collide_report["summary"]["total"], 2);
+    assert_eq!(collide_report["summary"]["passed"], 2);
+    assert_eq!(collide_report["summary"]["failed"], 0);
+
+    // 6. An external-path-dependency pack also builds only ONCE across 3 fixtures
+    //    in a single `polint test` run, yet immediately observes external edits.
+    let ext_temp = tempfile::tempdir().expect("ext-test-pack");
+    let ext_root = ext_temp.path();
+    let ext_target = tempfile::tempdir().expect("ext target");
+    let _ = fs::remove_file(&rec_log);
+    write_file(
+        &ext_root.join("ext-dep/Cargo.toml"),
+        "[package]\nname = \"ext-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &ext_root.join("ext-dep/src/lib.rs"),
+        "pub fn msg() -> &'static str { \"ext-v1\" }\n",
+    );
+    write_file(
+        &ext_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &ext_root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"ext-test-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\next-dep = { path = \"../../ext-dep\" }\n\n[workspace]\n",
+    );
+    write_file(
+        &ext_root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let m = ext_dep::msg();
+    if std::path::Path::new("src/hit.ts").is_file() {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"ext-test-host\",\"version\":\"0.1.0\"}},\"diagnostics\":[{{\"rule_id\":\"local/ext\",\"file\":\"src/hit.ts\",\"severity\":\"error\",\"message\":\"{m}\",\"range\":{{\"start_line\":1,\"start_col\":1,\"end_line\":1,\"end_col\":2}}}}]}}");
+    } else {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"ext-test-host\",\"version\":\"0.1.0\"}},\"diagnostics\":[]}}");
+    }
+}
+"##,
+    );
+    for case in ["c1", "c2", "c3"] {
+        write_file(
+            &ext_root.join(format!(".polint/tests/rules/ext/{case}/polint-test.toml")),
+            "rule = \"local/ext\"\npaths = [\"src/**\"]\n\n\
+             [[expect.diagnostic]]\nrule_id = \"local/ext\"\nfile = \"src/hit.ts\"\nseverity = \"error\"\nmessage_contains = \"ext-v1\"\n",
+        );
+        write_file(
+            &ext_root.join(format!(".polint/tests/rules/ext/{case}/src/hit.ts")),
+            "export const x = 1;\n",
+        );
+    }
+    let ext_out = stdout_string(
+        polint_cmd()
+            .current_dir(ext_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", ext_target.path())
+            .env("CARGO_HOME", home.path())
+            .env("POLINT_CARGO", &rec_cargo)
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let ext_report: serde_json::Value = serde_json::from_str(&ext_out).expect("ext test json");
+    assert_eq!(ext_report["summary"]["total"], 3);
+    assert_eq!(ext_report["summary"]["passed"], 3);
+    let ext_logged = fs::read_to_string(&rec_log).expect("ext cargo log");
+    assert_eq!(
+        ext_logged.lines().count(),
+        1,
+        "external-path pack must still build only once across 3 fixtures: {ext_logged}"
+    );
+    // Edit external path dep and confirm next `polint test` sees the new code!
+    write_file(
+        &ext_root.join("ext-dep/src/lib.rs"),
+        "pub fn msg() -> &'static str { \"ext-v2\" }\n",
+    );
+    let ext_after = stdout_string(
+        polint_cmd()
+            .current_dir(ext_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", ext_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .failure(),
+    );
+    let ext_after_report: serde_json::Value =
+        serde_json::from_str(&ext_after).expect("ext after json");
+    assert_eq!(
+        ext_after_report["summary"]["failed"], 3,
+        "edited external path dep must rebuild and break old expectations: {ext_after}"
+    );
+
+    // 7. Two packs with DIFFERENT `[package].name` that both declare
+    //    `[[bin]] name = "rules"` share the same output binary filename and
+    //    must serialize rather than clobber each other.
+    let bin_collide_temp = tempfile::tempdir().expect("bin-colliding-pack");
+    let bin_collide_root = bin_collide_temp.path();
+    let bin_collide_target = tempfile::tempdir().expect("bin colliding target");
+    write_file(
+        &bin_collide_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/pack-alpha\", \".polint/pack-beta\"]\n",
+    );
+    for (dir, pkg, rule_id, file, msg) in [
+        (
+            "pack-alpha",
+            "pack-alpha",
+            "local/rule-alpha",
+            "src/a.ts",
+            "from-bin-alpha",
+        ),
+        (
+            "pack-beta",
+            "pack-beta",
+            "local/rule-beta",
+            "src/b.ts",
+            "from-bin-beta",
+        ),
+    ] {
+        write_file(
+            &bin_collide_root.join(format!(".polint/{dir}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                 default-run = \"rules\"\n\n\
+                 [[bin]]\nname = \"rules\"\npath = \"src/main.rs\"\n\n[workspace]\n"
+            ),
+        );
+        write_file(
+            &bin_collide_root.join(format!(".polint/{dir}/src/main.rs")),
+            &format!(
+                "fn main() {{\n    \
+                 let args: Vec<String> = std::env::args().collect();\n    \
+                 let only_rule = args.windows(2).find(|w| w[0] == \"--only-rule\").map(|w| w[1].as_str()).unwrap_or(\"\");\n    \
+                 if only_rule == \"{rule_id}\" && std::path::Path::new(\"{file}\").is_file() {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[{{{{\\\"rule_id\\\":\\\"{rule_id}\\\",\\\"file\\\":\\\"{file}\\\",\\\"severity\\\":\\\"error\\\",\\\"message\\\":\\\"{msg}\\\",\\\"range\\\":{{{{\\\"start_line\\\":1,\\\"start_col\\\":1,\\\"end_line\\\":1,\\\"end_col\\\":2}}}}}}}}]}}}}\");\n    \
+                 }} else {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[]}}}}\");\n    \
+                 }}\n\
+                 }}\n"
+            ),
+        );
+    }
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_alpha/case1/polint-test.toml"),
+        "rule = \"local/rule-alpha\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-alpha\"\nfile = \"src/a.ts\"\nseverity = \"error\"\nmessage_contains = \"from-bin-alpha\"\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_alpha/case1/src/a.ts"),
+        "export const a = 1;\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_beta/case2/polint-test.toml"),
+        "rule = \"local/rule-beta\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-beta\"\nfile = \"src/b.ts\"\nseverity = \"error\"\nmessage_contains = \"from-bin-beta\"\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_beta/case2/src/b.ts"),
+        "export const b = 1;\n",
+    );
+    let bin_collide_out = stdout_string(
+        polint_cmd()
+            .current_dir(bin_collide_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", bin_collide_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let bin_collide_report: serde_json::Value =
+        serde_json::from_str(&bin_collide_out).expect("bin collide json");
+    assert_eq!(bin_collide_report["summary"]["total"], 2);
+    assert_eq!(bin_collide_report["summary"]["passed"], 2);
+    assert_eq!(bin_collide_report["summary"]["failed"], 0);
+
+    // 8. A fixture with its own `.cargo/config.toml` `[env]` entry must still
+    //    receive that fixture's Cargo runtime environment during `polint test`.
+    let fix_env_temp = tempfile::tempdir().expect("fixture-cargo-env");
+    let fix_env_root = fix_env_temp.path();
+    let fix_env_target = tempfile::tempdir().expect("fixture cargo env target");
+    write_file(
+        &fix_env_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"fixture-env-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let token = std::env::var("POLINT_FIXTURE_RUNTIME_TOKEN").unwrap_or_else(|_| "missing".to_string());
+    if std::path::Path::new("src/check.ts").is_file() {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"fixture-env-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[{{\"rule_id\":\"local/env-check\",\"file\":\"src/check.ts\",\"severity\":\"error\",\"message\":\"token={token}\",\"range\":{{\"start_line\":1,\"start_col\":1,\"end_line\":1,\"end_col\":2}}}}]}}");
+    } else {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"fixture-env-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[]}}");
+    }
+}
+"##,
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/polint-test.toml"),
+        "rule = \"local/env-check\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/env-check\"\nfile = \"src/check.ts\"\nseverity = \"error\"\nmessage_contains = \"token=from-fixture-cargo-config\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/.cargo/config.toml"),
+        "[env]\nPOLINT_FIXTURE_RUNTIME_TOKEN = \"from-fixture-cargo-config\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/src/check.ts"),
+        "export const x = 1;\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/without_cargo_env/polint-test.toml"),
+        "rule = \"local/env-check\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/env-check\"\nfile = \"src/check.ts\"\nseverity = \"error\"\nmessage_contains = \"token=missing\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/without_cargo_env/src/check.ts"),
+        "export const x = 1;\n",
+    );
+    let fix_env_out = stdout_string(
+        polint_cmd()
+            .current_dir(fix_env_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", fix_env_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let fix_env_report: serde_json::Value =
+        serde_json::from_str(&fix_env_out).expect("fixture env json");
+    assert_eq!(fix_env_report["summary"]["total"], 2);
+    assert_eq!(fix_env_report["summary"]["passed"], 2);
+    assert_eq!(fix_env_report["summary"]["failed"], 0);
+}

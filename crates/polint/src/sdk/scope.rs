@@ -982,13 +982,12 @@ pub fn file_in_scope(options: &RuleOptions, file: &str) -> bool {
 /// (literal allowlists, ID allowlists, etc.).
 #[must_use]
 pub fn file_matches_globs(options: &RuleOptions, file: &str) -> bool {
-    (options.files.is_empty()
-        || options
-            .files
-            .iter()
-            .any(|pattern| glob_matches(pattern, file)))
-        && !options
-            .allow_files
+    path_matches_globs(&options.files, &options.allow_files, file)
+}
+
+pub(crate) fn path_matches_globs(files: &[String], allow_files: &[String], file: &str) -> bool {
+    (files.is_empty() || files.iter().any(|pattern| glob_matches(pattern, file)))
+        && !allow_files
             .iter()
             .any(|pattern| glob_matches(pattern, file))
 }

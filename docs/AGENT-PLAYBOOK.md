@@ -37,6 +37,7 @@ not rely on stderr prose for pass/fail when JSON is available.
 - **CPU cap**: `--jobs N` for a core count, `--jobs 50%` for a fraction of available CPUs, `--jobs 0` to use every CPU. Default is 80% of available CPUs (`POLINT_JOBS` is the env equivalent).
 - **Severity gate**: `--fail-on warn|error|none`
 - **Scan summary**: `--shortstat` for one line, `--stat` for grouped human stats.
+- **Rule timings**: `--timings` prints slowest-first per-rule timings for human/ai-friendly output and opts into per-rule `elapsed_us` on `--format json` (without affecting default byte-stable `--format json`).
 
 Example:
 
@@ -74,6 +75,10 @@ ignore:
 central suppression; it is hidden from output and failure. Baseline matching uses
 `rule_id + fingerprint` and refreshes unambiguous moved paths; ignore matching
 is file-specific so unrelated findings with the same fingerprint stay visible.
+When a check or `polint baseline update` is scoped by `--profile`,
+`--only-rule`, or target paths, entries outside that scope are reported as
+`out_of_scope` rather than `fixed` and preserved untouched (along with YAML
+comments and entry order) during `baseline update`.
 
 ## Ignore cleanup
 
@@ -122,6 +127,7 @@ means zero problems.
 | `observed_events` | Operations the rule's policy queries examined. |
 | `blocking_providers` | Providers whose failure blocked the rule. |
 | `files_in_scope` | Analyzed files the rule's `files` filter kept. |
+| `elapsed_us` | Opt-in wall time in microseconds (present in `--format ai-friendly` and in `--format json --timings`; omitted from plain `--format json` for byte stability). |
 
 `outcome = analyzed` with `observed_events = 0` means the rule ran and matched
 nothing. `outcome = capability_blocked` means it never ran, and

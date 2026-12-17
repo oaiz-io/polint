@@ -90,12 +90,14 @@ def test_binary(root: Path, target_dir: Path | None) -> Path:
         if (
             message.get("reason") == "compiler-artifact"
             and message["target"]["name"] == "polint"
+            and "lib" in message["target"]["kind"]
             and message.get("executable")
             and message["profile"]["test"]
         ):
             executable = Path(message["executable"])
     if executable is None:
         raise SystemExit(f"could not find the polint lib-test binary in cargo's output for {root}")
+    report.require_ignored_test(executable, report.DUMP_FILTER)
     return executable
 
 

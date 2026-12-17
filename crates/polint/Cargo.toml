@@ -46,6 +46,9 @@ lang-typescript = [
 ]
 # Exposes `polint::_bench::*` for the internal `polint-bench` crate only.
 bench = ["engine", "all-languages"]
+# Enables the internal evaluation harness tests (`crates/polint-eval`) during `cargo test`.
+# Production builds never compile or depend on the external harness source tree.
+eval = ["all-languages"]
 
 [dependencies]
 anyhow.workspace = true

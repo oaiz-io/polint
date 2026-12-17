@@ -57,7 +57,7 @@ use crate::internal_core::{StableKeyId, StableKeyInterner};
 mod test_cache;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
-// The kernel harness lives under `crate::eval`, which needs both languages.
+// `direct_call_tests` runs the full test pipeline, which requires both languages.
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
 mod direct_call_tests;
 #[cfg(all(test, feature = "lang-typescript"))]

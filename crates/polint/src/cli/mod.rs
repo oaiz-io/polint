@@ -1,8 +1,9 @@
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_plan::AnalysisPlan;
 use crate::baseline::{
-    BaselineConfig, BaselineSummary, DEFAULT_BASELINE_PATH, classify_diagnostics, load_baseline,
-    render_baseline_summary, write_baseline,
+    BaselineConfig, BaselineScope, BaselineSummary, DEFAULT_BASELINE_PATH,
+    classify_diagnostics_in_scope, load_baseline, load_baseline_with_raw, render_baseline_summary,
+    write_baseline, write_updated_baseline,
 };
 use crate::cache::rules_budget;
 use crate::cache::rules_store;
@@ -19,7 +20,7 @@ use crate::diagnostics::{
     AiFriendlyReport, ColorChoice, Diagnostic, JsonReportMeta, OutputFormat, RenderOpts, Severity,
     apply_report_filters, build_ai_friendly_report,
     diagnostics_and_rule_execution_from_public_json_report, limit_report_diagnostics,
-    render_ai_friendly_stdout, render_with_sarif_help,
+    render_ai_friendly_stdout, render_rule_timings, render_with_sarif_help,
 };
 use crate::fs::load_analysis_files_scoped;
 use crate::ignores::{apply_ignores, filter_report, render_ignore_report_human};
@@ -72,6 +73,7 @@ fn render_opts<'a>(
         sources,
         rule_execution: &run_summary.rules,
         run_summary,
+        include_timings: args.timings,
     }
 }
 
@@ -460,6 +462,9 @@ struct BaselineUpdateArgs {
     /// Named profile from .polint.toml. When omitted, all discovered rules run.
     #[arg(long)]
     profile: Option<String>,
+    /// Only update baseline entries whose `rule_id` matches this pattern (same rules as profiles: exact id, `prefix/*`, or `*`).
+    #[arg(long, value_name = "PATTERN")]
+    only_rule: Option<String>,
     /// Disable analysis/fact cache reads and writes while updating the baseline.
     #[arg(long)]
     no_cache: bool,
@@ -503,6 +508,9 @@ struct CheckArgs {
     /// Print one scan summary line for human output.
     #[arg(long)]
     shortstat: bool,
+    /// Report per-rule execution timings (slowest first in human output; includes `elapsed_us` in JSON output).
+    #[arg(long)]
+    timings: bool,
     /// Suppress known diagnostics from .polint/baseline.yaml.
     #[arg(long)]
     baseline: bool,
@@ -2339,13 +2347,14 @@ fn create_baseline(root: PathBuf, args: &BaselineCreateArgs) -> Result<u8> {
         );
     }
 
-    let diagnostics = collect_diagnostics_for_baseline(
+    let collected = collect_diagnostics_for_baseline(
         &root,
         &args.paths,
         args.profile.as_deref(),
+        None,
         args.no_cache,
     )?;
-    let config = BaselineConfig::from_diagnostics(&diagnostics);
+    let config = BaselineConfig::from_diagnostics(&collected.diagnostics);
     write_baseline(&root, &config)?;
     println!(
         "Created baseline {} with {} entries",
@@ -2357,20 +2366,23 @@ fn create_baseline(root: PathBuf, args: &BaselineCreateArgs) -> Result<u8> {
 
 fn update_baseline(root: PathBuf, args: &BaselineUpdateArgs) -> Result<u8> {
     let baseline_path = baseline_path(&root);
-    let config = load_baseline(&root)?;
-    let diagnostics = collect_diagnostics_for_baseline(
+    let (config, raw) = load_baseline_with_raw(&root)?;
+    let collected = collect_diagnostics_for_baseline(
         &root,
         &args.paths,
         args.profile.as_deref(),
+        args.only_rule.as_deref(),
         args.no_cache,
     )?;
-    let classification = classify_diagnostics(&diagnostics, &config);
-    let updated = config.updated_for_current_diagnostics(&diagnostics);
-    write_baseline(&root, &updated)?;
+    let classification =
+        classify_diagnostics_in_scope(&collected.diagnostics, &config, &collected.scope);
+    let update =
+        config.updated_for_current_diagnostics_in_scope(&collected.diagnostics, &collected.scope);
+    write_updated_baseline(&root, &raw, &update)?;
     println!(
         "Updated baseline {} with {} entries",
         baseline_path.display(),
-        updated.baseline.len()
+        update.config.baseline.len()
     );
     print!("{}", render_baseline_summary(&classification.summary));
     Ok(0)
@@ -2858,6 +2870,7 @@ fn test_rule_pack_units(root: &Path) -> Result<u8> {
     let mut failed = false;
     for manifest in &manifests {
         let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
+        let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
         let mut command = ProcessCommand::new(&cargo);
         command.current_dir(root).args(["test", "--quiet"]);
         profile.apply_to_cargo_command(&mut command, root, manifest);
@@ -3341,6 +3354,7 @@ fn analyze_for_agent_json(
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: false,
@@ -3482,6 +3496,30 @@ fn render_cache_status_human(status: &CacheStatus) -> String {
             category.path
         ));
     }
+    out.push_str(&format!(
+        "Sidecar cache (self-bounded, read-only): {} across {} {} ({})\n  {}\n",
+        human_bytes(status.sidecar.bytes),
+        status.sidecar.files,
+        plural_u64(status.sidecar.files, "file", "files"),
+        if status.sidecar.exists {
+            "present"
+        } else {
+            "missing"
+        },
+        status.sidecar.path,
+    ));
+    if status.sidecar.exists {
+        for family in &status.sidecar.families {
+            out.push_str(&format!(
+                "  - {}: {} {}, {} ({})\n",
+                family.name,
+                family.files,
+                plural_u64(family.files, "file", "files"),
+                human_bytes(family.bytes),
+                if family.exists { "present" } else { "missing" },
+            ));
+        }
+    }
     if let Some(shared) = &status.shared_syntax {
         out.push_str(&format!(
             "Shared syntax (all repositories): {} charged, {} soft target\n  {}\nThis project: {} across {} files\n  {}\n",
@@ -3489,7 +3527,30 @@ fn render_cache_status_human(status: &CacheStatus) -> String {
             human_bytes(shared.family_bytes), shared.family_files, shared.family_path,
         ));
     }
+    if let Some(store) = &status.shared_store {
+        let budget = match store.budget_bytes {
+            Some(bytes) => format!("{} budget", human_bytes(bytes)),
+            None => "no budget".to_string(),
+        };
+        out.push_str(&format!(
+            "Shared rule-host store (all repositories, read-only): {} across {} {} ({} {}, {} {}, {}, {})\n  {}\n",
+            human_bytes(store.bytes),
+            store.files,
+            plural_u64(store.files, "file", "files"),
+            store.entries,
+            plural_u64(store.entries, "entry", "entries"),
+            store.blobs,
+            plural_u64(store.blobs, "blob", "blobs"),
+            budget,
+            if store.exists { "present" } else { "missing" },
+            store.root,
+        ));
+    }
     out
+}
+
+fn plural_u64(count: u64, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
 }
 
 fn render_cache_clean_human(report: &CacheCleanReport) -> String {
@@ -3562,7 +3623,7 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         return check_local_rule_hosts(&root, args, &local_rule_hosts);
     }
 
-    let (mut diagnostics, db, loaded) = analyze_and_run(&root, args, true)?;
+    let (mut diagnostics, db, loaded, baseline_summary) = analyze_and_run(&root, args, true)?;
     let mut ignore_report = None;
     if args.ignore_comments {
         let ignore_application = apply_ignores(&db, diagnostics, &loaded.config.ignores);
@@ -3581,7 +3642,15 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         FormatArg::AiFriendly => OutputFormat::AiFriendly,
     };
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
-    let baseline = apply_baseline(&root, args, diagnostics)?;
+    let enabled = selected_rule_patterns(&loaded, args.profile.as_deref())?;
+    let baseline = apply_baseline(
+        &root,
+        args,
+        &loaded,
+        enabled.as_ref(),
+        &baseline_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics = limit_report_diagnostics(diagnostics.clone(), args.max_diagnostics);
     let stats = check_stats(
@@ -3624,6 +3693,9 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
     if should_render_check_stats(args) {
         print!("{}", render_check_stats(&stats, args.stat, args.shortstat));
     }
+    if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
+        print!("{}", render_rule_timings(&[]));
+    }
     if matches!(args.format, FormatArg::Human)
         && let Some(summary) = &baseline.summary
     {
@@ -3663,13 +3735,14 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: false,
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
     if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
+        let (diagnostics, db, loaded, _) = analyze_and_run(root, &check_args, true)?;
         return Ok(apply_ignores(&db, diagnostics, &loaded.config.ignores).report);
     }
 
@@ -3857,6 +3930,9 @@ struct BaselineApplied {
 fn apply_baseline(
     root: &Path,
     args: &CheckArgs,
+    loaded: &LoadedConfig,
+    profile_patterns: Option<&BTreeSet<String>>,
+    run_summary: &crate::diagnostics::RunSummary,
     diagnostics: Vec<Diagnostic>,
 ) -> Result<BaselineApplied> {
     if !args.baseline {
@@ -3868,7 +3944,15 @@ fn apply_baseline(
     }
 
     let config = load_baseline(root)?;
-    let classification = classify_diagnostics(&diagnostics, &config);
+    let scope = BaselineScope::from_run(
+        loaded,
+        &args.paths,
+        profile_patterns,
+        args.only_rule.as_deref(),
+        run_summary,
+        &diagnostics,
+    )?;
+    let classification = classify_diagnostics_in_scope(&diagnostics, &config, &scope);
     let failure_diagnostics = classification.new_diagnostics.clone();
     let diagnostics = if args.new_only {
         classification.new_diagnostics
@@ -3886,12 +3970,18 @@ fn baseline_path(root: &Path) -> PathBuf {
     root.join(DEFAULT_BASELINE_PATH)
 }
 
+struct BaselineCollection {
+    diagnostics: Vec<Diagnostic>,
+    scope: BaselineScope,
+}
+
 fn collect_diagnostics_for_baseline(
     root: &Path,
     paths: &[PathBuf],
     profile: Option<&str>,
+    only_rule: Option<&str>,
     no_cache: bool,
-) -> Result<Vec<Diagnostic>> {
+) -> Result<BaselineCollection> {
     let check_args = CheckArgs {
         paths: paths.to_vec(),
         profile: profile.map(ToString::to_string),
@@ -3899,34 +3989,53 @@ fn collect_diagnostics_for_baseline(
         color: ColorArg::Never,
         no_cache,
         fail_on: FailOn::None,
-        only_rule: None,
+        only_rule: only_rule.map(ToString::to_string),
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: true,
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
-    let mut diagnostics = if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
-        apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics
+    let (mut diagnostics, loaded, enabled, run_summary) = if local_rule_hosts.is_empty() {
+        let (diagnostics, db, loaded, summary) = analyze_and_run(root, &check_args, true)?;
+        let enabled = selected_rule_patterns(&loaded, profile)?;
+        let diagnostics = apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics;
+        (diagnostics, loaded, enabled, summary)
     } else {
         let config = load_config_for_check(root, paths)?;
         let enabled = selected_rule_patterns(&config, profile)?;
         let mut diagnostics = Vec::new();
+        let mut run_summary = crate::diagnostics::RunSummary::default();
         for manifest in &local_rule_hosts {
-            let (host_diagnostics, _) = run_local_rule_host(root, manifest, &check_args, false)?;
+            let (host_diagnostics, host_summary) =
+                run_local_rule_host(root, manifest, &check_args, false)?;
             diagnostics.extend(host_diagnostics);
+            run_summary.rules.extend(host_summary.rules);
+            run_summary.providers.extend(host_summary.providers);
+            run_summary.budgets.extend(host_summary.budgets);
         }
+        merge_run_summary(&mut run_summary);
         // Same scope narrowing as `check_local_rule_hosts`.
         let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
         let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
         backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-        apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics
+        let diagnostics =
+            apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics;
+        (diagnostics, config, enabled, run_summary)
     };
-    diagnostics = apply_report_filters(diagnostics, None);
-    Ok(diagnostics)
+    diagnostics = apply_report_filters(diagnostics, only_rule);
+    let scope = BaselineScope::from_run(
+        &loaded,
+        paths,
+        enabled.as_ref(),
+        only_rule,
+        &run_summary,
+        &diagnostics,
+    )?;
+    Ok(BaselineCollection { diagnostics, scope })
 }
 
 fn analyze_and_run(
@@ -3937,6 +4046,7 @@ fn analyze_and_run(
     Vec<crate::diagnostics::Diagnostic>,
     crate::core::AnalysisDb,
     LoadedConfig,
+    crate::diagnostics::RunSummary,
 )> {
     let loaded = load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
@@ -3955,6 +4065,14 @@ fn analyze_and_run(
         plan: &plan,
         parallel,
     })?;
+    let summary = crate::diagnostics::RunSummary {
+        rules: Vec::new(),
+        providers: crate::analysis_kernel::provider_outcome_rows(
+            &output.run_report.provider_outcomes,
+            &output.run_report.provider_telemetry,
+        ),
+        budgets: Vec::new(),
+    };
     let mut diagnostics = output.diagnostics;
     diagnostics.extend(run_rules(
         &output.db,
@@ -3963,7 +4081,7 @@ fn analyze_and_run(
         enabled.as_ref(),
         parallel,
     ));
-    Ok((diagnostics, output.db, loaded))
+    Ok((diagnostics, output.db, loaded, summary))
 }
 
 fn selected_rule_patterns(
@@ -4142,7 +4260,14 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
         db = Some(loaded_db);
     }
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
-    let baseline = apply_baseline(root, args, diagnostics)?;
+    let baseline = apply_baseline(
+        root,
+        args,
+        &config,
+        enabled.as_ref(),
+        &run_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics = limit_report_diagnostics(diagnostics.clone(), args.max_diagnostics);
     let source_map = if matches!(args.format, FormatArg::Human) {
@@ -4195,6 +4320,9 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
         );
         print!("{}", render_check_stats(&stats, args.stat, args.shortstat));
     }
+    if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
+        print!("{}", render_rule_timings(&run_summary.rules));
+    }
     if matches!(args.format, FormatArg::Human)
         && let Some(summary) = &baseline.summary
     {
@@ -4239,6 +4367,7 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
         max_diagnostics: args.max_diagnostics,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: true,
@@ -4274,7 +4403,14 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     }
 
     diagnostics = apply_report_filters(diagnostics, check_args.only_rule.as_deref());
-    let baseline = apply_baseline(&root, &check_args, diagnostics)?;
+    let baseline = apply_baseline(
+        &root,
+        &check_args,
+        &config,
+        enabled.as_ref(),
+        &run_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics =
         limit_report_diagnostics(diagnostics.clone(), check_args.max_diagnostics);
@@ -4575,10 +4711,139 @@ fn run_local_rule_host_kind(
     if lease.is_some()
         && let Some(budget) = rules_budget::rules_target_budget()
     {
-        rules_budget::evict_rules_target(&rules_target_dir, budget);
+        let _ = rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
     }
     drop(lease);
     result
+}
+
+/// Result of resolving a repo-local rule host through the unified checked
+/// stamp/store/build resolver.
+pub(crate) struct ResolvedRuleHost {
+    _target_lock: Option<rules_store::TargetLock>,
+    pub(crate) binary: Option<PathBuf>,
+    pub(crate) through_cargo: bool,
+    pub(crate) cargo: String,
+}
+
+pub(crate) fn is_delegated_host_binary(manifest: &Path) -> bool {
+    delegated_host_binary().as_deref() == Some(manifest)
+}
+
+pub(crate) fn probe_rule_host_thin_sdk(
+    root: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+    cargo_env: Option<&[(OsString, OsString)]>,
+) -> Result<bool> {
+    thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env)
+        .map(|probed| probed.is_some())
+}
+
+pub(crate) fn capture_cargo_run_environment(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<Vec<(OsString, OsString)>> {
+    cargo_run_environment(root, manifest, cache_layout)
+}
+
+/// Resolve a repo-local rule host binary in `root` using the checked coverage
+/// gate, stat-validated toolchain memo, local stamp, machine-global store, or
+/// Cargo build.
+///
+/// Only packages whose entire effective build input surface is proven covered
+/// by the fingerprint may consult or write local stamps or use the shared store.
+/// Ineligible packages (such as those with external `path` dependencies, config
+/// redirects, wrappers, extra build inputs, or embedded checkout paths) bypass
+/// stamps, store lookup, and toolchain probing and always go through Cargo.
+pub(crate) fn resolve_local_rule_host(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+    acquire_target_lock: bool,
+) -> ResolvedRuleHost {
+    let cargo = local_rule_host_cargo();
+    let rules_target_dir = cache_layout.rules_target_dir();
+    if delegated_host_binary().as_deref() == Some(manifest) {
+        return ResolvedRuleHost {
+            _target_lock: None,
+            binary: Some(manifest.to_path_buf()),
+            through_cargo: false,
+            cargo,
+        };
+    }
+
+    // Authorize reuse BEFORE toolchain probing and BEFORE any stamp read.
+    if let Some(plan) = local_rule_host_plan(root, manifest, &rules_target_dir, acquire_target_lock)
+    {
+        if let Some(binary) = rules_store::binary_recorded_by_stamp(
+            &rules_target_dir,
+            &plan.fingerprint.complete,
+            &plan.local_identity,
+        ) {
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+        if let Some(store) = plan.store.as_ref()
+            && let Some(binary) = rules_store::restore(
+                store,
+                &rules_target_dir,
+                &plan.fingerprint.complete,
+                &plan.local_identity,
+            )
+        {
+            tracing::info!(target: "polint::rules", "rule host restored from store");
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+
+        // Eligible for local stamping (and store publishing when enabled):
+        // hold the target mutation guard across build and stamp recording so
+        // concurrent eviction scans cannot certify clean mid-build.
+        let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
+        if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
+        {
+            record_built_rule_host(root, &plan, &rules_target_dir, &binary);
+            return ResolvedRuleHost {
+                _target_lock: plan.target_lock,
+                binary: Some(binary),
+                through_cargo: false,
+                cargo,
+            };
+        }
+        return ResolvedRuleHost {
+            _target_lock: plan.target_lock,
+            binary: None,
+            through_cargo: false,
+            cargo,
+        };
+    }
+
+    // Ineligible for direct reuse (for example external `path` dependencies,
+    // config redirects, wrappers, or embedded checkout paths): always let Cargo
+    // evaluate freshness without consulting or writing stamps.
+    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
+        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
+    });
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
+    let binary = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
+        .ok()
+        .flatten();
+    ResolvedRuleHost {
+        _target_lock: None,
+        binary,
+        through_cargo,
+        cargo,
+    }
 }
 
 /// [`run_local_rule_host_kind`] while its lease is held.
@@ -4590,16 +4855,13 @@ fn run_leased_local_rule_host(
     kind: &str,
     changed_files: Option<&Path>,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
-    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
     let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
-    // A cargo `[env]` table or runner reaches the host only through `cargo run`.
-    let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
-        rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
-    });
-    let execute = |binary: &Path| {
-        execute_compiled_rule_host(
+    let resolved = resolve_local_rule_host(root, manifest, &cache_layout, true);
+
+    if let Some(binary) = resolved.binary.as_deref()
+        && let Some(result) = execute_compiled_rule_host(
             root,
             manifest,
             binary,
@@ -4609,67 +4871,21 @@ fn run_leased_local_rule_host(
             kind,
             changed_files,
             &host_args,
-            through_cargo,
+            resolved.through_cargo,
         )
-    };
-
-    if let Some(plan) = local_rule_host_plan(root, manifest, &cargo, &rules_target_dir) {
-        // The host this checkout compiled last, when it is still the host these
-        // inputs name. No Cargo build or run is needed.
-        if let Some(binary) =
-            rules_store::binary_recorded_by_stamp(&rules_target_dir, &plan.fingerprint.complete)
-            && let Some(result) = execute(&binary)
-        {
-            return result;
-        }
-        // The store answers a question asked from another checkout, so it may
-        // only be reached when this fingerprint names the same bytes there.
-        // Decided once, past the stamp a warm run returns on, and used by both
-        // the restore below and the publish after the build, which therefore
-        // cannot disagree about it.
-        let store = plan.store.as_ref().filter(|_| {
-            rules_store::inputs_are_the_same_from_every_checkout(&plan.rule_package_dir, root)
-        });
-        if let Some(store) = store {
-            if let Some(binary) =
-                rules_store::restore(store, &rules_target_dir, &plan.fingerprint.complete)
-                && let Some(result) = execute(&binary)
-            {
-                tracing::info!(target: "polint::rules", "rule host restored from store");
-                return result;
-            }
-            // Compiling and running are separated here so the binary can be
-            // named, recorded, and shared. A build that cannot be attributed to
-            // one binary falls through to the combined `cargo run` below, which
-            // needs no such answer.
-            if let Ok(Some(binary)) =
-                build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-            {
-                record_built_rule_host(root, &plan, store, &rules_target_dir, &binary);
-                if let Some(result) = execute(&binary) {
-                    return result;
-                }
-            }
-            return run_local_rule_host_through_cargo(
-                root,
-                manifest,
-                &cargo,
-                &cache_layout,
-                &host_args,
-            );
-        }
-    }
-
-    // Even when cross-checkout store sharing is disabled (for example local
-    // `path` dependencies or `POLINT_CACHE_STORE=off`), build the host binary
-    // separately so thin-SDK hosts execute directly via the snapshot protocol.
-    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(result) = execute(&binary)
     {
         return result;
     }
 
-    run_local_rule_host_through_cargo(root, manifest, &cargo, &cache_layout, &host_args)
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
+    run_local_rule_host_through_cargo(
+        root,
+        manifest,
+        &resolved.cargo,
+        &cache_layout,
+        &host_args,
+        args.timings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4715,7 +4931,14 @@ fn execute_compiled_rule_host(
     if through_cargo {
         return None;
     }
-    run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
+    run_local_rule_host_binary(
+        root,
+        manifest,
+        binary,
+        cache_layout,
+        host_args,
+        args.timings,
+    )
 }
 
 /// The environment `cargo run` gives the rule host, as the host reports it.
@@ -4761,11 +4984,14 @@ fn local_rule_host_cargo() -> String {
 /// be found.
 struct LocalRuleHostPlan {
     /// Serializes this target directory through verification and execution.
-    _target_lock: rules_store::TargetLock,
+    target_lock: Option<rules_store::TargetLock>,
     /// The digests over every input the build reads, taken before it runs.
     fingerprint: rules_store::BuildFingerprint,
+    /// Local identity binding a stamp to canonical checkout, package, target,
+    /// profile, target triple, toolchain, and binary target selection.
+    local_identity: String,
     /// The directory holding the rule package, whose sources the fingerprint
-    /// covers and whose manifests decide whether it may be shared.
+    /// covers.
     rule_package_dir: PathBuf,
     /// What the fingerprint was taken against, so it can be taken again once the
     /// build has finished.
@@ -4774,107 +5000,77 @@ struct LocalRuleHostPlan {
     store: Option<rules_store::RuleHostStore>,
 }
 
-/// Name this rule host's build inputs, or `None` when they cannot be named.
+/// Authorize reuse and name this rule host's build inputs, or return `None`
+/// when any effective input is uncovered or cannot be proved.
 ///
-/// `None` is not a failure: it means this run compiles and runs the host the one
-/// way it always could. Resolving the compiler costs two process starts, so it
-/// is not paid at all when there is neither a stamp to check nor a store to
-/// look in.
+/// Coverage is checked first, before probing the toolchain or reading any
+/// stamp. Eligible self-contained packages proceed even when
+/// `POLINT_CACHE_STORE=off`, enabling local stamp creation and reuse without
+/// consulting the machine-global store.
 fn local_rule_host_plan(
     root: &Path,
     manifest: &Path,
-    cargo: &str,
     rules_target_dir: &Path,
+    acquire_target_lock: bool,
 ) -> Option<LocalRuleHostPlan> {
-    let store = rules_store::RuleHostStore::from_env();
-    if store.is_none() && !rules_store::is_stamped(rules_target_dir) {
-        return None;
-    }
-    let target_lock = rules_store::TargetLock::acquire(rules_target_dir)?;
     let rule_package_dir = manifest.parent()?.to_path_buf();
+    let surface = rules_store::prepare_reuse_surface(&rule_package_dir, root)?;
+    let target_lock = if acquire_target_lock {
+        Some(rules_store::TargetLock::acquire(rules_target_dir)?)
+    } else {
+        rules_store::create_dir_all_private(rules_target_dir).ok()?;
+        None
+    };
+    let store = rules_store::RuleHostStore::from_env();
     let profile = rules_store::LocalRuleHostProfile::from_env();
+    let toolchain =
+        rules_store::resolve_toolchain(root, Some(&rule_package_dir), rules_target_dir)?;
     let environment = rules_store::BuildEnvironment::new(
         profile.name(),
-        local_rule_host_toolchain(root, cargo)?,
-        profile.cargo_config_settings(root, manifest),
+        toolchain,
+        surface.profile_settings(&profile),
     )?;
+    let fingerprint = surface.build_fingerprint(root, &environment)?;
+    let local_identity = surface.local_stamp_identity(root, rules_target_dir, &environment)?;
     Some(LocalRuleHostPlan {
-        _target_lock: target_lock,
-        fingerprint: rules_store::build_fingerprint(root, &rule_package_dir, &environment)?,
+        target_lock,
+        fingerprint,
+        local_identity,
         rule_package_dir,
         environment,
         store,
     })
 }
 
-/// Record a freshly built rule host, under the identity it has now that cargo
-/// has finished.
+/// Record a freshly built rule host under the identity it has now that Cargo
+/// has finished, rechecking both reuse eligibility and authored inputs across
+/// compilation.
 ///
-/// The key is taken again because the build writes one of its own inputs: cargo
-/// creates or updates the rule package's lockfile, and the key every later run
-/// computes is the one that includes it. Nothing is recorded when the sources
-/// changed while cargo was reading them — that binary is still correct to run,
-/// but it is not the answer to the question the new sources ask.
+/// Generated or updated lockfiles move `complete` without moving `authored`.
+/// If any authored source changed during compilation, nothing is recorded.
+/// When `plan.store` is `None` (for example `POLINT_CACHE_STORE=off`), this
+/// still records the local stamp for the eligible self-contained package.
 fn record_built_rule_host(
     root: &Path,
     plan: &LocalRuleHostPlan,
-    store: &rules_store::RuleHostStore,
     rules_target_dir: &Path,
     binary: &Path,
 ) {
-    if let Some(after) =
-        rules_store::build_fingerprint(root, &plan.rule_package_dir, &plan.environment)
-        && after.authored == plan.fingerprint.authored
+    if let Some(after_surface) = rules_store::prepare_reuse_surface(&plan.rule_package_dir, root)
+        && let Some(after_fp) = after_surface.build_fingerprint(root, &plan.environment)
+        && after_fp.authored == plan.fingerprint.authored
+        && let Some(after_local_id) =
+            after_surface.local_stamp_identity(root, rules_target_dir, &plan.environment)
+        && after_local_id == plan.local_identity
     {
-        rules_store::record(Some(store), rules_target_dir, &after.complete, binary);
+        rules_store::record(
+            plan.store.as_ref(),
+            rules_target_dir,
+            &after_fp.complete,
+            &after_local_id,
+            binary,
+        );
     }
-}
-
-/// The compiler and cargo a rule-host build in `root` would use.
-///
-/// Both are read in `root` with the same toolchain override the build gets, so
-/// they report what would actually compile the host: a `rust-toolchain.toml`
-/// there, a pinned `POLINT_RULES_TOOLCHAIN`, or a floating `stable` that moved.
-/// They are started together because each is a rustup shim away and a warm run
-/// waits for both before it can decide anything.
-fn local_rule_host_toolchain(root: &Path, cargo: &str) -> Option<rules_store::ToolchainIdentity> {
-    let toolchain = std::env::var(rules_host_error::POLINT_RULES_TOOLCHAIN)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("RUSTUP_TOOLCHAIN")
-                .ok()
-                .filter(|value| !value.is_empty())
-        });
-    let start = |program: &str, argument: &str| {
-        let mut command = ProcessCommand::new(program);
-        command
-            .current_dir(root)
-            .arg(argument)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        if let Some(toolchain) = &toolchain {
-            command.env("RUSTUP_TOOLCHAIN", toolchain);
-        }
-        command.spawn().ok()
-    };
-    let rustc_program = match std::env::var_os("RUSTC") {
-        Some(value) => value.into_string().ok()?,
-        None => "rustc".to_string(),
-    };
-    let rustc = start(&rustc_program, "-vV")?;
-    let cargo = start(cargo, "-V")?;
-    let rustc = rustc.wait_with_output().ok()?;
-    let cargo = cargo.wait_with_output().ok()?;
-    if !rustc.status.success() || !cargo.status.success() {
-        return None;
-    }
-    Some(rules_store::ToolchainIdentity {
-        rustc: String::from_utf8(rustc.stdout).ok()?,
-        cargo: String::from_utf8(cargo.stdout).ok()?,
-        rustup_toolchain: toolchain,
-    })
 }
 
 /// The arguments the rule host itself is invoked with — everything cargo would
@@ -4915,6 +5111,14 @@ fn local_rule_host_arguments(
     }
     if args.no_cache {
         out.push(OsString::from("--no-cache"));
+    }
+    // Embedded hosts emit JSON on stdout; ask for per-rule timings both when
+    // `--timings` was requested explicitly and when building an `ai-friendly`
+    // report (which carries per-rule timings for thin-SDK and embedded hosts
+    // alike). Older embedded hosts that do not understand `--timings` degrade
+    // gracefully on `ai-friendly` and surface an upgrade hint on `--timings`.
+    if args.timings || matches!(args.format, FormatArg::AiFriendly) {
+        out.push(OsString::from("--timings"));
     }
     if let Some(pattern) = &args.only_rule {
         out.push(OsString::from("--only-rule"));
@@ -5146,16 +5350,31 @@ fn run_local_rule_host_binary(
     binary: &Path,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
     let mut command = ProcessCommand::new(binary);
     command.current_dir(root).args(host_args);
     apply_local_rule_host_env(&mut command, cache_layout);
     let output = command.output().ok()?;
-    // Cargo adds its own process-failure diagnostic when a host exits nonzero.
-    // Re-enter the original path so that stderr and the final error remain
-    // byte-for-byte identical instead of reporting only the direct child's
-    // streams. A successful process has no Cargo wrapper output to reproduce.
     if !output.status.success() {
+        if embedded_host_rejected_timings(host_args, &output.stderr) {
+            if !timings_explicit {
+                let fallback_args = host_args_without_timings(host_args);
+                let mut retry = ProcessCommand::new(binary);
+                retry.current_dir(root).args(&fallback_args);
+                apply_local_rule_host_env(&mut retry, cache_layout);
+                let retry_output = retry.output().ok()?;
+                if retry_output.status.success() {
+                    return Some(local_rule_host_report(manifest, &retry_output));
+                }
+            } else {
+                return Some(Err(unsupported_timings_host_error(manifest)));
+            }
+        }
+        // Cargo adds its own process-failure diagnostic when a host exits nonzero.
+        // Re-enter the original path so that stderr and the final error remain
+        // byte-for-byte identical instead of reporting only the direct child's
+        // streams. A successful process has no Cargo wrapper output to reproduce.
         return None;
     }
     Some(local_rule_host_report(manifest, &output))
@@ -5172,25 +5391,67 @@ fn run_local_rule_host_through_cargo(
     cargo: &str,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
-    let mut command = ProcessCommand::new(cargo);
-    command.current_dir(root).args(["run", "--quiet"]);
-    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
-        &mut command,
-        root,
-        manifest,
-    );
-    command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
-    command.args(host_args);
-    apply_local_rule_host_env(&mut command, cache_layout);
+    let run_once = |args: &[OsString]| -> Result<std::process::Output> {
+        let mut command = ProcessCommand::new(cargo);
+        command.current_dir(root).args(["run", "--quiet"]);
+        rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+            &mut command,
+            root,
+            manifest,
+        );
+        command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
+        command.args(args);
+        apply_local_rule_host_env(&mut command, cache_layout);
 
-    let output = command.output().with_context(|| {
-        format!(
-            "failed to run local rule host {} with `{cargo}`",
-            manifest.display()
-        )
-    })?;
+        command.output().with_context(|| {
+            format!(
+                "failed to run local rule host {} with `{cargo}`",
+                manifest.display()
+            )
+        })
+    };
+
+    let output = run_once(host_args)?;
+    if !output.status.success() && embedded_host_rejected_timings(host_args, &output.stderr) {
+        if !timings_explicit {
+            let fallback_args = host_args_without_timings(host_args);
+            let retry_output = run_once(&fallback_args)?;
+            return local_rule_host_report(manifest, &retry_output);
+        }
+        return Err(unsupported_timings_host_error(manifest));
+    }
     local_rule_host_report(manifest, &output)
+}
+
+fn unsupported_timings_host_error(manifest: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "local rule host `{}` does not support `--timings` (built against an older `polint` dependency); upgrade `polint` in its Cargo.toml or switch to the thin SDK (`default-features = false, features = [\"sdk\"]`)",
+        manifest.display()
+    )
+}
+
+fn embedded_host_rejected_timings(host_args: &[OsString], stderr: &[u8]) -> bool {
+    if !host_args.iter().any(|arg| arg == "--timings") {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    ["`--timings`", "'--timings'", "\"--timings\""]
+        .iter()
+        .any(|flag| {
+            stderr.contains(&format!("unexpected argument {flag}"))
+                || stderr.contains(&format!("unknown option {flag}"))
+                || stderr.contains(&format!("unknown argument {flag}"))
+        })
+}
+
+fn host_args_without_timings(host_args: &[OsString]) -> Vec<OsString> {
+    host_args
+        .iter()
+        .filter(|arg| *arg != "--timings")
+        .cloned()
+        .collect()
 }
 
 /// A rule host's manifest as a `--manifest-path` argument.
@@ -5280,7 +5541,6 @@ fn merge_run_summary(summary: &mut crate::diagnostics::RunSummary) {
 }
 
 fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRuleReport> {
-    let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
     // A thin host run directly hands `inspect rule` here with its own binary.
     if delegated_host_binary().as_deref() == Some(manifest) {
@@ -5293,27 +5553,47 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
             })?;
         return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
     }
-    let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
-
-    if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, &cache_layout)
-        && let Some(host_info) = thin_host::probe_thin_sdk_host(
-            root,
-            &binary,
-            &cache_layout,
-            manifest
-                .parent()
-                .is_some_and(|rule_package_dir| {
-                    rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
-                })
-                .then(|| cargo_run_environment(root, manifest, &cache_layout))
-                .flatten()
-                .as_deref(),
-        )?
+    let rules_target_dir = cache_layout.rules_target_dir();
+    let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
+    let result = run_leased_local_rule_host_inspect(root, manifest, &cache_layout);
+    if lease.is_some()
+        && let Some(budget) = rules_budget::rules_target_budget()
     {
-        return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+        let _ = rules_budget::evict_rules_target_gated(&rules_target_dir, budget);
+    }
+    drop(lease);
+    result
+}
+
+fn run_leased_local_rule_host_inspect(
+    root: &Path,
+    manifest: &Path,
+    cache_layout: &CacheLayout,
+) -> Result<InspectRuleReport> {
+    let resolved = resolve_local_rule_host(root, manifest, cache_layout, true);
+
+    if let Some(binary) = resolved.binary.as_deref() {
+        let cargo_env = if resolved.through_cargo {
+            cargo_run_environment(root, manifest, cache_layout)
+        } else {
+            None
+        };
+        if !resolved.through_cargo || cargo_env.is_some() {
+            if let Some(host_info) =
+                thin_host::probe_thin_sdk_host(root, binary, cache_layout, cargo_env.as_deref())?
+            {
+                return thin_host::inspect_thin_sdk_rule_host(root, &host_info);
+            }
+            if !resolved.through_cargo
+                && let Some(report) = run_local_rule_host_inspect_binary(root, binary, cache_layout)
+            {
+                return Ok(report);
+            }
+        }
     }
 
-    let mut command = ProcessCommand::new(&cargo);
+    let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
+    let mut command = ProcessCommand::new(&resolved.cargo);
     command.current_dir(root).args(["run", "--quiet"]);
     rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
         &mut command,
@@ -5331,12 +5611,13 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
         "--format",
         "json",
     ]);
-    apply_local_rule_host_env(&mut command, &cache_layout);
+    apply_local_rule_host_env(&mut command, cache_layout);
 
     let output = command.output().with_context(|| {
         format!(
-            "failed to inspect local rule host {} with `{cargo}`",
-            manifest.display()
+            "failed to inspect local rule host {} with `{}`",
+            manifest.display(),
+            resolved.cargo
         )
     })?;
     if !output.status.success() {
@@ -5362,6 +5643,24 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
             manifest.display()
         )
     })
+}
+
+fn run_local_rule_host_inspect_binary(
+    root: &Path,
+    binary: &Path,
+    cache_layout: &CacheLayout,
+) -> Option<InspectRuleReport> {
+    let mut command = ProcessCommand::new(binary);
+    command
+        .current_dir(root)
+        .args(["inspect", "rule", "--format", "json"]);
+    apply_local_rule_host_env(&mut command, cache_layout);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    serde_json::from_str(stdout).ok()
 }
 
 fn local_manifest_path(root: &Path, manifest: &Path) -> String {
@@ -6156,5 +6455,30 @@ mod tests {
                 .is_none(),
             "symlink target must remain untouched"
         );
+    }
+
+    #[test]
+    fn embedded_host_rejected_timings_matches_runner_and_clap_messages() {
+        use super::embedded_host_rejected_timings;
+        use std::ffi::OsString;
+
+        let with_timings = vec![OsString::from("check"), OsString::from("--timings")];
+        let without_timings = vec![OsString::from("check")];
+
+        // Exact format emitted by `polint::runner::parse_check_args`.
+        let runner_stderr = b"polint-local-rules: unexpected argument `--timings` for `check`\n";
+        assert!(embedded_host_rejected_timings(&with_timings, runner_stderr));
+        assert!(!embedded_host_rejected_timings(
+            &without_timings,
+            runner_stderr
+        ));
+
+        // Clap-style single-quoted format.
+        let clap_stderr = b"error: unexpected argument '--timings' found\n";
+        assert!(embedded_host_rejected_timings(&with_timings, clap_stderr));
+
+        // Unrelated failure must not trigger fallback.
+        let other_stderr = b"polint-local-rules: failed to read config\n";
+        assert!(!embedded_host_rejected_timings(&with_timings, other_stderr));
     }
 }

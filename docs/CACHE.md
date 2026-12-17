@@ -37,12 +37,22 @@ Cache keys depend on what each entry actually computes:
   switches, rule or option changes, rule-implementation edits, and
   capability-plan changes do not invalidate pure syntax entries while the source
   inputs remain unchanged.
-- **Complete syntax layers:** the selected source file set and its content
-  identities, parser and language parameters (including inferred TS/JS source
-  types), provider and schema identity, and engine/parser identity. Unrelated
-  configuration, rule, and plan changes do not invalidate the layer directly,
-  though a configuration or scope change that alters which files are selected
-  changes the source set and produces a different layer key.
+- **Sharded syntax layers:** each language partitions its selected source files
+  into up to 32 deterministic path-based shards keyed by normalized relative
+  path (empty buckets are skipped). Each shard key covers that bucket's file
+  set and content identities, shard layout and bucket identity, parser and
+  language parameters (including inferred TS/JS source types), provider and
+  schema identity, and engine/parser identity. Editing, adding, or deleting a
+  file invalidates only the affected bucket while untouched sibling shards stay
+  warm. Unrelated configuration, rule, and plan changes do not invalidate
+  syntax shards directly, though a configuration or scope change that alters
+  which files belong to a bucket changes that bucket's key. In checkout-local
+  `layers/`, replacement is scoped per `(provider, layer kind, shard)`, so
+  updating one shard keeps sibling shards on disk; if deleting or excluding the
+  last file in a bucket leaves it empty, its previous local manifest and blob
+  remain until `polint cache prune` or a later write to that bucket. Syntax
+  layer cache telemetry (`hits`, `misses`, `writes`, `verified_reuse`) counts
+  per populated shard (up to 32 per language).
 - **Downstream analysis entries and layers:** the inputs actually consumed by
   the producing provider, alongside provider, schema, and engine identity.
   Depending on the provider, those inputs may include upstream output digests,
@@ -92,12 +102,14 @@ publication also fall back to uncached execution when path safety checks fail,
 which can include a symlinked cache root; a symlinked `sidecar/` directory or
 language-family directory is rejected. `--no-cache` disables sidecar cache reads
 and writes. `sidecar/` is self-bounded rather than part of the managed category
-list, so `polint cache status`, `polint cache prune`, plain
-`polint cache clean`, and `polint cache clean --category all` all leave
-`sidecar/` untouched. Any legacy root `sidecar/<key>.ndjson` files from older
-versions or abandoned `.part` files left by forcefully killed runs are not
-automatically reclaimed and require manual removal while no `polint` process is
-active.
+list, so `polint cache prune`, plain `polint cache clean`, and
+`polint cache clean --category all` all leave `sidecar/` untouched.
+`polint cache status` reports `sidecar/` (including its `go` and `ts` families)
+as a separate read-only informational section (`sidecar` in JSON) without adding
+it to managed `categories`, `total_bytes`, or `total_files`. Any legacy root
+`sidecar/<key>.ndjson` files from older versions or abandoned `.part` files left
+by forcefully killed runs are not automatically reclaimed and require manual
+removal while no `polint` process is active.
 
 `review/` is a managed cache category (`scratch` role) covered by
 `polint cache status`, `clean`, and `prune`. `polint review` serializes the diff
@@ -138,12 +150,14 @@ bypasses both syntax locations, including shared maintenance.
 
 Shared entries are binary; both shared and checkout-local syntax caches key
 entries by syntax-relevant inputs: source bytes, normalized relative paths,
-language and parser parameters, schema, and parser/engine identity. Unrelated
-repository configuration, rule selections, rule options, and capability plans
-do not directly invalidate pure syntax entries. In the shared store, each
-complete syntax snapshot occupies one file. Different branches can coexist; a
-miss on one branch does not delete another's snapshot. If the snapshot is gone,
-polint can rebuild it from per-file entries and reparse only missing files.
+shard layout and bucket identity for syntax shards, language and parser
+parameters, schema, and parser/engine identity. Unrelated repository
+configuration, rule selections, rule options, and capability plans do not
+directly invalidate pure syntax entries. In the shared store, each populated
+syntax shard occupies one flat `.bin` record (up to 32 per language). Different
+branches can coexist; a miss on one branch or bucket does not delete another
+branch's or sibling bucket's shard. If a shard record is gone, polint rebuilds
+only that shard from per-file entries and reparses only missing files.
 
 The shared store has a **soft** target of 2,048 MiB across all projects, not
 per worktree. No space is preallocated. Usage is estimated in 4 KiB units
@@ -151,17 +165,20 @@ per data file, not exact filesystem allocation. Runs track new writes and
 check for cleanup on exit. At most hourly per read entry, polint refreshes
 its modification time. A daily sweep on use removes abandoned temporary files
 and entries idle for 14 days plus one hour of grace. Size pressure requests
-an earlier sweep. Above the target, the sweep trims toward 80%, oldest whole
-snapshots first, then oldest individual files. Readers and writers hold shared
-leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
-maintenance or causes cache misses, never a wait for an eviction. Complete
-snapshots and per-file entries are published independently, so either can
-require reconstruction after contention or eviction. Usage can temporarily
-exceed the target. An oversized entry is not stored.
+an earlier sweep. Above the target, the sweep trims toward 80%, oldest syntax
+shard records first, then oldest individual files. Readers and writers hold
+shared leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
+maintenance or causes cache misses, never a wait for an eviction. Syntax shard
+records and per-file entries are published independently, so either can require
+reconstruction after contention or eviction. Usage can temporarily exceed the
+target. An oversized entry is not stored.
 
-`polint cache status` reports the shared target, total charged bytes and this
-project's share separately (`shared_syntax` in JSON). The usual category totals,
-`cache clean` and `cache prune` still describe **checkout-local** storage only.
+`polint cache status` reports the shared syntax target, total charged bytes, and
+this project's share (`shared_syntax` in JSON), the checkout's self-bounded
+sidecar cache (`sidecar` in JSON), and the machine-global rule-host store
+(`shared_store` in JSON) as separate read-only informational sections. The usual
+managed category totals, `cache clean`, and `cache prune` still describe
+**checkout-local managed categories** only.
 Old local caches are not imported. After upgrading, with no checks running,
 `polint cache clean --category analysis` and `polint cache clean --category layers`
 can reclaim obsolete local copies. Do not point multiple active worktrees at
@@ -253,9 +270,12 @@ User settings suppress the corresponding defaults:
 - Cargo configuration discovery (`.cargo/config.toml` and `.cargo/config` in
   the package directory, from Cargo's working directory through ancestors, and
   in `$CARGO_HOME` or `~/.cargo`) is separate from manifest workspace discovery.
-  `polint check` spawns Cargo from the repository root, whereas `polint test`
-  spawns Cargo from each fixture's temporary working directory and therefore
-  resolves `.cargo/config*` from that temporary directory and its ancestors.
+  `polint check`, `polint review`, `polint inspect rule`, and `polint test`
+  share the same checked rule-host resolver anchored at the repository root
+  (`polint test` resolves or builds each compatible rule pack once, holds its
+  lease across every fixture, and starts a fresh host process in each fixture's
+  temporary working directory, falling back to `cargo run` when Cargo runtime
+  configuration or build diagnostics require it).
 - If an existing discovered manifest or Cargo configuration file cannot be read
   or parsed, or if a Cargo configuration file uses `include` (whose referenced
   configs are not resolved), polint conservatively omits all injected `dev` and
@@ -286,14 +306,28 @@ POLINT_RULES_TARGET_MAX_MB=off polint check    # no automatic eviction
 ```
 
 A value is a size in MiB; `off`, `disabled`, or `none` turns eviction off, and
-any other value that is not a number keeps the default. After a check runs its
-rule host, polint removes the least recently used other rule hosts from the
-rules target directory until it fits: their binaries, fingerprints, build-script
-output, and incremental state. Libraries every host shares, polint among them,
-are kept. Every polint process that builds or runs a rule host holds a shared
-lease on it, so a host in use by any process is never evicted, and eviction only
-runs after a check has its results. An evicted host is rebuilt the next time it
-is needed. Publishing a host to the store evicts the store's least recently
+any other value that is not a number keeps the default. After a check, review,
+inspect, or fixture test run finishes with its rule host, polint removes the
+least recently used other rule hosts from the rules target directory until it
+fits: their binaries, fingerprints, build-script output, and incremental state.
+Libraries every host shares, polint among them, are kept. Every polint process
+that builds or runs a rule host holds a shared lease on it, so a host in use by
+any process is never evicted, and eviction only runs after the host finishes.
+To avoid walking the entire rules target directory on clean, unchanged stamp
+hits within a positive budget, polint tracks a per-target mutation generation,
+verified budget, reconciliation timestamp, and pending-retry flag in
+`rules-target/polint-budget-state.json`, synchronized with
+`rules-target/polint-budget-state.lock` and a shared mutation lock
+`rules-target/polint-budget-mutating.lock`. Every build, store restore, or Cargo
+fallback holds `polint-budget-mutating.lock` shared across the mutation and
+advances the dirty generation both before and after mutating (removing
+`polint-budget-state.json` if marking dirty fails so a stale clean certificate
+cannot survive). An eviction scan certifies the target clean only when the
+generation did not change during the scan and an exclusive non-blocking lock on
+`polint-budget-mutating.lock` succeeds; zero budget, budget changes, concurrent
+writes, failed measurements or deletions, leased excess, missing or corrupt
+state, and periodic reconciliation all force a full scan and recheck actual disk
+usage after removals. An evicted host is rebuilt the next time it is needed. Publishing a host to the store evicts the store's least recently
 restored entries and the blobs no remaining entry names. A store entry or blob
 removed while another process is about to restore it is a miss that builds
 locally, so eviction changes only where a host comes from, never which host a
@@ -319,51 +353,77 @@ Windows. `off`, `disabled`, or `none` turns sharing off; so does any value that
 is not an absolute path, because a relative one would name a different store
 from every directory.
 
-For packages eligible for sharing, each entry is keyed by a deterministic build
-fingerprint over its recorded build inputs: the polint version, the resolved
-`rustc` and `cargo`, any toolchain override, the Cargo profile and any injected
-`dev` profile defaults, selected compiler-flag and profile/target environment
+For packages whose effective build inputs pass the conservative reuse gate,
+each entry is keyed by a deterministic build fingerprint over its recorded
+build inputs: the polint version, the resolved `rustc` and `cargo`, any
+toolchain override, the Cargo profile and any injected `dev` or `release`
+profile defaults, selected compiler-flag and profile/target environment
 variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`,
-`CARGO_BUILD_TARGET`, `CARGO_INCREMENTAL`, `RUSTC`, `RUSTC_BOOTSTRAP`,
-`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, and `CARGO_PROFILE_*` /
-`CARGO_TARGET_*` excluding `CARGO_TARGET_DIR` — not every Cargo environment
-variable, so settings such as `CARGO_BUILD_INCREMENTAL` are not explicitly
-hashed), the OS and architecture, the repository's
-`Cargo.toml`/`Cargo.lock`/`rust-toolchain*`, every applicable package, ancestor,
-and Cargo-home `.cargo/config*`, ancestor and package manifests and lockfiles,
-declared binary target names, and the content of every file in the package,
-including Rust sources, `build.rs`, and data consumed by `include_bytes!` or a
-build script. The fingerprint also records whether the package tripped the
-checkout-path gate described below. Everything is hashed
-from bytes, never modification times. A restored binary is re-hashed against
-the length and digest the entry recorded before it is moved into place and run,
-and any failure, a missing entry, an unreadable one, a corrupt blob, is a miss
-that compiles locally instead. Committing the rule package's `Cargo.lock` is
-what lets a fresh checkout compute the same key the build in another one
-published under. Cargo configuration is hashed by content and never by
-location, so two machines or containers whose cargo homes sit at different
-paths but hold the same `config*` files compute the same key and share one
-compiled host.
+`CARGO_BUILD_TARGET`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`, `RUSTC`,
+`CARGO_BUILD_RUSTC`, `RUSTC_BOOTSTRAP`, `RUSTC_WRAPPER`,
+`CARGO_BUILD_RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+`CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`, and `CARGO_PROFILE_*` / `CARGO_TARGET_*`
+/ `CARGO_UNSTABLE_*` excluding `CARGO_TARGET_DIR`), the OS and architecture,
+the repository's `Cargo.toml`/`Cargo.lock`/`rust-toolchain*`, every applicable
+package, ancestor, and Cargo-home `.cargo/config*`, ancestor and package
+manifests and lockfiles, declared binary target names, and the content of every
+file in the package, including Rust sources and data consumed by
+`include_bytes!` or `include_str!`. Everything is hashed from bytes, never
+modification times. Eligible self-contained packages also record and reuse a
+local target stamp (`rules-target/polint-store-stamp.json`) even when
+`POLINT_CACHE_STORE=off`. Local stamps bind canonical checkout, rule package,
+target directory, profile, target, toolchain, and binary target identity so
+shared target directories do not collide across checkouts, and every stamp hit
+or store restore re-verifies the executable's full length and SHA-256 digest
+before running it. Any failure, missing entry, unreadable file, or corrupt
+binary is a miss that compiles locally instead. To avoid spawning `rustc -vV`
+and `cargo -V` on every warm hit, polint caches probed toolchain answers in
+`rules-target/polint-toolchain-memo.json` only when the full resolution chain
+— invocation directory, `PATH`/`PATHEXT`, environment overrides, Cargo configs,
+ancestor `rust-toolchain*` files, rustup settings/overrides/update-hashes,
+linked toolchain symlinks, toolchain manifests, and the real executables behind
+rustup proxies — is independently stat-validated; any wrapper, script, or
+unprovable selection bypasses the memo and probes both tools directly.
+Committing the rule package's `Cargo.lock` is what lets a fresh checkout
+compute the same key the build in another one published under. Cargo
+configuration is hashed by content and never by location, so two machines or
+containers whose cargo homes sit at different paths but hold the same
+`config*` files compute the same key and share one compiled host.
 
-Three constructs make polint build locally without restoring or publishing a
-machine-global host: any `path` dependency that leaves the rule package
-(including an absolute path, whose contents have no lockfile checksum); a cargo
-config with `patch`, `replace`, `paths`, source replacement, `include`, `[env]`,
-or a target runner; and Rust source that can embed checkout-specific values
-Cargo injects. The last check scans `*.rs` under `src`, `benches`, `examples`,
-and `tests`, plus a root `build.rs`, for the byte tokens
-`CARGO_MANIFEST_DIR`, `OUT_DIR`, and the executable environment names `CARGO`
-and `RUSTC`. It is intentionally broad: even a token in a comment opts that
-package out, because a false positive costs one local build while a false
-negative could restore a host compiled for another checkout. `CARGO_PKG_*`
-values are not gated because they come from checkout-independent package
-metadata. A config or source tree polint cannot read or prove is local-only too.
+Direct reuse (both local stamps and the machine-global store) is guarded by a
+conservative heuristic that declines reuse — sending the build straight through
+Cargo without reading or writing stamps — whenever it detects or cannot rule out
+an input outside the fingerprinted package surface: any `path` dependency that
+leaves the rule package (including absolute, workspace-inherited,
+target-specific, patched, nested, or symlink-escaping paths, or unresolved
+`workspace = true` dependencies); any build script (`build.rs` or custom
+`package.build` on the root or any nested crate) or local procedural-macro crate
+(`[lib] proc-macro = true`); a Cargo config with `patch`, `replace`, `paths`,
+source replacement, `include`, `[env]`, or a target runner; an active compiler
+or workspace wrapper (`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, or `[build]`
+equivalents — including tools such as `sccache`, whose external caching or
+wrapper behavior polint cannot verify from the rule package alone); extra build
+inputs such as `package.links`, escaping `readme`/`license-file`, escaping,
+non-parenthesized, or dynamic `include*!`/`env!`/`option_env!` macros (outside
+`CARGO_PKG_*`), escaping `#[path = "..."]`, or `#[cfg_attr(..., path = ...)]`;
+and Rust sources containing checkout-path tokens (`CARGO_MANIFEST_DIR`,
+`OUT_DIR`, `CARGO`, `RUSTC`). Anything unreadable, unparseable, or symlinked
+under the rule package fails closed to Cargo as well. Known heuristic limit:
+registry or git dependency crates (in particular third-party procedural-macro
+dependencies that read external files or environment variables at compile time)
+are not statically analyzed by the source scan; rule packs relying on
+compile-time external reads from dependency procedural macros should expose an
+explicit local `build.rs` or external `path` crate so Cargo always evaluates
+freshness.
 
 The store is one user's state on one machine, at the trust level of
 `~/.cargo/registry`: polint creates it `0700` on Unix and never shares it between
 users or over a network. Point `POLINT_CACHE_STORE` only at local storage you
 alone can write. Deleting the directory is always safe. The store keeps itself
 within `POLINT_CACHE_STORE_MAX_MB`, as described under [Disk budget](#disk-budget).
+`polint cache status` reports its path, disk usage, entry/blob counts, and
+budget read-only (`shared_store` in JSON) when sharing is enabled, while
+`polint cache clean` and `polint cache prune` leave the shared store untouched.
 
 ### Contributor build cache
 

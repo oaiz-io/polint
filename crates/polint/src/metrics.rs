@@ -182,7 +182,7 @@ pub(crate) fn derive_requested_metrics_with_cache_stats(
 /// Version of the metrics inputs memo: the fields [`metrics_inputs_digest`]
 /// folds and what an entry records. Entries are keyed by it, so any change to
 /// either must change this string.
-const METRICS_INPUTS_MEMO_SCHEMA: &str = "metrics-inputs-memo-v1";
+const METRICS_INPUTS_MEMO_SCHEMA: &str = "metrics-inputs-memo-v2";
 
 /// Stands in for a source path in the memo's cache key; it names no file.
 const METRICS_INPUTS_MEMO_KEY: &str = "<metrics-inputs>";
@@ -1099,6 +1099,11 @@ mod tests {
             assert_eq!(second.cache_stats.recomputes, 0);
             assert_eq!(first.output_digest, second.output_digest);
             assert_eq!(metric_rows(&first_db), metric_rows(&second_db));
+            let manifest_path = first_layer_file(temp.path().join("cache").as_path(), "manifests");
+            let manifest: crate::analysis_kernel::incremental::LayerCacheManifest =
+                crate::bin_codec::from_slice(&fs::read(manifest_path).expect("read manifest"))
+                    .expect("decode metrics manifest");
+            assert_eq!(manifest.key.shard, None);
         }
 
         fn contexts_built() -> usize {

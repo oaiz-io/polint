@@ -882,7 +882,8 @@ mod tests {
         // loading BOTH repos and comparing rendered identity spans.
         use crate::analysis::identity::render::jelly_span;
 
-        use crate::eval::observed::{copy_repo_dir_for_test, run_kernel_for_repo_for_test};
+        use crate::analysis_kernel::test_support::run_kernel_for_repo_for_test;
+        use crate::eval::observed::copy_repo_dir_for_test;
 
         let fixture_root = repo_root().join("tests/eval-fixtures/identity/crlf_normalization");
         let lf_repo = copy_repo_dir_for_test(&fixture_root.join("repo-lf")).unwrap();

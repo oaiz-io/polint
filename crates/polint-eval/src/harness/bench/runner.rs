@@ -326,7 +326,7 @@ fn digest_diagnostics(diagnostics: &[crate::diagnostics::Diagnostic]) -> String 
 
 /// Drive one `polint check`-equivalent run through the capability-gated kernel.
 ///
-/// This mirrors `crate::eval::observed::run_kernel_for_repo_for_test`: it loads
+/// This mirrors `crate::analysis_kernel::test_support::run_kernel_for_repo_for_test`: it loads
 /// the repo config, requests the full pipeline (so the deep providers whose
 /// budget counters we fold actually run), and enables caching so the warm run
 /// of [`measure::cold_then_warm`] exercises the persistent layer cache.
