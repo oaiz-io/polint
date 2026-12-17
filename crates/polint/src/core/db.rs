@@ -1305,7 +1305,7 @@ impl AnalysisDb {
     /// Injects identity records directly, bypassing store-level reference
     /// validation, so validation diagnostics (the defense-in-depth layer) can be
     /// exercised even for records that the store would have rejected.
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn set_identity_records_for_test(&mut self, records: Vec<IdentityRecord>) {
         let mut store = IdentityStore::default();
         store.records = records;
@@ -1920,7 +1920,7 @@ impl AnalysisDb {
         &self.go_semantic_store().output().dynamic_dispatch
     }
 
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn go_semantic_rta_edges(
         &self,
     ) -> &[crate::go::semantic::facts::GoSemanticRtaEdgeFact] {
@@ -1954,7 +1954,7 @@ impl AnalysisDb {
         &self.go_semantic_store().output().dead_calls
     }
 
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn go_semantic_interfaces(
         &self,
     ) -> &[crate::go::semantic::facts::GoSemanticInterfaceFact] {

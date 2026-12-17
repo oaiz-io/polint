@@ -2945,8 +2945,8 @@ fn assert_eval_module_is_crate_private() {
         .unwrap_or_else(|error| panic!("read {}: {error}", lib_rs_path.display()));
 
     assert!(
-        lib_rs.contains("#[cfg(all(test, feature = \"lang-go\", feature = \"lang-typescript\"))]"),
-        "eval module should stay test-only:\n{lib_rs}"
+        lib_rs.contains("#[cfg(all(test, feature = \"eval\"))]"),
+        "eval module should stay test-only and opt-in:\n{lib_rs}"
     );
     assert!(
         lib_rs.contains("#[path = \"../../polint-eval/src/harness/mod.rs\"]"),

@@ -43,10 +43,11 @@ use crate::analysis::solver::engine::SolverEngine;
 use crate::analysis::solver::policy::{GoRtaPolicy, TsPointsToInputs, TsPointsToPolicy};
 use crate::analysis::solver::store::SolverOutput;
 use crate::analysis_kernel::KernelOutput;
+use crate::analysis_kernel::test_support::run_kernel_for_repo_for_test;
 use crate::config::load_config;
 use crate::core::AnalysisDb;
 use crate::eval::fixtures::load_native_fixture;
-use crate::eval::observed::{copy_fixture_repo_for_test, run_kernel_for_repo_for_test};
+use crate::eval::observed::copy_fixture_repo_for_test;
 use crate::go::rta::GoRtaInputs;
 
 fn go_rta_fixture_dir(name: &str) -> PathBuf {

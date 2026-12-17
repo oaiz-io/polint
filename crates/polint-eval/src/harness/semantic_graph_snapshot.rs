@@ -23,12 +23,12 @@ use crate::analysis::semantic_graph::collect_ts_direct_bindings;
 use crate::analysis::semantic_graph::debug::metadata_debug_json_for_test as semantic_graph_debug_json;
 use crate::analysis_kernel::KernelOutput;
 use crate::analysis_kernel::incremental::Digest;
+use crate::analysis_kernel::test_support::{
+    run_kernel_for_repo_for_test, run_kernel_for_repo_with_plan_for_test,
+};
 use crate::analysis_plan::AnalysisPlan;
 use crate::eval::fixtures::load_native_fixture;
-use crate::eval::observed::{
-    copy_fixture_repo_for_test, run_kernel_for_repo_for_test,
-    run_kernel_for_repo_with_plan_for_test,
-};
+use crate::eval::observed::copy_fixture_repo_for_test;
 use crate::ts::binding::facts::{
     TsDirectBindingFact, TsDirectBindingKind, TsDirectBindingReason, TsDirectBindingStatus,
 };

@@ -96,7 +96,9 @@ fn class_constructor_bodies_are_owned_by_the_class_function() {
         );
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let text = |function: &FunctionFact| {
             source[function.span.start_byte as usize..function.span.end_byte as usize].to_string()
         };
@@ -193,7 +195,9 @@ fn callable_models_reach_the_shared_solver_on_the_tier_that_describes_them() {
         let repo = tempfile::tempdir().unwrap();
         let source = format!("function target() {{}} function decoy() {{}} {suffix}");
         std::fs::write(repo.path().join("main.js"), &source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let target = output
             .db
             .functions()
@@ -243,7 +247,9 @@ fn invocation_results_do_not_inherit_the_callee_function() {
     ] {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let start = source.rfind("callable()").unwrap() as u32;
         let site = output
             .db
@@ -288,7 +294,9 @@ fn module_callable_shapes_reuse_resolved_import_facts() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(main_path), source).unwrap();
         std::fs::write(repo.path().join(helper_path), helper_source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let target = output
             .db
             .functions()
@@ -359,7 +367,9 @@ fn commonjs_default_interop_helper_and_wrapper_shapes_resolve() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), &source).unwrap();
         std::fs::write(repo.path().join("helper.js"), helper_source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let sources = BTreeMap::from([("main.js", source.as_str()), ("helper.js", *helper_source)]);
         let paths = output
             .db
@@ -427,7 +437,9 @@ fn commonjs_default_interop_helper_and_wrapper_shapes_resolve() {
     ] {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), &source).unwrap();
-        let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+        let output =
+            crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+                .unwrap();
         let start = source.find(call).unwrap() as u32;
         let site = output
             .db
@@ -478,7 +490,8 @@ fn targets_at(files: &[(&str, &str)], call: &str, complete_only: bool) -> BTreeS
         1,
         "call snippet {call:?} must be unique in {source}"
     );
-    let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
     let paths = output
         .db
         .files()
@@ -681,7 +694,8 @@ fn string_keyed_object_method_span_starts_at_the_key_contents() {
     let source = "const o = { \"m\"() {} };\no.m();\n";
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join("main.js"), source).unwrap();
-    let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
     let method = output
         .db
         .functions()
@@ -706,7 +720,8 @@ fn string_keyed_object_method_span_starts_at_the_key_contents() {
 fn recovered_parse_does_not_seed_callable_shape_models() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join("main.js"), "function target() {} const list = [target]; for (const callable of list) callable(); const = broken;").unwrap();
-    let output = crate::eval::observed::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
     assert!(
         output
             .diagnostics
@@ -737,7 +752,7 @@ fn recursive_object_methods_do_not_abort_analysis() {
     if let Ok(source) = std::env::var(CHILD_SOURCE) {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
-        crate::eval::observed::run_kernel_for_repo_for_test(repo.path())
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
             .expect("the kernel completes over a recursive callable shape");
         return;
     }

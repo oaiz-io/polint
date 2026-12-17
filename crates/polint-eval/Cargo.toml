@@ -6,7 +6,7 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 publish = false
-description = "Internal evaluation harness sources (compiled into polint under cfg(test) only)"
+description = "Internal evaluation harness sources (compiled into polint under cfg(test) with --features eval only)"
 
 [lib]
 path = "src/lib.rs"

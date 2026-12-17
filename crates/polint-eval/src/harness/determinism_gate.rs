@@ -47,13 +47,12 @@ use std::path::Path;
 
 use crate::analysis::reachability::debug::metadata_debug_json_for_test as reachability_debug_json;
 use crate::analysis_kernel::AnalysisKernel;
+use crate::analysis_kernel::test_support::run_kernel_for_repo_for_test;
 use crate::eval::fixtures::{
     NativeFixture, evaluation_run_for_fixture_with_observed_for_test, load_native_fixture,
 };
 use crate::eval::model::ObservedItem;
-use crate::eval::observed::{
-    copy_fixture_repo_for_test, observe_kernel_fixture_repo_for_test, run_kernel_for_repo_for_test,
-};
+use crate::eval::observed::{copy_fixture_repo_for_test, observe_kernel_fixture_repo_for_test};
 use crate::eval::report::to_deterministic_json_pretty;
 
 /// Number of seeded permutations the gate runs (the FIXED D-20/D-21 contract).

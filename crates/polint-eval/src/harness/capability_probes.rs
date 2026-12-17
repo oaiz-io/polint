@@ -686,8 +686,9 @@ fn run_suite() -> Vec<CaseResult> {
     let suite = load_suite();
     let temp = tempfile::tempdir().expect("create capability probe suite temp repo");
     copy_dir(&suite_root().join("repo"), temp.path());
-    let mut output = crate::eval::observed::run_kernel_for_repo_for_test(temp.path())
-        .unwrap_or_else(|error| panic!("run capability probe suite: {error:#}"));
+    let mut output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(temp.path())
+            .unwrap_or_else(|error| panic!("run capability probe suite: {error:#}"));
     let solver = crate::analysis_neutral::domains::solver::IdeDomainSolver::new(
         crate::analysis_neutral::domains::solver::SolverPolicy::deterministic(),
     );

@@ -210,7 +210,7 @@ fn taint_corpus_meets_its_precision_and_recall_gate() {
 
     let temp = tempfile::tempdir().expect("corpus temp repo");
     copy_dir(&root, temp.path());
-    let output = crate::eval::observed::run_kernel_for_repo_for_test(temp.path())
+    let output = crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(temp.path())
         .unwrap_or_else(|error| panic!("run the taint corpus: {error:#}"));
     let db = &output.db;
     assert!(

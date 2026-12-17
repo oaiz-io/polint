@@ -85,10 +85,10 @@ impl KernelRunReport {
     }
 
     #[cfg_attr(
-        any(not(test), not(all(feature = "lang-go", feature = "lang-typescript"))),
+        any(not(test), not(feature = "eval")),
         expect(
             dead_code,
-            reason = "demand trace is surfaced by polyglot metadata debug coverage"
+            reason = "demand trace is surfaced by eval metadata debug coverage"
         )
     )]
     pub(crate) fn demand_query_trace(&self) -> &DemandQueryTrace {
@@ -101,7 +101,7 @@ impl KernelRunReport {
         self
     }
 
-    #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
+    #[cfg(all(test, feature = "eval"))]
     pub(crate) fn scc_closure_debug(&self) -> Option<&SccClosureDebugSnapshot> {
         self.scc_closure_debug.as_ref()
     }
