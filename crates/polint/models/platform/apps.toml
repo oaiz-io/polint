@@ -6,6 +6,7 @@ globals = ["fetch"]
 jsx_event_prefix = "on"
 jsx_component = "react#JSX"
 jsx_event = "react#JSXEvent"
+jsx_factory = "callback:jsx#factory"
 
 # @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
 [[app.factories]]

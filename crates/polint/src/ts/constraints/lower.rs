@@ -81,6 +81,7 @@ pub(crate) fn lower_ts_program_value_flows(
         source,
         scoping,
         nodes,
+        jsx: crate::ts::jsx::Runtime::read(program, source),
         flows: TsValueFlows::default(),
         next_temp: 0,
         frames: Vec::new(),
@@ -209,6 +210,7 @@ struct SpreadSnapshot {
 }
 
 struct Lowerer<'s> {
+    jsx: crate::ts::jsx::Runtime<'s>,
     source: &'s str,
     scoping: &'s Scoping,
     nodes: &'s AstNodes<'s>,
@@ -2095,7 +2097,7 @@ impl Lowerer<'_> {
                 FlowVar::Prim
             }
             Expression::JSXElement(element) => self.jsx_element(element),
-            Expression::JSXFragment(fragment) => self.jsx_children(&fragment.children),
+            Expression::JSXFragment(fragment) => self.jsx_fragment(fragment),
             Expression::V8IntrinsicExpression(_) => self.abort(),
             Expression::TSAsExpression(expression) => self.expression(&expression.expression),
             Expression::TSSatisfiesExpression(expression) => {

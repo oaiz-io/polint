@@ -2892,6 +2892,9 @@ export function App() { return <>
     <button onClick={()=>{const a=[1,2]; guard(a); a.reverse(); op(a);}}/>
     <button onClick={()=>{const o={x:1}; guard(o.x); <div o={o}/>; op(o.x);}}/>
     <button onClick={()=>{const o={x:1}; guard(o.x); <>{o}</>; op(o.x);}}/>
+    <button onClick={()=>{const o={__proto__:{get C(){this.x=2;return ()=>0}},x:1};guard(o.x);<o.C value={op(o.x)}/>}}/>
+    <button onClick={()=>{const o={x:1},p={get y(){o.x=2;return 0}};guard(o.x);<div {...p} value={op(o.x)}/>}}/>
+    <button onClick={()=>{const o={x:1},React={get createElement(){o.x=2;return ()=>0}};guard(o.x);<div value={op(o.x)}/>}}/>
 </>; }"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -2920,7 +2923,10 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
             "11 Covered",
             "12 Covered",
             "13 Unknown",
-            "14 Unknown"
+            "14 Unknown",
+            "15 Unknown",
+            "16 Unknown",
+            "17 Unknown"
         ]
     );
 }
@@ -3940,6 +3946,10 @@ fn inherited_setters_receive_the_written_value_and_the_actual_receiver() {
         "const o=Object.create({set x(get){const alias=get;alias().reverse()}});o.x=()=>a",
         "const o=Object.create({set x(get){const b=[get];b[0]().reverse()}});o.x=()=>a",
         "const o=Object.create({set x(get){const b={get};b.get().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){const b={get};let k='get';b[k]().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){let k='get';Reflect.get({get},k)().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){let k='get';const {[k]:read}={get};read().reverse()}});o.x=()=>a",
+        "const o=Object.create({set x(get){let k='get';const b={[k]:get};b.get().reverse()}});o.x=()=>a",
         "Object.defineProperty(Object.prototype,'x',{set(v){v.reverse()}});const o={};o.x=a",
         "let k='x';Object.defineProperty(Object.prototype,k,{set(v){v.reverse()}});const o={};o.x=a",
     ] {
@@ -4302,6 +4312,9 @@ export function inner(){ enum Nested { A = (function(f){return f()})(release) } 
 fn iterator_and_jsx_factory_inputs_can_be_mutated_before_indexed_calls() {
     for statement in [
         "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={{a}}/>;",
+        "function copy(o){return {...o}} const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={copy({a})}/>;",
+        "function copy(o){const {...c}=o;return c} <div obj={copy({a})}/>;",
+        "function copy(o){return Object.assign({},o)} <div obj={copy({a})}/>;",
         "const React={createElement(t,p){p.obj.a.reverse()}}; <div obj={Object.create({a})}/>;",
         "const React={createElement(t,p){p.get().reverse()}}; <div get={()=>a}/>;",
         "const React={createElement(t,p){p.a.reverse()}}; <div {...{a}}/>;",
@@ -4337,6 +4350,12 @@ export function Wrapped(x=1){return <button onClick={()=>{
  const o=Object.create({set p(get){const b=[get];b[0]().reverse()}});
  o.p=()=>a;
  console.log(a[0](token))
+}}/>}
+export function Computed(x=1){return <button onClick={()=>{
+ const token=x, a=[clean,fresh];
+ const o=Object.create({set p(get){const b={get};let k="get";b[k]().reverse()}});
+ o.p=()=>a;
+ console.log(a[0](token))
 }}/>}"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -4352,7 +4371,7 @@ pub(crate) fn boundary(ctx:&mut RuleCtx<'_>, _graph:CallGraph<'_>, data:DataFlow
 }
 "#,
     );
-    assert_eq!(calls, ["unsanitized", "unsanitized"]);
+    assert_eq!(calls, ["unsanitized", "unsanitized", "unsanitized"]);
 }
 
 #[test]
@@ -4372,4 +4391,82 @@ export function run(){const bad={toString(){throw 1}} as any; enum E{Start=begin
 "#,
     );
     assert_eq!(lines, [2]);
+}
+
+#[test]
+fn computed_setter_callbacks_in_enum_initializers_can_change_guard_targets() {
+    let source = r#"import {save} from "pkg";
+function localGuard() {} function fresh() {}
+enum E { A=(()=>{
+ const a=[localGuard,fresh];const o=Object.create({set x(get){const b={get};let k="get";b[k]().reverse()}});o.x=()=>a;a[0]();save();return 1
+})() }"#;
+    assert_uncertain_handler_guards(source, 4..=4);
+}
+
+#[test]
+fn local_jsx_factories_connect_props_to_captured_state() {
+    let source = r#"/** @jsx h */
+import {save} from "pkg"; function localGuard() {} function fresh() {}
+const registry={cur:localGuard}; function h(tag, props){ if(props) registry.cur=props.v; return null }
+export function render(){ <div v={fresh}/>; registry.cur(); save() }
+export function later(){ registry.cur(); save() }"#;
+    assert_uncertain_handler_guards(source, 4..=5);
+    let calls = edges(source, &[]);
+    assert!(
+        calls.contains(&"h Conservative Model".to_owned()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"fresh Conservative PointsTo".to_owned()),
+        "{calls:?}"
+    );
+
+    for (factory, invocation) in [
+        (
+            "function h(t,p){if(p && p.pick)p.pick(store)}",
+            "<div pick={s=>s.a.reverse()}/>",
+        ),
+        (
+            "function h(t,p){p.pick(store)}",
+            "<div {...{pick:s=>s.a.reverse()}}/>",
+        ),
+        (
+            "function h(t,p,c){c(store)}",
+            "<div>{s=>s.a.reverse()}</div>",
+        ),
+        ("function h(t,p,c){c(store)}", "<>{s=>s.a.reverse()}</>"),
+        ("function h(){return store}", "(<div/>).a.reverse()"),
+    ] {
+        let source = format!(
+            r#"/** @jsx h */
+import {{save}} from "pkg"; function localGuard() {{}} function fresh() {{}}
+const a=[localGuard,fresh], store={{a}}; {factory}
+export function render(){{ {invocation}; a[0](); save() }}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+    }
+    let source = r#"import {save} from "pkg"; function localGuard() {} function fresh() {}
+export function render(){ const a=[localGuard,fresh], o={a,f(){return this.a}};
+const React={createElement(t,p){p.f.call(o).reverse()}};
+<div f={o.f}/>; a[0](); save() }"#;
+    assert_uncertain_handler_guards(source, 4..=4);
+}
+
+#[test]
+fn jsx_factory_lookup_uses_the_lexical_receiver_and_keeps_unrelated_calls_exact() {
+    let source = r#"// @jsx runtime.make
+function stable() {} function fresh() {} function outer() {}
+const runtime={make:outer};
+export function render(){const a=[stable,fresh];const runtime={make:inner};
+ function inner(t,p){this.cur=p.v} <div v={fresh}/>; a[0](); }"#;
+    let calls = edges(source, &[]);
+    assert!(
+        calls.contains(&"inner Conservative Model".to_owned()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"stable Exact PointsTo".to_owned()),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.starts_with("outer ")), "{calls:?}");
 }

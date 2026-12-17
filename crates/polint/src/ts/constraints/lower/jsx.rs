@@ -4,7 +4,7 @@
 use super::*;
 use oxc_ast::ast::{
     JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName,
-    JSXMemberExpression, JSXMemberExpressionObject,
+    JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
 };
 
 impl Lowerer<'_> {
@@ -38,10 +38,66 @@ impl Lowerer<'_> {
         });
     }
 
+    fn jsx_path(
+        &mut self,
+        node: oxc_semantic::NodeId,
+        path: &str,
+    ) -> Option<(FlowVar, Option<FlowVar>)> {
+        let symbol = crate::ts::jsx::binding(path, self.scoping, self.nodes, node)?;
+        let mut value = self.local(symbol);
+        let mut receiver = None;
+        for name in path.split('.').skip(1) {
+            receiver = Some(value);
+            value = self.load(value, format!("exact:{name}").into());
+        }
+        Some((value, receiver))
+    }
+
+    /// The classic transform passes (tag, props, ...children). Keep the
+    /// factory separate from the renderer's possible later callbacks.
+    fn jsx_factory(&mut self, node: oxc_semantic::NodeId, site: FlowSpan) -> Option<FlowCall> {
+        let app = crate::ts::constraints::platform::embedded()?.app.as_ref()?;
+        let (callee, receiver) = self.jsx_path(node, self.jsx.factory)?;
+        Some(FlowCall {
+            site,
+            callee,
+            receiver,
+            arguments: Vec::new(),
+            result: self.temp(),
+            model: Some(app.jsx_factory.as_str().into()),
+            spread_from: None,
+            constructs: None,
+            construct: false,
+        })
+    }
+
+    pub(super) fn jsx_fragment(&mut self, fragment: &JSXFragment<'_>) -> FlowVar {
+        let node = fragment.node_id.get();
+        let mut factory = self.jsx_factory(node, flow_span(fragment.opening_fragment.span));
+        if let Some(call) = &mut factory {
+            let tag = self
+                .jsx_path(node, self.jsx.fragment)
+                .map_or(FlowVar::Open, |(tag, _)| tag);
+            self.consume(tag);
+            call.arguments.extend([tag, FlowVar::Prim]);
+        }
+        self.jsx_children(&fragment.children, factory)
+    }
+
+    fn jsx_props(&mut self, site: FlowSpan) -> FlowVar {
+        let dst = self.temp();
+        self.flows.rows.push(FlowRow::Alloc {
+            dst,
+            object: FlowObject::Site(site),
+        });
+        dst
+    }
+
     pub(super) fn jsx_element(&mut self, element: &JSXElement<'_>) -> FlowVar {
         let opening = &element.opening_element;
         let site = flow_span(opening.span);
         let app = crate::ts::constraints::platform::embedded().and_then(|p| p.app.as_ref());
+        let mut factory = self.jsx_factory(element.node_id.get(), site);
         let component = match &opening.name {
             JSXElementName::IdentifierReference(id) => self.reference_local(id),
             JSXElementName::MemberExpression(member) => Some(self.jsx_member(member)),
@@ -54,7 +110,8 @@ impl Lowerer<'_> {
         if let Some(component) = component {
             self.consume(component);
         }
-        let mut props = None;
+        let mut props =
+            (factory.is_some() && !opening.attributes.is_empty()).then(|| self.jsx_props(site));
         for attr in &opening.attributes {
             let (name, value) = match attr {
                 JSXAttributeItem::Attribute(attr) => {
@@ -68,7 +125,7 @@ impl Lowerer<'_> {
                             .as_expression()
                             .map_or(FlowVar::Prim, |e| self.expression(e)),
                         Some(JSXAttributeValue::Element(child)) => self.jsx_element(child),
-                        Some(JSXAttributeValue::Fragment(f)) => self.jsx_children(&f.children),
+                        Some(JSXAttributeValue::Fragment(f)) => self.jsx_fragment(f),
                         _ => FlowVar::Prim,
                     };
                     (name, value)
@@ -76,10 +133,16 @@ impl Lowerer<'_> {
                 JSXAttributeItem::SpreadAttribute(spread) => {
                     let value = self.expression(&spread.argument);
                     self.consume(value);
+                    if factory.is_some()
+                        && let Some(base) = props
+                    {
+                        self.store(base, SNAPSHOT_SOURCE.into(), value);
+                        self.rewrite(base);
+                    }
                     for (field, values) in self.spread_fields(value) {
                         if let Some(name) = field.strip_prefix("exact:") {
                             for value in values {
-                                self.jsx_prop(site, name, value, &mut props);
+                                self.jsx_prop(site, name, value, &mut props, factory.is_some());
                             }
                         }
                     }
@@ -87,8 +150,8 @@ impl Lowerer<'_> {
                 }
             };
             self.consume(value);
-            if modeled {
-                self.jsx_prop(site, name, value, &mut props);
+            if modeled || factory.is_some() {
+                self.jsx_prop(site, name, value, &mut props, factory.is_some());
             }
         }
         if let (Some(component), Some(app)) = (component, app) {
@@ -99,7 +162,13 @@ impl Lowerer<'_> {
                 &app.jsx_component,
             );
         }
-        self.jsx_children(&element.children)
+        if let Some(call) = &mut factory {
+            call.arguments.extend([
+                component.unwrap_or(FlowVar::Prim),
+                props.unwrap_or(FlowVar::Prim),
+            ]);
+        }
+        self.jsx_children(&element.children, factory)
     }
 
     fn jsx_prop(
@@ -108,6 +177,7 @@ impl Lowerer<'_> {
         name: &str,
         value: FlowVar,
         props: &mut Option<FlowVar>,
+        factory: bool,
     ) {
         let Some(app) = crate::ts::constraints::platform::embedded().and_then(|p| p.app.as_ref())
         else {
@@ -115,38 +185,63 @@ impl Lowerer<'_> {
         };
         if crate::ts::jsx::is_event(name, &app.jsx_event_prefix) {
             self.schedule(site, value, Vec::new(), &app.jsx_event);
-        } else if app
-            .callbacks
-            .iter()
-            .flat_map(|c| &c.paths)
-            .any(|p| !p.is_empty() && p == name)
+        }
+        if factory
+            || app
+                .callbacks
+                .iter()
+                .flat_map(|c| &c.paths)
+                .any(|p| !p.is_empty() && p == name)
         {
-            let base = *props.get_or_insert_with(|| {
-                let dst = self.temp();
-                self.flows.rows.push(FlowRow::Alloc {
-                    dst,
-                    object: FlowObject::Site(site),
-                });
-                dst
-            });
+            let base = *props.get_or_insert_with(|| self.jsx_props(site));
             self.store(base, format!("exact:{name}").into(), value);
         }
     }
 
-    pub(super) fn jsx_children(&mut self, children: &[JSXChild<'_>]) -> FlowVar {
+    fn jsx_children(
+        &mut self,
+        children: &[JSXChild<'_>],
+        mut factory: Option<FlowCall>,
+    ) -> FlowVar {
         for child in children {
             let value = match child {
                 JSXChild::Element(child) => self.jsx_element(child),
-                JSXChild::Fragment(f) => self.jsx_children(&f.children),
-                JSXChild::ExpressionContainer(expr) => expr
-                    .expression
-                    .as_expression()
-                    .map_or(FlowVar::Prim, |e| self.expression(e)),
-                JSXChild::Spread(spread) => self.expression(&spread.expression),
-                JSXChild::Text(_) => continue,
+                JSXChild::Fragment(f) => self.jsx_fragment(f),
+                JSXChild::ExpressionContainer(expr) => {
+                    let Some(expr) = expr.expression.as_expression() else {
+                        continue;
+                    };
+                    self.expression(expr)
+                }
+                JSXChild::Spread(spread) => {
+                    let source = self.expression(&spread.expression);
+                    self.consume(source);
+                    let Some(call) = &mut factory else { continue };
+                    call.spread_from.get_or_insert(call.arguments.len());
+                    self.iteration_values(source)
+                }
+                JSXChild::Text(text) => {
+                    // JSX drops empty indentation lines, but preserves an
+                    // explicit space between elements on the same line.
+                    if text.value.contains(['\n', '\r'])
+                        && text.value.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+                    {
+                        continue;
+                    }
+                    FlowVar::Prim
+                }
             };
             self.consume(value);
+            if let Some(call) = &mut factory {
+                call.arguments.push(value);
+            }
         }
-        FlowVar::Open
+        let Some(call) = factory else {
+            return FlowVar::Open;
+        };
+        let result = call.result;
+        self.flows.calls.push(call);
+        // An automatic runtime can produce a different value.
+        self.join(result, FlowVar::Open)
     }
 }

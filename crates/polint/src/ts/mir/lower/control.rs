@@ -340,8 +340,9 @@ impl FunctionLowering<'_> {
                         unsupported,
                     ) {
                         if !target.projections.is_empty()
-                            || assignment_identifier(left.to_assignment_target())
-                                .is_some_and(|id| (self.access_may_throw)(BindingAccess::Write(id)))
+                            || assignment_identifier(left.to_assignment_target()).is_some_and(
+                                |id| (self.bindings.access_may_throw)(BindingAccess::Write(id)),
+                            )
                         {
                             self.implicit_throw(interner, operations, left.span());
                         }

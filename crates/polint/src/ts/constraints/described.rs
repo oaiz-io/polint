@@ -2986,7 +2986,7 @@ impl<'a> Solve<'a> {
             }
         }
         self.link_consumer_writes(&computed_receivers, &mut targets);
-        self.link_setter_writes(&prototypes, &computed_receivers);
+        self.link_setter_writes(&prototypes, &dynamic, &computed_receivers);
         drop(computed_receivers);
         for (receiver, src) in insertions {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();

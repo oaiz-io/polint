@@ -283,10 +283,21 @@ not select runtime models or shadow runtime exports from another module.
 Without type information, a plain `export {X}` can still hide a runtime
 star export when TypeScript erases `X`.
 
-A JSX factory can mutate the component itself, its props or its children.
-For example, the factory for `<C/>` can replace `C.run`. A factory can also
-reach values through inherited properties and callback results. Later calls
-through those inputs can lose exact precision even with a read-only factory.
+For classic JSX, a local `React.createElement` or a leading `@jsx` comment
+naming a local factory (such as `/** @jsx ui.make */`) can add a conservative
+`Model` edge at the opening tag or fragment. The factory receives the tag,
+props and children. A fragment uses `React.Fragment` or the name in a leading
+`@jsxFrag` comment. The graph keeps the result open because the build can
+use a different transform. It does not infer a custom factory from build
+configuration alone.
+
+A factory can replace `C.run` on `<C/>`, copy a prop into a captured object,
+or call a prop with a value from the enclosing scope. Inherited properties,
+shallow copies and callback results can also expose mutable values. Later
+calls through those inputs can lose exact precision even with a read-only
+factory. A getter on a tag, factory or spread can change a property before
+the next prop expression runs, so a guard on that property can become
+unknown.
 
 | Model | What a rule can see |
 |---|---|
@@ -302,8 +313,8 @@ a memoized function without invoking or scheduling it. The model includes a
 conservative registration edge for possible use by a consumer, even when
 the return value is discarded. A later call through that value can have its
 own edge to the original target. No execution order, render,
-event delivery or route match is guaranteed. JSX event props use the
-`on` plus uppercase-letter convention, including on custom components.
+event delivery or route match is guaranteed. JSX event prop names start with
+`on` followed by an ASCII uppercase letter, including on custom components.
 Computed keys, opaque spreads, wrapper functions and callbacks whose values
 are unavailable can leave targets unknown. A hook or SDK factory forwarded
 through `call` or `apply` can lose its model. A platform callback such as

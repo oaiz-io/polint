@@ -701,8 +701,22 @@ impl TsMirLowering {
                 .build(parsed.program())
                 .semantic
         });
+        let jsx = crate::ts::jsx::Runtime::read(parsed.program(), file.source.as_ref());
         let access_may_throw = |access: BindingAccess<'_, '_>| {
             !parsed.fully_parsed || binding_may_throw(&semantic, access)
+        };
+        let bindings = BindingQueries {
+            access_may_throw: &access_may_throw,
+            local_factory: &|node| {
+                parsed.fully_parsed
+                    && crate::ts::jsx::binding(
+                        jsx.factory,
+                        semantic.scoping(),
+                        semantic.nodes(),
+                        node.get(),
+                    )
+                    .is_some()
+            },
         };
         if let Some(module_function) = matching_module_function(index, file.id, file.language) {
             let span = file.span_from_byte_range(0, file.source.len());
@@ -710,7 +724,7 @@ impl TsMirLowering {
             let mut module_lowering = FunctionLowering::new(
                 interner,
                 file,
-                &access_may_throw,
+                &bindings,
                 module_function.id,
                 &body,
                 closure_bodies.clone(),
@@ -729,7 +743,7 @@ impl TsMirLowering {
             let mut function_lowering = FunctionLowering::new(
                 interner,
                 file,
-                &access_may_throw,
+                &bindings,
                 function_id,
                 &body,
                 closure_bodies.clone(),
@@ -1996,12 +2010,17 @@ fn assignment_identifier<'a>(
     }
 }
 
+struct BindingQueries<'source> {
+    access_may_throw: &'source dyn Fn(BindingAccess<'_, '_>) -> bool,
+    local_factory: &'source dyn Fn(&std::cell::Cell<oxc_semantic::NodeId>) -> bool,
+}
+
 struct FunctionLowering<'source> {
     language: Language,
     file: FileId,
     source_file: &'source SourceFile,
     source: &'source str,
-    access_may_throw: &'source dyn Fn(BindingAccess<'_, '_>) -> bool,
+    bindings: &'source BindingQueries<'source>,
     function: FunctionId,
     body: MirBodyId,
     stable_context: PlaceStableContext,
@@ -2022,7 +2041,7 @@ impl<'source> FunctionLowering<'source> {
     fn new(
         interner: &crate::internal_core::StableKeyInterner,
         file: &'source SourceFile,
-        access_may_throw: &'source dyn Fn(BindingAccess<'_, '_>) -> bool,
+        bindings: &'source BindingQueries<'source>,
         function: FunctionId,
         body: &MirBody,
         closure_bodies: Rc<BTreeMap<(u32, u32), MirBodyId>>,
@@ -2033,7 +2052,7 @@ impl<'source> FunctionLowering<'source> {
             file: file.id,
             source_file: file,
             source: file.source.as_ref(),
-            access_may_throw,
+            bindings,
             function,
             body: body.id,
             stable_context: PlaceStableContext::new(
@@ -2252,10 +2271,19 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     )
                     .map(|source| source.key);
+                // A short-circuit or ternary expression already has a
+                // branch at the test span. Give the enclosing decision
+                // its own identity at the if keyword.
+                let decision = match statement.test {
+                    Expression::LogicalExpression(_) | Expression::ConditionalExpression(_) => {
+                        oxc_span::Span::new(statement.span.start, statement.span.start + 2)
+                    }
+                    _ => statement.test.span(),
+                };
                 let branch = self.push_branch_with_predicate(
                     interner,
                     operations,
-                    statement.test.span(),
+                    decision,
                     ControlShape::Conditional,
                     predicate_place_key,
                     nil_test,
@@ -2829,7 +2857,7 @@ impl<'source> FunctionLowering<'source> {
         match expression {
             Expression::Identifier(identifier) => {
                 if !assignment_destination
-                    && (self.access_may_throw)(BindingAccess::Read(identifier))
+                    && (self.bindings.access_may_throw)(BindingAccess::Read(identifier))
                 {
                     self.implicit_throw(interner, operations, identifier.span);
                 }
@@ -3301,13 +3329,13 @@ impl<'source> FunctionLowering<'source> {
                 self.lower_class_expression(interner, class, places, operations, unsupported)
             }
             Expression::ThisExpression(this) => {
-                if (self.access_may_throw)(BindingAccess::Receiver(&this.node_id)) {
+                if (self.bindings.access_may_throw)(BindingAccess::Receiver(&this.node_id)) {
                     self.implicit_throw(interner, operations, this.span);
                 }
                 Some(self.keyword_shape(places, "this", this.span, assignment_destination))
             }
             Expression::Super(parent) => {
-                if (self.access_may_throw)(BindingAccess::Receiver(&parent.node_id)) {
+                if (self.bindings.access_may_throw)(BindingAccess::Receiver(&parent.node_id)) {
                     self.implicit_throw(interner, operations, parent.span);
                 }
                 Some(self.keyword_shape(places, "super", parent.span, assignment_destination))
@@ -3710,7 +3738,8 @@ impl<'source> FunctionLowering<'source> {
             && (target
                 .as_ref()
                 .is_some_and(|place| !place.projections.is_empty())
-                || binding.is_some_and(|id| (self.access_may_throw)(BindingAccess::Read(id))))
+                || binding
+                    .is_some_and(|id| (self.bindings.access_may_throw)(BindingAccess::Read(id))))
         {
             self.implicit_throw(interner, operations, assignment.left.span());
         }
@@ -3734,7 +3763,8 @@ impl<'source> FunctionLowering<'source> {
                 });
             if !target.projections.is_empty()
                 || !assignment.operator.is_assign()
-                || binding.is_some_and(|id| (self.access_may_throw)(BindingAccess::Write(id)))
+                || binding
+                    .is_some_and(|id| (self.bindings.access_may_throw)(BindingAccess::Write(id)))
             {
                 self.implicit_throw(interner, operations, assignment.span);
             }
@@ -3962,7 +3992,7 @@ impl<'source> FunctionLowering<'source> {
     ) {
         // Looking up the factory and Fragment precedes the children.
         // Invoking the factory can then fail after the children ran.
-        self.implicit_throw(interner, operations, fragment.opening_fragment.span);
+        self.implicit_property_effect(interner, places, operations, fragment.opening_fragment.span);
         self.lower_jsx_children(
             interner,
             &fragment.children,
@@ -3970,7 +4000,18 @@ impl<'source> FunctionLowering<'source> {
             operations,
             unsupported,
         );
-        self.implicit_property_effect(interner, places, operations, fragment.span);
+        if (self.bindings.local_factory)(&fragment.node_id) {
+            self.emit_call(
+                interner,
+                places,
+                operations,
+                fragment.opening_fragment.span,
+                "<jsx>",
+                Vec::new(),
+            );
+        } else {
+            self.implicit_property_effect(interner, places, operations, fragment.span);
+        }
     }
 
     fn lower_jsx_element(
@@ -3983,7 +4024,12 @@ impl<'source> FunctionLowering<'source> {
     ) {
         // A classic factory lookup or the component expression can
         // throw before any prop, even on a tag spelled as an identifier.
-        self.implicit_throw(interner, operations, element.opening_element.name.span());
+        self.implicit_property_effect(
+            interner,
+            places,
+            operations,
+            element.opening_element.name.span(),
+        );
         // Classic JSX evaluates key in source order. The automatic runtime
         // can pass it after the props object, including its children.
         use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName};
@@ -4044,7 +4090,7 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     );
                     // Copying props can invoke a getter before later attributes.
-                    self.implicit_throw(interner, operations, spread.span);
+                    self.implicit_property_effect(interner, places, operations, spread.span);
                 }
             }
         }
@@ -4067,7 +4113,9 @@ impl<'source> FunctionLowering<'source> {
                 boundary,
             );
         }
-        if crate::ts::jsx::is_callsite(&element.opening_element) {
+        if crate::ts::jsx::is_callsite(&element.opening_element)
+            || (self.bindings.local_factory)(&element.node_id)
+        {
             self.emit_call(
                 interner,
                 places,
@@ -4754,7 +4802,7 @@ impl<'source> FunctionLowering<'source> {
         callee: &Expression<'_>,
     ) {
         if let Some(id) = callee.get_identifier_reference()
-            && (self.access_may_throw)(BindingAccess::Invoke(id))
+            && (self.bindings.access_may_throw)(BindingAccess::Invoke(id))
         {
             self.implicit_throw(interner, operations, id.span);
         }

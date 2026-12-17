@@ -211,20 +211,37 @@ impl Solve<'_> {
             return;
         }
         let mut pending = self.consumed.clone();
+        let mut copies = Vec::new();
         let mut seen = vec![false; self.tokens.len()];
-        while let Some(node) = pending.pop() {
-            targets.insert(node);
+        let mut seen_fields = vec![false; self.tokens.len()];
+        loop {
+            // A shallow copy exposes its source's own values. The consumer
+            // cannot replace fields on the source or reach its prototype
+            // merely by receiving the copy.
+            let (node, fields_only) = if let Some(node) = pending.pop() {
+                targets.insert(node);
+                (node, false)
+            } else if let Some(node) = copies.pop() {
+                (node, true)
+            } else {
+                break;
+            };
             for token in self.sets[node]
                 .iter()
                 .chain(aliases.get(&node).into_iter().flat_map(|a| a.values.iter()))
             {
-                if token <= PRIM || std::mem::replace(&mut seen[token as usize], true) {
+                if token <= PRIM {
                     continue;
                 }
-                self.effect_slots(token, self.dynamic_value, &mut pending);
-                // A consumer can read inherited properties or invoke a
-                // callback and mutate its result. Neither operation makes
-                // the prototype or result an ordinary own field.
+                if !std::mem::replace(&mut seen_fields[token as usize], true) {
+                    self.effect_slots(token, self.dynamic_value, &mut pending);
+                    for key in [self.copied, self.snapshot] {
+                        copies.extend(self.slots.get(&(token, key)).copied());
+                    }
+                }
+                if fields_only || std::mem::replace(&mut seen[token as usize], true) {
+                    continue;
+                }
                 pending.extend(self.slots.get(&(token, self.proto)));
                 if let super::Token::Function(file, span) = self.tokens[token as usize] {
                     pending.extend(
@@ -243,6 +260,7 @@ impl Solve<'_> {
     pub(super) fn link_setter_writes(
         &mut self,
         prototypes: &BTreeSet<usize>,
+        dynamic: &[Vec<usize>],
         aliases: &HashMap<usize, Aliases>,
     ) {
         use super::super::{ANY_SETTER, SETTER_PREFIX};
@@ -363,13 +381,18 @@ impl Solve<'_> {
                 }
             }
         }
-        self.link_setter_calls(inputs, aliases);
+        self.link_setter_calls(inputs, dynamic, aliases);
     }
 
     /// The setter can invoke the supplied value or a method on its
     /// receiver. Follow local copies, projections and chained calls.
     /// These links carry effects only, never a proven call target.
-    fn link_setter_calls(&mut self, mut inputs: Vec<usize>, aliases: &HashMap<usize, Aliases>) {
+    fn link_setter_calls(
+        &mut self,
+        mut inputs: Vec<usize>,
+        dynamic: &[Vec<usize>],
+        aliases: &HashMap<usize, Aliases>,
+    ) {
         use super::{FlowVar, Token};
         let mut visited = HashSet::new();
         while let Some(node) = inputs.pop() {
@@ -382,6 +405,7 @@ impl Solve<'_> {
             inputs.extend(
                 self.successors[node]
                     .iter()
+                    .chain(dynamic.get(node).into_iter().flatten())
                     .chain(self.snapshot_copies.get(&node).into_iter().flatten())
                     .copied()
                     .filter(|&dst| {
