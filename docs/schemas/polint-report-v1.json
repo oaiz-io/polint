@@ -44,6 +44,7 @@
       "properties": {
         "rules": {
           "type": "array",
+          "description": "Per registered rule, including zero-finding and capability-skipped rules. Plain `--format json` omits `elapsed_us` to stay byte-stable across runs; pass `--timings` to include per-rule `elapsed_us`.",
           "items": { "$ref": "polint-ai-friendly-v1.json#/$defs/ruleExecution" }
         },
         "providers": {

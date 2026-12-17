@@ -2538,6 +2538,7 @@ mod tests {
                     sources: None,
                     rule_execution: &[],
                     run_summary: crate::diagnostics::EMPTY_RUN_SUMMARY,
+                    include_timings: false,
                 },
             );
 
@@ -4295,6 +4296,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_framework_markers("polint check --format json", &rendered, &markers);
@@ -4344,6 +4346,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_refined_call_markers("polint check --format json", &rendered, &markers);
@@ -4392,6 +4395,7 @@ function cleanup(value: string) {{ return value.trim(); }}
                 sources: None,
                 rule_execution: &summary.rules,
                 run_summary: &summary,
+                include_timings: false,
             },
         );
         assert_no_data_flow_markers("polint check --format json", &rendered, &markers);
@@ -4623,6 +4627,7 @@ function setup() {
                 outcome: crate::diagnostics::RULE_OUTCOME_ANALYZED.to_string(),
                 blocking_providers: Vec::new(),
                 observed_events: 0,
+                elapsed_us: None,
             }],
             providers: outcome::PUBLICLY_NAMED_PROVIDERS
                 .iter()

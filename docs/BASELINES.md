@@ -35,3 +35,25 @@ polint baseline update
 `--new-only` emits and fails only on diagnostics not covered by the baseline or
 central ignore list.
 
+## Scoped checks and updates
+
+Repositories often share one `.polint/baseline.yaml` across multiple profiles or
+directory scans (for example, `--profile core core/internal` and
+`--profile frontend apps/web-app`).
+
+When a `polint check --baseline` or `polint baseline update` run is scoped by
+`--profile`, `--only-rule`, or narrowed target paths (or when a rule is skipped
+because a required capability is unavailable):
+
+- Entries outside the active rule or path scope are reported as `out_of_scope`
+  instead of `fixed`.
+- Out-of-scope entries do not participate in cross-file relocation matching, so
+  a new finding inside the scanned scope is never masked by an entry from an
+  unscanned path.
+- `polint baseline update` removes only genuinely fixed in-scope entries and
+  preserves all out-of-scope entries untouched.
+- `polint baseline update` preserves existing YAML comments, blank lines, entry
+  ordering, and quote styles for untouched entries when updating standard block
+  sequences in `.polint/baseline.yaml` (falling back to canonical rendering only
+  for non-block YAML layouts).
+

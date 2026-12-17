@@ -115,6 +115,22 @@ pub(crate) struct RuleExecutionRow {
     /// which is a different state from "the analysis never reached it".
     #[serde(default)]
     pub(crate) observed_events: u64,
+    /// Wall time this rule took in microseconds.
+    ///
+    /// Absent when the rule did not run, or when omitted from byte-stable
+    /// `--format json` reports without `--timings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elapsed_us: Option<u64>,
+}
+
+impl RuleExecutionRow {
+    /// Drops fields whose value is a measurement rather than a deterministic
+    /// analysis outcome, keeping plain `--format json` byte-stable across runs.
+    fn without_measurements(&self) -> Self {
+        let mut row = self.clone();
+        row.elapsed_us = None;
+        row
+    }
 }
 
 /// Outcome for rows decoded from an emitter that predates the field.
@@ -307,7 +323,7 @@ struct PolintReportWire<'a> {
 
 #[derive(Serialize)]
 struct PolintReportSummaryWire<'a> {
-    rules: &'a [RuleExecutionRow],
+    rules: Vec<RuleExecutionRow>,
     providers: Vec<ProviderOutcomeRow>,
     budgets: &'a [BudgetRow],
 }
@@ -747,6 +763,85 @@ fn dominant_rule_severity(rule: &AiFriendlyRuleSummary) -> &'static str {
     }
 }
 
+/// Formats opt-in per-rule execution timings for human and AI-friendly stdout,
+/// ordered slowest-first with lexicographical `rule_id` tie-breaking.
+pub(crate) fn render_rule_timings(rules: &[RuleExecutionRow]) -> String {
+    let mut out = String::new();
+    if rules.is_empty() {
+        out.push_str("\nRule timings\n  none\n");
+        return out;
+    }
+
+    let mut ordered: Vec<&RuleExecutionRow> = rules.iter().collect();
+    ordered.sort_by(|left, right| {
+        (
+            left.elapsed_us.is_none(),
+            std::cmp::Reverse(left.elapsed_us.unwrap_or(0)),
+            left.rule_id.as_str(),
+        )
+            .cmp(&(
+                right.elapsed_us.is_none(),
+                std::cmp::Reverse(right.elapsed_us.unwrap_or(0)),
+                right.rule_id.as_str(),
+            ))
+    });
+
+    let timed_count = ordered
+        .iter()
+        .filter(|row| row.elapsed_us.is_some())
+        .count();
+    let cumulative_us: u64 = ordered
+        .iter()
+        .filter_map(|row| row.elapsed_us)
+        .fold(0, u64::saturating_add);
+    out.push_str(&format!(
+        "\nRule timings (slowest first; {} {}, {} cumulative)\n",
+        timed_count,
+        plural(timed_count, "rule", "rules"),
+        format_duration_us(cumulative_us),
+    ));
+
+    let labels: Vec<String> = ordered
+        .iter()
+        .map(|row| match row.elapsed_us {
+            Some(us) => format_duration_us(us),
+            None if row.outcome == RULE_OUTCOME_ANALYZED => "n/a".to_string(),
+            None => "skipped".to_string(),
+        })
+        .collect();
+    let width = labels.iter().map(String::len).max().unwrap_or(7).max(7);
+
+    for (row, label) in ordered.iter().zip(labels.iter()) {
+        if row.elapsed_us.is_some() || row.outcome == RULE_OUTCOME_ANALYZED {
+            out.push_str(&format!(
+                "  {:>width$}  {} ({} {}, {} {})\n",
+                label,
+                row.rule_id,
+                row.files_in_scope,
+                plural(row.files_in_scope, "file", "files"),
+                row.diagnostics_emitted,
+                plural(row.diagnostics_emitted, "diagnostic", "diagnostics"),
+            ));
+        } else {
+            out.push_str(&format!(
+                "  {:>width$}  {} ({})\n",
+                label, row.rule_id, row.outcome,
+            ));
+        }
+    }
+    out
+}
+
+fn format_duration_us(us: u64) -> String {
+    if us >= 1_000_000 {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    } else if us >= 1_000 {
+        format!("{:.1} ms", us as f64 / 1_000.0)
+    } else {
+        format!("{us} us")
+    }
+}
+
 fn plural(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
     if count == 1 { singular } else { plural }
 }
@@ -817,6 +912,7 @@ pub(crate) fn render_with_sarif_help(
             opts.json,
             opts.rule_execution,
             opts.run_summary,
+            opts.include_timings,
         ),
         OutputFormat::Sarif => render_sarif(diagnostics, sarif_rule_help_uri),
         OutputFormat::AiFriendly => {
@@ -888,9 +984,18 @@ fn render_json(
     json_meta: JsonReportMeta<'_>,
     rule_execution: &[RuleExecutionRow],
     run_summary: &RunSummary,
+    include_timings: bool,
 ) -> String {
-    let summary = (!rule_execution.is_empty()).then_some(PolintReportSummaryWire {
-        rules: rule_execution,
+    let rules = if include_timings {
+        rule_execution.to_vec()
+    } else {
+        rule_execution
+            .iter()
+            .map(RuleExecutionRow::without_measurements)
+            .collect()
+    };
+    let summary = (!rules.is_empty()).then_some(PolintReportSummaryWire {
+        rules,
         providers: run_summary
             .providers
             .iter()
@@ -1581,6 +1686,7 @@ mod tests {
             sources: None,
             rule_execution: &[],
             run_summary: EMPTY_RUN_SUMMARY,
+            include_timings: false,
         }
     }
 
@@ -2017,6 +2123,7 @@ mod tests {
             sources: Some(&sources),
             rule_execution: &[],
             run_summary: EMPTY_RUN_SUMMARY,
+            include_timings: false,
         };
         insta::assert_snapshot!(
             render(OutputFormat::Human, &[contract_diagnostic()], opts),
@@ -2235,6 +2342,155 @@ mod tests {
                 .get("evidence_v1")
                 .is_some()
         );
+        let ai_schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/schemas/polint-ai-friendly-v1.json");
+        let ai_raw = std::fs::read_to_string(&ai_schema_path)
+            .expect("polint-ai-friendly schema should exist");
+        let ai_value: serde_json::Value = serde_json::from_str(&ai_raw).unwrap();
+        assert!(
+            ai_value["$defs"]["ruleExecution"]["properties"]
+                .get("elapsed_us")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn render_json_strips_rule_timings_by_default_and_includes_them_when_opted_in() {
+        let row = |elapsed_us| RuleExecutionRow {
+            rule_id: "local/slow".to_string(),
+            planned: true,
+            capabilities_ok: true,
+            files_in_scope: 12,
+            diagnostics_emitted: 0,
+            skipped_reason: None,
+            outcome: RULE_OUTCOME_ANALYZED.to_string(),
+            blocking_providers: Vec::new(),
+            observed_events: 0,
+            elapsed_us,
+        };
+        let fast_summary = RunSummary {
+            rules: vec![row(Some(42))],
+            providers: Vec::new(),
+            budgets: Vec::new(),
+        };
+        let slow_summary = RunSummary {
+            rules: vec![row(Some(987_654))],
+            providers: Vec::new(),
+            budgets: Vec::new(),
+        };
+
+        let render_with = |summary: &RunSummary, include_timings| {
+            render(
+                OutputFormat::Json,
+                &[],
+                RenderOpts {
+                    rule_execution: &summary.rules,
+                    run_summary: summary,
+                    include_timings,
+                    ..test_opts()
+                },
+            )
+        };
+
+        let stable_fast = render_with(&fast_summary, false);
+        let stable_slow = render_with(&slow_summary, false);
+        assert_eq!(
+            stable_fast, stable_slow,
+            "plain --format json must stay byte-stable regardless of rule wall time"
+        );
+        let parsed_default: serde_json::Value = serde_json::from_str(&stable_fast).unwrap();
+        assert!(
+            parsed_default["summary"]["rules"][0]
+                .get("elapsed_us")
+                .is_none(),
+            "plain JSON must omit elapsed_us: {parsed_default}"
+        );
+
+        let timed = render_with(&slow_summary, true);
+        let parsed_timed: serde_json::Value = serde_json::from_str(&timed).unwrap();
+        assert_eq!(parsed_timed["summary"]["rules"][0]["elapsed_us"], 987_654);
+
+        let ai_report = build_ai_friendly_report(
+            &[],
+            &[],
+            test_opts().json,
+            "1700000000",
+            &slow_summary.rules,
+            &slow_summary,
+        );
+        assert_eq!(ai_report.summary.rules[0].elapsed_us, Some(987_654));
+    }
+
+    #[test]
+    fn render_rule_timings_orders_slowest_first_and_formats_skipped_rows() {
+        let rows = vec![
+            RuleExecutionRow {
+                rule_id: "local/fast".to_string(),
+                planned: true,
+                capabilities_ok: true,
+                files_in_scope: 1,
+                diagnostics_emitted: 0,
+                skipped_reason: None,
+                outcome: RULE_OUTCOME_ANALYZED.to_string(),
+                blocking_providers: Vec::new(),
+                observed_events: 0,
+                elapsed_us: Some(45),
+            },
+            RuleExecutionRow {
+                rule_id: "local/blocked".to_string(),
+                planned: false,
+                capabilities_ok: false,
+                files_in_scope: 0,
+                diagnostics_emitted: 0,
+                skipped_reason: Some("missing setup".to_string()),
+                outcome: RULE_OUTCOME_CAPABILITY_BLOCKED.to_string(),
+                blocking_providers: vec!["polint.go.semantic".to_string()],
+                observed_events: 0,
+                elapsed_us: None,
+            },
+            RuleExecutionRow {
+                rule_id: "local/slow-seconds".to_string(),
+                planned: true,
+                capabilities_ok: true,
+                files_in_scope: 20,
+                diagnostics_emitted: 2,
+                skipped_reason: None,
+                outcome: RULE_OUTCOME_ANALYZED.to_string(),
+                blocking_providers: Vec::new(),
+                observed_events: 0,
+                elapsed_us: Some(2_910_000),
+            },
+            RuleExecutionRow {
+                rule_id: "local/medium-ms".to_string(),
+                planned: true,
+                capabilities_ok: true,
+                files_in_scope: 5,
+                diagnostics_emitted: 1,
+                skipped_reason: None,
+                outcome: RULE_OUTCOME_ANALYZED.to_string(),
+                blocking_providers: Vec::new(),
+                observed_events: 0,
+                elapsed_us: Some(798_400),
+            },
+        ];
+
+        let rendered = render_rule_timings(&rows);
+        let slow_pos = rendered.find("local/slow-seconds").unwrap();
+        let med_pos = rendered.find("local/medium-ms").unwrap();
+        let fast_pos = rendered.find("local/fast").unwrap();
+        let blocked_pos = rendered.find("local/blocked").unwrap();
+        assert!(
+            slow_pos < med_pos && med_pos < fast_pos && fast_pos < blocked_pos,
+            "{rendered}"
+        );
+        assert!(rendered.contains("2.91 s"), "{rendered}");
+        assert!(rendered.contains("798.4 ms"), "{rendered}");
+        assert!(rendered.contains("45 us"), "{rendered}");
+        assert!(rendered.contains("skipped"), "{rendered}");
+        assert!(
+            rendered.contains("3 rules, 3.71 s cumulative"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -2256,6 +2512,7 @@ mod tests {
                 sources: None,
                 rule_execution: &[],
                 run_summary: EMPTY_RUN_SUMMARY,
+                include_timings: false,
             },
             Some(&help),
         );

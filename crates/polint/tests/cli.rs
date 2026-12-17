@@ -6,6 +6,10 @@ mod common;
 #[path = "cli/shared_syntax.rs"]
 mod shared_syntax;
 
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[path = "cli/scoped_baseline_timings_cache.rs"]
+mod scoped_baseline_timings_cache;
+
 use assert_cmd::assert::Assert;
 use common::*;
 use predicates::prelude::*;

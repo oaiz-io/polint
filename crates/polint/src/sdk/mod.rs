@@ -275,4 +275,73 @@ mod tests {
         let view = CapabilitySupportView::empty();
         assert!(view.entries().is_empty());
     }
+
+    #[polint::rule(
+        id = "examples/source-files-scope",
+        description = "Test SourceFiles scoped iterators while reporting through RuleCtx",
+        severity = "warn"
+    )]
+    fn source_files_scope_rule(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+        for file in files.in_scope(ctx.options()) {
+            ctx.warn(
+                &Span::point(file.id, 1, 1),
+                format!("in_scope: {}", file.relative_path),
+            );
+        }
+        for file in files.matching_globs(ctx.options()) {
+            ctx.warn(
+                &Span::point(file.id, 2, 1),
+                format!("matching_globs: {}", file.relative_path),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_files_in_scope_and_matching_globs_filter_without_borrowing_ctx() {
+        let mut db = AnalysisDb::new();
+        db.add_file(
+            "/repo/src/keep.ts".into(),
+            "src/keep.ts".to_string(),
+            "".to_string(),
+        );
+        db.add_file(
+            "/repo/src/allow.ts".into(),
+            "src/allow.ts".to_string(),
+            "".to_string(),
+        );
+        db.add_file(
+            "/repo/src/gen/skip.ts".into(),
+            "src/gen/skip.ts".to_string(),
+            "".to_string(),
+        );
+        db.add_file(
+            "/repo/other/out.ts".into(),
+            "other/out.ts".to_string(),
+            "".to_string(),
+        );
+
+        let options = RuleOptions {
+            files: vec!["src/**/*.ts".to_string()],
+            allow_files: vec!["**/gen/**".to_string()],
+            allow: vec!["src/allow.ts".to_string()],
+            ..RuleOptions::default()
+        };
+        let rule = source_files_scope_rule();
+        let mut ctx = RuleCtx::new(&db, rule.meta(), options);
+        rule.run(&db, &mut ctx).expect("rule runs");
+        let messages: Vec<String> = ctx
+            .into_diagnostics()
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                "in_scope: src/keep.ts",
+                "matching_globs: src/keep.ts",
+                "matching_globs: src/allow.ts",
+            ]
+        );
+    }
 }

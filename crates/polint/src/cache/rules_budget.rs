@@ -456,6 +456,29 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The bytes and regular-file count under `path`, counting each hard-linked
+/// file's bytes once and never following symbolic links.
+pub(crate) fn tree_bytes_and_files(path: &Path) -> (u64, u64) {
+    let mut seen = HashSet::new();
+    let mut bytes = 0_u64;
+    let mut files = 0_u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            pending.extend(read_entries(&current).into_iter().map(|entry| entry.path()));
+        } else if metadata.is_file() {
+            files += 1;
+            if seen.insert(file_identity(&metadata, &current)) {
+                bytes += metadata.len();
+            }
+        }
+    }
+    (bytes, files)
+}
+
 /// The bytes the files under `path` occupy, counting each hard-linked file
 /// once and never following symbolic links.
 fn tree_size(path: &Path) -> u64 {

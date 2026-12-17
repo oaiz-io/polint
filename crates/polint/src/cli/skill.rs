@@ -239,7 +239,10 @@ status. Use `--jobs 8` to cap parallel work at 8 CPUs, `--jobs 50%` for a
 fraction of available CPUs, or `--jobs 0` to use every CPU; the default is 80%
 of available CPUs (`POLINT_JOBS` is the env equivalent). Use
 `polint check --shortstat` or `polint check --stat` for human scan
-summaries; these flags do not add prose to JSON or SARIF output.
+summaries; these flags do not add prose to JSON or SARIF output. Use
+`polint check --timings` to print slowest-first per-rule timings (or include
+opt-in `elapsed_us` in `--format json --timings` without breaking default
+byte-stable JSON).
 
 Use a compact YAML baseline at `.polint/baseline.yaml` when existing findings
 should not block new work:
@@ -265,7 +268,10 @@ ignore:
 central accepted suppression; it is hidden from output and failure. Baseline
 matching uses `rule_id + fingerprint` and refreshes unambiguous moved paths;
 ignore matching is file-specific so unrelated findings with the same fingerprint
-stay visible.
+stay visible. Scoped runs (`--profile`, `--only-rule`, or narrowed target paths)
+report entries outside that scope as `out_of_scope` rather than `fixed` and
+preserve them untouched (along with YAML comments and entry order) during
+`polint baseline update`.
 
 Use `polint ignores` when you need to find suppressions that should be fixed:
 

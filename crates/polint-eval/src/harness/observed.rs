@@ -1701,6 +1701,7 @@ mod public_boundary_no_leak {
                 sources: None,
                 rule_execution: &[],
                 run_summary: crate::diagnostics::EMPTY_RUN_SUMMARY,
+                include_timings: false,
             },
         );
 

@@ -263,6 +263,7 @@ fn run_thin_sdk_rule_host_inner(
             &file_paths,
             &diagnostics,
             &wire_response.observed_events,
+            &recorded_timings,
         ),
         providers: crate::analysis_kernel::provider_outcome_rows(
             &output.run_report.provider_outcomes,
