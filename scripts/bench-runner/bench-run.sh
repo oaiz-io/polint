@@ -127,11 +127,18 @@ if [ "$accuracy" = 1 ]; then
   # delta even when the gate fails before it rewrites the file.
   cp "$repo_root/$baseline_rel" "$out_dir/accuracy/committed-baseline.json"
   accuracy_test="eval::external::tests::external_graph_baseline_reports_can_be_generated"
+  accuracy_log="$out_dir/accuracy/cargo-test.log"
+  set +e
   accuracy_list_out="$(
     cargo test -p polint --lib --all-features --locked \
       "$accuracy_test" -- --exact --list
   )"
-  python3 - "$accuracy_test" "$accuracy_list_out" <<'PY'
+  accuracy_list_rc=$?
+  if [ "$accuracy_list_rc" -ne 0 ]; then
+    printf '%s\n' "$accuracy_list_out" > "$accuracy_log"
+    echo "::error::accuracy gate failed to list $accuracy_test (exit $accuracy_list_rc)" >&2
+    accuracy_rc=1
+  elif ! python3 - "$accuracy_test" "$accuracy_list_out" <<'PY'
 import sys
 
 expected = sys.argv[1]
@@ -147,18 +154,19 @@ if tests != [expected]:
     )
     sys.exit(1)
 PY
-  accuracy_log="$out_dir/accuracy/cargo-test.log"
-  set +e
-  POLINT_REQUIRE_BENCH_CORPUS=1 \
-  POLINT_WRITE_GRAPH_BENCH=1 \
-  POLINT_GRAPH_BENCH_TIER="$accuracy_tier" \
-    cargo test -p polint --lib --all-features --locked \
-    "$accuracy_test" \
-    -- --exact --nocapture | tee "$accuracy_log"
-  accuracy_rc=${PIPESTATUS[0]}
-  set -e
-  if [ "$accuracy_rc" -eq 0 ]; then
-    python3 - "$accuracy_test" "$accuracy_log" "$repo_root/.context/graph-benchmarks" <<'PY'
+  then
+    printf '%s\n' "$accuracy_list_out" > "$accuracy_log"
+    accuracy_rc=1
+  else
+    POLINT_REQUIRE_BENCH_CORPUS=1 \
+    POLINT_WRITE_GRAPH_BENCH=1 \
+    POLINT_GRAPH_BENCH_TIER="$accuracy_tier" \
+      cargo test -p polint --lib --all-features --locked \
+      "$accuracy_test" \
+      -- --exact --nocapture | tee "$accuracy_log"
+    accuracy_rc=${PIPESTATUS[0]}
+    if [ "$accuracy_rc" -eq 0 ]; then
+      python3 - "$accuracy_test" "$accuracy_log" "$repo_root/.context/graph-benchmarks" <<'PY'
 import json
 import re
 import sys
@@ -201,7 +209,12 @@ for json_path in expected_jsons:
         print(f"::error::graph benchmark report has no scored cases: {json_path}", file=sys.stderr)
         sys.exit(1)
 PY
+      if [ "$?" -ne 0 ]; then
+        accuracy_rc=1
+      fi
+    fi
   fi
+  set -e
   if [ -d "$repo_root/.context/graph-benchmarks" ]; then
     cp -R "$repo_root/.context/graph-benchmarks/." "$out_dir/accuracy/"
   fi

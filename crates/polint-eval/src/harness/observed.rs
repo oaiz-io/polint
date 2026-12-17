@@ -459,11 +459,6 @@ pub(crate) fn observe_kernel_fixture_repo_with_plan_for_test(
 }
 
 #[cfg(test)]
-pub(crate) use crate::analysis_kernel::test_support::{
-    run_kernel_for_repo_for_test, run_kernel_for_repo_with_plan_for_test,
-};
-
-#[cfg(test)]
 fn copy_dir_contents(source: &Path, destination: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(destination)
         .with_context(|| format!("create fixture copy destination {}", destination.display()))?;
@@ -3526,6 +3521,8 @@ path = "repo"
 
     #[test]
     fn kernel_test_runs_refuse_the_checked_in_tree() {
+        use crate::analysis_kernel::test_support::run_kernel_for_repo_for_test;
+
         let fixture_repo =
             repo_root().join("tests/eval-fixtures/identity/crlf_normalization/repo-lf");
         let error = run_kernel_for_repo_for_test(&fixture_repo)

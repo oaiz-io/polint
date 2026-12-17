@@ -194,13 +194,10 @@ def run_scale_corpus(
         cwd=root,
         env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
     if listed_proc.returncode != 0:
-        if listed_proc.stderr:
-            sys.stderr.write(listed_proc.stderr)
         if listed_proc.stdout:
             sys.stderr.write(listed_proc.stdout)
         return listed_proc.returncode

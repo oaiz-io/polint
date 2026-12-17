@@ -15,7 +15,7 @@ mkdir -p "$OUT"
 BIN="${POLINT_TEST_BIN:-}"
 if [ -z "$BIN" ]; then
   BIN="$(
-    cargo test --release -p polint --lib --features eval --locked --no-run --message-format=json \
+    cargo test --release -p polint --lib --features eval --locked --no-run --message-format=json-render-diagnostics \
       | python3 -c '
 import json, sys
 exe = None

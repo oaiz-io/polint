@@ -136,7 +136,7 @@ jobs:
 
           test = "eval::external::tests::external_graph_baseline_reports_can_be_generated"
           base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
-          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          listed = subprocess.run([*base, "--list"], stdout=subprocess.PIPE, text=True, check=True)
           names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
           if names != [test]:
               sys.exit(f"::error::external graph gate selected {names!r}, expected {[test]!r}")

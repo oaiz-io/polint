@@ -91,6 +91,9 @@ cargo test -p polint --lib --features eval --locked
 cargo test -p polint --lib --all-features --locked
 ```
 
+When editing files under `crates/polint-eval`, configure your editor with
+`rust-analyzer.cargo.features = ["eval"]` so rust-analyzer indexes `crate::eval`.
+
 Golden outputs live in `tests/golden/`. Regenerate them with
 `POLINT_UPDATE_GOLDENS=1 cargo test` and read the diff before committing it. The golden
 suite also enforces a wall-clock and memory budget, so it can fail on a loaded machine.

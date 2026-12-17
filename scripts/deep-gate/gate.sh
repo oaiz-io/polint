@@ -54,25 +54,65 @@ strip_ansi() { sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' "$@"; }
 # --- step 0: the dense-id sweep --------------------------------------------
 if [ -z "${POLINT_GATE_SKIP_SWEEP:-}" ]; then
   note "## Step 0: dense-id sweep"
-  if (cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep_matches_baseline --locked -- --exact) \
+  sweep_list_out="$(
+    cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep --locked -- --list 2>&1
+  )"
+  sweep_list_rc=$?
+  sweep_expected_count="$(
+    python3 - "$sweep_list_out" <<'PY'
+import sys
+
+tests = [
+    line.strip()[: -len(": test")]
+    for line in sys.argv[1].splitlines()
+    if line.strip().endswith(": test")
+]
+if not tests or "dense_id_sweep_matches_baseline" not in tests:
+    print(
+        f"dense-id sweep --list must include dense_id_sweep_matches_baseline (got {tests!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(len(tests))
+PY
+  )"
+  sweep_check_rc=$?
+  if [ "$sweep_list_rc" -ne 0 ] || [ "$sweep_check_rc" -ne 0 ]; then
+    printf '%s\n' "$sweep_list_out" > "$out/dense_id_sweep.log"
+    note "dense-id sweep: FAIL (see $out/dense_id_sweep.log)"
+    tail -30 "$out/dense_id_sweep.log"
+    note ""
+    note "A new dense id in persisted key text or a payload part is a scope-dependent"
+    note "fact row. Classify it against section 2.1 before measuring anything else."
+    exit 1
+  elif (cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep --locked) \
       > "$out/dense_id_sweep.log" 2>&1 \
-      && python3 - "$out/dense_id_sweep.log" <<'PY'; then
+      && python3 - "$out/dense_id_sweep.log" "$sweep_expected_count" <<'PY'; then
 import re
 import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+expected = int(sys.argv[2])
 summaries = re.findall(
     r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;",
     text,
     flags=re.MULTILINE,
 )
 if (
-    not re.search(r"^test dense_id_sweep_matches_baseline \.\.\.", text, flags=re.MULTILINE)
+    expected < 1
+    or not re.search(r"^test dense_id_sweep_matches_baseline \.\.\.", text, flags=re.MULTILINE)
     or len(summaries) != 1
-    or summaries[0][:4] != ("ok", "1", "0", "0")
+    or summaries[0][0] != "ok"
+    or int(summaries[0][1]) != expected
+    or int(summaries[0][2]) != 0
+    or int(summaries[0][3]) != 0
 ):
-    print(f"dense-id sweep did not run 1 passed test (summaries={summaries!r})", file=sys.stderr)
+    print(
+        f"dense-id sweep expected {expected} passed tests including dense_id_sweep_matches_baseline "
+        f"(summaries={summaries!r})",
+        file=sys.stderr,
+    )
     sys.exit(1)
 PY
     note "dense-id sweep: pass"

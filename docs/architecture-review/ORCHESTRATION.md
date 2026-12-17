@@ -160,10 +160,10 @@ cargo test --workspace --all-features --locked
 cargo test -p polint --test public_surface_leak --locked
 
 # G5  determinism (10 seeded permutations)
-cargo test -p polint --lib eval::determinism_gate --locked
+cargo test -p polint --lib --features eval eval::determinism_gate --locked
 
 # G6  polyglot canary
-cargo test -p polint polyglot --lib --locked
+cargo test -p polint --lib --features eval polyglot --locked
 
 # G7  golden characterization        ← does NOT exist until W0.A2 merges
 cargo test -p polint --test golden --locked
@@ -315,7 +315,7 @@ cargo fmt --all -- --check                # G1 clean at HEAD
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings   # G2 clean
 cargo test --workspace --all-features --locked                                  # G3 green
 cargo test -p polint --test public_surface_leak --locked                        # G4 green
-cargo test -p polint --lib eval::determinism_gate --locked                      # G5 green
+cargo test -p polint --lib --features eval eval::determinism_gate --locked      # G5 green
 ```
 
 **If the baseline is not green, stop.** You cannot attribute a failure to a worker when HEAD was

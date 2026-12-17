@@ -166,66 +166,22 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy
+      - name: cargo clippy (workspace, all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: cargo clippy (polint, default features)
+        run: cargo clippy -p polint --all-targets --locked -- -D warnings
 
-  # ── Tests split for parallelism ───────────────────────────────────────────
-
-  test-linux:
-    name: "${{ matrix.name }}"
+  test-inventories:
+    name: test inventories (default vs eval)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: ubuntu — lib + example tests
-            cache-key: lib-tests
-            test-args: -p polint --lib --all-features --locked
-          - name: ubuntu — integration tests
-            cache-key: integration-tests
-            test-args: -p polint --test '*' --all-features --locked
-
     steps:
       - uses: actions/checkout@v6
-
-      - name: Free hosted runner disk space
-        run: |
-          set -euo pipefail
-          avail_gb="$(df -BG --output=avail / | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 }' || true)"
-          echo "Available root disk space: ${avail_gb:-unknown} GiB"
-          if [[ -z "${avail_gb}" || "${avail_gb}" -lt 30 ]]; then
-            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/share/boost /opt/ghc
-          else
-            echo "Skipping runner disk cleanup (${avail_gb} GiB >= 30 GiB)"
-          fi
-          df -h
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version: "1.25.x"
-          cache-dependency-path: |
-            crates/polint/src/go-sidecar/polint-go-frontend/go.sum
-            crates/polint/src/go-sidecar/polint-go-symbols/go.sum
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      # The TypeScript type sidecar runs the compiler the analyzed repository
-      # provides. Installing one here is what makes its tests execute rather
-      # than skip.
-      - name: install TypeScript for the type sidecar
-        run: npm install --no-save --no-audit --no-fund typescript@5
-
       - uses: ./.github/actions/setup-rust
-
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cache-key }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
+          key: lib-tests
+          save-if: false
       - name: verify default and eval test inventories
-        if: matrix.cache-key == 'lib-tests'
         run: |
           python3 - <<'PY'
           import subprocess
@@ -234,10 +190,9 @@ jobs:
 
           def list_tests(extra_args: list[str]) -> set[str]:
               cmd = ["cargo", "test", "-p", "polint", "--lib", "--locked", *extra_args]
-              completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              completed = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
               if completed.returncode != 0:
                   sys.stderr.write(completed.stdout)
-                  sys.stderr.write(completed.stderr)
                   sys.exit(completed.returncode)
               return {
                   line.strip()[: -len(": test")]
@@ -311,6 +266,61 @@ jobs:
               f"ignored={len(all_ignored)}"
           )
           PY
+
+  # ── Tests split for parallelism ───────────────────────────────────────────
+
+  test-linux:
+    name: "${{ matrix.name }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu — lib + example tests
+            cache-key: lib-tests
+            test-args: -p polint --lib --all-features --locked
+          - name: ubuntu — integration tests
+            cache-key: integration-tests
+            test-args: -p polint --test '*' --all-features --locked
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free hosted runner disk space
+        run: |
+          set -euo pipefail
+          avail_gb="$(df -BG --output=avail / | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 }' || true)"
+          echo "Available root disk space: ${avail_gb:-unknown} GiB"
+          if [[ -z "${avail_gb}" || "${avail_gb}" -lt 30 ]]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/share/boost /opt/ghc
+          else
+            echo "Skipping runner disk cleanup (${avail_gb} GiB >= 30 GiB)"
+          fi
+          df -h
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: |
+            crates/polint/src/go-sidecar/polint-go-frontend/go.sum
+            crates/polint/src/go-sidecar/polint-go-symbols/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # The TypeScript type sidecar runs the compiler the analyzed repository
+      # provides. Installing one here is what makes its tests execute rather
+      # than skip.
+      - name: install TypeScript for the type sidecar
+        run: npm install --no-save --no-audit --no-fund typescript@5
+
+      - uses: ./.github/actions/setup-rust
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo test
         env:
@@ -390,7 +400,7 @@ jobs:
 
           test = "eval::go_rta::polyglot_go_ts_canary_resolves_go_edges_without_ts_interference"
           base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
-          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          listed = subprocess.run([*base, "--list"], stdout=subprocess.PIPE, text=True, check=True)
           names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
           if names != [test]:
               sys.exit(f"::error::canary selected {names!r}, expected {[test]!r}")
@@ -419,7 +429,7 @@ jobs:
 
           test = "eval::capability_probes::capability_probe_certification_rollup"
           base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact"]
-          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          listed = subprocess.run([*base, "--list"], stdout=subprocess.PIPE, text=True, check=True)
           names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
           if names != [test]:
               sys.exit(f"::error::capability certification selected {names!r}, expected {[test]!r}")
@@ -473,7 +483,7 @@ jobs:
           import sys
 
           base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", "eval::determinism_gate"]
-          listed = subprocess.run([*base, "--", "--list"], capture_output=True, text=True, check=True)
+          listed = subprocess.run([*base, "--", "--list"], stdout=subprocess.PIPE, text=True, check=True)
           names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
           if not names:
               sys.exit("::error::determinism gate selected 0 tests")
@@ -502,7 +512,7 @@ jobs:
 
           test = "eval::bench::gate::tests::semantic_store_boundary::real_store_enabled_measurement_passes_locked_boundary"
           base = ["cargo", "test", "-p", "polint", "--lib", "--all-features", "--locked", test, "--", "--exact", "--ignored"]
-          listed = subprocess.run([*base, "--list"], capture_output=True, text=True, check=True)
+          listed = subprocess.run([*base, "--list"], stdout=subprocess.PIPE, text=True, check=True)
           names = [l.strip()[:-6] for l in listed.stdout.splitlines() if l.strip().endswith(": test")]
           if names != [test]:
               sys.exit(f"::error::semantic-store gate selected {names!r}, expected {[test]!r}")

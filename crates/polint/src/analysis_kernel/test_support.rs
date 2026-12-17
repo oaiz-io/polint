@@ -45,7 +45,7 @@ pub(crate) fn run_kernel_for_repo_with_plan_for_test(
 /// on a checked-in fixture, it writes generated state into the source tree, and
 /// a concurrent test copying the same fixture can read a cache file that is
 /// renamed away mid-copy. Tests analyse a temp copy instead.
-pub(crate) fn ensure_outside_checked_in_tree(repo_root: &Path) -> anyhow::Result<()> {
+fn ensure_outside_checked_in_tree(repo_root: &Path) -> anyhow::Result<()> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -64,7 +64,6 @@ pub(crate) fn ensure_outside_checked_in_tree(repo_root: &Path) -> anyhow::Result
     Ok(())
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
 
