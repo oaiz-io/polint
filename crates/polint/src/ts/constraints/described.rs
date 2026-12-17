@@ -1946,7 +1946,9 @@ impl<'a> Solve<'a> {
                 found.prim = true;
             } else {
                 found.unknown = true;
-                found.plain |= !self.outside_writes(token);
+                // An inherited built-in remains callable even without
+                // outside writes to an escaped prototype.
+                found.plain |= !self.outside_writes(token) || self.has_builtin(token, field);
             }
             if function {
                 found.escaping.insert(token);
@@ -2639,6 +2641,20 @@ impl<'a> Solve<'a> {
                             }
                         }
                     }
+                    if seen.contains(&(method, Intrinsic::ReflectApply)) {
+                        // Reflect.apply ignores bind's thisArg. A prefix can
+                        // capture the method and receiver separately, even
+                        // when the resulting wrapper crosses a heap slot.
+                        let first = start + 1;
+                        if call.candidates(first).is_empty()
+                            || call.spread_from.is_some_and(|at| at <= first)
+                        {
+                            pending.push((call.result, Intrinsic::ReflectApply));
+                        }
+                        for &target in call.candidates(first) {
+                            call.bind_forwarder(target, first + 1, true, &mut pending);
+                        }
+                    }
                     if seen.contains(&(method, Intrinsic::ArrayMutation)) {
                         for &receiver in call.candidates(start) {
                             array_targets.insert(receiver);
@@ -3075,19 +3091,25 @@ impl<'a> Solve<'a> {
         changed
     }
 
+    fn has_builtin(&self, token: Tok, field: usize) -> bool {
+        match self.builtin[field] {
+            Builtin::Object => true,
+            Builtin::Function => matches!(self.tokens[token as usize], Token::Function(..)),
+            Builtin::Array => self
+                .fields
+                .get("$array")
+                .is_some_and(|&id| self.stored.contains(&(token, id))),
+            Builtin::Unnamed | Builtin::Other => false,
+        }
+    }
+
     // A possible store through any alias can leave an implicit member
     // visible. Definite own properties on literals do not open the slot.
     fn open_builtin_overrides(&mut self, open: usize) {
-        let array = self.fields.get("$array").copied();
         let slots = self
             .open_fields
             .iter()
-            .filter(|&&(token, field)| match self.builtin[field] {
-                Builtin::Object => true,
-                Builtin::Function => matches!(self.tokens[token as usize], Token::Function(..)),
-                Builtin::Array => array.is_some_and(|id| self.stored.contains(&(token, id))),
-                Builtin::Unnamed | Builtin::Other => false,
-            })
+            .filter(|&&(token, field)| self.has_builtin(token, field))
             .filter_map(|key| self.slots.get(key).copied())
             .collect::<BTreeSet<_>>();
         for slot in slots {
