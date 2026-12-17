@@ -84,6 +84,52 @@ impl GoSyntaxStore {
     pub fn push_go_type(&mut self, fact: GoTypeDeclFact) {
         self.go_types.push(fact);
     }
+
+    pub(crate) fn reserve_additional(
+        &mut self,
+        packages: usize,
+        functions: usize,
+        imports: usize,
+        branches: usize,
+        tests: usize,
+        go_types: usize,
+    ) {
+        reserve_vec(&mut self.packages, packages, false);
+        reserve_vec(&mut self.functions, functions, false);
+        reserve_vec(&mut self.imports, imports, false);
+        reserve_vec(&mut self.branches, branches, false);
+        reserve_vec(&mut self.tests, tests, false);
+        reserve_vec(&mut self.go_types, go_types, false);
+    }
+
+    pub(crate) fn reserve_additional_exact(
+        &mut self,
+        packages: usize,
+        functions: usize,
+        imports: usize,
+        branches: usize,
+        tests: usize,
+        go_types: usize,
+    ) {
+        reserve_vec(&mut self.packages, packages, true);
+        reserve_vec(&mut self.functions, functions, true);
+        reserve_vec(&mut self.imports, imports, true);
+        reserve_vec(&mut self.branches, branches, true);
+        reserve_vec(&mut self.tests, tests, true);
+        reserve_vec(&mut self.go_types, go_types, true);
+    }
+}
+
+#[inline]
+fn reserve_vec<T>(vec: &mut Vec<T>, additional: usize, exact: bool) {
+    if additional == 0 {
+        return;
+    }
+    if exact {
+        vec.reserve_exact(additional);
+    } else {
+        vec.reserve(additional);
+    }
 }
 
 impl FactStore for GoSyntaxStore {

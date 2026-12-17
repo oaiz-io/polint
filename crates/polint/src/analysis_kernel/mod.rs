@@ -902,11 +902,19 @@ impl AnalysisKernel {
         let disposable_shallow_check = syntax_level_rule_check
             && !validate_fact_metadata
             && !input.cache.semantic_store_enabled();
+        let syntax_restore_mask = if disposable_shallow_check {
+            input
+                .plan
+                .syntax_restore_mask(&active_demand, &enabled_providers)
+        } else {
+            crate::analysis_plan::SyntaxRestoreMask::ALL
+        };
         tracing::info!(
             target: "polint::kernel",
             demand_count = active_demand.len(),
             enabled_provider_count = enabled_providers.len(),
             shallow = shallow_enabled,
+            syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
             "analysis kernel pipeline gate"
         );
@@ -933,6 +941,7 @@ impl AnalysisKernel {
             (load(), open_cache())
         };
         let (mut db, load_diagnostics) = loaded?;
+        db.set_syntax_restore_mask(syntax_restore_mask);
         log_loaded_source_files(&db);
         let scope_diagnostics = if run_cross_file_analysis {
             rule_scope_narrower_than_analysis(input.plan, &db)
@@ -5798,13 +5807,21 @@ function setup() {
         let temp = tempfile::tempdir().expect("temp directory");
         write_lifecycle_heavy_repo(temp.path());
         let loaded = load_config(temp.path()).expect("config loads");
-        let plan = AnalysisPlan::from_rules(
-            &[rule_with_views(
-                "local/metrics",
-                crate::core::RuleKind::Check,
-                crate::core::Capabilities::new().file_metrics(),
-                &[("FileMetrics", "file_metrics")],
-            )],
+        let full_syntax_plan = AnalysisPlan::from_rules(
+            &[
+                rule_with_views(
+                    "local/coarse-syntax",
+                    crate::core::RuleKind::Check,
+                    crate::core::Capabilities::new().syntax(),
+                    &[],
+                ),
+                rule_with_views(
+                    "local/metrics",
+                    crate::core::RuleKind::Check,
+                    crate::core::Capabilities::new().file_metrics(),
+                    &[("FileMetrics", "file_metrics")],
+                ),
+            ],
             None,
             &std::collections::BTreeMap::new(),
         );
@@ -5815,7 +5832,7 @@ function setup() {
             cache: &cache,
             config_digest: "config",
             rule_digest: "rules",
-            plan: &plan,
+            plan: &full_syntax_plan,
             parallel: false,
         })
         .expect("eager run should succeed");
@@ -5825,7 +5842,7 @@ function setup() {
                 cache: &cache,
                 config_digest: "config",
                 rule_digest: "rules",
-                plan: &plan,
+                plan: &full_syntax_plan,
                 parallel: false,
             })
             .expect("deferred rule check should succeed");
@@ -5865,6 +5882,890 @@ function setup() {
                 .collect()
         };
         assert_eq!(rows(&deferred.db), rows(&eager.db));
+
+        // Narrow FileMetrics-only check projects only SourceFile, Function, and metric metadata
+        // while keeping those families identical to the eager run.
+        let narrow_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/metrics",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().file_metrics(),
+                &[("FileMetrics", "file_metrics")],
+            )],
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        let mut narrow =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &narrow_plan,
+                parallel: false,
+            })
+            .expect("narrow metrics rule check should succeed");
+        assert!(narrow.db.has_deferred_source_file_metadata());
+        assert!(narrow.db.packages().is_empty());
+        assert!(narrow.db.imports().is_empty());
+        assert!(narrow.db.string_literals().is_empty());
+        assert!(narrow.db.ts_classes().is_empty());
+        assert!(narrow.db.ts_components().is_empty());
+        assert!(narrow.db.jsx_attributes().is_empty());
+        assert!(narrow.db.go_types().is_empty());
+        assert_eq!(narrow.db.functions().len(), eager.db.functions().len());
+        narrow.db.record_deferred_syntax_metadata();
+        let expected_narrow_rows: Vec<_> = rows(&eager.db)
+            .into_iter()
+            .filter(|(reference, _, _, _)| {
+                matches!(
+                    reference.family,
+                    FactFamily::SourceFile
+                        | FactFamily::Function
+                        | FactFamily::FileMetric
+                        | FactFamily::FunctionMetric
+                        | FactFamily::ComplexityMetric
+                )
+            })
+            .collect();
+        assert_eq!(rows(&narrow.db), expected_narrow_rows);
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn syntax_restore_mask_cache_transitions_across_bucket_counts_and_fallbacks() {
+        use crate::analysis_api::syntax_shard_bucket;
+
+        fn syntax_row_count(db: &AnalysisDb) -> usize {
+            db.packages().len()
+                + db.functions().len()
+                + db.imports().len()
+                + db.branches().len()
+                + db.tests().len()
+                + db.coverage().len()
+                + db.ts_components().len()
+                + db.ts_classes().len()
+                + db.string_literals().len()
+                + db.jsx_attributes().len()
+                + db.go_types().len()
+        }
+
+        fn json<T: serde::Serialize>(facts: &[T]) -> String {
+            serde_json::to_string(facts).expect("facts serialize")
+        }
+
+        fn cache_stats_for(output: &KernelOutput, provider_id: &str) -> CacheStats {
+            output
+                .run_report
+                .provider_telemetry
+                .iter()
+                .find(|row| row.provider_id == provider_id)
+                .map(|row| row.cache_stats.clone())
+                .expect("provider telemetry row")
+        }
+
+        fn parser_diags(output: &KernelOutput) -> Vec<(String, String, String)> {
+            output
+                .diagnostics
+                .iter()
+                .filter(|diag| diag.rule_id == "parser/go" || diag.rule_id == "parser/ts")
+                .map(|diag| {
+                    (
+                        diag.rule_id.clone(),
+                        diag.file.clone(),
+                        diag.message.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn find_paths_for_buckets(prefix: &str, ext: &str, target_buckets: usize) -> Vec<String> {
+            let mut seen = BTreeSet::new();
+            let mut paths = Vec::with_capacity(target_buckets);
+            let mut index = 0usize;
+            while seen.len() < target_buckets {
+                let candidate = format!("{prefix}/item_{index:03}.{ext}");
+                let bucket = syntax_shard_bucket(&candidate);
+                if seen.insert(bucket) {
+                    paths.push(candidate);
+                }
+                index += 1;
+            }
+            paths.sort();
+            paths
+        }
+
+        let broad_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/broad-coarse",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new()
+                    .syntax()
+                    .imports()
+                    .go_tests()
+                    .branch_obligations()
+                    .ts_components()
+                    .ts_classes()
+                    .string_literals()
+                    .jsx_attributes()
+                    .file_metrics()
+                    .function_metrics()
+                    .complexity_metrics(),
+                &[],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let imports_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/imports-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().imports(),
+                &[("Imports", "imports")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let metrics_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/metrics-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new()
+                    .file_metrics()
+                    .function_metrics()
+                    .complexity_metrics(),
+                &[
+                    ("FileMetrics", "file_metrics"),
+                    ("FunctionMetrics", "function_metrics"),
+                    ("ComplexityMetrics", "complexity_metrics"),
+                ],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let literals_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/literals-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().string_literals(),
+                &[("StringLiterals", "string_literals")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let go_tests_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/go-tests-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().go_tests(),
+                &[("GoTests", "go_tests")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let branches_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/branches-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().branch_obligations(),
+                &[("BranchObligations", "branch_obligations")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let go_decls_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/go-decls-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().syntax(),
+                &[("GoTypeDecls", "syntax")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let ts_components_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/ts-components-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().ts_components(),
+                &[("TsComponents", "ts_components")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let ts_classes_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/ts-classes-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().ts_classes(),
+                &[("TsClasses", "ts_classes")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+        let jsx_plan = AnalysisPlan::from_rules(
+            &[rule_with_views(
+                "local/jsx-only",
+                crate::core::RuleKind::Check,
+                crate::core::Capabilities::new().jsx_attributes(),
+                &[("JsxAttributes", "jsx_attributes")],
+            )],
+            None,
+            &BTreeMap::new(),
+        );
+
+        for bucket_count in [1usize, 10, 32] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let repo = temp.path().join("repo");
+            std::fs::create_dir_all(&repo).expect("create repo");
+            std::fs::write(
+                repo.join(".polint.toml"),
+                "[workspace]\ninclude = [\"**/*.go\", \"**/*.ts\", \"**/*.tsx\"]\nexclude = []\n",
+            )
+            .expect("write config");
+
+            let go_paths = find_paths_for_buckets("go_pkg", "go", bucket_count);
+            for (idx, rel) in go_paths.iter().enumerate() {
+                let full_path = repo.join(rel);
+                if let Some(parent) = full_path.parent() {
+                    std::fs::create_dir_all(parent).expect("mkdir go");
+                }
+                let src = if idx == 0 && bucket_count > 1 {
+                    format!(
+                        "package p{idx}\nimport \"fmt\"\ntype Model{idx} struct {{ Name string }}\nfunc Run{idx}(n int) error {{\n\tif n > 0 {{ fmt.Println(\"pos-{idx}\") }}\n\treturn nil\n}}\nfunc Broken{idx}( {{\n"
+                    )
+                } else {
+                    format!(
+                        "package p{idx}\nimport \"fmt\"\ntype Model{idx} struct {{ Name string }}\nfunc Run{idx}(n int) error {{\n\tif n > 0 {{ fmt.Println(\"pos-{idx}\") }}\n\tif n < 0 {{ fmt.Println(\"neg-{idx}\") }}\n\treturn nil\n}}\n"
+                    )
+                };
+                std::fs::write(&full_path, src).expect("write go file");
+            }
+            // Add a companion Go test file in the same bucket as the first file so bucket_count stays exact.
+            let first_go_bucket = syntax_shard_bucket(&go_paths[0]);
+            let mut test_idx = 0usize;
+            let go_test_rel = loop {
+                let candidate = format!("go_pkg/suite_{test_idx}_test.go");
+                if syntax_shard_bucket(&candidate) == first_go_bucket {
+                    break candidate;
+                }
+                test_idx += 1;
+            };
+            std::fs::write(
+                repo.join(&go_test_rel),
+                "package p0\nimport \"testing\"\nfunc TestRun0(t *testing.T) {\n\tt.Run(\"ok\", func(t *testing.T) { if false { t.Fatal(\"fail\") } })\n}\n",
+            )
+            .expect("write go test");
+
+            let ts_paths = find_paths_for_buckets("web", "tsx", bucket_count);
+            for (idx, rel) in ts_paths.iter().enumerate() {
+                let full_path = repo.join(rel);
+                if let Some(parent) = full_path.parent() {
+                    std::fs::create_dir_all(parent).expect("mkdir ts");
+                }
+                let src = if idx == 0 && bucket_count > 1 {
+                    format!(
+                        "import {{ dep }} from './dep-{idx}';\nexport class Box{idx} {{}}\nexport function Card{idx}() {{ return <div data-id=\"c-{idx}\">{{dep}}</div>; }}\nexport function broken{idx}( {{\n"
+                    )
+                } else {
+                    format!(
+                        "import {{ dep }} from './dep-{idx}';\nexport class Box{idx} {{}}\nexport function Card{idx}() {{ return <div data-id=\"c-{idx}\" aria-label=\"lbl-{idx}\">{{dep}}</div>; }}\nexport function helper{idx}(v: number) {{ return v > 0 ? \"hi-{idx}\" : \"lo-{idx}\"; }}\n"
+                    )
+                };
+                std::fs::write(&full_path, src).expect("write ts file");
+            }
+
+            let loaded = load_config(&repo).expect("config loads");
+            let uncached = Cache::new("", false);
+            let full_uncached =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &uncached,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &broad_plan,
+                    parallel: true,
+                })
+                .expect("uncached full run");
+            let full_rows = syntax_row_count(&full_uncached.db);
+            assert!(full_rows > 0);
+
+            // 1. Narrow cold -> Narrow warm -> Broad warm (same cache!).
+            let narrow_first_cache = Cache::new(
+                temp.path().join(format!("narrow-first-{bucket_count}")),
+                true,
+            );
+            let narrow_cold =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &narrow_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &imports_plan,
+                    parallel: true,
+                })
+                .expect("narrow cold run");
+            assert_eq!(
+                cache_stats_for(&narrow_cold, "polint.go.syntax").misses,
+                bucket_count as u64
+            );
+            assert_eq!(
+                cache_stats_for(&narrow_cold, "polint.ts.syntax").misses,
+                bucket_count as u64
+            );
+            assert!(
+                syntax_row_count(&narrow_cold.db) * 10 <= full_rows * 7,
+                "imports-only narrow restore must cut restored rows by at least 30%"
+            );
+            assert_eq!(
+                json(narrow_cold.db.imports()),
+                json(full_uncached.db.imports())
+            );
+            assert!(narrow_cold.db.packages().is_empty());
+            assert!(narrow_cold.db.functions().is_empty());
+            assert!(narrow_cold.db.string_literals().is_empty());
+            assert_eq!(parser_diags(&narrow_cold), parser_diags(&full_uncached));
+            assert_eq!(
+                provider_output(&narrow_cold, "polint.go.syntax").output_digest,
+                provider_output(&full_uncached, "polint.go.syntax").output_digest
+            );
+            assert_eq!(
+                provider_output(&narrow_cold, "polint.ts.syntax").output_digest,
+                provider_output(&full_uncached, "polint.ts.syntax").output_digest
+            );
+
+            let narrow_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &narrow_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &imports_plan,
+                    parallel: true,
+                })
+                .expect("narrow warm run");
+            assert_eq!(
+                cache_stats_for(&narrow_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(cache_stats_for(&narrow_warm, "polint.go.syntax").misses, 0);
+            assert_eq!(
+                cache_stats_for(&narrow_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(cache_stats_for(&narrow_warm, "polint.ts.syntax").misses, 0);
+            assert_eq!(
+                json(narrow_warm.db.imports()),
+                json(full_uncached.db.imports())
+            );
+            assert_eq!(parser_diags(&narrow_warm), parser_diags(&full_uncached));
+
+            // Broad run immediately following narrow cold/warm MUST hit every cached shard
+            // and restore ALL syntax families identically to uncached full!
+            let broad_after_narrow =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &narrow_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &broad_plan,
+                    parallel: true,
+                })
+                .expect("broad warm after narrow");
+            assert_eq!(
+                cache_stats_for(&broad_after_narrow, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                cache_stats_for(&broad_after_narrow, "polint.go.syntax").misses,
+                0
+            );
+            assert_eq!(
+                cache_stats_for(&broad_after_narrow, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                cache_stats_for(&broad_after_narrow, "polint.ts.syntax").misses,
+                0
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.packages()),
+                json(full_uncached.db.packages())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.functions()),
+                json(full_uncached.db.functions())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.imports()),
+                json(full_uncached.db.imports())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.branches()),
+                json(full_uncached.db.branches())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.tests()),
+                json(full_uncached.db.tests())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.go_types()),
+                json(full_uncached.db.go_types())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.ts_components()),
+                json(full_uncached.db.ts_components())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.ts_classes()),
+                json(full_uncached.db.ts_classes())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.string_literals()),
+                json(full_uncached.db.string_literals())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.jsx_attributes()),
+                json(full_uncached.db.jsx_attributes())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.file_metrics()),
+                json(full_uncached.db.file_metrics())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.function_metrics()),
+                json(full_uncached.db.function_metrics())
+            );
+            assert_eq!(
+                json(broad_after_narrow.db.complexity_metrics()),
+                json(full_uncached.db.complexity_metrics())
+            );
+            assert_eq!(
+                parser_diags(&broad_after_narrow),
+                parser_diags(&full_uncached)
+            );
+
+            // 2. Broad cold -> Narrow warm across every narrow view (checking IDs, joins, hits).
+            let broad_first_cache = Cache::new(
+                temp.path().join(format!("broad-first-{bucket_count}")),
+                true,
+            );
+            let _broad_cold =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &broad_plan,
+                    parallel: true,
+                })
+                .expect("broad cold run");
+
+            // Metrics warm after broad: functions + metrics match full, all other syntax empty.
+            let metrics_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &metrics_plan,
+                    parallel: true,
+                })
+                .expect("metrics warm");
+            assert_eq!(
+                cache_stats_for(&metrics_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                cache_stats_for(&metrics_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert!(syntax_row_count(&metrics_warm.db) * 10 <= full_rows * 7);
+            assert_eq!(
+                json(metrics_warm.db.functions()),
+                json(full_uncached.db.functions())
+            );
+            assert_eq!(
+                json(metrics_warm.db.file_metrics()),
+                json(full_uncached.db.file_metrics())
+            );
+            assert_eq!(
+                json(metrics_warm.db.function_metrics()),
+                json(full_uncached.db.function_metrics())
+            );
+            assert_eq!(
+                json(metrics_warm.db.complexity_metrics()),
+                json(full_uncached.db.complexity_metrics())
+            );
+            assert!(metrics_warm.db.imports().is_empty());
+            assert!(metrics_warm.db.string_literals().is_empty());
+            assert!(metrics_warm.db.jsx_attributes().is_empty());
+            assert!(metrics_warm.db.branches().is_empty());
+            assert!(metrics_warm.db.tests().is_empty());
+            assert!(metrics_warm.db.go_types().is_empty());
+
+            // StringLiterals warm after broad.
+            let literals_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &literals_plan,
+                    parallel: true,
+                })
+                .expect("literals warm");
+            assert_eq!(
+                cache_stats_for(&literals_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                cache_stats_for(&literals_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(literals_warm.db.string_literals()),
+                json(full_uncached.db.string_literals())
+            );
+            assert!(literals_warm.db.functions().is_empty());
+            assert!(literals_warm.db.imports().is_empty());
+
+            // GoTests, BranchObligations, GoTypeDecls warm after broad (Go-only provider).
+            let go_tests_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &go_tests_plan,
+                    parallel: true,
+                })
+                .expect("go tests warm");
+            assert_eq!(
+                cache_stats_for(&go_tests_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(go_tests_warm.db.tests()),
+                json(full_uncached.db.tests())
+            );
+            assert!(
+                go_tests_warm
+                    .db
+                    .tests()
+                    .iter()
+                    .all(|test| test.function.is_some())
+            );
+            assert!(go_tests_warm.db.imports().is_empty());
+
+            let branches_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &branches_plan,
+                    parallel: true,
+                })
+                .expect("branches warm");
+            assert_eq!(
+                cache_stats_for(&branches_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(branches_warm.db.branches()),
+                json(full_uncached.db.branches())
+            );
+            assert!(
+                branches_warm
+                    .db
+                    .branches()
+                    .iter()
+                    .all(|b| b.function.is_some())
+            );
+            assert!(branches_warm.db.imports().is_empty());
+
+            let go_decls_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &go_decls_plan,
+                    parallel: true,
+                })
+                .expect("go decls warm");
+            assert_eq!(
+                cache_stats_for(&go_decls_warm, "polint.go.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(go_decls_warm.db.go_types()),
+                json(full_uncached.db.go_types())
+            );
+            assert!(go_decls_warm.db.functions().is_empty());
+            assert!(go_decls_warm.db.imports().is_empty());
+
+            // TsComponents, TsClasses, JsxAttributes warm after broad (TS-only provider).
+            let ts_only_full_plan = AnalysisPlan::from_rules(
+                &[rule_with_views(
+                    "local/ts-components-full",
+                    crate::core::RuleKind::Check,
+                    crate::core::Capabilities::new().ts_components(),
+                    &[("TsComponents", "ts_components")],
+                )],
+                None,
+                &BTreeMap::new(),
+            );
+            let ts_only_validated = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &loaded,
+                cache: &uncached,
+                config_digest: "cfg",
+                rule_digest: "rules",
+                plan: &ts_only_full_plan,
+                parallel: true,
+            })
+            .expect("ts validated full");
+            let ts_components_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &ts_components_plan,
+                    parallel: true,
+                })
+                .expect("ts components warm");
+            assert_eq!(
+                cache_stats_for(&ts_components_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(ts_components_warm.db.ts_components()),
+                json(ts_only_validated.db.ts_components())
+            );
+            assert!(
+                ts_components_warm
+                    .db
+                    .ts_components()
+                    .iter()
+                    .filter(|comp| comp.name.starts_with("Card"))
+                    .all(|comp| comp.function.is_some())
+                    && ts_components_warm
+                        .db
+                        .ts_components()
+                        .iter()
+                        .any(|comp| comp.function.is_some())
+            );
+            assert!(ts_components_warm.db.ts_classes().is_empty());
+            assert!(ts_components_warm.db.jsx_attributes().is_empty());
+
+            let ts_classes_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &ts_classes_plan,
+                    parallel: true,
+                })
+                .expect("ts classes warm");
+            assert_eq!(
+                cache_stats_for(&ts_classes_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(ts_classes_warm.db.ts_classes()),
+                json(full_uncached.db.ts_classes())
+            );
+            assert!(ts_classes_warm.db.functions().is_empty());
+
+            let jsx_warm =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &jsx_plan,
+                    parallel: true,
+                })
+                .expect("jsx warm");
+            assert_eq!(
+                cache_stats_for(&jsx_warm, "polint.ts.syntax").hits,
+                bucket_count as u64
+            );
+            assert_eq!(
+                json(jsx_warm.db.jsx_attributes()),
+                json(full_uncached.db.jsx_attributes())
+            );
+            assert!(jsx_warm.db.functions().is_empty());
+
+            // 3. Conservative full-restore fallbacks on the smallest bucket case.
+            if bucket_count == 1 {
+                // Validation mode falls back to SyntaxRestoreMask::ALL.
+                let validated = AnalysisKernel::run_for_rule_check(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &imports_plan,
+                    parallel: false,
+                })
+                .expect("validated fallback");
+                assert_eq!(syntax_row_count(&validated.db), full_rows);
+
+                // Non-rule-check AnalysisKernel::run falls back to SyntaxRestoreMask::ALL.
+                let non_rule_check = AnalysisKernel::run(KernelInput {
+                    loaded: &loaded,
+                    cache: &broad_first_cache,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &imports_plan,
+                    parallel: false,
+                })
+                .expect("non-rule-check fallback");
+                assert_eq!(syntax_row_count(&non_rule_check.db), full_rows);
+
+                // Semantic store enabled falls back to SyntaxRestoreMask::ALL.
+                let store_cache = Cache::new(temp.path().join("store-fallback"), true)
+                    .with_semantic_store_enabled_for_test();
+                let store_out =
+                    AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                        loaded: &loaded,
+                        cache: &store_cache,
+                        config_digest: "cfg",
+                        rule_digest: "rules",
+                        plan: &imports_plan,
+                        parallel: false,
+                    })
+                    .expect("semantic store fallback");
+                assert_eq!(syntax_row_count(&store_out.db), full_rows);
+
+                // Events, legacy coarse syntax, unknown view, and deep views fall back to ALL.
+                for fallback_plan in [
+                    AnalysisPlan::from_rules(
+                        &[rule_with_views(
+                            "local/events",
+                            crate::core::RuleKind::Check,
+                            crate::core::Capabilities::new().events(),
+                            &[("Events", "events")],
+                        )],
+                        None,
+                        &BTreeMap::new(),
+                    ),
+                    AnalysisPlan::from_rules(
+                        &[rule_with_views(
+                            "local/legacy",
+                            crate::core::RuleKind::Check,
+                            crate::core::Capabilities::new().syntax(),
+                            &[],
+                        )],
+                        None,
+                        &BTreeMap::new(),
+                    ),
+                    AnalysisPlan::from_rules(
+                        &[rule_with_views(
+                            "local/unknown",
+                            crate::core::RuleKind::Check,
+                            crate::core::Capabilities::new().syntax(),
+                            &[("FutureUnknownView", "syntax")],
+                        )],
+                        None,
+                        &BTreeMap::new(),
+                    ),
+                    AnalysisPlan::from_rules(
+                        &[rule_with_views(
+                            "local/module-graph",
+                            crate::core::RuleKind::Check,
+                            crate::core::Capabilities::new().module_graph(),
+                            &[("ModuleGraphFacts", "module_graph")],
+                        )],
+                        None,
+                        &BTreeMap::new(),
+                    ),
+                ] {
+                    let out = AnalysisKernel::run_for_rule_check_without_validation_for_test(
+                        KernelInput {
+                            loaded: &loaded,
+                            cache: &broad_first_cache,
+                            config_digest: "cfg",
+                            rule_digest: "rules",
+                            plan: &fallback_plan,
+                            parallel: false,
+                        },
+                    )
+                    .expect("fallback plan runs");
+                    assert_eq!(syntax_row_count(&out.db), full_rows);
+                }
+
+                // Corrupting a cached shard blob must be rejected by full validation
+                // even during a narrow masked run, then healed cleanly for a broad run.
+                let corrupt_cache_dir = temp.path().join("corrupt-check");
+                let corrupt_cache = Cache::new(corrupt_cache_dir.clone(), true);
+                let _prime =
+                    AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                        loaded: &loaded,
+                        cache: &corrupt_cache,
+                        config_digest: "cfg",
+                        rule_digest: "rules",
+                        plan: &imports_plan,
+                        parallel: false,
+                    })
+                    .expect("prime corrupt cache");
+                let mut corrupted = 0usize;
+                let blobs_dir = corrupt_cache_dir.join("layers/blobs");
+                for entry in std::fs::read_dir(&blobs_dir).expect("read blobs dir") {
+                    let path = entry.expect("blob entry").path();
+                    if path.is_file() {
+                        std::fs::write(&path, b"corrupted-syntax-shard-payload")
+                            .expect("corrupt shard blob");
+                        corrupted += 1;
+                    }
+                }
+                assert!(corrupted >= 2, "expected Go and TS shard blobs on disk");
+                let healed_narrow =
+                    AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                        loaded: &loaded,
+                        cache: &corrupt_cache,
+                        config_digest: "cfg",
+                        rule_digest: "rules",
+                        plan: &imports_plan,
+                        parallel: false,
+                    })
+                    .expect("narrow run heals corrupt shard");
+                assert_eq!(
+                    cache_stats_for(&healed_narrow, "polint.go.syntax").invalid_evicted_reads,
+                    1
+                );
+                assert_eq!(
+                    cache_stats_for(&healed_narrow, "polint.ts.syntax").invalid_evicted_reads,
+                    1
+                );
+                assert_eq!(
+                    json(healed_narrow.db.imports()),
+                    json(full_uncached.db.imports())
+                );
+                let broad_after_heal =
+                    AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                        loaded: &loaded,
+                        cache: &corrupt_cache,
+                        config_digest: "cfg",
+                        rule_digest: "rules",
+                        plan: &broad_plan,
+                        parallel: false,
+                    })
+                    .expect("broad run hits healed full shard");
+                assert_eq!(
+                    cache_stats_for(&broad_after_heal, "polint.go.syntax").hits,
+                    1
+                );
+                assert_eq!(
+                    cache_stats_for(&broad_after_heal, "polint.ts.syntax").hits,
+                    1
+                );
+                assert_eq!(syntax_row_count(&broad_after_heal.db), full_rows);
+            }
+        }
     }
 
     #[cfg(not(feature = "lang-go"))]

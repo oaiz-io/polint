@@ -179,6 +179,253 @@ impl FactDemand {
     }
 }
 
+/// Typed bitmask of syntax fact families projected into [`crate::core::AnalysisDb`]
+/// when language syntax providers restore cached or freshly parsed file facts.
+///
+/// Cache parsing, validation, digesting, and persistence always operate on
+/// complete [`crate::analysis_api::CachedFileFacts`] payloads first; this mask
+/// only controls which rows are retained in memory and materialized into the DB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SyntaxRestoreMask {
+    bits: u16,
+}
+
+impl SyntaxRestoreMask {
+    pub(crate) const EMPTY: Self = Self { bits: 0 };
+    pub(crate) const PACKAGES: Self = Self { bits: 1 << 0 };
+    pub(crate) const FUNCTIONS: Self = Self { bits: 1 << 1 };
+    pub(crate) const IMPORTS: Self = Self { bits: 1 << 2 };
+    pub(crate) const BRANCHES: Self = Self { bits: 1 << 3 };
+    pub(crate) const TESTS: Self = Self { bits: 1 << 4 };
+    pub(crate) const COVERAGE: Self = Self { bits: 1 << 5 };
+    pub(crate) const TS_COMPONENTS: Self = Self { bits: 1 << 6 };
+    pub(crate) const TS_CLASSES: Self = Self { bits: 1 << 7 };
+    pub(crate) const STRING_LITERALS: Self = Self { bits: 1 << 8 };
+    pub(crate) const JSX_ATTRIBUTES: Self = Self { bits: 1 << 9 };
+    pub(crate) const GO_TYPES: Self = Self { bits: 1 << 10 };
+    pub(crate) const ALL: Self = Self {
+        bits: Self::PACKAGES.bits
+            | Self::FUNCTIONS.bits
+            | Self::IMPORTS.bits
+            | Self::BRANCHES.bits
+            | Self::TESTS.bits
+            | Self::COVERAGE.bits
+            | Self::TS_COMPONENTS.bits
+            | Self::TS_CLASSES.bits
+            | Self::STRING_LITERALS.bits
+            | Self::JSX_ATTRIBUTES.bits
+            | Self::GO_TYPES.bits,
+    };
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.bits & other.bits) == other.bits
+    }
+
+    pub(crate) const fn is_all(self) -> bool {
+        self.bits == Self::ALL.bits
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    pub(crate) const fn packages(self) -> bool {
+        self.contains(Self::PACKAGES)
+    }
+
+    pub(crate) const fn functions(self) -> bool {
+        self.contains(Self::FUNCTIONS)
+    }
+
+    pub(crate) const fn imports(self) -> bool {
+        self.contains(Self::IMPORTS)
+    }
+
+    pub(crate) const fn branches(self) -> bool {
+        self.contains(Self::BRANCHES)
+    }
+
+    pub(crate) const fn tests(self) -> bool {
+        self.contains(Self::TESTS)
+    }
+
+    pub(crate) const fn coverage(self) -> bool {
+        self.contains(Self::COVERAGE)
+    }
+
+    pub(crate) const fn ts_components(self) -> bool {
+        self.contains(Self::TS_COMPONENTS)
+    }
+
+    pub(crate) const fn ts_classes(self) -> bool {
+        self.contains(Self::TS_CLASSES)
+    }
+
+    pub(crate) const fn string_literals(self) -> bool {
+        self.contains(Self::STRING_LITERALS)
+    }
+
+    pub(crate) const fn jsx_attributes(self) -> bool {
+        self.contains(Self::JSX_ATTRIBUTES)
+    }
+
+    pub(crate) const fn go_types(self) -> bool {
+        self.contains(Self::GO_TYPES)
+    }
+
+    /// Closes the mask over foreign-key and join invariants so every restored
+    /// row preserves its exact consumer-visible IDs and relationships.
+    pub(crate) const fn with_required_joins(self) -> Self {
+        let mut bits = self.bits;
+        if (bits & (Self::BRANCHES.bits | Self::COVERAGE.bits)) != 0 {
+            bits |= Self::BRANCHES.bits | Self::COVERAGE.bits;
+        }
+        if (bits & (Self::BRANCHES.bits | Self::TESTS.bits | Self::TS_COMPONENTS.bits)) != 0 {
+            bits |= Self::FUNCTIONS.bits;
+        }
+        Self { bits }
+    }
+
+    /// Drops syntax fact vectors excluded by this mask after complete payload
+    /// validation and cache persistence have already finished.
+    pub(crate) fn project_cached_file_facts(
+        self,
+        facts: &mut crate::analysis_api::CachedFileFacts,
+    ) {
+        let mask = self.with_required_joins();
+        if mask.is_all() {
+            return;
+        }
+        if !mask.packages() {
+            facts.packages = Vec::new();
+        }
+        if !mask.functions() {
+            facts.functions = Vec::new();
+        }
+        if !mask.imports() {
+            facts.imports = Vec::new();
+        }
+        if !mask.branches() {
+            facts.branches = Vec::new();
+        }
+        if !mask.tests() {
+            facts.tests = Vec::new();
+        }
+        if !mask.coverage() {
+            facts.coverage = Vec::new();
+        }
+        if !mask.ts_components() {
+            facts.ts_components = Vec::new();
+        }
+        if !mask.ts_classes() {
+            facts.ts_classes = Vec::new();
+        }
+        if !mask.string_literals() {
+            facts.string_literals = Vec::new();
+        }
+        if !mask.jsx_attributes() {
+            facts.jsx_attributes = Vec::new();
+        }
+        if !mask.go_types() {
+            facts.go_types = Vec::new();
+        }
+    }
+}
+
+/// Maps canonical demand and the enabled shallow provider set to the exact
+/// syntax families reachable by rules and downstream providers.
+///
+/// Falls back conservatively to [`SyntaxRestoreMask::ALL`] whenever any
+/// non-shallow provider, engine query, legacy coarse syntax request, or
+/// uncertain demand is present.
+pub(crate) fn syntax_restore_mask_for_demand(
+    demands: &BTreeSet<FactDemand>,
+    enabled_providers: &BTreeSet<&'static str>,
+) -> SyntaxRestoreMask {
+    let only_shallow_providers = enabled_providers.iter().all(|provider_id| {
+        matches!(
+            *provider_id,
+            "polint.source" | "polint.go.syntax" | "polint.ts.syntax" | "polint.metrics"
+        )
+    });
+    if !only_shallow_providers {
+        return SyntaxRestoreMask::ALL;
+    }
+
+    let syntax_provider_enabled = enabled_providers
+        .iter()
+        .any(|provider_id| matches!(*provider_id, "polint.go.syntax" | "polint.ts.syntax"));
+    if demands.is_empty() {
+        return if syntax_provider_enabled {
+            SyntaxRestoreMask::ALL
+        } else {
+            SyntaxRestoreMask::EMPTY
+        };
+    }
+
+    let mut mask = SyntaxRestoreMask::EMPTY;
+    for &demand in demands {
+        match demand {
+            FactDemand::SourceFiles | FactDemand::ChangedFiles => {}
+            FactDemand::Packages => mask = mask.union(SyntaxRestoreMask::PACKAGES),
+            FactDemand::GoTypeDecls => mask = mask.union(SyntaxRestoreMask::GO_TYPES),
+            FactDemand::GoTests => {
+                mask = mask
+                    .union(SyntaxRestoreMask::TESTS)
+                    .union(SyntaxRestoreMask::FUNCTIONS);
+            }
+            FactDemand::BranchObligations => {
+                mask = mask
+                    .union(SyntaxRestoreMask::BRANCHES)
+                    .union(SyntaxRestoreMask::COVERAGE)
+                    .union(SyntaxRestoreMask::FUNCTIONS);
+            }
+            FactDemand::TsComponents => {
+                mask = mask
+                    .union(SyntaxRestoreMask::TS_COMPONENTS)
+                    .union(SyntaxRestoreMask::FUNCTIONS);
+            }
+            FactDemand::TsClasses => mask = mask.union(SyntaxRestoreMask::TS_CLASSES),
+            FactDemand::JsxAttributes => mask = mask.union(SyntaxRestoreMask::JSX_ATTRIBUTES),
+            FactDemand::Functions
+            | FactDemand::FileMetrics
+            | FactDemand::FunctionMetrics
+            | FactDemand::ComplexityMetrics => {
+                mask = mask.union(SyntaxRestoreMask::FUNCTIONS);
+            }
+            FactDemand::Imports => mask = mask.union(SyntaxRestoreMask::IMPORTS),
+            FactDemand::StringLiterals => {
+                mask = mask.union(SyntaxRestoreMask::STRING_LITERALS);
+            }
+            FactDemand::Events
+            | FactDemand::CoarseSyntax
+            | FactDemand::ResolvedImports
+            | FactDemand::ModuleGraph
+            | FactDemand::Symbols
+            | FactDemand::References
+            | FactDemand::Calls
+            | FactDemand::ControlFlow
+            | FactDemand::CallGraph
+            | FactDemand::GoTypes
+            | FactDemand::Routes
+            | FactDemand::DataFlow
+            | FactDemand::Evidence => return SyntaxRestoreMask::ALL,
+        }
+    }
+
+    if enabled_providers.contains("polint.metrics") {
+        mask = mask.union(SyntaxRestoreMask::FUNCTIONS);
+    }
+
+    mask.with_required_joins()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParsedFactView {
     Supported(FactDemand),
@@ -543,6 +790,48 @@ impl AnalysisPlan {
             demands.extend(rule.fact_demands());
         }
         demands
+    }
+
+    /// Derives the syntax restore projection mask for this plan and its
+    /// scheduled provider closure, falling back conservatively to
+    /// [`SyntaxRestoreMask::ALL`] whenever any active rule carries unknown or
+    /// broad demand.
+    pub(crate) fn syntax_restore_mask(
+        &self,
+        active_demand: &BTreeSet<FactDemand>,
+        enabled_providers: &BTreeSet<&'static str>,
+    ) -> SyntaxRestoreMask {
+        if self.per_point_domain_facts {
+            return SyntaxRestoreMask::ALL;
+        }
+        let mut extra = SyntaxRestoreMask::EMPTY;
+        for rule in &self.rules {
+            if !rule.has_supported_hard_requirements(&self.support_view) {
+                continue;
+            }
+            for capability in &rule.requested_capabilities {
+                if capability == "coverage_facts" {
+                    extra = extra.union(SyntaxRestoreMask::COVERAGE);
+                    continue;
+                }
+                if matches!(capability.as_str(), "cfg" | "test_suite_metrics") {
+                    continue;
+                }
+                if fact_demand_for_capability_name(capability).is_none() {
+                    return SyntaxRestoreMask::ALL;
+                }
+            }
+            if rule
+                .fact_views
+                .iter()
+                .any(|view| parse_fact_view_type(view).is_none())
+            {
+                return SyntaxRestoreMask::ALL;
+            }
+        }
+        syntax_restore_mask_for_demand(active_demand, enabled_providers)
+            .union(extra)
+            .with_required_joins()
     }
 
     /// See [`AnalysisPlan::per_point_domain_facts`]: false for every plan built
@@ -3361,6 +3650,178 @@ mod tests {
         assert_eq!(
             unknown_plan.active_demand(),
             BTreeSet::from([FactDemand::CoarseSyntax])
+        );
+    }
+
+    #[test]
+    fn syntax_restore_mask_closes_required_joins_and_falls_back_conservatively() {
+        // Foreign-key join closure: tests/branches/ts_components pull functions;
+        // branches and coverage keep each other intact.
+        assert_eq!(
+            SyntaxRestoreMask::TESTS.with_required_joins(),
+            SyntaxRestoreMask::TESTS.union(SyntaxRestoreMask::FUNCTIONS)
+        );
+        assert_eq!(
+            SyntaxRestoreMask::TS_COMPONENTS.with_required_joins(),
+            SyntaxRestoreMask::TS_COMPONENTS.union(SyntaxRestoreMask::FUNCTIONS)
+        );
+        assert_eq!(
+            SyntaxRestoreMask::BRANCHES.with_required_joins(),
+            SyntaxRestoreMask::BRANCHES
+                .union(SyntaxRestoreMask::COVERAGE)
+                .union(SyntaxRestoreMask::FUNCTIONS)
+        );
+        assert_eq!(
+            SyntaxRestoreMask::COVERAGE.with_required_joins(),
+            SyntaxRestoreMask::COVERAGE
+                .union(SyntaxRestoreMask::BRANCHES)
+                .union(SyntaxRestoreMask::FUNCTIONS)
+        );
+
+        // Leaf syntax families do not pull unrelated families.
+        for leaf in [
+            SyntaxRestoreMask::PACKAGES,
+            SyntaxRestoreMask::FUNCTIONS,
+            SyntaxRestoreMask::IMPORTS,
+            SyntaxRestoreMask::TS_CLASSES,
+            SyntaxRestoreMask::STRING_LITERALS,
+            SyntaxRestoreMask::JSX_ATTRIBUTES,
+            SyntaxRestoreMask::GO_TYPES,
+        ] {
+            assert_eq!(leaf.with_required_joins(), leaf);
+        }
+
+        let shallow_both =
+            BTreeSet::from(["polint.source", "polint.go.syntax", "polint.ts.syntax"]);
+        let shallow_metrics = BTreeSet::from([
+            "polint.source",
+            "polint.go.syntax",
+            "polint.ts.syntax",
+            "polint.metrics",
+        ]);
+        let deep_providers = BTreeSet::from([
+            "polint.source",
+            "polint.go.syntax",
+            "polint.ts.syntax",
+            "polint.module_graph",
+        ]);
+
+        // Every FactDemand variant maps deterministically to its narrow mask or ALL.
+        for &demand in &FactDemand::ALL {
+            let demands = BTreeSet::from([demand]);
+            let mask = syntax_restore_mask_for_demand(&demands, &shallow_both);
+            let expected = match demand {
+                FactDemand::SourceFiles | FactDemand::ChangedFiles => SyntaxRestoreMask::EMPTY,
+                FactDemand::Packages => SyntaxRestoreMask::PACKAGES,
+                FactDemand::GoTypeDecls => SyntaxRestoreMask::GO_TYPES,
+                FactDemand::GoTests => SyntaxRestoreMask::TESTS.union(SyntaxRestoreMask::FUNCTIONS),
+                FactDemand::BranchObligations => SyntaxRestoreMask::BRANCHES
+                    .union(SyntaxRestoreMask::COVERAGE)
+                    .union(SyntaxRestoreMask::FUNCTIONS),
+                FactDemand::TsComponents => {
+                    SyntaxRestoreMask::TS_COMPONENTS.union(SyntaxRestoreMask::FUNCTIONS)
+                }
+                FactDemand::TsClasses => SyntaxRestoreMask::TS_CLASSES,
+                FactDemand::JsxAttributes => SyntaxRestoreMask::JSX_ATTRIBUTES,
+                FactDemand::Functions
+                | FactDemand::FileMetrics
+                | FactDemand::FunctionMetrics
+                | FactDemand::ComplexityMetrics => SyntaxRestoreMask::FUNCTIONS,
+                FactDemand::Imports => SyntaxRestoreMask::IMPORTS,
+                FactDemand::StringLiterals => SyntaxRestoreMask::STRING_LITERALS,
+                FactDemand::Events
+                | FactDemand::CoarseSyntax
+                | FactDemand::ResolvedImports
+                | FactDemand::ModuleGraph
+                | FactDemand::Symbols
+                | FactDemand::References
+                | FactDemand::Calls
+                | FactDemand::ControlFlow
+                | FactDemand::CallGraph
+                | FactDemand::GoTypes
+                | FactDemand::Routes
+                | FactDemand::DataFlow
+                | FactDemand::Evidence => SyntaxRestoreMask::ALL,
+            };
+            assert_eq!(mask, expected, "unexpected mask for {}", demand.label());
+        }
+
+        // Enabled polint.metrics always retains functions.
+        assert_eq!(
+            syntax_restore_mask_for_demand(
+                &BTreeSet::from([FactDemand::Imports]),
+                &shallow_metrics
+            ),
+            SyntaxRestoreMask::IMPORTS.union(SyntaxRestoreMask::FUNCTIONS)
+        );
+        // Any non-shallow provider forces full restore.
+        assert_eq!(
+            syntax_restore_mask_for_demand(&BTreeSet::from([FactDemand::Imports]), &deep_providers),
+            SyntaxRestoreMask::ALL
+        );
+        assert_eq!(
+            syntax_restore_mask_for_demand(
+                &BTreeSet::from([FactDemand::Imports]),
+                &BTreeSet::from(["polint.source", "polint.go.syntax", "polint.extensions"]),
+            ),
+            SyntaxRestoreMask::ALL
+        );
+        // Empty demand with syntax provider enabled falls back conservatively to ALL.
+        assert_eq!(
+            syntax_restore_mask_for_demand(&BTreeSet::new(), &shallow_both),
+            SyntaxRestoreMask::ALL
+        );
+        assert_eq!(
+            syntax_restore_mask_for_demand(&BTreeSet::new(), &BTreeSet::from(["polint.source"])),
+            SyntaxRestoreMask::EMPTY
+        );
+
+        // Plan-level conservative fallbacks: unknown capability, unknown view, legacy syntax.
+        let legacy_plan = AnalysisPlan::from_capability_names(&["syntax"]);
+        assert_eq!(
+            legacy_plan.syntax_restore_mask(&legacy_plan.active_demand(), &shallow_both),
+            SyntaxRestoreMask::ALL
+        );
+        let events_plan = AnalysisPlan::from_capability_names(&["events"]);
+        assert_eq!(
+            events_plan.syntax_restore_mask(&events_plan.active_demand(), &shallow_both),
+            SyntaxRestoreMask::ALL
+        );
+        let unknown_view_rule = Rule::from_parts_with_fact_views(
+            || RuleMeta {
+                id: "local/unknown-view".to_string(),
+                description: "unknown view".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            || Capabilities::new().syntax(),
+            vec![FactViewRequirement::generated(
+                "FutureSyntaxView",
+                "polint::sdk::facts::FutureSyntaxView<'_>",
+                "syntax",
+                "future",
+            )],
+            |_db, _ctx| Ok(()),
+        );
+        let unknown_view_plan =
+            AnalysisPlan::from_rules(&[unknown_view_rule], None, &BTreeMap::new());
+        assert_eq!(
+            unknown_view_plan
+                .syntax_restore_mask(&unknown_view_plan.active_demand(), &shallow_both),
+            SyntaxRestoreMask::ALL
+        );
+
+        let mut unknown_opt_plan = AnalysisPlan::from_capability_names(&["imports"]);
+        unknown_opt_plan.rules[0]
+            .requested_capabilities
+            .push("future_cap".to_string());
+        unknown_opt_plan.rules[0]
+            .optional_capabilities
+            .push("future_cap".to_string());
+        assert_eq!(
+            unknown_opt_plan
+                .syntax_restore_mask(&BTreeSet::from([FactDemand::Imports]), &shallow_both),
+            SyntaxRestoreMask::ALL
         );
     }
 }

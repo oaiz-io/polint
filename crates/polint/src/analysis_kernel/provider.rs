@@ -3695,4 +3695,45 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn syntax_restore_mask_satisfies_every_enabled_provider_manifest_input() {
+        use crate::analysis_plan::{SyntaxRestoreMask, syntax_restore_mask_for_demand};
+
+        let manifests_by_id: BTreeMap<&str, &ProviderManifest> = provider_manifests()
+            .iter()
+            .map(|manifest| (manifest.id, manifest))
+            .collect();
+
+        for &demand in &FactDemand::ALL {
+            let demands = BTreeSet::from([demand]);
+            let enabled = providers_enabled_by_demand(&demands);
+            let mask = syntax_restore_mask_for_demand(&demands, &enabled);
+
+            for &provider_id in &enabled {
+                let manifest = manifests_by_id[provider_id];
+                for &input in manifest.inputs {
+                    let required = match input {
+                        "packages" => Some(SyntaxRestoreMask::PACKAGES),
+                        "functions" => Some(SyntaxRestoreMask::FUNCTIONS),
+                        "imports" => Some(SyntaxRestoreMask::IMPORTS),
+                        "branch_obligations" => Some(SyntaxRestoreMask::BRANCHES),
+                        "go_tests" => Some(SyntaxRestoreMask::TESTS),
+                        "ts_components" => Some(SyntaxRestoreMask::TS_COMPONENTS),
+                        "ts_classes" => Some(SyntaxRestoreMask::TS_CLASSES),
+                        "string_literals" => Some(SyntaxRestoreMask::STRING_LITERALS),
+                        "jsx_attributes" => Some(SyntaxRestoreMask::JSX_ATTRIBUTES),
+                        _ => None,
+                    };
+                    if let Some(required) = required {
+                        assert!(
+                            mask.contains(required),
+                            "demand {} enables {provider_id} requiring syntax input {input}",
+                            demand.label()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
