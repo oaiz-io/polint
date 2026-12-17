@@ -409,20 +409,39 @@ fn a_rule_host_is_shared_between_cargo_homes_at_different_paths() {
     let _ = fs::remove_file(shared_rules_target_dir().join("polint-store-stamp.json"));
 }
 
-/// The arguments of the one `cargo run` a `dev` check asks for, with `env`
-/// applied and a cargo home that configures nothing.
-fn dev_rule_host_run_arguments(env: &[(&str, &str)]) -> String {
-    let workspace = fixture_workspace();
+/// The arguments of the one `cargo run` a check asks for in `workspace_root`,
+/// with `env` applied, ambient incremental/profile overrides cleared, and an
+/// isolated Cargo home.
+fn rule_host_run_arguments_in(
+    workspace_root: &Path,
+    cargo_home: &Path,
+    profile: Option<&str>,
+    env: &[(&str, &str)],
+) -> String {
     let tools = tempfile::tempdir().expect("create a tools directory");
     let (cargo, invocations) = cargo_that_refuses_to_compile(tools.path());
     let mut command = polint_cmd();
     command
-        .current_dir(workspace.path())
+        .current_dir(workspace_root)
         .env("POLINT_CACHE_STORE", "off")
         .env("POLINT_CARGO", &cargo)
-        .env("CARGO_HOME", tools.path())
+        .env("CARGO_HOME", cargo_home)
+        .env_remove("CARGO_INCREMENTAL")
+        .env_remove("CARGO_BUILD_INCREMENTAL")
         .env_remove("CARGO_PROFILE_DEV_DEBUG")
-        .env_remove("CARGO_PROFILE_DEV_INCREMENTAL");
+        .env_remove("CARGO_PROFILE_DEV_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_LTO")
+        .env_remove("CARGO_PROFILE_RELEASE_DEBUG");
+    match profile {
+        Some(value) => {
+            command.env("POLINT_RULES_PROFILE", value);
+        }
+        None => {
+            command.env_remove("POLINT_RULES_PROFILE");
+        }
+    }
     for (name, value) in env {
         command.env(name, value);
     }
@@ -436,6 +455,14 @@ fn dev_rule_host_run_arguments(env: &[(&str, &str)]) -> String {
         .find(|line| line.starts_with("run "))
         .unwrap_or_else(|| panic!("no `cargo run` was recorded: {recorded}"))
         .to_string()
+}
+
+/// The arguments of the one `cargo run` a `dev` check asks for, with `env`
+/// applied and a cargo home that configures nothing.
+fn dev_rule_host_run_arguments(env: &[(&str, &str)]) -> String {
+    let workspace = fixture_workspace();
+    let cargo_home = tempfile::tempdir().expect("create a cargo home");
+    rule_host_run_arguments_in(workspace.path(), cargo_home.path(), Some("dev"), env)
 }
 
 #[test]
@@ -469,16 +496,41 @@ fn a_dev_rule_host_is_built_without_full_debug_info_unless_the_user_asks() {
     assert!(incremental.contains(r#"--config profile.dev.package."*".debug=0"#));
 
     let release = dev_rule_host_run_arguments(&[("POLINT_RULES_PROFILE", "release")]);
+    for setting in [
+        r#"--config profile.release.incremental=true"#,
+        r#"--config profile.release.package."*".incremental=false"#,
+        "--release",
+    ] {
+        assert!(
+            release.contains(setting),
+            "release profile should include `{setting}`: {release}"
+        );
+    }
     assert!(
-        !release.contains("--config"),
-        "only the dev profile gets size defaults: {release}"
+        !release.contains("profile.dev"),
+        "release profile must not receive dev size defaults: {release}"
     );
+
+    for (var, value) in [
+        ("CARGO_INCREMENTAL", "0"),
+        ("CARGO_BUILD_INCREMENTAL", "false"),
+        ("CARGO_PROFILE_RELEASE_INCREMENTAL", "false"),
+    ] {
+        let opted_out =
+            dev_rule_host_run_arguments(&[("POLINT_RULES_PROFILE", "release"), (var, value)]);
+        assert!(
+            !opted_out.contains("--config"),
+            "release incremental defaults must not override {var}={value}: {opted_out}"
+        );
+        assert!(opted_out.contains("--release"));
+    }
 
     let custom = dev_rule_host_run_arguments(&[("POLINT_RULES_PROFILE", "fast")]);
     assert!(
         !custom.contains("--config"),
-        "custom profiles do not get dev size defaults: {custom}"
+        "custom profiles do not get dev or release profile defaults: {custom}"
     );
+    assert!(custom.contains("--profile fast"));
 }
 
 /// The package name `replace_generated_rule_pack_with_static_host` gave `root`.
@@ -638,4 +690,600 @@ fn a_thin_host_of_another_protocol_fails_naming_both_versions() {
         stderr.contains("polint 9.9.9 SDK") && stderr.contains("protocol 999"),
         "the error names the host's SDK and protocol, got: {stderr}"
     );
+}
+
+#[test]
+fn release_profile_defaults_cover_configs_workspaces_and_malformed_inputs() {
+    let assert_has_pair = |run: &str, context: &str| {
+        assert!(
+            run.contains(r#"--config profile.release.incremental=true"#)
+                && run.contains(r#"--config profile.release.package."*".incremental=false"#)
+                && run.contains("--release"),
+            "expected release incremental pair ({context}), got: {run}"
+        );
+    };
+    let assert_no_config = |run: &str, context: &str| {
+        assert!(
+            !run.contains("--config") && run.contains("--release"),
+            "expected no injected --config ({context}), got: {run}"
+        );
+    };
+
+    // Unset POLINT_RULES_PROFILE defaults to release and injects the pair.
+    let parent = tempfile::tempdir().expect("parent");
+    let repo = parent.path().join("repo");
+    let home = tempfile::tempdir().expect("cargo home");
+    write_file(
+        &repo.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    replace_generated_rule_pack_with_static_host(&repo);
+    write_file(&repo.join("src/app.ts"), "export const x = 1;\n");
+
+    let default_run = rule_host_run_arguments_in(&repo, home.path(), None, &[]);
+    assert_has_pair(&default_run, "default unset POLINT_RULES_PROFILE");
+
+    // Unrelated profile env vars still allow injecting the pair.
+    let unrelated_env = rule_host_run_arguments_in(
+        &repo,
+        home.path(),
+        None,
+        &[
+            ("CARGO_PROFILE_RELEASE_LTO", "thin"),
+            ("CARGO_PROFILE_RELEASE_DEBUG", "1"),
+        ],
+    );
+    assert_has_pair(&unrelated_env, "unrelated release profile env vars");
+
+    // Empty config and unrelated [profile.release] fields still allow injecting the pair.
+    write_file(&repo.join(".cargo/config.toml"), "");
+    assert_has_pair(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "empty .cargo/config.toml",
+    );
+    write_file(
+        &repo.join(".cargo/config.toml"),
+        "[profile.release]\ndebug = 1\nlto = \"thin\"\n",
+    );
+    assert_has_pair(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "unrelated [profile.release] config",
+    );
+
+    // Parent config, home config, conflicting configs, malformed config, and include suppress injection.
+    fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+    write_file(
+        &parent.path().join(".cargo/config.toml"),
+        "[build]\nincremental = false\n",
+    );
+    assert_no_config(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "parent .cargo/config.toml [build].incremental",
+    );
+    fs::remove_file(parent.path().join(".cargo/config.toml")).unwrap();
+
+    write_file(
+        &home.path().join("config.toml"),
+        "[profile.release]\nincremental = false\n",
+    );
+    assert_no_config(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "CARGO_HOME config.toml [profile.release].incremental",
+    );
+    // Conflicting across home and repo configs.
+    write_file(
+        &repo.join(".cargo/config.toml"),
+        "[profile.release]\nincremental = true\n",
+    );
+    assert_no_config(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "conflicting home and repo configs",
+    );
+    fs::remove_file(home.path().join("config.toml")).unwrap();
+
+    // Malformed config and unresolved include suppress injection.
+    write_file(
+        &repo.join(".cargo/extra.toml"),
+        "[build]\nincremental = false\n",
+    );
+    for bad in ["[profile.release\n", "include = [\"extra.toml\"]\n"] {
+        write_file(&repo.join(".cargo/config.toml"), bad);
+        assert_no_config(
+            &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+            bad,
+        );
+    }
+    fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+    fs::remove_file(repo.join(".cargo/extra.toml")).unwrap();
+
+    // Unrelated outer workspace Cargo.toml does not affect a standalone [workspace] pack.
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nmembers = []\n\n[profile.release]\nincremental = false\n",
+    );
+    assert_has_pair(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "standalone pack under unrelated outer workspace",
+    );
+
+    // Explicit package.workspace honors that workspace and ignores outer workspace.
+    write_file(
+        &repo.join("explicit-ws/Cargo.toml"),
+        "[workspace]\nmembers = [\"../.polint/rules\"]\n\n[profile.release]\ndebug = 1\n",
+    );
+    write_file(
+        &repo.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"polint-explicit-ws-host\"\nversion = \"0.0.0\"\n\
+         edition = \"2024\"\nworkspace = \"../../explicit-ws\"\n",
+    );
+    assert_has_pair(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "explicit workspace without incremental override",
+    );
+    write_file(
+        &repo.join("explicit-ws/Cargo.toml"),
+        "[workspace]\nmembers = [\"../.polint/rules\"]\n\n[profile.release]\nincremental = false\n",
+    );
+    assert_no_config(
+        &rule_host_run_arguments_in(&repo, home.path(), None, &[]),
+        "explicit workspace with incremental = false",
+    );
+}
+
+#[test]
+fn polint_test_uses_unified_release_profile_defaults() {
+    let workspace = fixture_workspace();
+    let root = workspace.path();
+    write_file(
+        &root.join(".polint/tests/rules/demo/clean/polint-test.toml"),
+        "rule = \"local/demo\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &root.join(".polint/tests/rules/demo/clean/src/ok.ts"),
+        "export const ok = 1;\n",
+    );
+    let tools = tempfile::tempdir().expect("tools");
+    let home = tempfile::tempdir().expect("cargo home");
+    let (cargo, invocations) = cargo_that_refuses_to_compile(tools.path());
+
+    let run_test_argv = |extra_env: &[(&str, &str)]| -> String {
+        let _ = fs::remove_file(&invocations);
+        let mut command = polint_cmd();
+        command
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_CARGO", &cargo)
+            .env("CARGO_HOME", home.path())
+            .env_remove("POLINT_RULES_PROFILE")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_BUILD_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        command.args(["test", "--format", "json"]).output().unwrap();
+        let recorded = fs::read_to_string(&invocations).expect("cargo was invoked by polint test");
+        recorded
+            .lines()
+            .find(|line| line.starts_with("run "))
+            .unwrap_or_else(|| panic!("no `cargo run` recorded: {recorded}"))
+            .to_string()
+    };
+
+    let release_run = run_test_argv(&[]);
+    assert!(
+        release_run.contains(r#"--config profile.release.incremental=true"#)
+            && release_run.contains(r#"--config profile.release.package."*".incremental=false"#)
+            && release_run.contains("--release"),
+        "polint test must apply the unified release incremental defaults: {release_run}"
+    );
+
+    let opted_out = run_test_argv(&[("CARGO_BUILD_INCREMENTAL", "false")]);
+    assert!(
+        !opted_out.contains("--config") && opted_out.contains("--release"),
+        "polint test must respect CARGO_BUILD_INCREMENTAL opt-out: {opted_out}"
+    );
+}
+
+#[test]
+fn release_stamp_and_store_invalidate_on_incremental_env_config_and_malformed_files() {
+    let workspace = fixture_workspace();
+    let root = workspace.path();
+    let store = tempfile::tempdir().expect("store");
+    let target = tempfile::tempdir().expect("target");
+    let home = tempfile::tempdir().expect("cargo home");
+    let tools = tempfile::tempdir().expect("tools");
+    let (fake_cargo, invocations) = cargo_that_refuses_to_compile(tools.path());
+
+    let base_cmd = |target_dir: &Path| {
+        let mut command = polint_cmd();
+        command
+            .current_dir(root)
+            .env("POLINT_RULES_TARGET_DIR", target_dir)
+            .env("CARGO_HOME", home.path())
+            .env_remove("POLINT_RULES_PROFILE")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_BUILD_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL");
+        command
+    };
+
+    // First real release check compiles and publishes into the store and stamps target.
+    let published = stdout_string(
+        base_cmd(target.path())
+            .env("POLINT_CACHE_STORE", store.path())
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(store_entries(store.path()).len(), 1);
+
+    // Same release environment hits the stamp without invoking Cargo.
+    let stamped = stdout_string(
+        base_cmd(target.path())
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        !invocations.exists(),
+        "matching release stamp must skip Cargo"
+    );
+    assert_eq!(stamped, published);
+
+    // Changing CARGO_BUILD_INCREMENTAL or CARGO_PROFILE_RELEASE_INCREMENTAL must miss both stamp and store.
+    for (var, value) in [
+        ("CARGO_BUILD_INCREMENTAL", "false"),
+        ("CARGO_PROFILE_RELEASE_INCREMENTAL", "false"),
+    ] {
+        let _ = fs::remove_file(&invocations);
+        base_cmd(target.path())
+            .env("POLINT_CACHE_STORE", store.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .env(var, value)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .failure();
+        assert!(
+            invocations.exists(),
+            "{var}={value} must invalidate both the release stamp and store hit"
+        );
+    }
+
+    // Adding an unresolved include or malformed config must never hit an existing stamp or inject defaults.
+    write_file(
+        &root.join(".cargo/extra.toml"),
+        "[build]\nincremental = false\n",
+    );
+    for bad in ["include = [\"extra.toml\"]\n", "[profile.release\n"] {
+        let _ = fs::remove_file(&invocations);
+        write_file(&root.join(".cargo/config.toml"), bad);
+        base_cmd(target.path())
+            .env("POLINT_CACHE_STORE", store.path())
+            .env("POLINT_CARGO", &fake_cargo)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .failure();
+        let attempted = fs::read_to_string(&invocations)
+            .unwrap_or_else(|_| panic!("expected Cargo invocation for config {bad:?}"));
+        assert!(
+            !attempted.contains("--config"),
+            "malformed/included config must not inject --config: {attempted}"
+        );
+    }
+}
+
+fn incremental_subdirs(target_dir: &Path, profile: &str) -> Vec<String> {
+    let dir = target_dir.join(profile).join("incremental");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[test]
+fn release_incremental_reuses_plain_release_deps_keeps_parity_and_handles_multi_member_workspace() {
+    let temp = tempfile::tempdir().expect("temp workspace");
+    let root = temp.path();
+    let home = tempfile::tempdir().expect("cargo home");
+    let target = tempfile::tempdir().expect("shared release target");
+
+    // External non-workspace path dependency (stands in for third-party crates).
+    write_file(
+        &root.join("ext-dep/Cargo.toml"),
+        "[package]\nname = \"ext-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &root.join("ext-dep/src/lib.rs"),
+        "pub fn marker() -> &'static str { \"ok\" }\n",
+    );
+
+    // Standalone rule pack depending on `ext-dep`.
+    write_file(
+        &root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"reuse-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\next-dep = { path = \"../../ext-dep\" }\n\n[workspace]\n",
+    );
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        "fn main() {\n    let _ = ext_dep::marker();\n    println!(\"{{\\\"diagnostics\\\":[]}}\");\n}\n",
+    );
+    write_file(&root.join("src/app.ts"), "export const x = 1;\n");
+
+    // 1. Plain `cargo build --release` warms `ext-dep` without incremental state.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let plain = std::process::Command::new(&cargo)
+        .current_dir(root)
+        .args([
+            "build",
+            "--release",
+            "--offline",
+            "--manifest-path",
+            ".polint/rules/Cargo.toml",
+        ])
+        .env("CARGO_TARGET_DIR", target.path())
+        .env("CARGO_HOME", home.path())
+        .env_remove("CARGO_INCREMENTAL")
+        .env_remove("CARGO_BUILD_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .output()
+        .expect("run plain cargo build --release");
+    assert!(
+        plain.status.success(),
+        "plain release build must succeed: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let dep_rlibs_before = fs::read_dir(target.path().join("release/deps"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("libext_dep-") && name.ends_with(".rlib")
+        })
+        .map(|e| {
+            let meta = e.metadata().unwrap();
+            (e.path(), meta.modified().unwrap(), meta.len())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dep_rlibs_before.len(),
+        1,
+        "expected one compiled libext_dep rlib: {dep_rlibs_before:?}"
+    );
+    assert!(
+        incremental_subdirs(target.path(), "release").is_empty(),
+        "plain --release should not create incremental dirs"
+    );
+
+    // 2. Real `polint check` with default release profile reuses `ext-dep` unchanged
+    //    and enables incremental compilation only for `reuse_pack`.
+    let incremental_output = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", target.path())
+            .env("CARGO_HOME", home.path())
+            .env_remove("POLINT_RULES_PROFILE")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_BUILD_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    let dep_rlibs_after = fs::read_dir(target.path().join("release/deps"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("libext_dep-") && name.ends_with(".rlib")
+        })
+        .map(|e| {
+            let meta = e.metadata().unwrap();
+            (e.path(), meta.modified().unwrap(), meta.len())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dep_rlibs_after, dep_rlibs_before,
+        "non-workspace release dependencies must be reused without rebuilding"
+    );
+    let inc_dirs = incremental_subdirs(target.path(), "release");
+    assert!(
+        inc_dirs.iter().any(|name| name.starts_with("reuse_pack-")),
+        "rule pack crate should build with release incremental state: {inc_dirs:?}"
+    );
+    assert!(
+        !inc_dirs.iter().any(|name| name.starts_with("ext_dep-")),
+        "non-workspace dependency must not create release incremental state: {inc_dirs:?}"
+    );
+
+    // Host output matches a non-incremental plain release run identically.
+    let plain_target = tempfile::tempdir().expect("plain target");
+    let plain_output = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", plain_target.path())
+            .env("CARGO_HOME", home.path())
+            .env_remove("POLINT_RULES_PROFILE")
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_BUILD_INCREMENTAL")
+            .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        incremental_output, plain_output,
+        "release incremental defaults must preserve host output parity"
+    );
+
+    // 3. Multi-member workspace: Cargo's `"*"` excludes workspace members, so
+    //    both member crates (`ws_rules`, `ws_helper`) compile incrementally while
+    //    external non-workspace `ext_dep` stays non-incremental.
+    let multi_temp = tempfile::tempdir().expect("multi-member workspace");
+    let multi_root = multi_temp.path();
+    let multi_target = tempfile::tempdir().expect("multi target");
+    write_file(
+        &multi_root.join(".polint.toml"),
+        "[rules]\npaths = [\"ws/rules\"]\n",
+    );
+    write_file(
+        &multi_root.join("ext-dep/Cargo.toml"),
+        "[package]\nname = \"ext-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &multi_root.join("ext-dep/src/lib.rs"),
+        "pub fn marker() -> u8 { 1 }\n",
+    );
+    write_file(
+        &multi_root.join("ws/Cargo.toml"),
+        "[workspace]\nmembers = [\"rules\", \"helper\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &multi_root.join("ws/helper/Cargo.toml"),
+        "[package]\nname = \"ws-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\next-dep = { path = \"../../ext-dep\" }\n",
+    );
+    write_file(
+        &multi_root.join("ws/helper/src/lib.rs"),
+        "pub fn value() -> u8 { ext_dep::marker() }\n",
+    );
+    write_file(
+        &multi_root.join("ws/rules/Cargo.toml"),
+        "[package]\nname = \"ws-rules\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nws-helper = { path = \"../helper\" }\n",
+    );
+    write_file(
+        &multi_root.join("ws/rules/src/main.rs"),
+        "fn main() {\n    let _ = ws_helper::value();\n    println!(\"{{\\\"diagnostics\\\":[]}}\");\n}\n",
+    );
+    write_file(&multi_root.join("src/app.ts"), "export const x = 1;\n");
+
+    polint_cmd()
+        .current_dir(multi_root)
+        .env("POLINT_CACHE_STORE", "off")
+        .env("POLINT_RULES_TARGET_DIR", multi_target.path())
+        .env("CARGO_HOME", home.path())
+        .env_remove("POLINT_RULES_PROFILE")
+        .env_remove("CARGO_INCREMENTAL")
+        .env_remove("CARGO_BUILD_INCREMENTAL")
+        .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .success();
+
+    let multi_inc = incremental_subdirs(multi_target.path(), "release");
+    assert!(
+        multi_inc.iter().any(|name| name.starts_with("ws_rules-")),
+        "workspace rule host should compile incrementally: {multi_inc:?}"
+    );
+    assert!(
+        multi_inc.iter().any(|name| name.starts_with("ws_helper-")),
+        "workspace member crates inherit profile.release.incremental=true: {multi_inc:?}"
+    );
+    assert!(
+        !multi_inc.iter().any(|name| name.starts_with("ext_dep-")),
+        "non-workspace dependency must remain non-incremental: {multi_inc:?}"
+    );
+}
+
+#[test]
+fn release_incremental_directories_are_reclaimed_by_rules_target_budget() {
+    let target = tempfile::tempdir().expect("rules target");
+    let home = tempfile::tempdir().expect("cargo home");
+    let first = fixture_workspace();
+    let second = fixture_workspace();
+
+    let check_release = |root: &Path| {
+        stdout_string(
+            polint_cmd()
+                .current_dir(root)
+                .env("POLINT_CACHE_STORE", "off")
+                .env("POLINT_RULES_TARGET_DIR", target.path())
+                .env("POLINT_RULES_TARGET_MAX_MB", "0")
+                .env("CARGO_HOME", home.path())
+                .env_remove("POLINT_RULES_PROFILE")
+                .env_remove("CARGO_INCREMENTAL")
+                .env_remove("CARGO_BUILD_INCREMENTAL")
+                .env_remove("CARGO_PROFILE_RELEASE_INCREMENTAL")
+                .args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        )
+    };
+    let first_pkg = static_host_package(first.path());
+    let second_pkg = static_host_package(second.path());
+    let first_crate = first_pkg.replace('-', "_");
+    let second_crate = second_pkg.replace('-', "_");
+
+    let first_report = check_release(first.path());
+    assert!(target.path().join("release").join(&first_pkg).is_file());
+    let after_first = incremental_subdirs(target.path(), "release");
+    assert!(
+        after_first
+            .iter()
+            .any(|name| name.starts_with(&format!("{first_crate}-"))),
+        "first release build should leave a release incremental directory: {after_first:?}"
+    );
+
+    // Hold a lease on the first host so the second check leaves it alone.
+    let lease = fs::File::open(
+        target
+            .path()
+            .join("polint-hosts")
+            .join(format!("{first_pkg}.lock")),
+    )
+    .expect("first host lease file");
+    lease.lock_shared().expect("lock first host");
+    let second_report = check_release(second.path());
+    let while_leased = incremental_subdirs(target.path(), "release");
+    assert!(
+        while_leased
+            .iter()
+            .any(|name| name.starts_with(&format!("{first_crate}-"))),
+        "leased host must keep its release incremental directory: {while_leased:?}"
+    );
+    assert!(
+        while_leased
+            .iter()
+            .any(|name| name.starts_with(&format!("{second_crate}-"))),
+        "second release host should create its own release incremental directory: {while_leased:?}"
+    );
+
+    // Release the lease and re-check the second host: the first host and its
+    // release incremental directory must both be reclaimed.
+    drop(lease);
+    assert_eq!(check_release(second.path()), second_report);
+    assert!(!target.path().join("release").join(&first_pkg).exists());
+    let after_evict = incremental_subdirs(target.path(), "release");
+    assert!(
+        !after_evict
+            .iter()
+            .any(|name| name.starts_with(&format!("{first_crate}-"))),
+        "evicted release host must have its release incremental directory reclaimed: {after_evict:?}"
+    );
+    assert!(
+        after_evict
+            .iter()
+            .any(|name| name.starts_with(&format!("{second_crate}-"))),
+        "active release host must retain its release incremental directory: {after_evict:?}"
+    );
+
+    // Re-checking the first workspace rebuilds cleanly with identical output.
+    assert_eq!(check_release(first.path()), first_report);
 }

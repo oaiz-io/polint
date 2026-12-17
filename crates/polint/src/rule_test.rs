@@ -345,7 +345,11 @@ fn run_rule_host_check(
         crate::cache::rules_budget::HostLease::acquire(&host_cache.rules_target_dir(), manifest);
     let mut command = ProcessCommand::new(&cargo);
     command.current_dir(temp_root).args(["run", "--quiet"]);
-    apply_local_rule_host_profile(&mut command, temp_root, manifest);
+    crate::cache::rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+        &mut command,
+        temp_root,
+        manifest,
+    );
     command.args([
         "--manifest-path",
         manifest
@@ -583,45 +587,6 @@ fn expected_matches_observed(expected: &ExpectedDiagnostic, observed: &ObservedD
         && expected
             .range_start_column
             .is_none_or(|column| column == observed.range_start_column)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LocalRuleHostProfile {
-    Dev,
-    Release,
-    Custom(String),
-}
-
-impl LocalRuleHostProfile {
-    fn from_env() -> Self {
-        let Some(value) = std::env::var("POLINT_RULES_PROFILE").ok() else {
-            return Self::Release;
-        };
-        let trimmed = value.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
-            "" | "dev" | "debug" => Self::Dev,
-            "release" => Self::Release,
-            _ => Self::Custom(trimmed.to_string()),
-        }
-    }
-}
-
-fn apply_local_rule_host_profile(command: &mut ProcessCommand, root: &Path, manifest: &Path) {
-    match LocalRuleHostProfile::from_env() {
-        LocalRuleHostProfile::Dev => {
-            if let Some(rule_pkg_dir) = manifest.parent() {
-                for setting in crate::cache::rules_store::dev_profile_settings(rule_pkg_dir, root) {
-                    command.args(["--config", setting]);
-                }
-            }
-        }
-        LocalRuleHostProfile::Release => {
-            command.arg("--release");
-        }
-        LocalRuleHostProfile::Custom(profile) => {
-            command.args(["--profile", &profile]);
-        }
-    }
 }
 
 #[cfg(test)]

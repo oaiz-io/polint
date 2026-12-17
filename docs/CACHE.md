@@ -175,6 +175,36 @@ directory. Repo-local rule hosts run with Cargo's `release` profile by default;
 set `POLINT_RULES_PROFILE=dev` for faster unoptimized local rule development, or
 to another Cargo profile name to build with `--profile <name>`.
 
+Default `release` rule-host builds (when `POLINT_RULES_PROFILE` is unset or
+`release`) receive release incremental defaults as a pair via Cargo `--config`
+flags:
+
+```toml
+[profile.release]
+incremental = true
+
+[profile.release.package."*"]
+incremental = false
+```
+
+Enabling incremental compilation for the local rule package while keeping `"*"`
+dependencies non-incremental speeds up repeated edits to local rules without
+retaining incremental state for dependencies or rebuilding third-party crates
+compiled under plain `--release`. Note that Cargo's `"*"` wildcard excludes
+workspace members, so in a multi-member workspace other workspace crates also
+inherit `profile.release.incremental = true`.
+
+Newly scaffolded standalone packs (`polint new-rule`) emit the same
+`[profile.release]` and `[profile.release.package."*"]` tables into
+`.polint/rules/Cargo.toml` so direct `cargo build --release` and
+`cargo test --release` invocations benefit without manual `--config` flags,
+unless conflicting release incremental settings are already present in Cargo
+configuration or `CARGO_PROFILE_RELEASE_INCREMENTAL` /
+`CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL`. Existing rule packs are
+never rewritten automatically; direct `cargo build --release` or
+`cargo test --release` runs on an existing pack need those manifest tables or
+command-line `--config` overrides to reproduce the same incremental behavior.
+
 Both `dev` rule hosts (when `POLINT_RULES_PROFILE=dev`) and Cargo-built
 extensions receive size-focused `dev` profile defaults via Cargo `--config`
 flags (rule hosts still default to `release`, and extensions pass these flags
@@ -194,27 +224,45 @@ reports its file and line and `RUST_BACKTRACE=1` still names every frame) and
 leaves root-package incremental compilation available, while dependencies,
 polint among them, carry no debug info and no incremental state. That makes a
 host roughly a fifth of the size of Cargo's stock `dev` profile and builds it
-faster.
+faster. Custom Cargo profiles (`POLINT_RULES_PROFILE=<name>`) receive neither
+`dev` nor `release` defaults.
 
-User settings suppress the corresponding defaults by key:
+User settings suppress the corresponding defaults:
 
-- Choosing `debug` for `[profile.dev]` or `[profile.dev.package."*"]` in a
-  discovered manifest or Cargo config, or setting `CARGO_PROFILE_DEV_DEBUG`,
-  suppresses both injected debug defaults.
-- Choosing `incremental` for `[profile.dev]` or `[profile.dev.package."*"]`, or
+- For `release` rule hosts, choosing `incremental` anywhere relevant skips the
+  entire injected pair: setting `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`,
+  `CARGO_PROFILE_RELEASE_INCREMENTAL`, or
+  `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL`; setting `[build].incremental`
+  in any applicable Cargo config; or setting `incremental` under
+  `[profile.release]` (including `[profile.release.package."*"]`, any specific
+  package override, or `[profile.release.build-override]`) in an applicable
+  Cargo config or governing manifest. Unrelated `[profile.release]` keys such as
+  `debug`, `lto`, `opt-level`, `debug-assertions`, or `overflow-checks` still
+  allow injecting the pair. Generated manifest `[profile.release]` tables are
+  explicit Cargo profile choices on subsequent runs.
+- For `dev` rule hosts and extensions, choosing `debug` for `[profile.dev]` or
+  `[profile.dev.package."*"]` in a discovered manifest or Cargo config, or
+  setting `CARGO_PROFILE_DEV_DEBUG`, suppresses both injected debug defaults;
+  choosing `incremental` for `[profile.dev]` or `[profile.dev.package."*"]`, or
   setting `CARGO_PROFILE_DEV_INCREMENTAL`, suppresses the injected incremental
   default.
 - Manifest inspection walks upward from the rule or extension package and stops
   at the nearest `[workspace]`, or follows an explicit `package.workspace`. A
   standalone `[workspace]` in the package isolates it from an unrelated outer
-  workspace manifest's `[profile.dev]` settings.
+  workspace manifest's profile settings.
 - Cargo configuration discovery (`.cargo/config.toml` and `.cargo/config` in
-  the package directory, from the repository root through ancestors, and in
-  `$CARGO_HOME` or `~/.cargo`) is separate from manifest workspace discovery.
+  the package directory, from Cargo's working directory through ancestors, and
+  in `$CARGO_HOME` or `~/.cargo`) is separate from manifest workspace discovery.
+  `polint check` spawns Cargo from the repository root, whereas `polint test`
+  spawns Cargo from each fixture's temporary working directory and therefore
+  resolves `.cargo/config*` from that temporary directory and its ancestors.
 - If an existing discovered manifest or Cargo configuration file cannot be read
-  or parsed, polint conservatively omits all injected defaults.
-- The actual defaults polint injects are part of the rule host's build
-  fingerprint.
+  or parsed, or if a Cargo configuration file uses `include` (whose referenced
+  configs are not resolved), polint conservatively omits all injected `dev` and
+  `release` defaults and refuses to reuse a cached rule-host fingerprint.
+- The actual defaults polint injects, along with `CARGO_INCREMENTAL`,
+  `CARGO_BUILD_INCREMENTAL`, and `CARGO_PROFILE_*` environment overrides, are
+  part of the rule host's build fingerprint.
 
 For incremental compilation of eligible path packages, Cargo applies settings in
 this order: `CARGO_INCREMENTAL=0` or `1`, then `CARGO_BUILD_INCREMENTAL`, then

@@ -42,7 +42,6 @@ mod skill;
 mod thin_host;
 
 const POLINT_CACHE_STATUS_JSON_SCHEMA_V1_URL: &str = "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-cache-status-v1.json";
-const POLINT_RULES_PROFILE_ENV: &str = "POLINT_RULES_PROFILE";
 const AI_FRIENDLY_OUTPUT_DIR: &str = ".polint/output";
 const AI_FRIENDLY_LATEST_OUTPUT: &str = ".polint/output/latest.json";
 const REPORT_SOURCE_SNIPPET_MAX_BYTES: u64 = 1_048_576;
@@ -853,7 +852,7 @@ fn plan_new_rule_scaffold(
     if cargo_previous.is_none() {
         writes.push(ScaffoldWrite::create(
             cargo_relative,
-            pack_cargo_toml(&root.join(".polint/rules")),
+            pack_cargo_toml(root, &root.join(".polint/rules")),
         ));
     }
 
@@ -1142,7 +1141,14 @@ fn polint_deps_path_prefix(rules_dir: &Path) -> Option<String> {
     }
 }
 
-fn pack_cargo_toml(rules_dir: &Path) -> String {
+fn pack_cargo_toml(repo_root: &Path, rules_dir: &Path) -> String {
+    pack_cargo_toml_with(
+        rules_dir,
+        rules_store::should_scaffold_release_profile_defaults(rules_dir, repo_root),
+    )
+}
+
+fn pack_cargo_toml_with(rules_dir: &Path, include_release_incremental_defaults: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let polint_dep_line = match polint_deps_path_prefix(rules_dir) {
         Some(prefix) => format!(
@@ -1153,6 +1159,11 @@ fn pack_cargo_toml(rules_dir: &Path) -> String {
         None => format!(
             r#"polint = {{ version = "={version}", default-features = false, features = ["sdk"] }}"#
         ),
+    };
+    let release_profile_section = if include_release_incremental_defaults {
+        "\n[profile.release]\nincremental = true\n\n[profile.release.package.\"*\"]\nincremental = false\n"
+    } else {
+        ""
     };
     format!(
         r#"[package]
@@ -1165,7 +1176,7 @@ publish = false
 {polint_dep_line}
 
 [workspace]
-"#,
+{release_profile_section}"#,
     )
 }
 
@@ -2856,12 +2867,13 @@ fn test_rule_pack_units(root: &Path) -> Result<u8> {
     }
     let cargo = local_rule_host_cargo();
     let cache_layout = CacheLayout::for_repo(root);
+    let profile = rules_store::LocalRuleHostProfile::from_env();
     let mut failed = false;
     for manifest in &manifests {
         let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
         let mut command = ProcessCommand::new(&cargo);
         command.current_dir(root).args(["test", "--quiet"]);
-        apply_local_rule_host_profile(&mut command, root, manifest);
+        profile.apply_to_cargo_command(&mut command, root, manifest);
         command.args(["--manifest-path", manifest_path_argument(manifest)?]);
         apply_local_rule_host_env(&mut command, &cache_layout);
         let status = command.status().with_context(|| {
@@ -4733,7 +4745,11 @@ fn cargo_run_environment(
 ) -> Option<Vec<(OsString, OsString)>> {
     let mut command = ProcessCommand::new(local_rule_host_cargo());
     command.current_dir(root).args(["run", "--quiet"]);
-    apply_local_rule_host_profile(&mut command, root, manifest);
+    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+        &mut command,
+        root,
+        manifest,
+    );
     command
         .args(["--manifest-path", manifest_path_argument(manifest).ok()?])
         .args(["--", crate::snapshot_protocol::HOST_ENV_SUBCOMMAND])
@@ -4789,10 +4805,11 @@ fn local_rule_host_plan(
     }
     let target_lock = rules_store::TargetLock::acquire(rules_target_dir)?;
     let rule_package_dir = manifest.parent()?.to_path_buf();
+    let profile = rules_store::LocalRuleHostProfile::from_env();
     let environment = rules_store::BuildEnvironment::new(
-        LocalRuleHostProfile::from_env().name(),
+        profile.name(),
         local_rule_host_toolchain(root, cargo)?,
-        local_rule_host_profile_settings(root, manifest),
+        profile.cargo_config_settings(root, manifest),
     )?;
     Some(LocalRuleHostPlan {
         _target_lock: target_lock,
@@ -4957,13 +4974,14 @@ fn build_local_rule_host_binary(
     cargo: &str,
     cache_layout: &CacheLayout,
 ) -> Result<Option<PathBuf>> {
+    let profile = rules_store::LocalRuleHostProfile::from_env();
     let mut command = ProcessCommand::new(cargo);
     command.current_dir(root).args([
         "build",
         "--quiet",
         "--message-format=json-render-diagnostics",
     ]);
-    apply_local_rule_host_profile(&mut command, root, manifest);
+    profile.apply_to_cargo_command(&mut command, root, manifest);
     command.args(["--manifest-path", manifest_path_argument(manifest)?]);
     apply_local_rule_host_env(&mut command, cache_layout);
 
@@ -4979,7 +4997,7 @@ fn build_local_rule_host_binary(
     Ok(built_rule_host_binary(
         &output.stdout,
         &cache_layout.rules_target_dir(),
-        &LocalRuleHostProfile::from_env().target_subdirectory(),
+        &profile.target_subdirectory(),
         manifest_default_run(manifest).as_deref(),
         manifest_declares_several_binaries(manifest),
     ))
@@ -5170,7 +5188,11 @@ fn run_local_rule_host_through_cargo(
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
     let mut command = ProcessCommand::new(cargo);
     command.current_dir(root).args(["run", "--quiet"]);
-    apply_local_rule_host_profile(&mut command, root, manifest);
+    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+        &mut command,
+        root,
+        manifest,
+    );
     command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
     command.args(host_args);
     apply_local_rule_host_env(&mut command, cache_layout);
@@ -5306,7 +5328,11 @@ fn run_local_rule_host_inspect(root: &Path, manifest: &Path) -> Result<InspectRu
 
     let mut command = ProcessCommand::new(&cargo);
     command.current_dir(root).args(["run", "--quiet"]);
-    apply_local_rule_host_profile(&mut command, root, manifest);
+    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+        &mut command,
+        root,
+        manifest,
+    );
     command.args([
         "--manifest-path",
         manifest
@@ -5357,79 +5383,6 @@ fn local_manifest_path(root: &Path, manifest: &Path) -> String {
         .unwrap_or(manifest)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LocalRuleHostProfile {
-    Dev,
-    Release,
-    Custom(String),
-}
-
-impl LocalRuleHostProfile {
-    fn from_env() -> Self {
-        Self::from_env_value(std::env::var(POLINT_RULES_PROFILE_ENV).ok())
-    }
-
-    /// The profile's cargo name, as it appears in a build fingerprint.
-    fn name(&self) -> String {
-        match self {
-            Self::Dev => "dev".to_string(),
-            Self::Release => "release".to_string(),
-            Self::Custom(profile) => profile.clone(),
-        }
-    }
-
-    /// The directory cargo puts this profile's output in, under the target
-    /// directory. Every profile uses its own name except `dev`, whose output
-    /// cargo has always written to `debug`.
-    fn target_subdirectory(&self) -> String {
-        match self {
-            Self::Dev => "debug".to_string(),
-            other => other.name(),
-        }
-    }
-
-    fn from_env_value(value: Option<String>) -> Self {
-        let Some(value) = value else {
-            return Self::Release;
-        };
-        let trimmed = value.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
-            "" | "dev" | "debug" => Self::Dev,
-            "release" => Self::Release,
-            _ => Self::Custom(trimmed.to_string()),
-        }
-    }
-}
-
-/// The `--config` settings a rule-host build of `manifest` in `root` gets: the
-/// `dev` size defaults the user has not chosen otherwise, and nothing for any
-/// other profile.
-fn local_rule_host_profile_settings(root: &Path, manifest: &Path) -> Vec<&'static str> {
-    match (LocalRuleHostProfile::from_env(), manifest.parent()) {
-        (LocalRuleHostProfile::Dev, Some(rule_pkg_dir)) => {
-            rules_store::dev_profile_settings(rule_pkg_dir, root)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Select the rule-host profile for a cargo command spawned in `root` for the
-/// package at `manifest`, with the size defaults a `dev` build gets.
-fn apply_local_rule_host_profile(command: &mut ProcessCommand, root: &Path, manifest: &Path) {
-    for setting in local_rule_host_profile_settings(root, manifest) {
-        command.args(["--config", setting]);
-    }
-    match LocalRuleHostProfile::from_env() {
-        LocalRuleHostProfile::Dev => {}
-        LocalRuleHostProfile::Release => {
-            command.arg("--release");
-        }
-        LocalRuleHostProfile::Custom(profile) => {
-            command.args(["--profile", &profile]);
-        }
-    }
 }
 
 fn exit_code_for(diagnostics: &[crate::diagnostics::Diagnostic], fail_on: FailOn) -> u8 {
@@ -5568,11 +5521,12 @@ mod tests {
     }
 
     use super::{
-        Cli, FactsListReport, LocalRuleHostProfile, explain_derived_edge_provenance,
-        pack_cargo_toml, public_fact_view,
+        Cli, FactsListReport, explain_derived_edge_provenance, pack_cargo_toml_with,
+        public_fact_view,
     };
     #[cfg(unix)]
     use super::{ScaffoldWrite, commit_new_rule_scaffold_with};
+    use crate::cache::rules_store::LocalRuleHostProfile;
 
     /// `--category` is how a user reaches a cache directory, so a directory
     /// polint manages but the flag cannot name is a directory nobody can clean,
@@ -5616,7 +5570,7 @@ mod tests {
     #[test]
     fn rule_host_dependency_uses_thin_sdk_feature() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let manifest = pack_cargo_toml(temp.path());
+        let manifest = pack_cargo_toml_with(temp.path(), true);
         assert!(
             manifest.contains(r#"default-features = false, features = ["sdk"]"#),
             "generated rule pack should depend on thin sdk feature:\n{manifest}"
@@ -5628,6 +5582,26 @@ mod tests {
             )),
             "a registry dependency pins the engine's own release:\n{manifest}"
         );
+        assert!(
+            manifest.contains("[profile.release]\nincremental = true\n"),
+            "newly generated standalone pack enables release incremental for the pack:\n{manifest}"
+        );
+        assert!(
+            manifest.contains("[profile.release.package.\"*\"]\nincremental = false\n"),
+            "newly generated standalone pack disables release incremental for dependencies:\n{manifest}"
+        );
+        manifest
+            .parse::<toml::Table>()
+            .expect("generated pack Cargo.toml must be valid TOML");
+
+        let without_release = pack_cargo_toml_with(temp.path(), false);
+        assert!(
+            !without_release.contains("[profile.release"),
+            "conflicting config suppresses generated release profile tables:\n{without_release}"
+        );
+        without_release
+            .parse::<toml::Table>()
+            .expect("generated pack Cargo.toml without release tables must be valid TOML");
     }
 
     #[cfg(unix)]
