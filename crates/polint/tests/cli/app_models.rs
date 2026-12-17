@@ -4557,6 +4557,76 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: 
 }
 
 #[test]
+fn possible_direct_arguments_support_flow_but_not_identity() {
+    let report = check_report(
+        r#"import {save} from "pkg";
+import {useCallback} from "react";
+import {createClient} from "@oaiz/sdk";
+function guard(x,y){} function visit(x){} function other(x,y){}
+export function App(flag){return <button onClick={()=>{
+    const token=5;
+    const client=createClient();
+    const cb=useCallback(visit.bind(null,0),[]);
+    guard(token,token);
+    cb(token);
+    const bound=save.bind(null,0);bound(token);
+    const request=fetch.bind(null,0);request(token);
+    const get=client.auth.getUser.bind(null,0);get(token);
+    const maybe=flag?visit:visit.bind(null,0);maybe(token);
+    const either=flag?save.bind(null,0):save;either(token);
+    const a=[1];a.map=other;a.map(other,token);
+    [1].map(other,token);
+    const both=flag?visit.bind(null,0):visit.bind(null,1);both(token);
+    visit(token);
+}}/>}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Compare possible flows and guard proofs", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for (name,position) in [("visit",0),("other",1),("pkg#save",0),("platform#fetch",0),("@oaiz/sdk#client.auth.getUser",0)] {
+        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
+        query.argument_binding = Some(ArgumentBinding::new(position,position));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {:?}", result.outcome())));
+        }
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,position));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), "flow"));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for (line, expected) in [
+        (10, "visit Unknown"),
+        (11, "pkg#save Unknown"),
+        (12, "platform#fetch Unknown"),
+        (13, "@oaiz/sdk#client.auth.getUser Unknown"),
+        (14, "visit Unknown"),
+        (15, "pkg#save Unknown"),
+        (16, "other Unknown"),
+        (17, "other Unknown"),
+        (18, "visit Unknown"),
+        (19, "visit Covered"),
+    ] {
+        let messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert!(messages.contains(&expected), "{line}: {messages:?}");
+        assert_eq!(
+            messages.contains(&"flow"),
+            matches!(line, 14..=16 | 19),
+            "{line}: {messages:?}"
+        );
+    }
+}
+
+#[test]
 fn helper_installed_bound_apply_can_reorder_array_targets() {
     let source = r#"import {save} from "pkg";
 function localGuard(){} function fresh(){}
@@ -4565,6 +4635,34 @@ export function App(){return <button onClick={()=>{
     const a=[localGuard,fresh],b=[];install(b);b.values(a,[]);a[0]();save()
 }}/>}"#;
     assert_uncertain_handler_guards(source, 5..=5);
+    for (binding, args) in [
+        (
+            "const f=Reflect.apply.bind(null,Array.prototype.reverse);obj.values=f.bind(null,a)",
+            "[]",
+        ),
+        (
+            "obj.values=Reflect.apply.bind(null,Reflect.set,null,[a,0,fresh])",
+            "",
+        ),
+        (
+            "const f=Reflect.apply.bind(null,Reflect.set,null);obj.values=f.bind(null,[a,0,fresh])",
+            "",
+        ),
+        (
+            "const f=Reflect.apply.bind(null,Reflect.set);obj.values=f.bind(null,null)",
+            "[a,0,fresh]",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{save}} from "pkg";
+function localGuard(){{}} function fresh(){{}}
+function install(obj,a){{{binding}}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[localGuard,fresh],b=[];install(b,a);b.values({args});a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 5..=5);
+    }
 }
 
 #[test]

@@ -51,6 +51,13 @@ helpers. In `Reflect.apply(save, context, args)`, the arguments to
 `save` come from `args`. These checks can miss flows that depend on the
 modeled argument mapping.
 
+When a call can reach the same target both directly and through a
+wrapper, the direct path can still support a possible flow. For example,
+`const f = flag ? save : save.bind(null, 0)` followed by `f(token)` can
+pass `token` as argument zero. An argument identity check cannot prove
+that this happens on both paths. The same distinction applies when a
+function can be both a method override and a callback at one call site.
+
 In call-based barrier checks, a sanitizer must match every direct TS/JS target at a site before it can
 suppress flow through the whole site. An open site may have additional
 targets, so its known sanitizers cannot suppress the flow.

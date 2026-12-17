@@ -801,15 +801,20 @@ impl FileProjection<'_, '_> {
         results_by_callsite: &BTreeMap<SemanticNodeId, Vec<SemanticNodeId>>,
     ) {
         if let Some(source) = self.nodes.callsite(call.site) {
-            let bound = described.bound_targets.get(&index);
-            for token in bound.into_iter().flatten() {
-                if let Token::Function(file, span) = token
+            for (token, paths) in described.bound_targets.get(&index).into_iter().flatten() {
+                if paths.bound
+                    && let Token::Function(file, span) = token
                     && let Some(target) = self.function_target(*file, *span)
                 {
-                    self.push_model_edge(source, target, "invocation:member:bind");
+                    let role = if paths.direct {
+                        "ambiguous:bound"
+                    } else {
+                        "invocation:bound"
+                    };
+                    self.push_model_edge(source, target, role);
                 }
             }
-            for (label, origin) in described.external.get(&index).into_iter().flatten() {
+            for ((label, origin), paths) in described.external.get(&index).into_iter().flatten() {
                 let target = self.place(format!("external#{label}"));
                 let kind = match origin {
                     ExternalOrigin::Import if call.model.is_some() => "callback:import",
@@ -818,14 +823,12 @@ impl FileProjection<'_, '_> {
                     ExternalOrigin::Model if call.model.is_some() => "callback:external",
                     ExternalOrigin::Model => "external",
                 };
-                // Imported functions share the unknown token. Keep their
-                // label and order, but do not assume direct arguments.
-                let remapped = if bound.is_some_and(|tokens| tokens.contains(&Token::Unknown))
-                    && !kind.starts_with("callback:")
-                {
-                    "invocation:"
-                } else {
+                let remapped = if !paths.bound || kind.starts_with("callback:") {
                     ""
+                } else if paths.direct {
+                    "ambiguous:"
+                } else {
+                    "invocation:"
                 };
                 self.push_model_edge(source, target, &format!("{remapped}{kind}:{label}"));
             }

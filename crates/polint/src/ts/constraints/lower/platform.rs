@@ -607,6 +607,9 @@ impl Lowerer<'_> {
                 let mut forwarded = spread.map(|start| start.saturating_sub(1));
                 if matches!(method.operation, Some(Operation::Bind)) {
                     self.copy(result, receiver);
+                    self.flows
+                        .intrinsic_roots
+                        .push((result, Intrinsic::BoundResult));
                     self.invalidate_receiver(receiver, this, &values);
                     self.bound_values.insert(
                         result,

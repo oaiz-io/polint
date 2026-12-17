@@ -564,7 +564,10 @@ as the receiver to `Function.prototype.call` or `apply` through `Reflect.apply`.
 Invoking `bind` through `call` or `Reflect.apply` can capture a mutator
 receiver or part of a property writer's argument list. Binding `call` or
 `apply` can capture a mutator before its receiver is available. A later
-invocation can supply the array, even through a second binding. In
+invocation can supply the array, even through a second binding.
+A binding can also capture the full argument list, as in
+`Reflect.apply.bind(null, Reflect.set, null, [a, 0, f])`. The graph
+allows for the write even if the wrapper escapes before being called. In
 `apply.bind(call)(reverse, [a])`, the receiver comes from the argument
 list. The solver follows nested lists, including inherited elements,
 computed numeric keys and getters on array-like objects. The argument

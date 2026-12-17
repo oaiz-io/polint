@@ -96,6 +96,16 @@ impl RefinedCallEdgeFact {
                     .any(|e| e.starts_with("platform:invocation:")))
     }
 
+    /// Identity needs all paths to use the written argument positions.
+    pub(crate) fn may_remap_arguments(&self) -> bool {
+        self.has_remapped_arguments()
+            || (self.language.is_ts_family()
+                && self
+                    .evidence
+                    .iter()
+                    .any(|e| e.starts_with("platform:ambiguous:")))
+    }
+
     pub fn normalized(mut self) -> Self {
         self.evidence.sort();
         self.evidence.dedup();

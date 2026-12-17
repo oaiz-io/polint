@@ -301,26 +301,47 @@ pub fn derive_refined_calls_with_cache_stats(
     }
 }
 
-/// A bound function can reach the same target through the ordinary
-/// points-to copy and the invocation model. Neither row establishes the
-/// original source positions. Other targets at this site keep their own
-/// arguments, as do calls to this function at other sites.
+/// A synchronous callback and a direct method can have the same target.
+/// The direct row still describes a possible flow unless all paths to
+/// that function pass through bind. Neither case proves argument identity.
 fn mark_forwarded_targets(edges: &mut [RefinedCallEdgeFact]) {
-    let forwarded = edges
+    #[derive(Default)]
+    struct Paths {
+        bound_only: bool,
+        also_direct: bool,
+    }
+
+    let mut forwarded = BTreeMap::<_, Paths>::new();
+    for edge in edges
         .iter()
-        .filter(|edge| edge.has_remapped_arguments() && !edge.is_scheduled_callback())
-        .filter_map(|edge| Some((edge.site, edge.target_function?)))
-        .collect::<BTreeSet<_>>();
+        .filter(|e| e.may_remap_arguments() && !e.is_scheduled_callback())
+    {
+        if let Some(target) = edge.target_function {
+            let paths = forwarded.entry((edge.site, target)).or_default();
+            paths.bound_only |= edge
+                .evidence
+                .iter()
+                .any(|e| e == "platform:invocation:bound");
+            paths.also_direct |= edge
+                .evidence
+                .iter()
+                .any(|e| e == "platform:ambiguous:bound");
+        }
+    }
     if forwarded.is_empty() {
         return;
     }
     for edge in edges {
         if let Some(target) = edge.target_function
-            && forwarded.contains(&(edge.site, target))
-            && !edge.has_remapped_arguments()
+            && let Some(paths) = forwarded.get(&(edge.site, target))
+            && !edge.may_remap_arguments()
         {
             edge.evidence
-                .push("platform:invocation:shared_target".into());
+                .push(if paths.bound_only && !paths.also_direct {
+                    "platform:invocation:shared_target".into()
+                } else {
+                    "platform:ambiguous:shared_target".into()
+                });
         }
     }
 }
@@ -570,6 +591,7 @@ fn refined_edge_from_solver_edge<'a>(
     let boundary = model.map(|m| {
         m.strip_prefix("callback:")
             .or_else(|| m.strip_prefix("invocation:"))
+            .or_else(|| m.strip_prefix("ambiguous:"))
             .unwrap_or(m)
     });
     let import = boundary.and_then(|m| m.strip_prefix("import:"));
@@ -704,7 +726,8 @@ impl<'a> SolverProjectionIndex<'a> {
                 && (name.starts_with("import:")
                     || name.starts_with("external:")
                     || name.starts_with("callback:")
-                    || name.starts_with("invocation:"))
+                    || name.starts_with("invocation:")
+                    || name.starts_with("ambiguous:"))
             {
                 platform.insert(constraint.stable_key, name);
             }

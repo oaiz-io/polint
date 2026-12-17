@@ -2652,8 +2652,11 @@ fn barrier_matches_call_site(
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
         // The barrier kills every transfer for the site, so matching just
         // one branch of a JavaScript function value is insufficient.
+        // A possible direct argument is enough for a sink, but cannot
+        // prove a barrier when a wrapper may supply different arguments.
         if edge.language.is_ts_family()
-            && (edge.status != CallTargetStatus::Resolved
+            && (edge.may_remap_arguments()
+                || edge.status != CallTargetStatus::Resolved
                 || !explicit_values_match_preferred(
                     barrier.values(),
                     &candidates.semantic,
@@ -3298,7 +3301,7 @@ fn control_event_for_edge(
         // place. For complex callees it records only the evidence "call".
         direct_identifier: site.receiver.is_none()
             && matches!(&site.callee, CallCallee::Identifier { name, .. } if name != "call"),
-        remapped_arguments: edge.has_remapped_arguments(),
+        remapped_arguments: edge.may_remap_arguments(),
         arguments: site.arguments.clone(),
         file: db.path_for(site.file),
         range: site.span.diagnostic_range(),

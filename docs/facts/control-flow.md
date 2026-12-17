@@ -30,8 +30,10 @@ for that comparison. This also applies to `call`, `apply`, `Reflect.apply`
 and invocations of bound functions recognized by the model. A bound
 function can reach its call through a property, array element, argument
 or return value. A separate direct call to that function keeps its own
-arguments. Imported values share an unknown token, so a call that can
-reach both direct and bound imports can lose identity for both.
+arguments. For `flag ? save : save.bind(null, 0)`, the graph can
+identify the same target on both paths. The bound path still prevents
+an identity proof. This also applies to package exports, platform
+functions and callbacks returned through `useCallback`.
 
 If a protected target matches both the direct call and a scheduled
 callback at one site, `guard_outcomes` and `missing_guard` each count the

@@ -116,7 +116,11 @@ impl Solve<'_> {
         let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
             return false;
         };
-        let mut pending = self.boundary.clone();
+        let mut pending = self
+            .boundary
+            .iter()
+            .map(|(node, value)| (*node, value.clone(), false))
+            .collect::<Vec<_>>();
         if pending.is_empty() {
             return false;
         }
@@ -125,12 +129,19 @@ impl Solve<'_> {
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
         let mut reads = Vec::new();
         let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
-        while let Some((node, value)) = pending.pop() {
-            if node == self.sink || node == self.export || !seen.insert((node, value.clone())) {
+        while let Some((node, value, bound)) = pending.pop() {
+            if node == self.sink
+                || node == self.export
+                || !seen.insert((node, value.clone(), bound))
+            {
                 continue;
             }
             for &dst in &self.successors[node] {
-                pending.push((dst, value.clone()));
+                pending.push((
+                    dst,
+                    value.clone(),
+                    bound || self.bound_results.contains(&dst),
+                ));
             }
             // The unknown token cannot distinguish packages. Match writes
             // by the imported path or the producing factory call instead.
@@ -149,7 +160,7 @@ impl Solve<'_> {
                 };
                 if let Some(member) = value.member(field, app) {
                     reads.push(((value.clone(), load.field), load.dst));
-                    pending.push((load.dst, member));
+                    pending.push((load.dst, member, false));
                 }
             }
             for call in &self.calls_by_callee[node] {
@@ -176,16 +187,20 @@ impl Solve<'_> {
                     continue;
                 }
                 let description = &mut self.descriptions[file];
-                description
+                let paths = description
                     .external
                     .entry(index)
                     .or_default()
-                    .insert((label.to_owned(), origin));
+                    .entry((label.to_owned(), origin))
+                    .or_default();
+                paths.bound |= bound;
+                paths.direct |= !bound;
                 for factory in &app.factories {
                     if factory.name == label {
                         pending.push((
                             call.result,
                             Boundary::Client(factory.result.as_str().into(), call.result),
+                            false,
                         ));
                     }
                 }
@@ -220,7 +235,7 @@ impl Solve<'_> {
         // Join them after propagation so callbacks imported from packages
         // get the same scheduling tier as callbacks defined in the app.
         if !scheduled.is_empty() {
-            for (slot, value) in seen {
+            for (slot, value, _) in seen {
                 if let Some(sites) = scheduled.get(&slot)
                     && let Some((label, _)) = value.label()
                 {
@@ -237,7 +252,8 @@ impl Solve<'_> {
                             .external
                             .entry(index)
                             .or_default()
-                            .insert((label.to_owned(), ExternalOrigin::Callback));
+                            .entry((label.to_owned(), ExternalOrigin::Callback))
+                            .or_default();
                     }
                 }
             }

@@ -65,6 +65,14 @@ pub(crate) enum ExternalOrigin {
     Callback,
 }
 
+/// A direct path suffices for a possible argument flow. A bound path
+/// prevents proof of argument identity, even when both paths exist.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArgumentPaths {
+    pub(crate) direct: bool,
+    pub(crate) bound: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) named: BTreeMap<FlowSpan, u8>,
@@ -86,12 +94,12 @@ pub(crate) struct Described {
     /// Loads (by row) of a callee `o[k]` with an unfolded key and each
     /// possible array that contributes known candidates to the call.
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
-    pub(crate) external: BTreeMap<usize, BTreeSet<(String, ExternalOrigin)>>,
+    pub(crate) external: BTreeMap<usize, BTreeMap<(String, ExternalOrigin), ArgumentPaths>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
     pub(crate) identities: BTreeSet<usize>,
     /// Targets reached through bind. The ordinary callee copy keeps
     /// the target but cannot establish positional argument identity.
-    pub(crate) bound_targets: BTreeMap<usize, BTreeSet<Token>>,
+    pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -639,6 +647,7 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
+    bound_results: HashSet<usize>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     numeric: Vec<bool>,
@@ -789,6 +798,7 @@ impl<'a> Solve<'a> {
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
+            bound_results: HashSet::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
             numeric: Vec::new(),
@@ -1371,6 +1381,12 @@ impl<'a> Solve<'a> {
                     src: node,
                     field: self.rewritten,
                 });
+            }
+            for &(var, kind) in &flows.intrinsic_roots {
+                if kind == Intrinsic::BoundResult {
+                    let result = self.var(file, var);
+                    self.bound_results.insert(result);
+                }
             }
             for (var, name) in &flows.globals {
                 let node = self.var(file, *var);
@@ -2539,6 +2555,7 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
+                    Intrinsic::BoundResult => continue,
                     Intrinsic::ApplySource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
@@ -2621,7 +2638,6 @@ impl<'a> Solve<'a> {
                 // capture a mutator receiver or part of a writer's prefix.
                 // Propagate only the remaining destination positions.
                 for &(method, call, start) in &bindings {
-                    pending.push((call.result, Intrinsic::BoundTarget(method)));
                     // Binding bind itself captures the method to bind on
                     // the next call. Process newly discovered bindings
                     // until no new intrinsic reaches a call.
@@ -2801,6 +2817,31 @@ impl<'a> Solve<'a> {
                                     });
                                 }
                             }
+                            Intrinsic::ReflectApply | Intrinsic::BoundForward { .. } => {
+                                // A second bind can close the receiver or supply
+                                // the entire argument list. Account for effects
+                                // of the captured prefix even if the resulting
+                                // wrapper escapes before it is called.
+                                forwarded.push(forward::Invocation {
+                                    method: node,
+                                    call,
+                                    start: 0,
+                                    apply: false,
+                                    receiver: None,
+                                });
+                                if let Intrinsic::BoundForward {
+                                    method,
+                                    apply,
+                                    receiver,
+                                } = kind
+                                {
+                                    if receiver.is_some() {
+                                        pending.push((call.result, kind));
+                                    } else {
+                                        call.bind_forwarder(method, 1, apply, &mut pending);
+                                    }
+                                }
+                            }
                             Intrinsic::GetPrototype => pending.push((call.result, kind)),
                             Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
                             Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
@@ -2833,22 +2874,6 @@ impl<'a> Solve<'a> {
                 match kind {
                     Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
                         installers.extend(call.receiver);
-                    }
-                    Intrinsic::BoundTarget(method) => {
-                        let (file, index) = call.origin;
-                        if self.files[file].calls[index].model.is_none() {
-                            // A join can also contain unrelated direct targets.
-                            // Only annotate values found on both paths.
-                            let bound = self.descriptions[file]
-                                .bound_targets
-                                .entry(index)
-                                .or_default();
-                            for token in self.sets[method].iter() {
-                                if self.sets[node].contains(token) {
-                                    bound.insert(self.tokens[token as usize]);
-                                }
-                            }
-                        }
                     }
                     Intrinsic::ArrayMutation => array_targets.extend(call.receiver),
                     Intrinsic::ArrayInsert(first) => {
@@ -3568,6 +3593,49 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// Follow the settled value links from the bound result and the
+    /// original function separately. A wrapper is a cut point on direct
+    /// paths. Visit only functions that were actually bound.
+    fn bound_calls(&mut self) {
+        let mut pending = Vec::new();
+        for &result in &self.bound_results {
+            for id in self.sets[result].iter() {
+                if let Token::Function(file, span) = self.tokens[id as usize] {
+                    pending.push((result, id, true));
+                    if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
+                    {
+                        pending.push((source, id, false));
+                    }
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some((node, id, bound)) = pending.pop() {
+            if node == self.sink
+                || node == self.export
+                || (!bound && self.bound_results.contains(&node))
+                || !visited.insert((node, id, bound))
+            {
+                continue;
+            }
+            pending.extend(self.successors[node].iter().map(|&dst| (dst, id, bound)));
+            for call in &self.calls_by_callee[node] {
+                let (file, index) = call.origin;
+                if self.files[file].calls[index].model.is_some() {
+                    continue;
+                }
+                let paths = self.descriptions[file]
+                    .bound_targets
+                    .entry(index)
+                    .or_default()
+                    .entry(self.tokens[id as usize])
+                    .or_default();
+                paths.bound |= bound;
+                paths.direct |= !bound;
+            }
+        }
+    }
+
     fn finish(mut self) -> Vec<Described> {
         self.accessors = self
             .fields
@@ -3594,6 +3662,7 @@ impl<'a> Solve<'a> {
         }
         let plain = self.plain_unknown_nodes(&projections.dynamic);
         drop(projections);
+        self.bound_calls();
         // Moving elements invalidates their positions, not the set of
         // candidates of a computed call. Check the contents of each array
         // independently, including stores through an unknown key.
