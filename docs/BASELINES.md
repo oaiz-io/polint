@@ -51,9 +51,14 @@ because a required capability is unavailable):
   a new finding inside the scanned scope is never masked by an entry from an
   unscanned path.
 - `polint baseline update` removes only genuinely fixed in-scope entries and
-  preserves all out-of-scope entries untouched.
+  preserves all out-of-scope entries untouched (including `parser/*` entries whose
+  language parser did not run in the active profile and unmatched `polint/*`
+  entries on rule-filtered runs).
 - `polint baseline update` preserves existing YAML comments, blank lines, entry
   ordering, and quote styles for untouched entries when updating standard block
   sequences in `.polint/baseline.yaml` (falling back to canonical rendering only
-  for non-block YAML layouts).
+  for non-block YAML layouts). Inline `# ...` comments on an entry line travel
+  with (and are removed with) that entry; standalone `# ...` lines such as
+  section headers stay in place so headers above remaining entries are not
+  deleted.
 

@@ -1,11 +1,37 @@
 use super::{
     diagnostics, diagnostics_for_rule, path_str_ends_with,
     point_generated_rule_pack_at_local_polint, polint_cmd, stdout_json, stdout_string,
-    uniquify_rule_pack_manifest, write_file, write_phase41_rule_pack,
+    uniquify_rule_pack_manifest, write_file,
 };
 use crate::common::repo_root;
 use std::fs;
 use std::path::Path;
+
+fn write_thin_sdk_rule_pack(root: &Path, main_rs: &str, rule_rs: &str) {
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+    write_file(
+        &root.join(".polint/rules/Cargo.toml"),
+        &format!(
+            r#"[package]
+name = "polint-local-rules"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
+
+[workspace]
+"#
+        ),
+    );
+    uniquify_rule_pack_manifest(&root.join(".polint/rules/Cargo.toml"));
+    write_file(&root.join(".polint/rules/src/main.rs"), main_rs);
+    write_file(&root.join(".polint/rules/src/rule.rs"), rule_rs);
+}
 
 fn write_multi_profile_repo(root: &Path) {
     write_file(
@@ -33,7 +59,7 @@ files = ["apps/**"]
 "#,
     );
 
-    write_phase41_rule_pack(
+    write_thin_sdk_rule_pack(
         root,
         r#"use std::process::ExitCode;
 
@@ -501,6 +527,31 @@ fn main() -> ExitCode {
             .is_some(),
         "embedded --timings JSON must include elapsed_us: {embedded_timed:#?}"
     );
+
+    // Embedded-engine ai-friendly reports also retain rule elapsed_us without
+    // requiring explicit --timings (parity with thin-SDK hosts).
+    polint_cmd()
+        .current_dir(embedded.path())
+        .args([
+            "check",
+            "--format",
+            "ai-friendly",
+            "--no-cache",
+            "--fail-on",
+            "none",
+        ])
+        .assert()
+        .success();
+    let embedded_latest_raw =
+        fs::read_to_string(embedded.path().join(".polint/output/latest.json")).unwrap();
+    let embedded_latest_json: serde_json::Value =
+        serde_json::from_str(&embedded_latest_raw).unwrap();
+    for rule in embedded_latest_json["summary"]["rules"].as_array().unwrap() {
+        assert!(
+            rule["elapsed_us"].as_u64().is_some(),
+            "embedded ai-friendly report should retain rule elapsed_us: {embedded_latest_json:#?}"
+        );
+    }
 }
 
 #[test]
@@ -610,6 +661,8 @@ fn cache_status_reports_read_only_sidecar_and_shared_store_without_changing_clea
     );
     assert!(off_json.get("shared_store").is_none(), "{off_json:#?}");
 
+    assert!(temp.path().join(".polint/cache/analysis/a.json").exists());
+
     // `cache prune` and `cache clean` leave sidecar and shared_store untouched.
     // Remove `POLINT_RULES_TARGET_DIR` so this temp repo's `cache clean` does
     // not touch the shared test rules target directory used by sibling tests.
@@ -628,12 +681,7 @@ fn cache_status_reports_read_only_sidecar_and_shared_store_without_changing_clea
         .assert()
         .success();
 
-    assert!(
-        !temp
-            .path()
-            .join(".polint/cache/analysis/managed.json")
-            .exists()
-    );
+    assert!(!temp.path().join(".polint/cache/analysis/a.json").exists());
 
     assert!(
         temp.path()
@@ -745,4 +793,226 @@ fn main() -> ExitCode {
         ],
         "{json:#?}"
     );
+}
+
+#[test]
+fn only_rule_with_panicking_rule_preserves_baseline_and_reports_internal_error() {
+    let temp = tempfile::tempdir().unwrap();
+    write_file(
+        &temp.path().join(".polint.toml"),
+        "[workspace]\ninclude = [\"src/**\"]\n\n[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_thin_sdk_rule_pack(
+        temp.path(),
+        r#"use std::process::ExitCode;
+
+mod rule;
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![rule::panicky(), rule::healthy()])
+}
+"#,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/panicky",
+    description = "Rule that panics when invoked.",
+    severity = "warn"
+)]
+pub(crate) fn panicky(_ctx: &mut RuleCtx<'_>, _files: SourceFiles<'_>) -> RuleResult {
+    panic!("simulated rule failure");
+}
+
+#[polint::rule(
+    id = "local/healthy",
+    description = "Healthy sibling rule.",
+    severity = "warn"
+)]
+pub(crate) fn healthy(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+    for file in files.iter() {
+        if file.source.contains("FLAG") {
+            ctx.report(Diagnostic::warning(
+                ctx.rule_id(),
+                file.relative_path.clone(),
+                DiagnosticRange::point(1, 1),
+                "Flagged file.",
+            ));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    write_file(&temp.path().join("src/a.ts"), "export const x = 1;\n");
+    write_file(
+        &temp.path().join(".polint/baseline.yaml"),
+        "\
+version: 1
+baseline:
+  - 'local/panicky deadbeef00000001 src/a.ts'
+  - 'local/healthy deadbeef00000002 src/a.ts'
+ignore: []
+",
+    );
+
+    let check_out = stdout_string(
+        polint_cmd()
+            .current_dir(temp.path())
+            .args([
+                "check",
+                "--baseline",
+                "--only-rule",
+                "local/panicky",
+                "--fail-on",
+                "none",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        check_out.contains("internal/local/panicky"),
+        "--only-rule must surface the panicking rule's internal diagnostic:\n{check_out}"
+    );
+    assert!(check_out.contains("  fixed: 0\n"), "{check_out}");
+    assert!(check_out.contains("  out_of_scope: 2\n"), "{check_out}");
+
+    let update_out = stdout_string(
+        polint_cmd()
+            .current_dir(temp.path())
+            .args(["baseline", "update", "--only-rule", "local/panicky"])
+            .assert()
+            .success(),
+    );
+    assert!(update_out.contains("  fixed: 0\n"), "{update_out}");
+    assert!(update_out.contains("  out_of_scope: 2\n"), "{update_out}");
+
+    let after = fs::read_to_string(temp.path().join(".polint/baseline.yaml")).unwrap();
+    assert!(
+        after.contains("local/panicky deadbeef00000001 src/a.ts"),
+        "panicking rule's baseline entry must survive scoped update:\n{after}"
+    );
+    assert!(
+        after.contains("local/healthy deadbeef00000002 src/a.ts"),
+        "sibling rule's baseline entry must survive scoped update:\n{after}"
+    );
+}
+
+#[test]
+fn source_only_profile_baseline_update_preserves_parser_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    write_file(
+        &temp.path().join(".polint.toml"),
+        r#"[workspace]
+include = ["src/**"]
+
+[rules]
+paths = [".polint/rules"]
+
+[profiles.source]
+rules = ["local/source-only"]
+
+[profiles.syntax]
+rules = ["local/syntax-rule"]
+"#,
+    );
+    write_thin_sdk_rule_pack(
+        temp.path(),
+        r#"use std::process::ExitCode;
+
+mod rule;
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![rule::source_only(), rule::syntax_rule()])
+}
+"#,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/source-only",
+    description = "SourceFiles-only rule that does not schedule language parsers.",
+    severity = "warn"
+)]
+pub(crate) fn source_only(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+    for file in files.in_scope(ctx.options()) {
+        if file.source.contains("SOURCE_DEBT") {
+            ctx.report(Diagnostic::warning(
+                ctx.rule_id(),
+                file.relative_path.clone(),
+                DiagnosticRange::point(1, 1),
+                "Source debt marker.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/syntax-rule",
+    description = "Syntax rule that schedules the TS parser.",
+    severity = "warn"
+)]
+pub(crate) fn syntax_rule(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {
+    for literal in literals.iter() {
+        if literal.value == "SYNTAX_DEBT" {
+            ctx.report(Diagnostic::warning(
+                ctx.rule_id(),
+                ctx.file_path(literal.file),
+                literal.span.diagnostic_range(),
+                "Syntax debt marker.",
+            ));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    write_file(
+        &temp.path().join("src/broken.ts"),
+        "export const broken = (;\n",
+    );
+    write_file(
+        &temp.path().join("src/debt.ts"),
+        "export const ok = \"SOURCE_DEBT\";\n",
+    );
+
+    polint_cmd()
+        .current_dir(temp.path())
+        .args(["baseline", "create"])
+        .assert()
+        .success();
+    let initial = fs::read_to_string(temp.path().join(".polint/baseline.yaml")).unwrap();
+    assert!(
+        initial.contains("parser/ts ") && initial.contains("src/broken.ts"),
+        "initial baseline should capture parser/ts diagnostic:\n{initial}"
+    );
+    assert!(
+        initial.contains("local/source-only "),
+        "initial baseline should capture source-only finding:\n{initial}"
+    );
+
+    // Updating the baseline under the SourceFiles-only profile must NOT treat
+    // `parser/ts` as fixed because the TS syntax parser did not run.
+    let update_out = stdout_string(
+        polint_cmd()
+            .current_dir(temp.path())
+            .args(["baseline", "update", "--profile", "source"])
+            .assert()
+            .success(),
+    );
+    assert!(update_out.contains("  existing: 1\n"), "{update_out}");
+    assert!(update_out.contains("  fixed: 0\n"), "{update_out}");
+    assert!(update_out.contains("  out_of_scope: 1\n"), "{update_out}");
+
+    let after = fs::read_to_string(temp.path().join(".polint/baseline.yaml")).unwrap();
+    assert!(
+        after.contains("parser/ts ") && after.contains("src/broken.ts"),
+        "source-only profile update must preserve parser/ts baseline entry:\n{after}"
+    );
+
+    // Subsequent full check with `--baseline --new-only` remains clean.
+    polint_cmd()
+        .current_dir(temp.path())
+        .args(["check", "--baseline", "--new-only", "--fail-on", "error"])
+        .assert()
+        .success();
 }

@@ -151,7 +151,12 @@ Start with `use polint::sdk::prelude::*;`, register the rule with
 and request facts as typed fact-view parameters. polint derives the rule's
 capabilities from those parameter types.
 Use `ctx.options().settings` for rule-specific TOML fields that are not covered
-by the common shortcuts (`max`, `deny`, `forbidden_imports`, etc.).
+by the common shortcuts (`max`, `deny`, `forbidden_imports`, etc.). When a rule
+takes `SourceFiles<'_>`, use `files.in_scope(ctx.options())` to iterate files in
+the rule's `files`/`allow_files`/`allow` path scope (or
+`files.matching_globs(ctx.options())` when `allow` holds non-path values) while
+calling `ctx.report(...)` inside the loop; keep `files.iter()` for cross-file
+rules that need sibling files.
 
 `src/main.rs`:
 

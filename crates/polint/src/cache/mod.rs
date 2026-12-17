@@ -658,7 +658,7 @@ impl CacheLayout {
         let total_files = categories.iter().map(|category| category.files).sum();
         Ok(CacheStatus {
             root: self.root.display().to_string(),
-            sidecar: self.sidecar_status()?,
+            sidecar: self.sidecar_status(),
             shared_syntax: self.repo.as_deref().and_then(shared_syntax::status),
             shared_store: self
                 .repo
@@ -670,34 +670,34 @@ impl CacheLayout {
         })
     }
 
-    fn sidecar_status(&self) -> Result<SidecarCacheStatus> {
+    fn sidecar_status(&self) -> SidecarCacheStatus {
         let root = self.sidecar_dir();
-        let root_stats = directory_stats_no_follow(&root)?;
+        let root_stats = directory_stats_no_follow(&root);
         let families = crate::subprocess::SidecarOutputFamily::ALL
             .iter()
             .map(|family| {
                 let path = family.family_dir(&root);
                 let stats = if root_stats.exists {
-                    directory_stats_no_follow(&path)?
+                    directory_stats_no_follow(&path)
                 } else {
                     CacheDirStats::default()
                 };
-                Ok(SidecarFamilyStatus {
+                SidecarFamilyStatus {
                     name: family.dir_name(),
                     path: path.display().to_string(),
                     exists: stats.exists,
                     bytes: stats.bytes,
                     files: stats.files,
-                })
+                }
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(SidecarCacheStatus {
+            .collect();
+        SidecarCacheStatus {
             path: root.display().to_string(),
             exists: root_stats.exists,
             bytes: root_stats.bytes,
             files: root_stats.files,
             families,
-        })
+        }
     }
 
     fn status_for(
@@ -1071,52 +1071,45 @@ struct CacheFile {
     modified: SystemTime,
 }
 
-fn directory_stats_no_follow(path: &Path) -> Result<CacheDirStats> {
+fn directory_stats_no_follow(path: &Path) -> CacheDirStats {
     let Ok(metadata) = fs::symlink_metadata(path) else {
-        return Ok(CacheDirStats::default());
+        return CacheDirStats::default();
     };
     if metadata.file_type().is_symlink() {
-        return Ok(CacheDirStats::default());
+        return CacheDirStats::default();
     }
     let mut stats = CacheDirStats {
         exists: true,
         ..CacheDirStats::default()
     };
     if metadata.is_dir() {
-        add_directory_stats_no_follow(path, &mut stats)?;
+        add_directory_stats_no_follow(path, &mut stats);
     } else if metadata.is_file() {
         stats.files = 1;
         stats.bytes = metadata.len();
     }
-    Ok(stats)
+    stats
 }
 
-fn add_directory_stats_no_follow(path: &Path, stats: &mut CacheDirStats) -> Result<()> {
-    let entries = match fs::read_dir(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        result => result.with_context(|| format!("failed to read {}", path.display()))?,
+fn add_directory_stats_no_follow(path: &Path, stats: &mut CacheDirStats) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
     };
-    for entry in entries {
-        let entry = match entry {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
+    for entry in entries.flatten() {
         let entry_path = entry.path();
-        let metadata = match fs::symlink_metadata(&entry_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result?,
+        let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+            continue;
         };
         if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {
-            add_directory_stats_no_follow(&entry_path, stats)?;
+            add_directory_stats_no_follow(&entry_path, stats);
         } else if metadata.is_file() {
             stats.files += 1;
             stats.bytes += metadata.len();
         }
     }
-    Ok(())
 }
 
 fn directory_stats(path: &Path) -> Result<CacheDirStats> {
@@ -1943,6 +1936,25 @@ mod tests {
         assert_eq!(status.blobs, 1);
         assert_eq!(status.files, 4);
         assert_eq!(status.bytes, 20);
+
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("big.bin"), vec![0_u8; 4096]).unwrap();
+            std::os::unix::fs::symlink(&outside, store_root.join("linked-outside")).unwrap();
+
+            let linked_root = temp.path().join("store-symlink");
+            std::os::unix::fs::symlink(&store_root, &linked_root).unwrap();
+
+            let linked_status = rules_store::status_at(&linked_root, Some(2048));
+            assert!(linked_status.exists);
+            assert_eq!(linked_status.root, linked_root.display().to_string());
+            assert_eq!(linked_status.entries, 1);
+            assert_eq!(linked_status.blobs, 1);
+            assert_eq!(linked_status.files, 4);
+            assert_eq!(linked_status.bytes, 20);
+        }
     }
 
     #[test]

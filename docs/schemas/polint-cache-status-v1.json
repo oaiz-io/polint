@@ -4,7 +4,7 @@
   "title": "polint cache status report v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "root", "categories", "total_bytes", "total_files"],
+  "required": ["schema", "root", "sidecar", "categories", "total_bytes", "total_files"],
   "properties": {
     "schema": {
       "type": "string",

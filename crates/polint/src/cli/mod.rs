@@ -3635,7 +3635,7 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         return check_local_rule_hosts(&root, args, &local_rule_hosts);
     }
 
-    let (mut diagnostics, db, loaded) = analyze_and_run(&root, args, true)?;
+    let (mut diagnostics, db, loaded, baseline_summary) = analyze_and_run(&root, args, true)?;
     let mut ignore_report = None;
     if args.ignore_comments {
         let ignore_application = apply_ignores(&db, diagnostics, &loaded.config.ignores);
@@ -3655,13 +3655,12 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
     };
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
     let enabled = selected_rule_patterns(&loaded, args.profile.as_deref())?;
-    let empty_summary = crate::diagnostics::RunSummary::default();
     let baseline = apply_baseline(
         &root,
         args,
         &loaded,
         enabled.as_ref(),
-        &empty_summary,
+        &baseline_summary,
         diagnostics,
     )?;
     diagnostics = baseline.diagnostics;
@@ -3755,7 +3754,7 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
     if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
+        let (diagnostics, db, loaded, _) = analyze_and_run(root, &check_args, true)?;
         return Ok(apply_ignores(&db, diagnostics, &loaded.config.ignores).report);
     }
 
@@ -4013,15 +4012,10 @@ fn collect_diagnostics_for_baseline(
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
     let (mut diagnostics, loaded, enabled, run_summary) = if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
+        let (diagnostics, db, loaded, summary) = analyze_and_run(root, &check_args, true)?;
         let enabled = selected_rule_patterns(&loaded, profile)?;
         let diagnostics = apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics;
-        (
-            diagnostics,
-            loaded,
-            enabled,
-            crate::diagnostics::RunSummary::default(),
-        )
+        (diagnostics, loaded, enabled, summary)
     } else {
         let config = load_config_for_check(root, paths)?;
         let enabled = selected_rule_patterns(&config, profile)?;
@@ -4064,6 +4058,7 @@ fn analyze_and_run(
     Vec<crate::diagnostics::Diagnostic>,
     crate::core::AnalysisDb,
     LoadedConfig,
+    crate::diagnostics::RunSummary,
 )> {
     let loaded = load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
@@ -4082,6 +4077,14 @@ fn analyze_and_run(
         plan: &plan,
         parallel,
     })?;
+    let summary = crate::diagnostics::RunSummary {
+        rules: Vec::new(),
+        providers: crate::analysis_kernel::provider_outcome_rows(
+            &output.run_report.provider_outcomes,
+            &output.run_report.provider_telemetry,
+        ),
+        budgets: Vec::new(),
+    };
     let mut diagnostics = output.diagnostics;
     diagnostics.extend(run_rules(
         &output.db,
@@ -4090,7 +4093,7 @@ fn analyze_and_run(
         enabled.as_ref(),
         parallel,
     ));
-    Ok((diagnostics, output.db, loaded))
+    Ok((diagnostics, output.db, loaded, summary))
 }
 
 fn selected_rule_patterns(
@@ -4801,6 +4804,7 @@ fn run_leased_local_rule_host(
                 &cargo,
                 &cache_layout,
                 &host_args,
+                args.timings,
             );
         }
     }
@@ -4814,7 +4818,14 @@ fn run_leased_local_rule_host(
         return result;
     }
 
-    run_local_rule_host_through_cargo(root, manifest, &cargo, &cache_layout, &host_args)
+    run_local_rule_host_through_cargo(
+        root,
+        manifest,
+        &cargo,
+        &cache_layout,
+        &host_args,
+        args.timings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4860,7 +4871,14 @@ fn execute_compiled_rule_host(
     if through_cargo {
         return None;
     }
-    run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
+    run_local_rule_host_binary(
+        root,
+        manifest,
+        binary,
+        cache_layout,
+        host_args,
+        args.timings,
+    )
 }
 
 /// The environment `cargo run` gives the rule host, as the host reports it.
@@ -5061,7 +5079,12 @@ fn local_rule_host_arguments(
     if args.no_cache {
         out.push(OsString::from("--no-cache"));
     }
-    if args.timings {
+    // Embedded hosts emit JSON on stdout; ask for per-rule timings both when
+    // `--timings` was requested explicitly and when building an `ai-friendly`
+    // report (which carries per-rule timings for thin-SDK and embedded hosts
+    // alike). Older embedded hosts that do not understand `--timings` degrade
+    // gracefully on `ai-friendly` and surface an upgrade hint on `--timings`.
+    if args.timings || matches!(args.format, FormatArg::AiFriendly) {
         out.push(OsString::from("--timings"));
     }
     if let Some(pattern) = &args.only_rule {
@@ -5294,16 +5317,27 @@ fn run_local_rule_host_binary(
     binary: &Path,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
     let mut command = ProcessCommand::new(binary);
     command.current_dir(root).args(host_args);
     apply_local_rule_host_env(&mut command, cache_layout);
     let output = command.output().ok()?;
-    // Cargo adds its own process-failure diagnostic when a host exits nonzero.
-    // Re-enter the original path so that stderr and the final error remain
-    // byte-for-byte identical instead of reporting only the direct child's
-    // streams. A successful process has no Cargo wrapper output to reproduce.
     if !output.status.success() {
+        if !timings_explicit && embedded_host_rejected_timings(host_args, &output.stderr) {
+            let fallback_args = host_args_without_timings(host_args);
+            let mut retry = ProcessCommand::new(binary);
+            retry.current_dir(root).args(&fallback_args);
+            apply_local_rule_host_env(&mut retry, cache_layout);
+            let retry_output = retry.output().ok()?;
+            if retry_output.status.success() {
+                return Some(local_rule_host_report(manifest, &retry_output));
+            }
+        }
+        // Cargo adds its own process-failure diagnostic when a host exits nonzero.
+        // Re-enter the original path so that stderr and the final error remain
+        // byte-for-byte identical instead of reporting only the direct child's
+        // streams. A successful process has no Cargo wrapper output to reproduce.
         return None;
     }
     Some(local_rule_host_report(manifest, &output))
@@ -5320,25 +5354,59 @@ fn run_local_rule_host_through_cargo(
     cargo: &str,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
-    let mut command = ProcessCommand::new(cargo);
-    command.current_dir(root).args(["run", "--quiet"]);
-    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
-        &mut command,
-        root,
-        manifest,
-    );
-    command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
-    command.args(host_args);
-    apply_local_rule_host_env(&mut command, cache_layout);
+    let run_once = |args: &[OsString]| -> Result<std::process::Output> {
+        let mut command = ProcessCommand::new(cargo);
+        command.current_dir(root).args(["run", "--quiet"]);
+        rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+            &mut command,
+            root,
+            manifest,
+        );
+        command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
+        command.args(args);
+        apply_local_rule_host_env(&mut command, cache_layout);
 
-    let output = command.output().with_context(|| {
-        format!(
-            "failed to run local rule host {} with `{cargo}`",
+        command.output().with_context(|| {
+            format!(
+                "failed to run local rule host {} with `{cargo}`",
+                manifest.display()
+            )
+        })
+    };
+
+    let output = run_once(host_args)?;
+    if !output.status.success() && embedded_host_rejected_timings(host_args, &output.stderr) {
+        if !timings_explicit {
+            let fallback_args = host_args_without_timings(host_args);
+            let retry_output = run_once(&fallback_args)?;
+            return local_rule_host_report(manifest, &retry_output);
+        }
+        anyhow::bail!(
+            "local rule host `{}` does not support `--timings` (built against an older `polint` dependency); upgrade `polint` in its Cargo.toml or switch to the thin SDK (`default-features = false, features = [\"sdk\"]`)",
             manifest.display()
-        )
-    })?;
+        );
+    }
     local_rule_host_report(manifest, &output)
+}
+
+fn embedded_host_rejected_timings(host_args: &[OsString], stderr: &[u8]) -> bool {
+    if !host_args.iter().any(|arg| arg == "--timings") {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.contains("unexpected argument '--timings'")
+        || stderr.contains("unknown option '--timings'")
+        || stderr.contains("unknown argument '--timings'")
+}
+
+fn host_args_without_timings(host_args: &[OsString]) -> Vec<OsString> {
+    host_args
+        .iter()
+        .filter(|arg| *arg != "--timings")
+        .cloned()
+        .collect()
 }
 
 /// A rule host's manifest as a `--manifest-path` argument.

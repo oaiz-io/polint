@@ -602,9 +602,12 @@ fn make_executable(_path: &Path) -> std::io::Result<()> {
 }
 
 /// Read-only disk-usage summary of a rule-host store at `root`, without
-/// creating directories, taking locks, or following symbolic links.
+/// creating directories or taking locks.
+///
+/// Follows `root` itself when the configured store path is a symlink to a
+/// directory, then never follows symbolic links inside the store tree.
 pub(crate) fn status_at(root: &Path, budget_bytes: Option<u64>) -> super::SharedStoreStatus {
-    let exists = std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir());
+    let exists = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
     if !exists {
         return super::SharedStoreStatus {
             root: root.display().to_string(),
@@ -617,9 +620,10 @@ pub(crate) fn status_at(root: &Path, budget_bytes: Option<u64>) -> super::Shared
         };
     }
 
-    let (bytes, files) = super::rules_budget::tree_bytes_and_files(root);
-    let entries = count_sharded_files(&root.join("rule-hosts"), Some("json"));
-    let blobs = count_sharded_files(&root.join("blobs"), None);
+    let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (bytes, files) = super::rules_budget::tree_bytes_and_files(&resolved);
+    let entries = count_sharded_files(&resolved.join("rule-hosts"), Some("json"));
+    let blobs = count_sharded_files(&resolved.join("blobs"), None);
     super::SharedStoreStatus {
         root: root.display().to_string(),
         exists: true,

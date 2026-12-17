@@ -86,7 +86,10 @@ pub(crate) struct BaselineScope {
     only_rule: Option<String>,
     unexecuted_rules: BTreeSet<String>,
     analyzed_rules: BTreeSet<String>,
+    succeeded_providers: BTreeSet<String>,
     has_rule_telemetry: bool,
+    has_provider_telemetry: bool,
+    is_rule_filtered: bool,
     is_narrowed: bool,
     include_paths: Option<GlobSet>,
     rule_scope_paths: Option<GlobSet>,
@@ -121,15 +124,19 @@ impl BaselineScope {
                 analyzed_rules.remove(failed_rule);
             }
         }
+        let succeeded_providers = run_summary
+            .providers
+            .iter()
+            .filter(|provider| provider.status == "succeeded")
+            .map(|provider| provider.provider_id.clone())
+            .collect::<BTreeSet<_>>();
 
         let has_cli_paths = !cli_paths.is_empty();
         let is_rule_filtered = profile_patterns.is_some() || only_rule.is_some();
         let is_narrowed = is_rule_filtered || has_cli_paths;
 
-        let default_include = loaded.config.workspace.include.is_empty()
-            || loaded.config.workspace.include.as_slice() == ["**/*"];
-        let include_paths = if has_cli_paths || !default_include {
-            Some(loaded.include_set()?)
+        let include_paths = if has_cli_paths {
+            baseline_cli_include_set(&loaded.config.workspace.include)?
         } else {
             None
         };
@@ -145,7 +152,10 @@ impl BaselineScope {
             only_rule: only_rule.map(ToString::to_string),
             unexecuted_rules,
             analyzed_rules,
+            succeeded_providers,
             has_rule_telemetry: !run_summary.rules.is_empty(),
+            has_provider_telemetry: !run_summary.providers.is_empty(),
+            is_rule_filtered,
             is_narrowed,
             include_paths,
             rule_scope_paths,
@@ -161,21 +171,29 @@ impl BaselineScope {
         {
             return false;
         }
-        let is_engine_rule = is_engine_diagnostic_rule(&entry.rule_id);
-        if let Some(patterns) = &self.profile_patterns
-            && !is_engine_rule
-            && !patterns
-                .iter()
-                .any(|pattern| rule_id_matches(pattern, &entry.rule_id))
-        {
-            return false;
-        }
-        if self.has_rule_telemetry
-            && self.is_narrowed
-            && !is_engine_rule
-            && !self.analyzed_rules.contains(&entry.rule_id)
-        {
-            return false;
+        if let Some(lang) = entry.rule_id.strip_prefix("parser/") {
+            if self.has_rule_telemetry || self.has_provider_telemetry || self.is_rule_filtered {
+                let provider_id = format!("polint.{lang}.syntax");
+                if !self.succeeded_providers.contains(&provider_id) {
+                    return false;
+                }
+            }
+        } else {
+            let is_engine_rule = is_non_parser_engine_rule(&entry.rule_id);
+            if let Some(patterns) = &self.profile_patterns
+                && !patterns
+                    .iter()
+                    .any(|pattern| rule_id_matches(pattern, &entry.rule_id))
+            {
+                return false;
+            }
+            if self.has_rule_telemetry
+                && self.is_narrowed
+                && !is_engine_rule
+                && !self.analyzed_rules.contains(&entry.rule_id)
+            {
+                return false;
+            }
         }
         let normalized_file = normalize_baseline_file_path(&entry.file);
         if let Some(include_paths) = &self.include_paths
@@ -192,10 +210,32 @@ impl BaselineScope {
     }
 }
 
-fn is_engine_diagnostic_rule(rule_id: &str) -> bool {
-    rule_id.starts_with("parser/")
-        || rule_id.starts_with("polint/")
-        || rule_id.starts_with("internal/")
+fn is_non_parser_engine_rule(rule_id: &str) -> bool {
+    rule_id.starts_with("polint/") || rule_id.starts_with("internal/")
+}
+
+fn baseline_cli_include_set(patterns: &[String]) -> anyhow::Result<Option<GlobSet>> {
+    let mut expanded = Vec::with_capacity(patterns.len() * 2);
+    for pattern in patterns {
+        let normalized = pattern.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        if matches!(trimmed, "" | "." | "**" | "**/*") {
+            return Ok(None);
+        }
+        expanded.push(pattern.clone());
+        // A deleted directory passed without a trailing slash cannot be
+        // detected with `Path::is_dir()`, so `check_path_pattern` emits the
+        // literal path without `/**`. Match both the literal path and any
+        // descendants so `polint baseline update <deleted-dir>` still prunes
+        // entries inside that directory.
+        if !trimmed.contains(['*', '?', '[', ']', '{', '}']) {
+            expanded.push(format!("{}/**", trimmed.trim_end_matches('/')));
+        }
+    }
+    if expanded.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::config::build_glob_set(&expanded)?))
 }
 
 fn normalize_baseline_file_path(file: &str) -> String {
@@ -220,14 +260,30 @@ fn effective_rule_scope_globset(
 ) -> Option<GlobSet> {
     if !run_summary.rules.is_empty() {
         let mut patterns = Vec::new();
+        let mut matched_any = false;
         for row in &run_summary.rules {
+            if let Some(profile_patterns) = profile_patterns
+                && !profile_patterns
+                    .iter()
+                    .any(|pattern| rule_id_matches(pattern, &row.rule_id))
+            {
+                continue;
+            }
+            if let Some(pattern) = only_rule
+                && !rule_id_matches(pattern, &row.rule_id)
+            {
+                continue;
+            }
+            matched_any = true;
             let config = loaded.rule_config(&row.rule_id)?;
             if config.files.is_empty() {
                 return None;
             }
             patterns.extend(config.files.iter().cloned());
         }
-        return crate::config::build_glob_set(&patterns).ok();
+        return matched_any
+            .then(|| crate::config::build_glob_set(&patterns).ok())
+            .flatten();
     }
 
     let entries = loaded
@@ -1740,5 +1796,147 @@ ignore:
         assert_eq!(parse_baseline(&flow_rendered).unwrap(), flow_update.config);
         assert!(flow_rendered.contains("src/a.go"));
         assert!(!flow_rendered.contains("src/b.go"));
+    }
+
+    #[test]
+    fn parser_and_capability_entries_follow_active_providers_and_profiles() {
+        let ts_parse = diagnostic("parser/ts", "fp-ts-parse", "src/broken.ts");
+        let go_parse = diagnostic("parser/go", "fp-go-parse", "src/broken.go");
+        let cap_other = diagnostic("polint/capability", "fp-cap-other", "<workspace>");
+        let cap_active = diagnostic("polint/capability", "fp-cap-active", "src/a.ts");
+        let config =
+            BaselineConfig::from_diagnostics(&[ts_parse, go_parse, cap_other, cap_active.clone()]);
+
+        let loaded = loaded_config_with_include(&["**/*"], &[]);
+        let source_profile = BTreeSet::from(["local/source-only".to_string()]);
+        let source_only_summary = RunSummary {
+            rules: vec![analyzed_row("local/source-only")],
+            providers: Vec::new(),
+            budgets: Vec::new(),
+        };
+        let source_scope = BaselineScope::from_run(
+            &loaded,
+            &[],
+            Some(&source_profile),
+            None,
+            &source_only_summary,
+            std::slice::from_ref(&cap_active),
+        )
+        .unwrap();
+
+        // `cap_active` was emitted so pass-1 exact match still classifies it as
+        // `existing`; `parser/ts`, `parser/go`, and unmatched `polint/capability`
+        // stay `out_of_scope` because neither syntax provider ran and the
+        // profile did not select `polint/capability`.
+        let classified = classify_diagnostics_in_scope(
+            std::slice::from_ref(&cap_active),
+            &config,
+            &source_scope,
+        );
+        assert_eq!(classified.summary.existing, 1);
+        assert_eq!(classified.summary.fixed, 0);
+        assert_eq!(classified.summary.out_of_scope, 3);
+
+        // When `polint.ts.syntax` succeeded, `parser/ts` is in scope (fixed if
+        // absent), while `parser/go` remains `out_of_scope`.
+        let ts_syntax_summary = RunSummary {
+            rules: vec![analyzed_row("local/ts-syntax")],
+            providers: vec![crate::diagnostics::ProviderOutcomeRow {
+                provider_id: "polint.ts.syntax".to_string(),
+                status: "succeeded".to_string(),
+                stage: None,
+                reason: None,
+                elapsed_ms: None,
+                blockers: Vec::new(),
+                cache: None,
+                counts: BTreeMap::new(),
+            }],
+            budgets: Vec::new(),
+        };
+        let ts_profile = BTreeSet::from(["local/ts-syntax".to_string()]);
+        let ts_scope = BaselineScope::from_run(
+            &loaded,
+            &[],
+            Some(&ts_profile),
+            None,
+            &ts_syntax_summary,
+            &[],
+        )
+        .unwrap();
+        let ts_classified = classify_diagnostics_in_scope(&[], &config, &ts_scope);
+        assert_eq!(ts_classified.summary.fixed, 1);
+        assert_eq!(ts_classified.summary.out_of_scope, 3);
+        let ts_update = config.updated_for_current_diagnostics_in_scope(&[], &ts_scope);
+        assert!(
+            ts_update
+                .config
+                .baseline
+                .iter()
+                .all(|entry| entry.rule_id != "parser/ts")
+        );
+        assert!(
+            ts_update
+                .config
+                .baseline
+                .iter()
+                .any(|entry| entry.rule_id == "parser/go")
+        );
+    }
+
+    #[test]
+    fn unscoped_non_default_include_and_deleted_cli_dir_prune_as_expected() {
+        let outside_include = diagnostic("local/r", "fp-outside", "legacy/old.ts");
+        let workspace_entry = diagnostic("polint/capability", "fp-ws", "<workspace>");
+        let deleted_child = diagnostic("local/r", "fp-del", "src/deleted/file.ts");
+        let sibling_active = diagnostic("local/r", "fp-keep", "src/active/file.ts");
+        let config = BaselineConfig::from_diagnostics(&[
+            outside_include,
+            workspace_entry,
+            deleted_child,
+            sibling_active,
+        ]);
+
+        // Unscoped run with non-default `workspace.include`: no CLI paths were
+        // passed, so entries outside `include` and `<workspace>` entries are in
+        // scope and can be pruned.
+        let non_default_loaded = loaded_config_with_include(&["src/**"], &[]);
+        let summary = RunSummary {
+            rules: vec![analyzed_row("local/r")],
+            providers: Vec::new(),
+            budgets: Vec::new(),
+        };
+        let unscoped =
+            BaselineScope::from_run(&non_default_loaded, &[], None, None, &summary, &[]).unwrap();
+        let unscoped_class = classify_diagnostics_in_scope(&[], &config, &unscoped);
+        assert_eq!(unscoped_class.summary.fixed, 4);
+        assert_eq!(unscoped_class.summary.out_of_scope, 0);
+
+        // Deleted directory passed on CLI without trailing slash:
+        // `check_path_pattern` produces the literal `"src/deleted"`, and
+        // `BaselineScope` still matches `"src/deleted/file.ts"` while keeping
+        // `"src/active/file.ts"`, `"legacy/old.ts"`, and `"<workspace>"` out of
+        // scope.
+        let deleted_loaded = loaded_config_with_include(&["src/deleted"], &[]);
+        let deleted_scope = BaselineScope::from_run(
+            &deleted_loaded,
+            &[PathBuf::from("src/deleted")],
+            None,
+            None,
+            &summary,
+            &[],
+        )
+        .unwrap();
+        let deleted_class = classify_diagnostics_in_scope(&[], &config, &deleted_scope);
+        assert_eq!(deleted_class.summary.fixed, 1);
+        assert_eq!(deleted_class.summary.out_of_scope, 3);
+        let deleted_update = config.updated_for_current_diagnostics_in_scope(&[], &deleted_scope);
+        assert!(
+            deleted_update
+                .config
+                .baseline
+                .iter()
+                .all(|entry| entry.file != "src/deleted/file.ts")
+        );
+        assert_eq!(deleted_update.config.baseline.len(), 3);
     }
 }

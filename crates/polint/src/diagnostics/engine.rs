@@ -833,7 +833,9 @@ pub(crate) fn render_rule_timings(rules: &[RuleExecutionRow]) -> String {
 }
 
 fn format_duration_us(us: u64) -> String {
-    if us >= 1_000_000 {
+    // Switch to seconds at 999_950 us so 1-decimal ms formatting never rounds
+    // up to "1000.0 ms".
+    if us >= 999_950 {
         format!("{:.2} s", us as f64 / 1_000_000.0)
     } else if us >= 1_000 {
         format!("{:.1} ms", us as f64 / 1_000.0)
@@ -863,6 +865,10 @@ pub(crate) fn apply_report_filters(
 fn diagnostic_matches_rule_pattern(pattern: &str, diagnostic: &Diagnostic) -> bool {
     crate::core::rule_id_matches(pattern, &diagnostic.rule_id)
         || diagnostic.rule_id.starts_with("parser/")
+        || diagnostic
+            .rule_id
+            .strip_prefix("internal/")
+            .is_some_and(|rule_id| crate::core::rule_id_matches(pattern, rule_id))
         || (diagnostic.rule_id == "polint/capability"
             && diagnostic.evidence.iter().any(|evidence| {
                 evidence.label == "rule" && crate::core::rule_id_matches(pattern, &evidence.value)
@@ -2490,6 +2496,49 @@ mod tests {
         assert!(
             rendered.contains("3 rules, 3.71 s cumulative"),
             "{rendered}"
+        );
+        assert_eq!(format_duration_us(999_949), "999.9 ms");
+        assert_eq!(format_duration_us(999_950), "1.00 s");
+        assert_eq!(format_duration_us(999_999), "1.00 s");
+        assert_eq!(format_duration_us(1_000_000), "1.00 s");
+    }
+
+    #[test]
+    fn only_rule_filter_retains_internal_failures_for_matching_rules() {
+        let diagnostics = vec![
+            Diagnostic::error(
+                "internal/local/panicky",
+                "src/a.ts",
+                TextRange::point(1, 1),
+                "Rule `local/panicky` failed: rule panicked",
+            ),
+            Diagnostic::error(
+                "internal/local/other",
+                "src/b.ts",
+                TextRange::point(1, 1),
+                "Rule `local/other` failed: rule panicked",
+            ),
+            Diagnostic::error(
+                "local/panicky",
+                "src/a.ts",
+                TextRange::point(2, 1),
+                "normal finding",
+            ),
+        ];
+
+        let exact = apply_report_filters(diagnostics.clone(), Some("local/panicky"));
+        let exact_ids: Vec<&str> = exact.iter().map(|d| d.rule_id.as_str()).collect();
+        assert_eq!(exact_ids, vec!["internal/local/panicky", "local/panicky"]);
+
+        let wildcard = apply_report_filters(diagnostics, Some("local/*"));
+        let wildcard_ids: Vec<&str> = wildcard.iter().map(|d| d.rule_id.as_str()).collect();
+        assert_eq!(
+            wildcard_ids,
+            vec![
+                "internal/local/panicky",
+                "local/panicky",
+                "internal/local/other",
+            ]
         );
     }
 
