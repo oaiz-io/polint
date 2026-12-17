@@ -193,37 +193,79 @@ fn remove_lease_file(_path: &Path) {
     // outlives its host only costs one empty file.
 }
 
-/// Every artifact cargo derives from rule package `package` under any profile
-/// directory of `target_dir`.
+/// Whether `name` matches Cargo's `<prefix>-<hex hash>` unit artifact naming,
+/// with an optional file extension.
+fn cargo_unit_artifact(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .map(|rest| rest.split('.').next().unwrap_or_default())
+        .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether `name` matches rustc's incremental crate-directory naming:
+/// `<crate_name>-<13-char lowercase base-36 u64 stable crate ID>`.
+fn incremental_crate_dir(name: &str, crate_name: &str) -> bool {
+    !crate_name.is_empty()
+        && name
+            .strip_prefix(crate_name)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                suffix.len() == 13
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && u64::from_str_radix(suffix, 36).is_ok()
+            })
+}
+
+/// Every artifact cargo or rustc derives from rule package `package` under any
+/// profile directory of `target_dir`.
 fn host_artifacts(target_dir: &Path, package: &str) -> Vec<PathBuf> {
     let crate_name = package.replace('-', "_");
-    // Cargo names a unit `<name>-<hex hash>`, plus an extension for files.
-    // Requiring the hash keeps a package from matching another whose name
-    // merely starts with the same words.
-    let unit_prefix = |name: &str, prefix: &str| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .map(|rest| rest.split('.').next().unwrap_or_default())
-            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
     let mut out = Vec::new();
     for profile_dir in read_dirs(target_dir) {
-        if !profile_dir.join(".fingerprint").is_dir() {
+        if !is_real_dir(&profile_dir.join(".fingerprint")) {
             continue;
         }
+        // Cargo names a unit `<name>-<hex hash>`, plus an extension for files.
+        // Requiring the hash keeps a package from matching another whose name
+        // merely starts with the same words.
         for (subdir, prefix) in [
             (".fingerprint", package),
             ("build", package),
             ("deps", crate_name.as_str()),
-            ("incremental", crate_name.as_str()),
         ] {
-            for entry in read_entries(&profile_dir.join(subdir)) {
+            let subdir_path = profile_dir.join(subdir);
+            if !is_real_dir(&subdir_path) {
+                continue;
+            }
+            for entry in read_entries(&subdir_path) {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let library = name.strip_prefix("lib").unwrap_or(&name);
-                if unit_prefix(&name, prefix) || (subdir == "deps" && unit_prefix(library, prefix))
+                if cargo_unit_artifact(&name, prefix)
+                    || (subdir == "deps" && cargo_unit_artifact(library, prefix))
                 {
-                    out.push(entry.path());
+                    let path = entry.path();
+                    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_symlink())
+                    {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        // rustc names incremental crate directories `<crate>-<base-36 u64>`,
+        // independently of Cargo's hexadecimal unit hashes.
+        let incremental_dir = profile_dir.join("incremental");
+        if is_real_dir(&incremental_dir) {
+            for entry in read_entries(&incremental_dir) {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if incremental_crate_dir(&name, &crate_name) {
+                    let path = entry.path();
+                    if is_real_dir(&path) {
+                        out.push(path);
+                    }
                 }
             }
         }
@@ -231,8 +273,11 @@ fn host_artifacts(target_dir: &Path, package: &str) -> Vec<PathBuf> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let stem = name.split('.').next().unwrap_or_default();
-            if (stem == package || stem == crate_name) && !entry.path().is_dir() {
-                out.push(entry.path());
+            if stem == package || stem == crate_name {
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                    out.push(path);
+                }
             }
         }
     }
@@ -399,11 +444,15 @@ fn read_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
         .unwrap_or_default()
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
 fn read_dirs(dir: &Path) -> Vec<PathBuf> {
     read_entries(dir)
         .into_iter()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
+        .filter(|path| is_real_dir(path))
         .collect()
 }
 
@@ -488,6 +537,7 @@ mod tests {
     use std::time::Duration;
 
     const MIB: u64 = 1024 * 1024;
+    const INCREMENTAL_ID: &str = "2wy5hgqpetk24";
 
     fn write(path: &Path, len: usize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -528,7 +578,7 @@ mod tests {
         write(
             &target
                 .join("debug/incremental")
-                .join(format!("{crate_name}-0456/s-1/query")),
+                .join(format!("{crate_name}-{INCREMENTAL_ID}/s-1/query")),
             10,
         );
     }
@@ -587,17 +637,40 @@ mod tests {
         assert!(!deps.join("older-0123").exists());
         assert!(!target.join("debug/oldest").exists());
         assert!(!target.join("debug/.fingerprint/oldest-0123").exists());
-        assert!(!target.join("debug/incremental/oldest-0456").exists());
+        assert!(
+            !target
+                .join(format!("debug/incremental/oldest-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        assert!(
+            !target
+                .join(format!("debug/incremental/older-{INCREMENTAL_ID}"))
+                .exists()
+        );
         // Elsewhere an evicted host's lease file is left as an empty file.
         #[cfg(unix)]
         assert!(!target.join(LEASES_DIR_NAME).join("oldest.lock").exists());
         assert!(deps.join("newer-0123").exists(), "within budget already");
+        assert!(
+            target
+                .join(format!(
+                    "debug/incremental/newer-{INCREMENTAL_ID}/s-1/query"
+                ))
+                .exists()
+        );
         for path in &helper {
             assert!(path.exists(), "{} is not the host's", path.display());
         }
         assert!(
             deps.join("current-0123").exists(),
             "the host this check used is never evicted, however old"
+        );
+        assert!(
+            target
+                .join(format!(
+                    "debug/incremental/current-{INCREMENTAL_ID}/s-1/query"
+                ))
+                .exists()
         );
         assert!(
             deps.join("libpolint-9999.rlib").exists(),
@@ -636,7 +709,436 @@ mod tests {
 
         assert!(target.join("debug/deps/busy-0123").exists());
         assert!(target.join("debug/busy").exists());
+        assert!(
+            target
+                .join(format!("debug/incremental/busy-{INCREMENTAL_ID}/s-1/query"))
+                .exists(),
+            "a leased host keeps its incremental state"
+        );
         assert!(!target.join("debug/deps/idle-0123").exists());
+        assert!(
+            !target
+                .join(format!("debug/incremental/idle-{INCREMENTAL_ID}"))
+                .exists(),
+            "an idle host loses its incremental state"
+        );
+    }
+
+    #[test]
+    fn incremental_crate_dir_accepts_valid_base36_numeric_hex_and_max_u64_ids() {
+        assert_eq!(u64::from_str_radix("3w5e11264sgsf", 36), Ok(u64::MAX));
+        for valid in [
+            "my_rules-2wy5hgqpetk24",
+            "my_rules-0000000000000",
+            "my_rules-0000000000456",
+            "my_rules-000000000abcd",
+            "my_rules-3w5e11264sgsf",
+        ] {
+            assert!(
+                incremental_crate_dir(valid, "my_rules"),
+                "{valid} should match rustc incremental crate-dir naming"
+            );
+        }
+
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "my-rules", 1024);
+        let numeric = target.join("debug/incremental/my_rules-0000000000456");
+        let hex = target.join("debug/incremental/my_rules-000000000abcd");
+        write(&numeric.join("s-1/query"), 16);
+        write(&hex.join("s-1/query"), 16);
+        drop(lease(target, manifests.path(), "my-rules", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(!numeric.exists());
+        assert!(!hex.exists());
+    }
+
+    #[test]
+    fn incremental_crate_dir_rejects_malformed_and_out_of_range_names() {
+        for rejected in [
+            "my_rules-",
+            "my_rules-0456",
+            "my_rules-2wy5hgqpetk2",
+            "my_rules-2wy5hgqpetk240",
+            "my_rules-backup",
+            "my_rules-2WY5HGQPETK24",
+            "my_rules-2wy5hgqpetk2A",
+            "my_rules-2wy5hgqpetk24.old",
+            "my_rules-2wy5hgq.etk24",
+            "my_rules-2wy5hgq_etk24",
+            "my_rules-2wy5hgq-etk24",
+            "my_rules-+000000000001",
+            "my_rules-3w5e11264sgsg",
+            "my_rules-zzzzzzzzzzzzz",
+            "libmy_rules-2wy5hgqpetk24",
+            "my_rules2wy5hgqpetk24",
+            "my_rules_helper-2wy5hgqpetk24",
+        ] {
+            assert!(
+                !incremental_crate_dir(rejected, "my_rules"),
+                "{rejected} must not match rustc incremental crate-dir naming"
+            );
+        }
+        assert!(!incremental_crate_dir("-0000000000000", ""));
+
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "my-rules", 1024);
+        let preserved = [
+            target.join("debug/incremental/my_rules-0456/s-1/query"),
+            // Distinct ID from `INCREMENTAL_ID` so case-insensitive filesystems
+            // do not alias this directory onto the evicted lowercase fixture.
+            target.join("debug/incremental/my_rules-1K9P3M7X2Q8Z0/s-1/query"),
+            target.join("debug/incremental/my_rules-2wy5hgqpetk24.old/s-1/query"),
+            target.join("debug/incremental/my_rules-zzzzzzzzzzzzz/s-1/query"),
+            target.join("debug/incremental/libmy_rules-2wy5hgqpetk24/s-1/query"),
+            target.join("debug/incremental/my_rules-0000000000456"),
+        ];
+        for path in &preserved {
+            write(path, 16);
+        }
+        drop(lease(target, manifests.path(), "my-rules", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(
+            !target
+                .join(format!("debug/incremental/my_rules-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        for path in &preserved {
+            assert!(
+                path.exists(),
+                "{} must remain untouched by incremental eviction",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn eviction_removes_multiple_incremental_crate_dirs_for_a_hyphenated_package() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "my-rule-host", 1024);
+        let first_inc = target.join(format!("debug/incremental/my_rule_host-{INCREMENTAL_ID}"));
+        let second_inc = target.join("debug/incremental/my_rule_host-1k9p3m7x2q8z0");
+        write(&second_inc.join("s-2/dep-graph.bin"), 64);
+        let build_out = target.join("debug/build/my-rule-host-0123/output");
+        let dep_rlib = target.join("debug/deps/libmy_rule_host-0123.rlib");
+        let unnormalized_inc = target.join(format!(
+            "debug/incremental/my-rule-host-{INCREMENTAL_ID}/s-1/query"
+        ));
+        write(&build_out, 32);
+        write(&dep_rlib, 32);
+        write(&unnormalized_inc, 32);
+        drop(lease(target, manifests.path(), "my-rule-host", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(!first_inc.exists());
+        assert!(!second_inc.exists());
+        assert!(!target.join("debug/my-rule-host").exists());
+        assert!(!target.join("debug/deps/my_rule_host-0123").exists());
+        assert!(!dep_rlib.exists());
+        assert!(!target.join("debug/.fingerprint/my-rule-host-0123").exists());
+        assert!(!build_out.exists());
+        assert!(
+            unnormalized_inc.exists(),
+            "rustc normalizes crate hyphens to underscores in incremental dirs"
+        );
+    }
+
+    #[test]
+    fn eviction_preserves_siblings_unknown_incremental_dirs_and_dependencies() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "my-rules", 1024);
+        let preserved = [
+            target.join(format!(
+                "debug/incremental/my_rules_helper-{INCREMENTAL_ID}/s-1/query"
+            )),
+            target.join("debug/incremental/my_rules-backup/keep"),
+            target.join("debug/incremental/custom-scratch/keep"),
+            target.join(format!(
+                "debug/incremental/polint-{INCREMENTAL_ID}/s-1/query"
+            )),
+            target.join("debug/deps/libpolint-9999.rlib"),
+            target.join("debug/.fingerprint/my-rules-helper-0123/lib-my-rules-helper"),
+            target.join("debug/build/my-rules-helper-0456/output"),
+            target.join("debug/deps/libmy_rules_helper-0123.rlib"),
+        ];
+        for path in &preserved {
+            write(path, 32);
+        }
+        drop(lease(target, manifests.path(), "my-rules", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(
+            !target
+                .join(format!("debug/incremental/my_rules-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        for path in &preserved {
+            assert!(
+                path.exists(),
+                "{} does not belong to the evicted host",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_artifact_dirs_keep_hex_unit_matching_and_ignore_non_hex_suffixes() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "my-rules", 1024);
+        let hex_build = target.join("debug/build/my-rules-4567ef89/output");
+        let hex_rlib = target.join("debug/deps/libmy_rules-0123abcd.rlib");
+        write(&hex_build, 32);
+        write(&hex_rlib, 32);
+
+        let untouched = [
+            target.join(format!(
+                "debug/.fingerprint/my-rules-{INCREMENTAL_ID}/bin-my-rules"
+            )),
+            target.join(format!("debug/build/my-rules-{INCREMENTAL_ID}/output")),
+            target.join(format!("debug/deps/my_rules-{INCREMENTAL_ID}")),
+            target.join(format!("debug/deps/my_rules-{INCREMENTAL_ID}.d")),
+            target.join(format!("debug/deps/libmy_rules-{INCREMENTAL_ID}.rlib")),
+            target.join("debug/.fingerprint/libmy-rules-0123abcd/keep"),
+            target.join("debug/build/libmy-rules-0123abcd/keep"),
+        ];
+        for path in &untouched {
+            write(path, 32);
+        }
+        drop(lease(target, manifests.path(), "my-rules", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(!hex_build.exists());
+        assert!(!hex_rlib.exists());
+        assert!(
+            !target
+                .join(format!("debug/incremental/my_rules-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        for path in &untouched {
+            assert!(
+                path.exists(),
+                "{} must not match Cargo hex unit naming",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn reclaiming_incremental_bytes_prevents_evicting_the_next_host() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "oldest", 100);
+        write(
+            &target.join(format!(
+                "debug/incremental/oldest-{INCREMENTAL_ID}/s-1/dep-graph.bin"
+            )),
+            2 * MIB as usize,
+        );
+        host(target, "newer", MIB as usize);
+        host(target, "current", MIB as usize);
+
+        drop(lease(target, manifests.path(), "oldest", 300));
+        drop(lease(target, manifests.path(), "newer", 100));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        assert_eq!(tree_size(target), 4 * MIB + 190);
+        let budget = 2 * MIB + 60;
+        evict_rules_target(target, budget);
+
+        assert!(
+            !target
+                .join(format!("debug/incremental/oldest-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        assert!(!target.join("debug/deps/oldest-0123").exists());
+        assert!(
+            target.join("debug/deps/newer-0123").exists(),
+            "reclaiming oldest's incremental bytes brings the target within budget"
+        );
+        assert!(target.join("debug/newer").exists());
+        assert!(
+            target
+                .join(format!(
+                    "debug/incremental/newer-{INCREMENTAL_ID}/s-1/query"
+                ))
+                .exists()
+        );
+        assert!(target.join("debug/deps/current-0123").exists());
+        assert_eq!(tree_size(target), budget);
+    }
+
+    #[test]
+    fn eviction_accounting_deduplicates_hard_links_while_counting_incremental_bytes() {
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let target = target.path();
+        host(target, "oldest", 2 * MIB as usize);
+        write(
+            &target.join(format!(
+                "debug/incremental/oldest-{INCREMENTAL_ID}/s-1/dep-graph.bin"
+            )),
+            MIB as usize,
+        );
+        host(target, "older", MIB as usize);
+        host(target, "current", 2 * MIB as usize);
+
+        assert_eq!(
+            paths_size(&host_artifacts(target, "oldest")),
+            3 * MIB + 30,
+            "hard-linked binary counts once while incremental state counts in full"
+        );
+
+        drop(lease(target, manifests.path(), "oldest", 300));
+        drop(lease(target, manifests.path(), "older", 200));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 2 * MIB + MIB / 2);
+
+        assert!(!target.join("debug/deps/oldest-0123").exists());
+        assert!(
+            !target.join("debug/deps/older-0123").exists(),
+            "avoiding hard-link double counting ensures older is also evicted"
+        );
+        assert!(target.join("debug/deps/current-0123").exists());
+        assert_eq!(tree_size(target), 2 * MIB + 30);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_leaves_symlinked_directories_and_external_targets_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let target = tempfile::tempdir().unwrap();
+        let manifests = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = target.path();
+        let outside = outside.path();
+
+        host(target, "oldest", 1024);
+        let real_second_inc = target.join("debug/incremental/oldest-1k9p3m7x2q8z0");
+        write(&real_second_inc.join("s-1/query"), 32);
+
+        let linked_crate_target = outside.join("linked-crate/s-1/query");
+        let linked_inc_target = outside.join(format!(
+            "linked-incremental/oldest-{INCREMENTAL_ID}/s-1/query"
+        ));
+        let linked_build_target = outside.join("linked-build/oldest-0123/output");
+        let linked_deps_target = outside.join("linked-deps/oldest-0123");
+        let linked_fp_target = outside.join("linked-fingerprint/oldest-0123/bin-oldest");
+        let linked_profile_fp = outside.join("linked-profile/.fingerprint/oldest-0123/bin-oldest");
+        let linked_profile_deps = outside.join("linked-profile/deps/oldest-0123");
+        let linked_profile_inc = outside.join(format!(
+            "linked-profile/incremental/oldest-{INCREMENTAL_ID}/s-1/query"
+        ));
+        let linked_build_unit_target = outside.join("linked-build-unit/output");
+
+        for file in [
+            &linked_crate_target,
+            &linked_inc_target,
+            &linked_build_target,
+            &linked_deps_target,
+            &linked_fp_target,
+            &linked_profile_fp,
+            &linked_profile_deps,
+            &linked_profile_inc,
+            &linked_build_unit_target,
+        ] {
+            write(file, 32);
+        }
+
+        let linked_crate = target.join("debug/incremental/oldest-000000000abcd");
+        symlink(outside.join("linked-crate"), &linked_crate).unwrap();
+
+        std::fs::create_dir_all(target.join("debug/build")).unwrap();
+        let linked_build_unit = target.join("debug/build/oldest-beef");
+        symlink(outside.join("linked-build-unit"), &linked_build_unit).unwrap();
+
+        std::fs::create_dir_all(target.join("release/.fingerprint")).unwrap();
+        let linked_inc = target.join("release/incremental");
+        let linked_build = target.join("release/build");
+        let linked_deps = target.join("release/deps");
+        symlink(outside.join("linked-incremental"), &linked_inc).unwrap();
+        symlink(outside.join("linked-build"), &linked_build).unwrap();
+        symlink(outside.join("linked-deps"), &linked_deps).unwrap();
+
+        let linked_fp_profile_inc = target.join(format!(
+            "linked-fp/incremental/oldest-{INCREMENTAL_ID}/s-1/query"
+        ));
+        write(&linked_fp_profile_inc, 32);
+        let linked_fp = target.join("linked-fp/.fingerprint");
+        symlink(outside.join("linked-fingerprint"), &linked_fp).unwrap();
+
+        let linked_profile = target.join("linked-profile");
+        symlink(outside.join("linked-profile"), &linked_profile).unwrap();
+
+        drop(lease(target, manifests.path(), "oldest", 300));
+        let _current = lease(target, manifests.path(), "current", 0);
+
+        evict_rules_target(target, 0);
+
+        assert!(!target.join("debug/deps/oldest-0123").exists());
+        assert!(
+            !target
+                .join(format!("debug/incremental/oldest-{INCREMENTAL_ID}"))
+                .exists()
+        );
+        assert!(!real_second_inc.exists());
+
+        for link in [
+            &linked_crate,
+            &linked_build_unit,
+            &linked_inc,
+            &linked_build,
+            &linked_deps,
+            &linked_fp,
+            &linked_profile,
+        ] {
+            assert!(
+                std::fs::symlink_metadata(link).is_ok_and(|metadata| metadata.is_symlink()),
+                "symlink {} must remain untouched",
+                link.display()
+            );
+        }
+        for file in [
+            &linked_crate_target,
+            &linked_inc_target,
+            &linked_build_target,
+            &linked_deps_target,
+            &linked_fp_target,
+            &linked_profile_fp,
+            &linked_profile_deps,
+            &linked_profile_inc,
+            &linked_build_unit_target,
+            &linked_fp_profile_inc,
+        ] {
+            assert!(
+                file.exists(),
+                "external or symlink-gated target {} must remain untouched",
+                file.display()
+            );
+        }
     }
 
     #[test]

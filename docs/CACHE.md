@@ -16,23 +16,51 @@ analysis state and build directories in the checkout. The checkout layout is:
   review/             ephemeral `polint review` changesets   [scratch]
 ```
 
-Source-validated data is re-validated against current sources on every read;
+Source-validated analysis data is re-validated against current sources on every
+read (the rule-timing records kept alongside memos in `analysis/` are scheduling
+hints with their own key contract, not source-validated analysis outputs);
 compiler output is Cargo's to judge; scratch is rebuilt from the current inputs.
 CI has to key those roles differently: see the
 [GitHub Action guide](GITHUB-ACTION.md).
 
 `--no-cache` disables analysis/fact cache reads and writes for that run. It does
 not disable the `rules-target` Cargo cache, because rebuilding the local rule
-host on every run is usually wasted work.
-Analysis cache keys include the source path and content, rule/options digest,
-loaded config, requested capability plan, cache format, and polint version.
-If a cache artifact cannot be decoded, polint treats it as a miss.
+host on every run is usually wasted work. If any cache artifact cannot be
+decoded, polint treats it as a miss.
 
-`analysis/` also records how long each rule took on the previous run of the
-same rules, options, and scope, so the next run starts the slowest rules first.
-Those times only decide which rules start first: results and their order never
-depend on them, and without a readable record rules are split across the
-worker threads in the order they are registered.
+Cache keys depend on what each entry actually computes:
+
+- **Go and TS/JS per-file syntax:** normalized relative source path, source
+  content identity, language and parser identity, entry schema, and cache/engine
+  version. The configuration, rule, and analysis-plan slots use fixed
+  syntax-only absence sentinels, so unrelated configuration changes, profile
+  switches, rule or option changes, rule-implementation edits, and
+  capability-plan changes do not invalidate pure syntax entries while the source
+  inputs remain unchanged.
+- **Complete syntax layers:** the selected source file set and its content
+  identities, parser and language parameters (including inferred TS/JS source
+  types), provider and schema identity, and engine/parser identity. Unrelated
+  configuration, rule, and plan changes do not invalidate the layer directly,
+  though a configuration or scope change that alters which files are selected
+  changes the source set and produces a different layer key.
+- **Downstream analysis entries and layers:** the inputs actually consumed by
+  the producing provider, alongside provider, schema, and engine identity.
+  Depending on the provider, those inputs may include upstream output digests,
+  loaded configuration, resolved rules and options, the requested analysis-plan
+  digest (for example, summary closure memos), language lifecycle settings, or
+  tool/resolver inputs; narrower providers such as metrics key only on their
+  consumed source/function inputs and parameters rather than unrelated
+  configuration or rule digests.
+- **Rule timings (`analysis/`):** configuration and scope digest, selected rules
+  and options digest, timing schema, and cache/engine version. Timing entries do
+  **not** hash source bytes, rule implementation bytes, or the requested
+  capability-plan digest.
+
+`analysis/` records how long each rule took on the previous run of the same
+rules, options, and scope, so the next run starts the slowest rules first. Those
+times only decide which rules start first: results and their order never depend
+on them, and without a readable record rules are split across the worker threads
+in the order they are registered.
 
 Useful commands:
 
@@ -58,18 +86,26 @@ publication, each family independently retains at most **2** finalized entries
 shared across all scan scopes and profiles using the same cache root, evicting
 the oldest recognized entries beyond 2 while leaving temporary, unrecognized,
 and other-family files untouched. Concurrent reads, writes, and evictions are
-coordinated per family, and concurrent races, unreadable entries, or read-only,
-unwritable, or symlinked sidecar cache roots degrade softly to uncached
-execution. `--no-cache` disables sidecar cache reads and writes. `sidecar/` is
-self-bounded rather than a `polint cache clean --category` target; any legacy
-root `sidecar/<key>.ndjson` files from older versions or abandoned `.part`
-files left by forcefully killed runs are not automatically reclaimed and may be
-removed manually while no `polint` process is active.
+coordinated per family. Concurrent races, unreadable entries, or unavailable or
+unwritable storage degrade softly to uncached execution. Sidecar cache reads and
+publication also fall back to uncached execution when path safety checks fail,
+which can include a symlinked cache root; a symlinked `sidecar/` directory or
+language-family directory is rejected. `--no-cache` disables sidecar cache reads
+and writes. `sidecar/` is self-bounded rather than part of the managed category
+list, so `polint cache status`, `polint cache prune`, plain
+`polint cache clean`, and `polint cache clean --category all` all leave
+`sidecar/` untouched. Any legacy root `sidecar/<key>.ndjson` files from older
+versions or abandoned `.part` files left by forcefully killed runs are not
+automatically reclaimed and require manual removal while no `polint` process is
+active.
 
-`polint review` serializes the diff changeset into a unique temporary file
-under `review/` that remains readable across every configured local rule host
-in the run and is automatically unlinked on success and handled error (a
-forcefully killed process can leave a temporary file behind in `review/`).
+`review/` is a managed cache category (`scratch` role) covered by
+`polint cache status`, `clean`, and `prune`. `polint review` serializes the diff
+changeset into a unique temporary file under `review/` that remains readable
+across every configured local rule host in the run and is automatically unlinked
+on success and handled errors (a forcefully killed process can leave a temporary
+file behind in `review/`). `polint review` accepts a symlinked cache root by
+canonicalizing it, while refusing a symlinked `review/` child directory.
 
 ### Shared syntax in Git worktrees
 
@@ -100,11 +136,14 @@ selects local storage. Neither setting moves rule timings, sidecar replies,
 derived layers, semantic state, review files, or Cargo output. `--no-cache`
 bypasses both syntax locations, including shared maintenance.
 
-Shared entries are binary, keyed by source bytes, relative paths, parser and
-engine identity and the applicable analysis inputs. Each complete syntax
-snapshot occupies one file. Different branches can coexist; a miss on one
-branch does not delete another's snapshot. If the snapshot is gone, polint
-can rebuild it from per-file entries and reparse only missing files.
+Shared entries are binary; both shared and checkout-local syntax caches key
+entries by syntax-relevant inputs: source bytes, normalized relative paths,
+language and parser parameters, schema, and parser/engine identity. Unrelated
+repository configuration, rule selections, rule options, and capability plans
+do not directly invalidate pure syntax entries. In the shared store, each
+complete syntax snapshot occupies one file. Different branches can coexist; a
+miss on one branch does not delete another's snapshot. If the snapshot is gone,
+polint can rebuild it from per-file entries and reparse only missing files.
 
 The shared store has a **soft** target of 2,048 MiB across all projects, not
 per worktree. No space is preallocated. Usage is estimated in 4 KiB units
@@ -115,8 +154,10 @@ and entries idle for 14 days plus one hour of grace. Size pressure requests
 an earlier sweep. Above the target, the sweep trims toward 80%, oldest whole
 snapshots first, then oldest individual files. Readers and writers hold shared
 leases; a sweep needs a nonblocking exclusive lease. A busy sweep defers
-maintenance or causes cache misses, never a wait for an eviction. Usage can
-temporarily exceed the target. An oversized entry is not stored.
+maintenance or causes cache misses, never a wait for an eviction. Complete
+snapshots and per-file entries are published independently, so either can
+require reconstruction after contention or eviction. Usage can temporarily
+exceed the target. An oversized entry is not stored.
 
 `polint cache status` reports the shared target, total charged bytes and this
 project's share separately (`shared_syntax` in JSON). The usual category totals,
@@ -134,18 +175,104 @@ directory. Repo-local rule hosts run with Cargo's `release` profile by default;
 set `POLINT_RULES_PROFILE=dev` for faster unoptimized local rule development, or
 to another Cargo profile name to build with `--profile <name>`.
 
-A `dev` rule host is built with small artifacts by default: the rule package
-keeps line tables (`profile.dev.debug = "line-tables-only"`), so a panicking
-rule still reports its file and line and `RUST_BACKTRACE=1` still names every
-frame, while its dependencies, polint among them, carry no debug info and no
-incremental state (`profile.dev.package."*".debug = 0` and
-`profile.dev.package."*".incremental = false`). That makes a host roughly a
-fifth of the size of Cargo's stock `dev` profile and builds it faster. Each
-default applies only while the user has not chosen that key: a `debug` or
-`incremental` setting for the `dev` profile, or for its `"*"` package override,
-in the rule package's or repository's `Cargo.toml`, in any applicable
-`.cargo/config*`, or in a `CARGO_PROFILE_DEV_*` environment variable, wins. The
-defaults polint applies are part of the rule host's build fingerprint.
+Default `release` rule-host builds (when `POLINT_RULES_PROFILE` is unset or
+`release`) receive release incremental defaults as a pair via Cargo `--config`
+flags:
+
+```toml
+[profile.release]
+incremental = true
+
+[profile.release.package."*"]
+incremental = false
+```
+
+Enabling incremental compilation for the local rule package while keeping `"*"`
+dependencies non-incremental speeds up repeated edits to local rules without
+retaining incremental state for dependencies or rebuilding third-party crates
+compiled under plain `--release`. Note that Cargo's `"*"` wildcard excludes
+workspace members, so in a multi-member workspace other workspace crates also
+inherit `profile.release.incremental = true`.
+
+Newly scaffolded standalone packs (`polint new-rule`) emit the same
+`[profile.release]` and `[profile.release.package."*"]` tables into
+`.polint/rules/Cargo.toml` so direct `cargo build --release` and
+`cargo test --release` invocations benefit without manual `--config` flags,
+unless conflicting release incremental settings are already present in Cargo
+configuration or `CARGO_PROFILE_RELEASE_INCREMENTAL` /
+`CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL`. Existing rule packs are
+never rewritten automatically; direct `cargo build --release` or
+`cargo test --release` runs on an existing pack need those manifest tables or
+command-line `--config` overrides to reproduce the same incremental behavior.
+
+Both `dev` rule hosts (when `POLINT_RULES_PROFILE=dev`) and Cargo-built
+extensions receive size-focused `dev` profile defaults via Cargo `--config`
+flags (rule hosts still default to `release`, and extensions pass these flags
+before `--` to `cargo run`):
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+incremental = false
+```
+
+The root package keeps line tables (so a panicking rule or extension still
+reports its file and line and `RUST_BACKTRACE=1` still names every frame) and
+leaves root-package incremental compilation available, while dependencies,
+polint among them, carry no debug info and no incremental state. That makes a
+host roughly a fifth of the size of Cargo's stock `dev` profile and builds it
+faster. Custom Cargo profiles (`POLINT_RULES_PROFILE=<name>`) receive neither
+`dev` nor `release` defaults.
+
+User settings suppress the corresponding defaults:
+
+- For `release` rule hosts, choosing `incremental` anywhere relevant skips the
+  entire injected pair: setting `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`,
+  `CARGO_PROFILE_RELEASE_INCREMENTAL`, or
+  `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_INCREMENTAL`; setting `[build].incremental`
+  in any applicable Cargo config; or setting `incremental` under
+  `[profile.release]` (including `[profile.release.package."*"]`, any specific
+  package override, or `[profile.release.build-override]`) in an applicable
+  Cargo config or governing manifest. Unrelated `[profile.release]` keys such as
+  `debug`, `lto`, `opt-level`, `debug-assertions`, or `overflow-checks` still
+  allow injecting the pair. Generated manifest `[profile.release]` tables are
+  explicit Cargo profile choices on subsequent runs.
+- For `dev` rule hosts and extensions, choosing `debug` for `[profile.dev]` or
+  `[profile.dev.package."*"]` in a discovered manifest or Cargo config, or
+  setting `CARGO_PROFILE_DEV_DEBUG`, suppresses both injected debug defaults;
+  choosing `incremental` for `[profile.dev]` or `[profile.dev.package."*"]`, or
+  setting `CARGO_PROFILE_DEV_INCREMENTAL`, suppresses the injected incremental
+  default.
+- Manifest inspection walks upward from the rule or extension package and stops
+  at the nearest `[workspace]`, or follows an explicit `package.workspace`. A
+  standalone `[workspace]` in the package isolates it from an unrelated outer
+  workspace manifest's profile settings.
+- Cargo configuration discovery (`.cargo/config.toml` and `.cargo/config` in
+  the package directory, from Cargo's working directory through ancestors, and
+  in `$CARGO_HOME` or `~/.cargo`) is separate from manifest workspace discovery.
+  `polint check` spawns Cargo from the repository root, whereas `polint test`
+  spawns Cargo from each fixture's temporary working directory and therefore
+  resolves `.cargo/config*` from that temporary directory and its ancestors.
+- If an existing discovered manifest or Cargo configuration file cannot be read
+  or parsed, or if a Cargo configuration file uses `include` (whose referenced
+  configs are not resolved), polint conservatively omits all injected `dev` and
+  `release` defaults and refuses to reuse a cached rule-host fingerprint.
+- The actual defaults polint injects, along with `CARGO_INCREMENTAL`,
+  `CARGO_BUILD_INCREMENTAL`, and `CARGO_PROFILE_*` environment overrides, are
+  part of the rule host's build fingerprint.
+
+For incremental compilation of eligible path packages, Cargo applies settings in
+this order: `CARGO_INCREMENTAL=0` or `1`, then `CARGO_BUILD_INCREMENTAL`, then
+`[build] incremental` in applicable Cargo configuration, and finally
+profile-specific incremental settings. Rule-host Cargo subprocesses inherit the
+invoking environment (including `CARGO_BUILD_INCREMENTAL`), whereas extension
+subprocesses clear the environment and pass only an explicit allowlist that
+forwards `CARGO_INCREMENTAL`, `CARGO_PROFILE_DEV_DEBUG`, and
+`CARGO_PROFILE_DEV_INCREMENTAL` (and does not forward
+`CARGO_BUILD_INCREMENTAL`).
 
 ### Disk budget
 
@@ -192,15 +319,22 @@ Windows. `off`, `disabled`, or `none` turns sharing off; so does any value that
 is not an absolute path, because a relative one would name a different store
 from every directory.
 
-For packages eligible for sharing, each entry is keyed by the build's
-**complete input surface**: the resolved `rustc` and `cargo`, the toolchain
-override, the compiler-flag environment variables, the cargo profile, the OS
-and architecture, the repository's
-`Cargo.toml`/`Cargo.lock`/`rust-toolchain*`, every applicable ancestor and Cargo
-home `.cargo/config*`, the rule package's manifests and lockfile, and the content
-of every file in the package, Rust sources, `build.rs`, and data consumed by
-`include_bytes!` or a build script. The fingerprint also records whether the
-package tripped the checkout-path gate described below. Everything is hashed
+For packages eligible for sharing, each entry is keyed by a deterministic build
+fingerprint over its recorded build inputs: the polint version, the resolved
+`rustc` and `cargo`, any toolchain override, the Cargo profile and any injected
+`dev` profile defaults, selected compiler-flag and profile/target environment
+variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`,
+`CARGO_BUILD_TARGET`, `CARGO_INCREMENTAL`, `RUSTC`, `RUSTC_BOOTSTRAP`,
+`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, and `CARGO_PROFILE_*` /
+`CARGO_TARGET_*` excluding `CARGO_TARGET_DIR` — not every Cargo environment
+variable, so settings such as `CARGO_BUILD_INCREMENTAL` are not explicitly
+hashed), the OS and architecture, the repository's
+`Cargo.toml`/`Cargo.lock`/`rust-toolchain*`, every applicable package, ancestor,
+and Cargo-home `.cargo/config*`, ancestor and package manifests and lockfiles,
+declared binary target names, and the content of every file in the package,
+including Rust sources, `build.rs`, and data consumed by `include_bytes!` or a
+build script. The fingerprint also records whether the package tripped the
+checkout-path gate described below. Everything is hashed
 from bytes, never modification times. A restored binary is re-hashed against
 the length and digest the entry recorded before it is moved into place and run,
 and any failure, a missing entry, an unreadable one, a corrupt blob, is a miss

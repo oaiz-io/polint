@@ -1292,6 +1292,89 @@ impl VerifiedDir {
         }
     }
 
+    /// Returns `true` only when `file_name` in this pinned directory resolves
+    /// without following symlinks to the same regular file inode as `file`.
+    pub(crate) fn child_file_matches(&self, file_name: &str, file: &fs::File) -> bool {
+        if validate_direct_child_name(file_name).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, fstat, statat};
+
+            let Ok(file_stat) = fstat(file) else {
+                return false;
+            };
+            if FileType::from_raw_mode(file_stat.st_mode) != FileType::RegularFile {
+                return false;
+            }
+            let Ok(child_stat) = statat(&self.dir, file_name, AtFlags::SYMLINK_NOFOLLOW) else {
+                return false;
+            };
+            FileType::from_raw_mode(child_stat.st_mode) == FileType::RegularFile
+                && child_stat.st_dev == file_stat.st_dev
+                && child_stat.st_ino == file_stat.st_ino
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            false
+        }
+    }
+
+    /// Returns `true` only when this pinned directory contains `expected_name`
+    /// as its sole direct entry (ignoring `.` and `..`) and that entry is a
+    /// regular file. Stops immediately on any unexpected entry, non-UTF-8 name,
+    /// non-regular entry, or enumeration error.
+    pub(crate) fn contains_only_entry(&self, expected_name: &str) -> bool {
+        if validate_direct_child_name(expected_name).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+            // `Dir::read_from` opens an independent directory description via
+            // `openat(&self.dir, ".", ...)` so `self.dir` is never exhausted.
+            let Ok(entries) = Dir::read_from(&self.dir) else {
+                return false;
+            };
+            let mut saw_expected = false;
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return false;
+                };
+                let Ok(name) = entry.file_name().to_str() else {
+                    return false;
+                };
+                if name == "." || name == ".." {
+                    continue;
+                }
+                if name != expected_name || saw_expected {
+                    return false;
+                }
+                let is_regular = match entry.file_type() {
+                    FileType::RegularFile => true,
+                    FileType::Unknown => {
+                        statat(&self.dir, expected_name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                            |stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+                        )
+                    }
+                    _ => false,
+                };
+                if !is_regular {
+                    return false;
+                }
+                saw_expected = true;
+            }
+            saw_expected
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn open_child_dir(&self, dir_name: &str) -> Result<Option<Self>, RepoFileReadError> {
         validate_direct_child_name(dir_name)?;
         #[cfg(unix)]
@@ -1374,25 +1457,26 @@ impl VerifiedDir {
         {
             use rustix::fs::{Mode, OFlags};
 
-            let fd = rustix::fs::openat(
-                &self.dir,
-                file_name,
-                OFlags::RDWR
-                    | OFlags::APPEND
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC
-                    | OFlags::NONBLOCK,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|error| {
-                if error == rustix::io::Errno::LOOP {
-                    RepoFileReadError::EscapesRepo
-                } else {
-                    RepoFileReadError::Write
+            let flags = OFlags::RDWR
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK;
+            // Concurrent `openat(..., O_CREAT)` calls on APFS can transiently
+            // return `ENOENT` to losing racers; retry briefly while still
+            // failing immediately on symlink (`ELOOP`) or other errors.
+            for attempt in 0..4 {
+                match rustix::fs::openat(&self.dir, file_name, flags, Mode::RUSR | Mode::WUSR) {
+                    Ok(fd) => return Ok(fs::File::from(fd)),
+                    Err(error) if error == rustix::io::Errno::NOENT && attempt + 1 < 4 => continue,
+                    Err(error) if error == rustix::io::Errno::LOOP => {
+                        return Err(RepoFileReadError::EscapesRepo);
+                    }
+                    Err(_) => return Err(RepoFileReadError::Write),
                 }
-            })?;
-            Ok(fs::File::from(fd))
+            }
+            Err(RepoFileReadError::Write)
         }
         #[cfg(not(unix))]
         {
@@ -2585,5 +2669,77 @@ mod tests {
         .expect_err("file ancestor should be rejected");
 
         assert!(matches!(error, RepoFileReadError::NotDirectory));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_dir_contains_only_entry_and_child_file_matches() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir_path = temp.path().join("store");
+        std::fs::create_dir(&dir_path).expect("create dir");
+        let verified = VerifiedDir::open_existing(&dir_path, None)
+            .expect("open verified dir")
+            .expect("dir exists");
+
+        // Empty directory does not contain the expected entry.
+        assert!(!verified.contains_only_entry("gate"));
+        for invalid in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(!verified.contains_only_entry(invalid));
+        }
+
+        // Single regular file matches repeatedly without exhausting the directory fd.
+        let gate_file = verified
+            .open_private_append_file("gate")
+            .expect("open gate");
+        assert!(verified.contains_only_entry("gate"));
+        assert!(verified.contains_only_entry("gate"));
+        assert!(verified.child_file_matches("gate", &gate_file));
+
+        // A different file handle fails identity verification.
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"other").expect("write outside");
+        let outside_file = std::fs::File::open(&outside).expect("open outside");
+        assert!(!verified.child_file_matches("gate", &outside_file));
+
+        // Any extra regular file, directory, or symlink causes immediate rejection.
+        let extra_file = dir_path.join("extra");
+        std::fs::write(&extra_file, b"x").expect("write extra");
+        assert!(!verified.contains_only_entry("gate"));
+        std::fs::remove_file(&extra_file).expect("remove extra");
+        assert!(verified.contains_only_entry("gate"));
+
+        let extra_dir = dir_path.join("family");
+        std::fs::create_dir(&extra_dir).expect("create family dir");
+        assert!(!verified.contains_only_entry("gate"));
+        std::fs::remove_dir(&extra_dir).expect("remove family dir");
+        assert!(verified.contains_only_entry("gate"));
+
+        let extra_link = dir_path.join("link");
+        std::os::unix::fs::symlink(&outside, &extra_link).expect("create symlink");
+        assert!(!verified.contains_only_entry("gate"));
+        std::fs::remove_file(&extra_link).expect("remove symlink");
+        assert!(verified.contains_only_entry("gate"));
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = dir_path.join(OsStr::from_bytes(b"bad-\xff-name"));
+            std::fs::write(&non_utf8, b"x").expect("write non-utf8 file");
+            assert!(!verified.contains_only_entry("gate"));
+            std::fs::remove_file(&non_utf8).expect("remove non-utf8 file");
+            assert!(verified.contains_only_entry("gate"));
+        }
+
+        // Replacing `gate` with a symlink or directory is rejected.
+        std::fs::remove_file(dir_path.join("gate")).expect("remove gate");
+        std::os::unix::fs::symlink(&outside, dir_path.join("gate")).expect("symlink gate");
+        assert!(!verified.contains_only_entry("gate"));
+        assert!(!verified.child_file_matches("gate", &outside_file));
+        assert!(!verified.child_file_matches("gate", &gate_file));
+        std::fs::remove_file(dir_path.join("gate")).expect("remove symlink gate");
+
+        std::fs::create_dir(dir_path.join("gate")).expect("dir gate");
+        assert!(!verified.contains_only_entry("gate"));
+        assert!(!verified.child_file_matches("gate", &gate_file));
     }
 }

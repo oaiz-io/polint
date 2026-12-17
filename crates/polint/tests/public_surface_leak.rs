@@ -440,6 +440,7 @@ fn probe_crate_compiles_against_prelude_only() {
     // workspace lock.)
     let output = Command::new(env!("CARGO"))
         .env("CARGO_TARGET_DIR", probe_target_dir())
+        .env("CARGO_INCREMENTAL", "0")
         .args([
             "build",
             "--manifest-path",

@@ -2185,3 +2185,585 @@ const PARITY_NON_EMPTY: &[(&str, &str)] = &[
     ("parity/DataFlow", "forbidden"),
     ("parity/DataFlow", "flows_request"),
 ];
+
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+const DEMAND_PACK_RULES_RS: &str = r#"use std::process::ExitCode;
+
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "demand/source-only",
+    description = "Inspect source files without syntax parsers",
+    severity = "info"
+)]
+fn demand_source_only(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+    let mut paths: Vec<&str> = files.iter().map(|file| file.relative_path.as_str()).collect();
+    paths.sort();
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            "<workspace>",
+            DiagnosticRange::point(1, 1),
+            format!("source count: {}", paths.len()),
+        )
+        .with_evidence("paths", paths.join(",")),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/review-source",
+    description = "Inspect source and changed files in review",
+    severity = "info",
+    kind = "review"
+)]
+fn demand_review_source(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    changes: ChangedFiles<'_>,
+) -> RuleResult {
+    let Some(first) = changes.iter().next() else {
+        return Ok(());
+    };
+    let line = first.lines().first().map(|(start, _)| *start).unwrap_or(1).max(1);
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            first.path(),
+            DiagnosticRange::point(line, 1),
+            "review source probe",
+        )
+        .with_evidence("source_count", files.iter().count().to_string())
+        .with_evidence("changed_count", changes.iter().count().to_string()),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/review-changed-only",
+    description = "Inspect changed files only in review",
+    severity = "info",
+    kind = "review"
+)]
+fn demand_review_changed_only(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {
+    let Some(first) = changes.iter().next() else {
+        return Ok(());
+    };
+    let line = first.lines().first().map(|(start, _)| *start).unwrap_or(1).max(1);
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            first.path(),
+            DiagnosticRange::point(line, 1),
+            "review changed probe",
+        )
+        .with_evidence("changed_count", changes.iter().count().to_string()),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/go-only",
+    description = "Inspect Go packages and type declarations",
+    severity = "info"
+)]
+fn demand_go_only(
+    ctx: &mut RuleCtx<'_>,
+    packages: Packages<'_>,
+    decls: GoTypeDecls<'_>,
+) -> RuleResult {
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            "<workspace>",
+            DiagnosticRange::point(1, 1),
+            "go syntax probe",
+        )
+        .with_evidence("packages", packages.iter().count().to_string())
+        .with_evidence("go_type_decls", decls.iter().count().to_string()),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/ts-only",
+    description = "Inspect TS classes and components",
+    severity = "info"
+)]
+fn demand_ts_only(
+    ctx: &mut RuleCtx<'_>,
+    classes: TsClasses<'_>,
+    components: TsComponents<'_>,
+) -> RuleResult {
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            "<workspace>",
+            DiagnosticRange::point(1, 1),
+            "ts syntax probe",
+        )
+        .with_evidence("ts_classes", classes.iter().count().to_string())
+        .with_evidence("ts_components", components.iter().count().to_string()),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/combined",
+    description = "Combine source, imports, and file metrics",
+    severity = "info"
+)]
+fn demand_combined(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    imports: Imports<'_>,
+    metrics: FileMetrics<'_>,
+) -> RuleResult {
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            "<workspace>",
+            DiagnosticRange::point(1, 1),
+            "combined probe",
+        )
+        .with_evidence("files", files.iter().count().to_string())
+        .with_evidence("imports", imports.iter().count().to_string())
+        .with_evidence("metrics", metrics.iter().count().to_string()),
+    );
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/blocked-hard",
+    description = "Request an unsupported hard capability alongside calls",
+    severity = "info"
+)]
+fn demand_blocked_hard(ctx: &mut RuleCtx<'_>, _cfg: Cfg<'_>, _calls: Calls<'_>) -> RuleResult {
+    ctx.report(Diagnostic::info(
+        ctx.rule_id(),
+        "<workspace>",
+        DiagnosticRange::point(1, 1),
+        "must never execute",
+    ));
+    Ok(())
+}
+
+#[polint::rule(
+    id = "demand/go-types",
+    description = "Request Go semantic types",
+    severity = "info"
+)]
+fn demand_go_types(ctx: &mut RuleCtx<'_>, types: GoTypes<'_>) -> RuleResult {
+    ctx.report(
+        Diagnostic::info(
+            ctx.rule_id(),
+            "<workspace>",
+            DiagnosticRange::point(1, 1),
+            "go types probe",
+        )
+        .with_evidence("fields", types.fields().count().to_string()),
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![
+        demand_source_only(),
+        demand_review_source(),
+        demand_review_changed_only(),
+        demand_go_only(),
+        demand_ts_only(),
+        demand_combined(),
+        demand_blocked_hard(),
+        demand_go_types(),
+    ])
+}
+"#;
+
+/// Verifies view-exact provider scheduling through a generated external rule
+/// pack in both thin-SDK and embedded modes: source-only and review rules write
+/// zero syntax cache entries and emit no unrelated parser diagnostics; Go-only
+/// and TS-only views run only their own language parser; blocked hard
+/// capabilities neither execute nor pull deep providers; missing Go setup
+/// preserves capability diagnostics; forced validation and empty workspaces
+/// match identically across both execution modes.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn demand_scheduled_external_pack_thin_and_embedded_parity_and_cache_isolation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("repo");
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["**/*.go", "**/*.ts", "**/*.tsx"]
+exclude = []
+
+[rules]
+paths = [".polint/rules"]
+
+[profiles.source_and_blocked]
+rules = ["demand/source-only", "demand/blocked-hard"]
+
+[profiles.empty_scope]
+rules = ["demand/source-only"]
+"#,
+    );
+    write_file(&root.join(".gitignore"), ".polint/rules/\n");
+    write_file(
+        &root.join("src/good.go"),
+        "package demo\n\nimport \"fmt\"\n\ntype Widget struct{ Name string }\n\nfunc Run() {\n\tfmt.Println(\"ok\")\n}\n",
+    );
+    write_file(
+        &root.join("src/broken.go"),
+        "package demo\nfunc broken( {\n",
+    );
+    write_file(
+        &root.join("src/good.tsx"),
+        "import './other';\nexport class Box {}\nexport function Card() { return <div data-id=\"1\" />; }\n",
+    );
+    write_file(&root.join("src/broken.ts"), "export function broken( {\n");
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        DEMAND_PACK_RULES_RS,
+    );
+
+    let git = review_git_available();
+    let mut base = String::new();
+    if git {
+        review_git_init_identity(&root);
+        base = review_git_commit_all(&root, "base");
+        write_file(
+            &root.join("src/good.go"),
+            "package demo\n\nimport \"fmt\"\n\ntype Widget struct{ Name string }\n\nfunc Run() {\n\tfmt.Println(\"changed\")\n}\n",
+        );
+        review_git_commit_all(&root, "change");
+    }
+
+    let empty_root = temp.path().join("empty-repo");
+    write_file(
+        &empty_root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["**/*.go", "**/*.ts", "**/*.tsx"]
+exclude = []
+
+[rules]
+paths = [".polint/rules"]
+"#,
+    );
+    write_file(
+        &empty_root.join(".polint/rules/src/main.rs"),
+        DEMAND_PACK_RULES_RS,
+    );
+
+    let mut outputs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    for (mode, features) in PARITY_MODES {
+        write_parity_manifest(&root, mode, features);
+        write_parity_manifest(&empty_root, mode, features);
+        let runs = outputs.entry(mode).or_default();
+
+        let analysis_non_timing_records = |cache_dir: &Path| -> Vec<String> {
+            fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        collect(root, &path, out);
+                    } else if path.is_file() {
+                        let is_rule_timings = fs::read_to_string(&path)
+                            .map(|body| body.contains("\"rule-timings-v1\""))
+                            .unwrap_or(false);
+                        if !is_rule_timings {
+                            let rel = path
+                                .strip_prefix(root)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            out.push(rel);
+                        }
+                    }
+                }
+            }
+            let analysis = cache_dir.join("analysis");
+            let mut out = Vec::new();
+            collect(&analysis, &analysis, &mut out);
+            out.sort();
+            out
+        };
+
+        let run_with_cache = |dir: &Path,
+                              label: &str,
+                              args: &[&str],
+                              validate_facts: bool|
+         -> (String, Vec<String>) {
+            let cache_dir = temp.path().join(format!("cache-{mode}-{label}"));
+            let mut cmd = polint_cmd();
+            cmd.current_dir(dir)
+                .env("POLINT_CACHE_DIR", &cache_dir)
+                .args(args);
+            if validate_facts {
+                cmd.env("POLINT_VALIDATE_FACTS", "1");
+            }
+            let out = stdout_text(cmd.assert().success());
+            let records = analysis_non_timing_records(&cache_dir);
+            (out, records)
+        };
+
+        let (source_out, source_cache) = run_with_cache(
+            &root,
+            "source",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/source-only",
+            ],
+            false,
+        );
+        assert!(
+            source_cache.is_empty(),
+            "{mode}: source-only check must write zero syntax/layer cache records, found: {source_cache:?}"
+        );
+        let source_json: serde_json::Value = serde_json::from_str(&source_out).unwrap();
+        assert_eq!(
+            diagnostics_for_rule(&source_json, "demand/source-only").len(),
+            1
+        );
+        assert!(diagnostics_for_rule(&source_json, "parser/go").is_empty());
+        assert!(diagnostics_for_rule(&source_json, "parser/ts").is_empty());
+
+        let (source_validated, _) = run_with_cache(
+            &root,
+            "source-validated",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/source-only",
+            ],
+            true,
+        );
+        assert_eq!(
+            source_validated, source_out,
+            "{mode}: forced validation must match normal source-only JSON output"
+        );
+
+        let (blocked_out, blocked_cache) = run_with_cache(
+            &root,
+            "source-and-blocked",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--profile",
+                "source_and_blocked",
+            ],
+            false,
+        );
+        assert!(
+            blocked_cache.is_empty(),
+            "{mode}: unsupported hard sibling must not write syntax/layer cache records, found: {blocked_cache:?}"
+        );
+        let blocked_json: serde_json::Value = serde_json::from_str(&blocked_out).unwrap();
+        assert_eq!(
+            diagnostics_for_rule(&blocked_json, "demand/source-only").len(),
+            1
+        );
+        assert!(diagnostics_for_rule(&blocked_json, "demand/blocked-hard").is_empty());
+        assert!(
+            diagnostics_for_rule(&blocked_json, "polint/capability")
+                .into_iter()
+                .any(|diag| diagnostic_has_evidence(diag, "rule", "demand/blocked-hard"))
+        );
+        assert!(diagnostics_for_rule(&blocked_json, "parser/go").is_empty());
+        assert!(diagnostics_for_rule(&blocked_json, "parser/ts").is_empty());
+
+        let (go_out, go_cache) = run_with_cache(
+            &root,
+            "go-only",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/go-only",
+            ],
+            false,
+        );
+        assert!(
+            !go_cache.is_empty(),
+            "{mode}: go-only check should populate Go syntax cache records"
+        );
+        let go_json: serde_json::Value = serde_json::from_str(&go_out).unwrap();
+        assert_eq!(diagnostics_for_rule(&go_json, "demand/go-only").len(), 1);
+        assert!(!diagnostics_for_rule(&go_json, "parser/go").is_empty());
+        assert!(diagnostics_for_rule(&go_json, "parser/ts").is_empty());
+
+        let (ts_out, ts_cache) = run_with_cache(
+            &root,
+            "ts-only",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/ts-only",
+            ],
+            false,
+        );
+        assert!(
+            !ts_cache.is_empty(),
+            "{mode}: ts-only check should populate TS syntax cache records"
+        );
+        let ts_json: serde_json::Value = serde_json::from_str(&ts_out).unwrap();
+        assert_eq!(diagnostics_for_rule(&ts_json, "demand/ts-only").len(), 1);
+        assert!(diagnostics_for_rule(&ts_json, "parser/go").is_empty());
+        assert!(!diagnostics_for_rule(&ts_json, "parser/ts").is_empty());
+
+        let (combined_out, _) = run_with_cache(
+            &root,
+            "combined",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/combined",
+            ],
+            false,
+        );
+        let combined_json: serde_json::Value = serde_json::from_str(&combined_out).unwrap();
+        assert_eq!(
+            diagnostics_for_rule(&combined_json, "demand/combined").len(),
+            1
+        );
+        assert!(!diagnostics_for_rule(&combined_json, "parser/go").is_empty());
+        assert!(!diagnostics_for_rule(&combined_json, "parser/ts").is_empty());
+
+        let (combined_validated, _) = run_with_cache(
+            &root,
+            "combined-validated",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/combined",
+            ],
+            true,
+        );
+        assert_eq!(
+            combined_validated, combined_out,
+            "{mode}: forced validation must match normal combined JSON output"
+        );
+
+        let (missing_setup_out, _) = run_with_cache(
+            &root,
+            "go-types-missing-setup",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/go-types",
+            ],
+            false,
+        );
+        let missing_setup_json: serde_json::Value =
+            serde_json::from_str(&missing_setup_out).unwrap();
+        assert!(diagnostics_for_rule(&missing_setup_json, "demand/go-types").is_empty());
+        assert!(
+            diagnostics_for_rule(&missing_setup_json, "polint/capability")
+                .into_iter()
+                .any(|diag| diagnostic_has_evidence(diag, "rule", "demand/go-types")),
+            "{mode}: missing go.mod setup must produce polint/capability diagnostic: {missing_setup_json:#}"
+        );
+
+        let (empty_out, empty_cache) = run_with_cache(
+            &empty_root,
+            "empty-workspace",
+            &[
+                "check",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+                "--only-rule",
+                "demand/source-only",
+            ],
+            false,
+        );
+        assert!(
+            empty_cache.is_empty(),
+            "{mode}: empty workspace must write zero syntax/layer cache records, found: {empty_cache:?}"
+        );
+
+        runs.insert("source".to_string(), source_out);
+        runs.insert("source-and-blocked".to_string(), blocked_out);
+        runs.insert("go-only".to_string(), go_out);
+        runs.insert("ts-only".to_string(), ts_out);
+        runs.insert("combined".to_string(), combined_out);
+        runs.insert("missing-setup".to_string(), missing_setup_out);
+        runs.insert("empty-workspace".to_string(), empty_out);
+
+        if git {
+            for (label, rule) in [
+                ("review-source", "demand/review-source"),
+                ("review-changed-only", "demand/review-changed-only"),
+            ] {
+                let (review_out, review_cache) = run_with_cache(
+                    &root,
+                    label,
+                    &[
+                        "review",
+                        &base,
+                        "--format",
+                        "json",
+                        "--fail-on",
+                        "none",
+                        "--only-rule",
+                        rule,
+                    ],
+                    false,
+                );
+                assert!(
+                    review_cache.is_empty(),
+                    "{mode}: {label} must write zero syntax/layer cache records, found: {review_cache:?}"
+                );
+                let review_json: serde_json::Value = serde_json::from_str(&review_out).unwrap();
+                assert_eq!(diagnostics_for_rule(&review_json, rule).len(), 1);
+                assert!(diagnostics_for_rule(&review_json, "parser/go").is_empty());
+                assert!(diagnostics_for_rule(&review_json, "parser/ts").is_empty());
+                runs.insert(label.to_string(), review_out);
+            }
+        }
+    }
+
+    let mismatches = parity_mismatches(&outputs["thin"], &outputs["embedded"]);
+    assert!(
+        mismatches.is_empty(),
+        "thin and embedded demand-scheduled outputs diverged:\n{}",
+        mismatches.join("\n\n")
+    );
+}

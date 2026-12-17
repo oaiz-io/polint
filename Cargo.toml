@@ -24,6 +24,7 @@ members = [
     "examples/ts-no-raw-api-calls/.polint/rules",
     "tests/js-analysis-bench/rule-pack",
 ]
+default-members = ["crates/polint", "crates/polint-macros"]
 # The public-surface leak probe is compiled separately from the workspace.
 # Keep the leak-gate probe OUT of normal workspace builds, lints, and tests; it
 # is compiled in isolation only by crates/polint/tests/public_surface_leak.rs.
@@ -36,7 +37,7 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/oaiz-io/polint"
 rust-version = "1.95"
-version = "0.6.1"
+version = "0.6.2"
 description = "polint workspace crate: multi-language repo-local static analysis (Go and TypeScript/JavaScript today)"
 
 [workspace.dependencies]
@@ -86,7 +87,7 @@ windows-sys = "0.61.2"
 
 
 # Rule packs and tooling depend on the unified `polint` crate (path + version for publish).
-polint = { path = "crates/polint", version = "0.6.1", default-features = false }
+polint = { path = "crates/polint", version = "0.6.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -100,11 +101,16 @@ redundant_clone = "warn"
 needless_collect = "warn"
 large_enum_variant = "warn"
 
-# Keep workspace dev builds small and fast: line tables preserve file/line
-# backtraces for workspace crates while stripping full debug info from
-# dependencies.
+# Keep local dev builds fast and compact: disable debug info by default so
+# workspace incremental rebuilds avoid large DWARF tables. Cargo already builds
+# registry and git dependencies non-incrementally; `[profile.dev.package."*"]`
+# extends `incremental = false` to non-member path dependencies (unless
+# overridden by `CARGO_INCREMENTAL=1`). Opt in to file/line backtraces with
+# `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, or disable incremental builds
+# with `CARGO_INCREMENTAL=0` for sccache or disk-constrained worktrees.
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
 
 [profile.dev.package."*"]
 debug = 0
+incremental = false

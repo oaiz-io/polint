@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{CacheStats, Digest, DigestKind, InputSnapshot, PrecisionTier, ProviderTelemetry};
 #[cfg(test)]
 use crate::analysis::summaries::provider::SccClosureDebugSnapshot;
@@ -7,7 +9,9 @@ use crate::analysis_neutral::demand::DemandQueryTrace;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KernelRunReport {
-    pub(crate) input_snapshot: InputSnapshot,
+    /// Computed input snapshot, or `None` when a disposable shallow rule check
+    /// skipped lifecycle probing because no consumer reads input identity.
+    pub(crate) input_snapshot: Option<Arc<InputSnapshot>>,
     /// Sealed provider outcomes are the authoritative execution contract.
     pub(crate) provider_outcomes: Vec<ProviderOutcome>,
     pub(crate) provider_telemetry: Vec<ProviderTelemetry>,
@@ -23,8 +27,25 @@ pub(crate) struct KernelRunReport {
 }
 
 impl KernelRunReport {
+    #[cfg(test)]
     pub(crate) fn new(
         input_snapshot: InputSnapshot,
+        provider_outcomes: Vec<ProviderOutcome>,
+        provider_telemetry: Vec<ProviderTelemetry>,
+        demand_query_trace: DemandQueryTrace,
+        store_status: StoreStatus,
+    ) -> Self {
+        Self::with_optional_input_snapshot(
+            Some(Arc::new(input_snapshot)),
+            provider_outcomes,
+            provider_telemetry,
+            demand_query_trace,
+            store_status,
+        )
+    }
+
+    pub(crate) fn with_optional_input_snapshot(
+        input_snapshot: Option<Arc<InputSnapshot>>,
         provider_outcomes: Vec<ProviderOutcome>,
         provider_telemetry: Vec<ProviderTelemetry>,
         demand_query_trace: DemandQueryTrace,
@@ -56,6 +77,11 @@ impl KernelRunReport {
             #[cfg(test)]
             scc_closure_debug: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_snapshot(&self) -> Option<&InputSnapshot> {
+        self.input_snapshot.as_deref()
     }
 
     #[cfg_attr(
@@ -139,8 +165,15 @@ pub(crate) fn provider_output_digest_from_manifest(
         .collect::<Vec<_>>();
     output_families.sort();
 
-    let mut metadata_fact_summary_parts = summary_parts.to_vec();
-    metadata_fact_summary_parts.sort();
+    let sorted_storage;
+    let metadata_fact_summary_parts: &[String] = if summary_parts.is_sorted() {
+        summary_parts
+    } else {
+        let mut copy = summary_parts.to_vec();
+        copy.sort();
+        sorted_storage = copy;
+        &sorted_storage
+    };
 
     let mut digest_parts = vec![
         format!("provider_id={}", manifest.id),
@@ -150,9 +183,11 @@ pub(crate) fn provider_output_digest_from_manifest(
         format!("precision={precision}"),
     ];
     digest_parts.extend(output_families);
-    digest_parts.extend(metadata_fact_summary_parts);
 
-    let digest_refs = digest_parts.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut digest_refs =
+        Vec::with_capacity(digest_parts.len() + metadata_fact_summary_parts.len());
+    digest_refs.extend(digest_parts.iter().map(String::as_str));
+    digest_refs.extend(metadata_fact_summary_parts.iter().map(String::as_str));
     Digest::from_parts(DigestKind::ProviderOutput, "provider_output", &digest_refs)
 }
 

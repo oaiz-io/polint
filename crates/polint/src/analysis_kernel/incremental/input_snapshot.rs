@@ -23,6 +23,8 @@ pub(crate) fn input_snapshot_from_run_inputs(
     plan_digest: &str,
     provider_manifests: &[ProviderManifest],
 ) -> InputSnapshot {
+    #[cfg(test)]
+    crate::analysis_kernel::record_input_snapshot_build_for_test();
     let mut files = db
         .files()
         .iter()
@@ -350,6 +352,8 @@ fn file_digest_component(
     root: &FsPath,
     candidate_paths: Vec<String>,
 ) -> InputComponent {
+    #[cfg(test)]
+    crate::analysis_kernel::record_lifecycle_probe_for_test();
     let mut paths = candidate_paths;
     paths.sort();
     paths.dedup();
@@ -476,6 +480,8 @@ fn rule_components(rule_digest: &str, plan_digest: &str) -> Vec<InputComponent> 
 }
 
 fn extension_components_from_repo(root: &FsPath) -> Vec<InputComponent> {
+    #[cfg(test)]
+    crate::analysis_kernel::record_lifecycle_probe_for_test();
     let discovered = discover_local_extensions(root);
     if discovered.is_empty() {
         return vec![InputComponent::absent(

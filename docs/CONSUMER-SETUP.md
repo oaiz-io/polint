@@ -356,28 +356,48 @@ is set:
 
 | Path | Role | Contents |
 |------|------|----------|
-| `.polint/cache/analysis` | source-validated | Compact JSON parser/fact artifacts. |
+| `.polint/cache/analysis` | source-validated | Local parser records and JSON memos (alongside rule-timing scheduling hints). |
 | `.polint/cache/layers` | source-validated | Persistent per-layer fact manifests and blobs. |
 | `.polint/cache/derived` | source-validated | Reserved for future project-level derived facts. |
 | `.polint/cache/semantic-store` | source-validated | Durable semantic store, when enabled. |
 | `.polint/cache/rules-target` | compiler-output | Cargo target directory used when `polint check` builds repo-local rule packages. |
 | `.polint/cache/extensions-target` | compiler-output | Cargo target directory used when the extension host builds `.polint/extensions/*`. |
-| `.polint/cache/review` | scratch | Serialized `polint review` changesets, rewritten from the diff being reviewed. |
+| `.polint/cache/review` | scratch | Ephemeral `polint review` changesets, removed automatically on success and handled errors. |
 
 Source-validated directories hold analysis data that polint re-validates against
-current sources on every read. Compiler-output directories hold Cargo builds,
-whose freshness only the compiler can judge. Scratch is rebuilt from the current
-inputs on every run and is worth neither caching nor restoring.
+current sources on every read (the rule-timing records kept alongside memos in
+`analysis/` are scheduling hints with their own key contract, not
+source-validated analysis outputs). Compiler-output directories hold Cargo
+builds, whose freshness only the compiler can judge. Scratch is rebuilt from the
+current inputs on every run and is worth neither caching nor restoring.
 
 `polint cache status` reports the role next to each directory, and every
 directory in this table is a `--category` value for `polint cache clean` and
 `polint cache prune`.
 
-Analysis cache keys include source path and content, loaded config, rule/options
-digest, requested capability plan, cache format, and polint version. Changing
-those inputs produces fresh cache entries instead of reusing stale facts.
-If an individual cache artifact cannot be decoded, polint treats it as a miss
-and removes that artifact.
+Cache keys depend on what each entry computes:
+
+- **Go and TS/JS pure-syntax entries and layers** key on normalized relative
+  source path, source content identity, language and parser identity, schema,
+  and cache/engine version (with complete syntax layers also covering the
+  selected source file set and parser parameters). Unrelated configuration,
+  rule, option, and analysis-plan changes reuse pure syntax entries while the
+  source inputs remain unchanged.
+- **Downstream analysis entries and layers** key on the inputs actually consumed
+  by the producing provider alongside provider, schema, and engine identity:
+  depending on the provider, that includes upstream output digests, loaded
+  `.polint.toml` configuration where folded, resolved rules and options, the
+  requested analysis-plan digest, language lifecycle settings, or tool/resolver
+  inputs (while narrower providers such as metrics key only on their consumed
+  inputs and parameters).
+- **Rule-timing records (`analysis/`)** are scheduling hints keyed by
+  configuration and scope digest, selected rules and options digest, timing
+  schema, and cache/engine version, without hashing source bytes, rule
+  implementation bytes, or the requested capability-plan digest.
+
+If any cache artifact cannot be read or decoded, polint treats it as a cache
+miss. See [CACHE.md](CACHE.md) for the full cache layout, self-bounded sidecar
+output caching, and Git worktree sharing details.
 
 Use `polint cache status` to inspect size and file counts. The JSON form is
 stable enough for scripts and follows

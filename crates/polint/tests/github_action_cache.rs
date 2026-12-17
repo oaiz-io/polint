@@ -400,6 +400,9 @@ mod scripts {
                 "POLINT_RULES_TOOLCHAIN",
                 "RUSTFLAGS",
                 "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_INCREMENTAL",
+                "CARGO_BUILD_INCREMENTAL",
+                "CARGO_PROFILE_RELEASE_INCREMENTAL",
             ] {
                 command.env_remove(key);
             }
@@ -586,14 +589,40 @@ mod scripts {
         for (key, value) in [
             ("RUSTFLAGS", "-C target-cpu=native"),
             ("POLINT_RULES_PROFILE", "dev"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+            ("CARGO_BUILD_INCREMENTAL", "true"),
+            ("CARGO_PROFILE_RELEASE_INCREMENTAL", "false"),
+            ("CARGO_PROFILE_RELEASE_INCREMENTAL", "true"),
         ] {
             let changed = fixture.resolve(&[(key, value)]);
             assert_ne!(
                 changed.get("env-digest").map(String::as_str),
                 Some(env_digest.as_str()),
-                "{key} changes what the compiler emits and must move the key"
+                "{key}={value} changes what the compiler emits and must move the key"
+            );
+            assert_eq!(
+                changed.get("deps-digest"),
+                after_manifest.get("deps-digest"),
+                "{key}={value} must not move the dependency digest"
             );
         }
+
+        let build_inc_false = fixture.resolve(&[("CARGO_BUILD_INCREMENTAL", "false")]);
+        let build_inc_true = fixture.resolve(&[("CARGO_BUILD_INCREMENTAL", "true")]);
+        assert_ne!(
+            build_inc_false.get("env-digest"),
+            build_inc_true.get("env-digest"),
+            "distinct CARGO_BUILD_INCREMENTAL values must partition the build env digest"
+        );
+
+        let release_inc_false = fixture.resolve(&[("CARGO_PROFILE_RELEASE_INCREMENTAL", "false")]);
+        let release_inc_true = fixture.resolve(&[("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")]);
+        assert_ne!(
+            release_inc_false.get("env-digest"),
+            release_inc_true.get("env-digest"),
+            "distinct CARGO_PROFILE_RELEASE_INCREMENTAL values must partition the build env digest"
+        );
 
         // Rule source edits are deliberately absent from the build key: the
         // rule packages are pruned out of every saved entry, so their compiled

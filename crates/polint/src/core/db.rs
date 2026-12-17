@@ -171,6 +171,16 @@ struct FactViewIndexes {
     go_types: OnceLock<GoTypesIndex>,
 }
 
+/// Projected deferred `SourceFile` metadata fields used for fallback source
+/// summary digests without exposing throwaway interned key handles.
+pub(crate) struct DeferredSourceFileMetadataRow {
+    pub(crate) reference: FactRef,
+    pub(crate) stable_key: String,
+    pub(crate) payload_digest: String,
+    pub(crate) precision: FactPrecision,
+    pub(crate) validation: ValidationStatus,
+}
+
 #[derive(Debug)]
 pub struct AnalysisDb {
     pub(crate) files: Vec<SourceFile>,
@@ -756,15 +766,15 @@ impl AnalysisDb {
 
     pub(crate) fn reserve_files(&mut self, additional: usize) {
         self.files.reserve(additional);
+        if self.defer_syntax_metadata {
+            self.deferred_syntax_metadata.reserve(additional);
+        }
     }
 
     pub fn add_file(&mut self, path: PathBuf, relative_path: String, source: String) -> FileId {
-        let interner_handle = self.stable_key_interner();
-        let interner = &interner_handle;
         let language = Language::from_path(&path);
         let content_hash = fingerprint(&[&source]);
         self.push_source_file(
-            interner,
             path,
             relative_path,
             language,
@@ -781,21 +791,11 @@ impl AnalysisDb {
         source: Arc<str>,
         content_hash: String,
     ) -> FileId {
-        let interner_handle = self.stable_key_interner();
-        let interner = &interner_handle;
-        self.push_source_file(
-            interner,
-            path,
-            relative_path,
-            language,
-            source,
-            content_hash,
-        )
+        self.push_source_file(path, relative_path, language, source, content_hash)
     }
 
     fn push_source_file(
         &mut self,
-        interner: &crate::core::StableKeyInterner,
         path: PathBuf,
         relative_path: String,
         language: Language,
@@ -804,7 +804,21 @@ impl AnalysisDb {
     ) -> FileId {
         self.invalidate_fact_view_indexes();
         let id = FileId::from_raw(self.files.len() as u32);
-        let metadata = source_file_metadata(interner, &relative_path, language, &content_hash);
+        if self.defer_syntax_metadata {
+            self.files.push(SourceFile::new(
+                id,
+                path,
+                relative_path,
+                language,
+                source,
+                content_hash,
+            ));
+            self.defer_fact_metadata(FactFamily::SourceFile, u64::from(id.0));
+            return id;
+        }
+        let interner_handle = self.stable_key_interner();
+        let metadata =
+            source_file_metadata(&interner_handle, &relative_path, language, &content_hash);
         self.files.push(SourceFile::new(
             id,
             path,
@@ -818,9 +832,14 @@ impl AnalysisDb {
     }
 
     pub fn push_package(&mut self, mut fact: PackageFact) -> PackageId {
+        fact.id = PackageId::from_raw(self.go_syntax_store().packages().len() as u64);
+        if self.defer_syntax_metadata {
+            let id = self.go_syntax_store_mut().push_package(fact);
+            self.defer_fact_metadata(FactFamily::Package, id.0);
+            return id;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
-        fact.id = PackageId::from_raw(self.go_syntax_store().packages().len() as u64);
         let metadata = self.package_metadata(interner, &fact);
         let id = self.go_syntax_store_mut().push_package(fact);
         self.record_fact_meta(FactFamily::Package, id.0, metadata);
@@ -828,9 +847,14 @@ impl AnalysisDb {
     }
 
     pub fn push_function(&mut self, mut fact: FunctionFact) -> FunctionId {
+        fact.id = FunctionId::from_raw(self.go_syntax_store().functions().len() as u64);
+        if self.defer_syntax_metadata {
+            let id = self.go_syntax_store_mut().push_function(fact);
+            self.defer_fact_metadata(FactFamily::Function, id.0);
+            return id;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
-        fact.id = FunctionId::from_raw(self.go_syntax_store().functions().len() as u64);
         let metadata = self.function_metadata(interner, &fact);
         let id = self.go_syntax_store_mut().push_function(fact);
         self.record_fact_meta(FactFamily::Function, id.0, metadata);
@@ -838,9 +862,14 @@ impl AnalysisDb {
     }
 
     pub fn push_import(&mut self, mut fact: ImportFact) -> ImportId {
+        fact.id = ImportId::from_raw(self.go_syntax_store().imports().len() as u64);
+        if self.defer_syntax_metadata {
+            let id = self.go_syntax_store_mut().push_import(fact);
+            self.defer_fact_metadata(FactFamily::Import, id.0);
+            return id;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
-        fact.id = ImportId::from_raw(self.go_syntax_store().imports().len() as u64);
         let metadata = self.import_metadata(interner, &fact);
         let id = self.go_syntax_store_mut().push_import(fact);
         self.record_fact_meta(FactFamily::Import, id.0, metadata);
@@ -848,9 +877,14 @@ impl AnalysisDb {
     }
 
     pub fn push_branch(&mut self, mut fact: BranchObligation) -> BranchId {
+        fact.id = BranchId::from_raw(self.go_syntax_store().branches().len() as u64);
+        if self.defer_syntax_metadata {
+            let id = self.go_syntax_store_mut().push_branch(fact);
+            self.defer_fact_metadata(FactFamily::BranchObligation, id.0);
+            return id;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
-        fact.id = BranchId::from_raw(self.go_syntax_store().branches().len() as u64);
         let metadata = self.branch_metadata(interner, &fact);
         let id = self.go_syntax_store_mut().push_branch(fact);
         self.record_fact_meta(FactFamily::BranchObligation, id.0, metadata);
@@ -858,6 +892,11 @@ impl AnalysisDb {
     }
 
     pub fn push_test(&mut self, fact: TestFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.go_syntax_store_mut().push_test(fact);
+            self.defer_fact_metadata(FactFamily::Test, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.test_metadata(interner, &fact);
@@ -873,6 +912,11 @@ impl AnalysisDb {
     }
 
     pub fn push_coverage(&mut self, fact: CoverageFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.metrics_store_mut().push_coverage(fact);
+            self.defer_fact_metadata(FactFamily::Coverage, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.coverage_metadata(interner, &fact);
@@ -3297,6 +3341,11 @@ impl AnalysisDb {
     }
 
     pub fn push_ts_component(&mut self, fact: TsComponentFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.ts_syntax_store_mut().push_ts_component(fact);
+            self.defer_fact_metadata(FactFamily::TsComponent, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.ts_component_metadata(interner, &fact);
@@ -3305,6 +3354,11 @@ impl AnalysisDb {
     }
 
     pub fn push_ts_class(&mut self, fact: TsClassFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.ts_syntax_store_mut().push_ts_class(fact);
+            self.defer_fact_metadata(FactFamily::TsClass, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.ts_class_metadata(interner, &fact);
@@ -3313,6 +3367,11 @@ impl AnalysisDb {
     }
 
     pub fn push_string_literal(&mut self, fact: StringLiteralFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.ts_syntax_store_mut().push_string_literal(fact);
+            self.defer_fact_metadata(FactFamily::StringLiteral, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.string_literal_metadata(interner, &fact);
@@ -3321,6 +3380,11 @@ impl AnalysisDb {
     }
 
     pub fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+        if self.defer_syntax_metadata {
+            let run_id = self.ts_syntax_store_mut().push_jsx_attribute(fact);
+            self.defer_fact_metadata(FactFamily::JsxAttribute, run_id);
+            return;
+        }
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
         let metadata = self.jsx_attribute_metadata(interner, &fact);
@@ -4515,6 +4579,15 @@ impl AnalysisDb {
         for reference in deferred {
             let index = usize::try_from(reference.run_id).expect("run ids index their store");
             let metadata = match reference.family {
+                FactFamily::SourceFile => {
+                    let file = &self.files[index];
+                    source_file_metadata(
+                        interner,
+                        &file.relative_path,
+                        file.language,
+                        &file.content_hash,
+                    )
+                }
                 FactFamily::Package => self.package_metadata(interner, &self.packages()[index]),
                 FactFamily::Function => self.function_metadata(interner, &self.functions()[index]),
                 FactFamily::Import => self.import_metadata(interner, &self.imports()[index]),
@@ -4575,6 +4648,42 @@ impl AnalysisDb {
             0
         };
         self.deferred_syntax_metadata.len() + metrics
+    }
+
+    pub(crate) fn has_deferred_source_file_metadata(&self) -> bool {
+        self.deferred_syntax_metadata
+            .iter()
+            .any(|reference| reference.family == FactFamily::SourceFile)
+    }
+
+    /// Projects deferred `SourceFile` metadata rows without mutating this
+    /// database's `FactMetaStore` or `StableKeyInterner`, preserving original
+    /// allocation order for fallback source digests on validated runs without
+    /// exposing throwaway interned key handles.
+    pub(crate) fn deferred_source_file_metadata_rows(&self) -> Vec<DeferredSourceFileMetadataRow> {
+        let interner = StableKeyInterner::default();
+        self.deferred_syntax_metadata
+            .iter()
+            .filter(|reference| reference.family == FactFamily::SourceFile)
+            .map(|&reference| {
+                let index = usize::try_from(reference.run_id).expect("run ids index their store");
+                let file = &self.files[index];
+                let metadata = source_file_metadata(
+                    &interner,
+                    &file.relative_path,
+                    file.language,
+                    &file.content_hash,
+                );
+                let stable_key = interner.resolve(metadata.stable_key).to_string();
+                DeferredSourceFileMetadataRow {
+                    reference,
+                    stable_key,
+                    payload_digest: metadata.payload_digest,
+                    precision: metadata.precision,
+                    validation: metadata.validation,
+                }
+            })
+            .collect()
     }
 
     fn defer_fact_metadata(&mut self, family: FactFamily, run_id: u64) {
@@ -6440,12 +6549,13 @@ const METRIC_FACT_FAMILIES: [FactFamily; 3] = [
     FactFamily::ComplexityMetric,
 ];
 
-/// The families [`AnalysisDb::restore_file_facts`] can restore with deferred
-/// metadata.
+/// The families [`AnalysisDb::push_source_file`] and
+/// [`AnalysisDb::restore_file_facts`] can record with deferred metadata.
 fn is_deferrable_syntax_family(family: FactFamily) -> bool {
     matches!(
         family,
-        FactFamily::Package
+        FactFamily::SourceFile
+            | FactFamily::Package
             | FactFamily::Function
             | FactFamily::Import
             | FactFamily::BranchObligation
@@ -7311,5 +7421,116 @@ mod lazy_index_tests {
                 .collect::<Vec<_>>(),
             vec!["Original", "AddedOnClone"]
         );
+    }
+
+    #[test]
+    fn deferred_source_file_metadata_preserves_ids_counts_and_allocation_order() {
+        let populate = |defer: bool| {
+            let mut db = AnalysisDb::new();
+            if defer {
+                db.defer_syntax_fact_metadata();
+            }
+            db.reserve_files(2);
+            let go_file = db.add_file(
+                PathBuf::from("src/a.go"),
+                "src/a.go".to_string(),
+                "package main\nfunc alpha() {}\n".to_string(),
+            );
+            let ts_file = db.add_file(
+                PathBuf::from("src/b.ts"),
+                "src/b.ts".to_string(),
+                "export function beta() {}\n".to_string(),
+            );
+            db.push_package(PackageFact::new(
+                PackageId::from_raw(0),
+                go_file,
+                "main".to_string(),
+                sample_span(go_file),
+                Language::Go,
+            ));
+            db.push_function(FunctionFact::new(
+                FunctionId::from_raw(0),
+                go_file,
+                "alpha".to_string(),
+                sample_span(go_file),
+                Language::Go,
+                false,
+                false,
+                1,
+                Vec::new(),
+            ));
+            db.push_function(FunctionFact::new(
+                FunctionId::from_raw(0),
+                ts_file,
+                "beta".to_string(),
+                sample_span(ts_file),
+                Language::TypeScript,
+                false,
+                true,
+                1,
+                Vec::new(),
+            ));
+            db.replace_metric_facts(
+                vec![FileMetricFact::new(go_file, Language::Go, 2, 2, 30, 1)],
+                Vec::new(),
+                Vec::new(),
+            );
+            (db, go_file, ts_file)
+        };
+
+        let (eager, eager_go, eager_ts) = populate(false);
+        let (mut deferred, deferred_go, deferred_ts) = populate(true);
+
+        assert_eq!(deferred_go, eager_go);
+        assert_eq!(deferred_ts, eager_ts);
+        assert!(deferred.has_deferred_source_file_metadata());
+        assert_eq!(deferred.fact_meta().row_count(), 0);
+        assert_eq!(
+            deferred.deferred_syntax_metadata_len(),
+            eager.fact_meta().row_count()
+        );
+
+        let deferred_source_rows: Vec<(FactRef, String, String)> = deferred
+            .deferred_source_file_metadata_rows()
+            .into_iter()
+            .map(|row| (row.reference, row.stable_key, row.payload_digest))
+            .collect();
+        let eager_source_rows: Vec<(FactRef, String, String)> = eager
+            .fact_meta()
+            .rows()
+            .filter(|(reference, _)| reference.family == FactFamily::SourceFile)
+            .map(|(reference, meta)| {
+                (
+                    reference,
+                    eager.resolve_stable_key(meta.stable_key).to_string(),
+                    meta.payload_digest.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(deferred_source_rows, eager_source_rows);
+        assert_eq!(
+            deferred.fact_meta().row_count(),
+            0,
+            "projecting deferred source rows must not eagerly mutate fact_meta"
+        );
+
+        deferred.record_deferred_syntax_metadata();
+        assert!(!deferred.has_deferred_source_file_metadata());
+        assert_eq!(deferred.deferred_syntax_metadata_len(), 0);
+
+        let materialize_rows = |db: &AnalysisDb| -> Vec<(FactRef, String, String, &'static str)> {
+            db.fact_meta()
+                .rows()
+                .map(|(reference, meta)| {
+                    (
+                        reference,
+                        db.resolve_stable_key(meta.stable_key).to_string(),
+                        meta.payload_digest.clone(),
+                        meta.producer_id,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(materialize_rows(&deferred), materialize_rows(&eager));
     }
 }

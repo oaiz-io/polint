@@ -9,6 +9,10 @@ debug command.
 
 Current rule-author fact views include:
 
+- `SourceFiles<'_>`
+- `ChangedFiles<'_>` (review rules)
+- `Packages<'_>`
+- `GoTypeDecls<'_>`
 - `Imports<'_>`
 - `ResolvedImports<'_>`
 - `ModuleGraphFacts<'_>`
@@ -28,6 +32,43 @@ Current rule-author fact views include:
 `References<'_>` implies symbol identity internally, so rules that request only
 references still cause polint to derive the `symbols` capability needed to bind
 resolved `ReferenceFact::target` values.
+
+## Provider Scheduling and Parser Diagnostics
+
+polint derives its provider schedule directly from the fact views requested by
+active rules after profile, rule-selection, option, and hard-capability
+filtering:
+
+- `SourceFiles<'_>` and `ChangedFiles<'_>` load source files (and review diff
+  metadata on `polint review`) without running language syntax parsers.
+- Go-specific views (`Packages<'_>`, `GoTypeDecls<'_>`, `GoTests<'_>`,
+  `BranchObligations<'_>`) schedule the Go syntax parser and source loading,
+  without running the TypeScript parser.
+- TypeScript-specific views (`TsComponents<'_>`, `TsClasses<'_>`,
+  `JsxAttributes<'_>`) schedule the TypeScript syntax parser and source loading,
+  without running the Go parser.
+- Cross-language syntax views (`Functions<'_>`, `Imports<'_>`,
+  `StringLiterals<'_>`, `Events<'_>`) and metric views (`FileMetrics<'_>`,
+  `FunctionMetrics<'_>`, `ComplexityMetrics<'_>`) schedule both language syntax
+  parsers (plus the metrics provider for metric views).
+- Deeper semantic, graph, and policy views schedule their full transitive
+  provider dependencies.
+
+Because unused language parsers do not execute, source-only runs (including
+`SourceFiles<'_>`-only and `ChangedFiles<'_>`-only rules) do not emit unrelated
+`parser/go` or `parser/ts` syntax parse diagnostics for malformed files. File
+load errors, oversized-file capability diagnostics, and parse diagnostics for
+every parser actually requested by active rules are preserved. Running
+`polint check` with no rule pack continues to run both language syntax parsers
+so syntax diagnostics remain visible. Conversely, when a rule pack is loaded
+with zero active rules (for example, after profile filtering, `--only-rule`,
+or when every selected rule is blocked by an unsupported hard capability), no
+analysis providers run.
+
+Runtime blockers and `ctx.completeness()` are also evaluated against each
+rule's own requested fact views, so a Go parser failure blocks rules that depend
+on Go syntax without blocking a sibling rule that requests only
+`SourceFiles<'_>`.
 
 ## Policy Query Preview Facts
 

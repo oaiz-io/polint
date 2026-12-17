@@ -40,6 +40,41 @@ make deny            # advisories, licenses, bans
 
 The CLI and library are in `crates/polint`. The published crate is `polint`.
 
+### Workspace selection and dev profile
+
+Bare `cargo check`, `cargo build`, and `cargo test` commands select only the
+default workspace members (`crates/polint` and `crates/polint-macros`). Pass
+`--workspace` (or `-p <crate>`) when building or testing the example rule packs
+under `examples/`, `crates/polint-bench`, `crates/polint-eval`, or
+`tests/js-analysis-bench/rule-pack`. CI, `make lint`, and `make doc` pass
+`--workspace` to check, lint, and document every member. `make test` runs
+tests across `--workspace`, while CI test jobs run `-p polint`.
+
+Local `dev` builds prioritize repeated edits in workspace crates:
+
+- `[profile.dev]` sets `debug = 0` and uses Cargo's default incremental
+  compilation for workspace crates. `RUST_BACKTRACE=1` still prints demangled
+  function names without DWARF tables.
+- `[profile.dev.package."*"]` sets `debug = 0` and `incremental = false`. Cargo
+  already builds registry and git dependencies non-incrementally; this extends
+  that setting to non-member path dependencies so dependencies write no
+  `incremental/` state (setting `CARGO_INCREMENTAL=1` overrides it).
+
+Workspace incremental artifacts live in `target/debug/incremental` and can use
+several gigabytes per worktree across check and test sessions. Explicit
+overrides are available per command or in your shell environment:
+
+```sh
+# Disable incremental compilation for sccache reuse across worktrees or to save disk space.
+CARGO_INCREMENTAL=0 cargo check
+
+# Restore file and line numbers in local dev backtraces.
+CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test -p polint --lib
+```
+
+`.github/workflows/ci.yml` keeps `CARGO_INCREMENTAL=0` and `debug = 0` for CI
+jobs.
+
 Golden outputs live in `tests/golden/`. Regenerate them with
 `POLINT_UPDATE_GOLDENS=1 cargo test` and read the diff before committing it. The golden
 suite also enforces a wall-clock and memory budget, so it can fail on a loaded machine.

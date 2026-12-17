@@ -482,11 +482,10 @@ impl Harness {
         if self.scratch_root.starts_with(&self.repo_root) {
             notes.push(
                 "The scratch tree is inside this checkout, so Cargo discovers this repository's \
-                 .cargo/config.toml when it builds the rule pack: [build] incremental = false, an \
-                 aarch64-unknown-linux-gnu linker, and two SCCACHE_* variables. A consumer's \
-                 repository carries none of them. incremental = false is already the release \
-                 default, so a release cell is unaffected; pass --scratch outside the checkout for \
-                 a build that inherits no Cargo configuration."
+                 .cargo/config.toml when it builds the rule pack: an aarch64-unknown-linux-gnu \
+                 linker and two SCCACHE_* [env] entries. A consumer's repository carries none of \
+                 them; pass --scratch outside the checkout for a build that inherits no Cargo \
+                 configuration."
                     .to_string(),
             );
         }
