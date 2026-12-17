@@ -4,7 +4,7 @@
   "title": "polint cache status report v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "root", "categories", "total_bytes", "total_files"],
+  "required": ["schema", "root", "sidecar", "categories", "total_bytes", "total_files"],
   "properties": {
     "schema": {
       "type": "string",
@@ -12,6 +12,35 @@
     },
     "root": {
       "type": "string"
+    },
+    "sidecar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "exists", "bytes", "files", "families"],
+      "properties": {
+        "path": { "type": "string" },
+        "exists": { "type": "boolean" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "files": { "type": "integer", "minimum": 0 },
+        "families": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "path", "exists", "bytes", "files"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "enum": ["go", "ts"]
+              },
+              "path": { "type": "string" },
+              "exists": { "type": "boolean" },
+              "bytes": { "type": "integer", "minimum": 0 },
+              "files": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
     },
     "shared_syntax": {
       "type": "object",
@@ -24,6 +53,20 @@
         "charged_bytes": { "type": "integer", "minimum": 0 },
         "family_bytes": { "type": "integer", "minimum": 0 },
         "family_files": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "shared_store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "exists", "bytes", "files", "entries", "blobs"],
+      "properties": {
+        "root": { "type": "string" },
+        "exists": { "type": "boolean" },
+        "budget_bytes": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "files": { "type": "integer", "minimum": 0 },
+        "entries": { "type": "integer", "minimum": 0 },
+        "blobs": { "type": "integer", "minimum": 0 }
       }
     },
     "categories": {

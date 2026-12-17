@@ -65,7 +65,9 @@ pub(crate) enum SidecarOutputFamily {
 }
 
 impl SidecarOutputFamily {
-    fn dir_name(self) -> &'static str {
+    pub(crate) const ALL: &'static [Self] = &[Self::GoSemantic, Self::TsTypes];
+
+    pub(crate) fn dir_name(self) -> &'static str {
         match self {
             Self::GoSemantic => "go",
             Self::TsTypes => "ts",

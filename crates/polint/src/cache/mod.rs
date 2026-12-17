@@ -616,6 +616,15 @@ impl CacheLayout {
         self.root.join("semantic-store")
     }
 
+    /// Bounded per-language sidecar wire outputs (`sidecar/go`, `sidecar/ts`).
+    ///
+    /// Self-bounded to two finalized entries per family and intentionally
+    /// excluded from [`CacheManagedCategory`] so `cache clean` / `cache prune`
+    /// do not alter its lifecycle; reported read-only by `polint cache status`.
+    pub(crate) fn sidecar_dir(&self) -> PathBuf {
+        self.root.join("sidecar")
+    }
+
     /// Ephemeral `polint review` changesets.
     ///
     /// Per-run scratch: each run writes a unique temporary changeset file that
@@ -649,11 +658,46 @@ impl CacheLayout {
         let total_files = categories.iter().map(|category| category.files).sum();
         Ok(CacheStatus {
             root: self.root.display().to_string(),
+            sidecar: self.sidecar_status(),
             shared_syntax: self.repo.as_deref().and_then(shared_syntax::status),
+            shared_store: self
+                .repo
+                .as_ref()
+                .and_then(|_| rules_store::RuleHostStore::status_from_env()),
             categories,
             total_bytes,
             total_files,
         })
+    }
+
+    fn sidecar_status(&self) -> SidecarCacheStatus {
+        let root = self.sidecar_dir();
+        let root_stats = directory_stats_no_follow(&root);
+        let families = crate::subprocess::SidecarOutputFamily::ALL
+            .iter()
+            .map(|family| {
+                let path = family.family_dir(&root);
+                let stats = if root_stats.exists {
+                    directory_stats_no_follow(&path)
+                } else {
+                    CacheDirStats::default()
+                };
+                SidecarFamilyStatus {
+                    name: family.dir_name(),
+                    path: path.display().to_string(),
+                    exists: stats.exists,
+                    bytes: stats.bytes,
+                    files: stats.files,
+                }
+            })
+            .collect();
+        SidecarCacheStatus {
+            path: root.display().to_string(),
+            exists: root_stats.exists,
+            bytes: root_stats.bytes,
+            files: root_stats.files,
+            families,
+        }
     }
 
     fn status_for(
@@ -920,11 +964,32 @@ pub(crate) struct CachePruneOptions {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CacheStatus {
     pub(crate) root: String,
+    pub(crate) sidecar: SidecarCacheStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) shared_syntax: Option<SharedSyntaxStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_store: Option<SharedStoreStatus>,
     pub(crate) categories: Vec<CacheCategoryStatus>,
     pub(crate) total_bytes: u64,
     pub(crate) total_files: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SidecarCacheStatus {
+    pub(crate) path: String,
+    pub(crate) exists: bool,
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
+    pub(crate) families: Vec<SidecarFamilyStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SidecarFamilyStatus {
+    pub(crate) name: &'static str,
+    pub(crate) path: String,
+    pub(crate) exists: bool,
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -935,6 +1000,18 @@ pub(crate) struct SharedSyntaxStatus {
     pub(crate) charged_bytes: u64,
     pub(crate) family_bytes: u64,
     pub(crate) family_files: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SharedStoreStatus {
+    pub(crate) root: String,
+    pub(crate) exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_bytes: Option<u64>,
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
+    pub(crate) entries: u64,
+    pub(crate) blobs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -992,6 +1069,47 @@ struct CacheFile {
     path: PathBuf,
     bytes: u64,
     modified: SystemTime,
+}
+
+fn directory_stats_no_follow(path: &Path) -> CacheDirStats {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return CacheDirStats::default();
+    };
+    if metadata.file_type().is_symlink() {
+        return CacheDirStats::default();
+    }
+    let mut stats = CacheDirStats {
+        exists: true,
+        ..CacheDirStats::default()
+    };
+    if metadata.is_dir() {
+        add_directory_stats_no_follow(path, &mut stats);
+    } else if metadata.is_file() {
+        stats.files = 1;
+        stats.bytes = metadata.len();
+    }
+    stats
+}
+
+fn add_directory_stats_no_follow(path: &Path, stats: &mut CacheDirStats) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            add_directory_stats_no_follow(&entry_path, stats);
+        } else if metadata.is_file() {
+            stats.files += 1;
+            stats.bytes += metadata.len();
+        }
+    }
 }
 
 fn directory_stats(path: &Path) -> Result<CacheDirStats> {
@@ -1731,11 +1849,129 @@ mod tests {
 
         assert_eq!(status.total_files, 2);
         assert_eq!(status.total_bytes, 8);
+        assert!(!status.sidecar.exists);
+        assert_eq!(status.sidecar.files, 0);
+        assert_eq!(status.sidecar.bytes, 0);
         assert!(
             status
                 .categories
                 .iter()
                 .any(|category| category.name == "layers")
+        );
+    }
+
+    #[test]
+    fn cache_status_reports_sidecar_separately_and_clean_and_prune_leave_it_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = CacheLayout::from_root(temp.path().join("cache"));
+        fs::create_dir_all(layout.analysis_dir()).unwrap();
+        fs::write(layout.analysis_dir().join("a.json"), "{}").unwrap();
+        fs::create_dir_all(layout.sidecar_dir().join("go")).unwrap();
+        fs::create_dir_all(layout.sidecar_dir().join("ts")).unwrap();
+        fs::write(layout.sidecar_dir().join("go/entry.ndjson"), "1234567890").unwrap();
+        fs::write(layout.sidecar_dir().join("ts/entry.ndjson"), "12345").unwrap();
+        fs::write(layout.sidecar_dir().join("legacy.ndjson"), "12").unwrap();
+
+        let status = layout.status().unwrap();
+        assert_eq!(status.total_files, 1);
+        assert_eq!(status.total_bytes, 2);
+        assert!(
+            !status
+                .categories
+                .iter()
+                .any(|category| category.name == "sidecar")
+        );
+        assert!(status.sidecar.exists);
+        assert_eq!(status.sidecar.files, 3);
+        assert_eq!(status.sidecar.bytes, 17);
+        assert_eq!(status.sidecar.families.len(), 2);
+        assert_eq!(status.sidecar.families[0].name, "go");
+        assert_eq!(status.sidecar.families[0].files, 1);
+        assert_eq!(status.sidecar.families[0].bytes, 10);
+        assert_eq!(status.sidecar.families[1].name, "ts");
+        assert_eq!(status.sidecar.families[1].files, 1);
+        assert_eq!(status.sidecar.families[1].bytes, 5);
+
+        layout
+            .prune(&CachePruneOptions {
+                categories: Vec::new(),
+                max_age: None,
+                max_bytes: Some(0),
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(layout.sidecar_dir().join("go/entry.ndjson").exists());
+        assert!(layout.sidecar_dir().join("ts/entry.ndjson").exists());
+
+        layout.clean(CacheCleanSelection::All).unwrap();
+        assert!(layout.sidecar_dir().join("go/entry.ndjson").exists());
+        assert!(layout.sidecar_dir().join("ts/entry.ndjson").exists());
+    }
+
+    #[test]
+    fn shared_store_status_at_reports_entries_blobs_and_missing_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("does-not-exist");
+        let missing_status = rules_store::status_at(&missing, Some(1024));
+        assert!(!missing_status.exists);
+        assert!(!missing.exists(), "status_at must be strictly read-only");
+        assert_eq!(missing_status.bytes, 0);
+        assert_eq!(missing_status.files, 0);
+        assert_eq!(missing_status.entries, 0);
+        assert_eq!(missing_status.blobs, 0);
+        assert_eq!(missing_status.budget_bytes, Some(1024));
+
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(store_root.join("rule-hosts/ab")).unwrap();
+        fs::create_dir_all(store_root.join("blobs/cd")).unwrap();
+        fs::write(store_root.join("rule-hosts/ab/key1.json"), "{\"k\":1}").unwrap();
+        fs::write(store_root.join("blobs/cd/deadbeef"), "0123456789").unwrap();
+        fs::write(store_root.join("blobs/cd/.polint-blob-tmp"), "tmp").unwrap();
+        fs::write(store_root.join("polint-store-eviction.lock"), "").unwrap();
+
+        let status = rules_store::status_at(&store_root, None);
+        assert!(status.exists);
+        assert_eq!(status.budget_bytes, None);
+        assert_eq!(status.entries, 1);
+        assert_eq!(status.blobs, 1);
+        assert_eq!(status.files, 4);
+        assert_eq!(status.bytes, 20);
+
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("big.bin"), vec![0_u8; 4096]).unwrap();
+            std::os::unix::fs::symlink(&outside, store_root.join("linked-outside")).unwrap();
+
+            let linked_root = temp.path().join("store-symlink");
+            std::os::unix::fs::symlink(&store_root, &linked_root).unwrap();
+
+            let linked_status = rules_store::status_at(&linked_root, Some(2048));
+            assert!(linked_status.exists);
+            assert_eq!(linked_status.root, linked_root.display().to_string());
+            assert_eq!(linked_status.entries, 1);
+            assert_eq!(linked_status.blobs, 1);
+            assert_eq!(linked_status.files, 4);
+            assert_eq!(linked_status.bytes, 20);
+        }
+    }
+
+    #[test]
+    fn cache_status_schema_documents_sidecar_and_shared_store() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/schemas/polint-cache-status-v1.json");
+        let raw = fs::read_to_string(&path).expect("cache status schema should exist");
+        let schema: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(schema["properties"].get("sidecar").is_some());
+        assert!(schema["properties"].get("shared_store").is_some());
+        assert_eq!(
+            schema["properties"]["sidecar"]["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            schema["properties"]["shared_store"]["additionalProperties"],
+            serde_json::json!(false)
         );
     }
 

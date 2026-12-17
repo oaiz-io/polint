@@ -9,7 +9,11 @@ debug command.
 
 Current rule-author fact views include:
 
-- `SourceFiles<'_>`
+- `SourceFiles<'_>` (use `files.in_scope(ctx.options())` to iterate files
+  matching the rule's `files`, `allow_files`, and exact-path `allow` options, or
+  `files.matching_globs(ctx.options())` when `allow` holds non-path values; keep
+  `files.iter()` / `files.all()` when cross-file rules need out-of-scope sibling
+  files)
 - `ChangedFiles<'_>` (review rules)
 - `Packages<'_>`
 - `GoTypeDecls<'_>`

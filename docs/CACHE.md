@@ -92,12 +92,14 @@ publication also fall back to uncached execution when path safety checks fail,
 which can include a symlinked cache root; a symlinked `sidecar/` directory or
 language-family directory is rejected. `--no-cache` disables sidecar cache reads
 and writes. `sidecar/` is self-bounded rather than part of the managed category
-list, so `polint cache status`, `polint cache prune`, plain
-`polint cache clean`, and `polint cache clean --category all` all leave
-`sidecar/` untouched. Any legacy root `sidecar/<key>.ndjson` files from older
-versions or abandoned `.part` files left by forcefully killed runs are not
-automatically reclaimed and require manual removal while no `polint` process is
-active.
+list, so `polint cache prune`, plain `polint cache clean`, and
+`polint cache clean --category all` all leave `sidecar/` untouched.
+`polint cache status` reports `sidecar/` (including its `go` and `ts` families)
+as a separate read-only informational section (`sidecar` in JSON) without adding
+it to managed `categories`, `total_bytes`, or `total_files`. Any legacy root
+`sidecar/<key>.ndjson` files from older versions or abandoned `.part` files left
+by forcefully killed runs are not automatically reclaimed and require manual
+removal while no `polint` process is active.
 
 `review/` is a managed cache category (`scratch` role) covered by
 `polint cache status`, `clean`, and `prune`. `polint review` serializes the diff
@@ -159,9 +161,12 @@ snapshots and per-file entries are published independently, so either can
 require reconstruction after contention or eviction. Usage can temporarily
 exceed the target. An oversized entry is not stored.
 
-`polint cache status` reports the shared target, total charged bytes and this
-project's share separately (`shared_syntax` in JSON). The usual category totals,
-`cache clean` and `cache prune` still describe **checkout-local** storage only.
+`polint cache status` reports the shared syntax target, total charged bytes, and
+this project's share (`shared_syntax` in JSON), the checkout's self-bounded
+sidecar cache (`sidecar` in JSON), and the machine-global rule-host store
+(`shared_store` in JSON) as separate read-only informational sections. The usual
+managed category totals, `cache clean`, and `cache prune` still describe
+**checkout-local managed categories** only.
 Old local caches are not imported. After upgrading, with no checks running,
 `polint cache clean --category analysis` and `polint cache clean --category layers`
 can reclaim obsolete local copies. Do not point multiple active worktrees at
@@ -364,6 +369,9 @@ The store is one user's state on one machine, at the trust level of
 users or over a network. Point `POLINT_CACHE_STORE` only at local storage you
 alone can write. Deleting the directory is always safe. The store keeps itself
 within `POLINT_CACHE_STORE_MAX_MB`, as described under [Disk budget](#disk-budget).
+`polint cache status` reports its path, disk usage, entry/blob counts, and
+budget read-only (`shared_store` in JSON) when sharing is enabled, while
+`polint cache clean` and `polint cache prune` leave the shared store untouched.
 
 ### Contributor build cache
 

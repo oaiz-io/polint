@@ -93,3 +93,38 @@ fn diagnostic_builder_chain_is_available() {
     assert_eq!(diagnostic.severity, Severity::Error);
     assert_eq!(diagnostic.evidence.len(), 1);
 }
+
+/// `SourceFiles::in_scope` and `SourceFiles::matching_globs` must be callable
+/// directly with `ctx.options()` while mutably reporting on `ctx` inside the loop.
+#[polint::rule(
+    id = "local/consumer-source-files-scope",
+    description = "Compile-time witness for SourceFiles scoped iterators.",
+    severity = "warn"
+)]
+fn consumer_source_files_scope_witness(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+) -> RuleResult {
+    for file in files.in_scope(ctx.options()) {
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            file.relative_path.clone(),
+            DiagnosticRange::point(1, 1),
+            "in scope",
+        ));
+    }
+    for file in files.matching_globs(ctx.options()) {
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            file.relative_path.clone(),
+            DiagnosticRange::point(1, 1),
+            "matching globs",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn source_files_scoped_iterators_are_available_from_prelude() {
+    let _rule: Rule = consumer_source_files_scope_witness();
+}

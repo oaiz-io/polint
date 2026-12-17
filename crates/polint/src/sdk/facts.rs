@@ -10,7 +10,7 @@ use crate::core::{
     DefinitionFact, FileId, FileMetricFact, FunctionFact, FunctionId, FunctionMetricFact,
     GoTypeDeclFact, ImportFact, ImportId, JsxAttributeFact, Language, ModuleEdge, ModuleNode,
     ModuleNodeId, PackageFact, ReferenceFact, ResolutionStatus, ResolvedImportFact,
-    ReviewChangeset, SourceFile, StringLiteralFact, SymbolFact, SymbolId, SymbolKind,
+    ReviewChangeset, RuleOptions, SourceFile, StringLiteralFact, SymbolFact, SymbolId, SymbolKind,
     SymbolResolutionStatus, TestFact, TsClassFact, TsComponentFact,
 };
 use crate::sdk::policy::{
@@ -33,6 +33,49 @@ impl<'a> SourceFiles<'a> {
     /// Iterates all analyzed source files in deterministic database order.
     pub fn iter(self) -> std::slice::Iter<'a, SourceFile> {
         self.db.files().iter()
+    }
+
+    /// Iterates analyzed source files in `options`'s path scope (`files`,
+    /// `allow_files`, and exact-path `allow`) in deterministic database order.
+    ///
+    /// Equivalent to filtering [`Self::iter`] with
+    /// [`crate::sdk::scope::file_in_scope`]. The returned iterator does not
+    /// keep `options` borrowed, so `for file in files.in_scope(ctx.options())`
+    /// can call `ctx.report(...)` inside the loop body.
+    ///
+    /// Cross-file rules that need out-of-scope sibling files should keep using
+    /// [`Self::iter`] or [`Self::all`], and rules whose `allow` list holds
+    /// non-path values (such as literal allowlists) should use
+    /// [`Self::matching_globs`] instead.
+    pub fn in_scope(self, options: &RuleOptions) -> impl Iterator<Item = &'a SourceFile> + use<'a> {
+        let files = options.files.clone();
+        let allow_files = options.allow_files.clone();
+        let allow = options.allow.clone();
+        self.db.files().iter().filter(move |file| {
+            let path = file.relative_path.as_str();
+            crate::sdk::scope::path_matches_globs(&files, &allow_files, path)
+                && !allow.iter().any(|allowed| allowed == path)
+        })
+    }
+
+    /// Iterates analyzed source files matching `options`'s `files` and
+    /// `allow_files` globs (without consulting `options.allow`) in
+    /// deterministic database order.
+    ///
+    /// Equivalent to filtering [`Self::iter`] with
+    /// [`crate::sdk::scope::file_matches_globs`]. The returned iterator does
+    /// not keep `options` borrowed, so
+    /// `for file in files.matching_globs(ctx.options())` can call
+    /// `ctx.report(...)` inside the loop body.
+    pub fn matching_globs(
+        self,
+        options: &RuleOptions,
+    ) -> impl Iterator<Item = &'a SourceFile> + use<'a> {
+        let files = options.files.clone();
+        let allow_files = options.allow_files.clone();
+        self.db.files().iter().filter(move |file| {
+            crate::sdk::scope::path_matches_globs(&files, &allow_files, file.relative_path.as_str())
+        })
     }
 
     /// Returns the source file for a stable file ID.

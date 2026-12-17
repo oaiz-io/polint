@@ -1,8 +1,9 @@
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_plan::AnalysisPlan;
 use crate::baseline::{
-    BaselineConfig, BaselineSummary, DEFAULT_BASELINE_PATH, classify_diagnostics, load_baseline,
-    render_baseline_summary, write_baseline,
+    BaselineConfig, BaselineScope, BaselineSummary, DEFAULT_BASELINE_PATH,
+    classify_diagnostics_in_scope, load_baseline, load_baseline_with_raw, render_baseline_summary,
+    write_baseline, write_updated_baseline,
 };
 use crate::cache::rules_budget;
 use crate::cache::rules_store;
@@ -19,7 +20,7 @@ use crate::diagnostics::{
     AiFriendlyReport, ColorChoice, Diagnostic, JsonReportMeta, OutputFormat, RenderOpts, Severity,
     apply_report_filters, build_ai_friendly_report,
     diagnostics_and_rule_execution_from_public_json_report, limit_report_diagnostics,
-    render_ai_friendly_stdout, render_with_sarif_help,
+    render_ai_friendly_stdout, render_rule_timings, render_with_sarif_help,
 };
 use crate::fs::load_analysis_files_scoped;
 use crate::ignores::{apply_ignores, filter_report, render_ignore_report_human};
@@ -72,6 +73,7 @@ fn render_opts<'a>(
         sources,
         rule_execution: &run_summary.rules,
         run_summary,
+        include_timings: args.timings,
     }
 }
 
@@ -460,6 +462,9 @@ struct BaselineUpdateArgs {
     /// Named profile from .polint.toml. When omitted, all discovered rules run.
     #[arg(long)]
     profile: Option<String>,
+    /// Only update baseline entries whose `rule_id` matches this pattern (same rules as profiles: exact id, `prefix/*`, or `*`).
+    #[arg(long, value_name = "PATTERN")]
+    only_rule: Option<String>,
     /// Disable analysis/fact cache reads and writes while updating the baseline.
     #[arg(long)]
     no_cache: bool,
@@ -503,6 +508,9 @@ struct CheckArgs {
     /// Print one scan summary line for human output.
     #[arg(long)]
     shortstat: bool,
+    /// Report per-rule execution timings (slowest first in human output; includes `elapsed_us` in JSON output).
+    #[arg(long)]
+    timings: bool,
     /// Suppress known diagnostics from .polint/baseline.yaml.
     #[arg(long)]
     baseline: bool,
@@ -2339,13 +2347,14 @@ fn create_baseline(root: PathBuf, args: &BaselineCreateArgs) -> Result<u8> {
         );
     }
 
-    let diagnostics = collect_diagnostics_for_baseline(
+    let collected = collect_diagnostics_for_baseline(
         &root,
         &args.paths,
         args.profile.as_deref(),
+        None,
         args.no_cache,
     )?;
-    let config = BaselineConfig::from_diagnostics(&diagnostics);
+    let config = BaselineConfig::from_diagnostics(&collected.diagnostics);
     write_baseline(&root, &config)?;
     println!(
         "Created baseline {} with {} entries",
@@ -2357,20 +2366,23 @@ fn create_baseline(root: PathBuf, args: &BaselineCreateArgs) -> Result<u8> {
 
 fn update_baseline(root: PathBuf, args: &BaselineUpdateArgs) -> Result<u8> {
     let baseline_path = baseline_path(&root);
-    let config = load_baseline(&root)?;
-    let diagnostics = collect_diagnostics_for_baseline(
+    let (config, raw) = load_baseline_with_raw(&root)?;
+    let collected = collect_diagnostics_for_baseline(
         &root,
         &args.paths,
         args.profile.as_deref(),
+        args.only_rule.as_deref(),
         args.no_cache,
     )?;
-    let classification = classify_diagnostics(&diagnostics, &config);
-    let updated = config.updated_for_current_diagnostics(&diagnostics);
-    write_baseline(&root, &updated)?;
+    let classification =
+        classify_diagnostics_in_scope(&collected.diagnostics, &config, &collected.scope);
+    let update =
+        config.updated_for_current_diagnostics_in_scope(&collected.diagnostics, &collected.scope);
+    write_updated_baseline(&root, &raw, &update)?;
     println!(
         "Updated baseline {} with {} entries",
         baseline_path.display(),
-        updated.baseline.len()
+        update.config.baseline.len()
     );
     print!("{}", render_baseline_summary(&classification.summary));
     Ok(0)
@@ -3354,6 +3366,7 @@ fn analyze_for_agent_json(
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: false,
@@ -3495,6 +3508,30 @@ fn render_cache_status_human(status: &CacheStatus) -> String {
             category.path
         ));
     }
+    out.push_str(&format!(
+        "Sidecar cache (self-bounded, read-only): {} across {} {} ({})\n  {}\n",
+        human_bytes(status.sidecar.bytes),
+        status.sidecar.files,
+        plural_u64(status.sidecar.files, "file", "files"),
+        if status.sidecar.exists {
+            "present"
+        } else {
+            "missing"
+        },
+        status.sidecar.path,
+    ));
+    if status.sidecar.exists {
+        for family in &status.sidecar.families {
+            out.push_str(&format!(
+                "  - {}: {} {}, {} ({})\n",
+                family.name,
+                family.files,
+                plural_u64(family.files, "file", "files"),
+                human_bytes(family.bytes),
+                if family.exists { "present" } else { "missing" },
+            ));
+        }
+    }
     if let Some(shared) = &status.shared_syntax {
         out.push_str(&format!(
             "Shared syntax (all repositories): {} charged, {} soft target\n  {}\nThis project: {} across {} files\n  {}\n",
@@ -3502,7 +3539,30 @@ fn render_cache_status_human(status: &CacheStatus) -> String {
             human_bytes(shared.family_bytes), shared.family_files, shared.family_path,
         ));
     }
+    if let Some(store) = &status.shared_store {
+        let budget = match store.budget_bytes {
+            Some(bytes) => format!("{} budget", human_bytes(bytes)),
+            None => "no budget".to_string(),
+        };
+        out.push_str(&format!(
+            "Shared rule-host store (all repositories, read-only): {} across {} {} ({} {}, {} {}, {}, {})\n  {}\n",
+            human_bytes(store.bytes),
+            store.files,
+            plural_u64(store.files, "file", "files"),
+            store.entries,
+            plural_u64(store.entries, "entry", "entries"),
+            store.blobs,
+            plural_u64(store.blobs, "blob", "blobs"),
+            budget,
+            if store.exists { "present" } else { "missing" },
+            store.root,
+        ));
+    }
     out
+}
+
+fn plural_u64(count: u64, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
 }
 
 fn render_cache_clean_human(report: &CacheCleanReport) -> String {
@@ -3575,7 +3635,7 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         return check_local_rule_hosts(&root, args, &local_rule_hosts);
     }
 
-    let (mut diagnostics, db, loaded) = analyze_and_run(&root, args, true)?;
+    let (mut diagnostics, db, loaded, baseline_summary) = analyze_and_run(&root, args, true)?;
     let mut ignore_report = None;
     if args.ignore_comments {
         let ignore_application = apply_ignores(&db, diagnostics, &loaded.config.ignores);
@@ -3594,7 +3654,15 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         FormatArg::AiFriendly => OutputFormat::AiFriendly,
     };
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
-    let baseline = apply_baseline(&root, args, diagnostics)?;
+    let enabled = selected_rule_patterns(&loaded, args.profile.as_deref())?;
+    let baseline = apply_baseline(
+        &root,
+        args,
+        &loaded,
+        enabled.as_ref(),
+        &baseline_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics = limit_report_diagnostics(diagnostics.clone(), args.max_diagnostics);
     let stats = check_stats(
@@ -3637,6 +3705,9 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
     if should_render_check_stats(args) {
         print!("{}", render_check_stats(&stats, args.stat, args.shortstat));
     }
+    if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
+        print!("{}", render_rule_timings(&[]));
+    }
     if matches!(args.format, FormatArg::Human)
         && let Some(summary) = &baseline.summary
     {
@@ -3676,13 +3747,14 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: false,
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
     if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
+        let (diagnostics, db, loaded, _) = analyze_and_run(root, &check_args, true)?;
         return Ok(apply_ignores(&db, diagnostics, &loaded.config.ignores).report);
     }
 
@@ -3870,6 +3942,9 @@ struct BaselineApplied {
 fn apply_baseline(
     root: &Path,
     args: &CheckArgs,
+    loaded: &LoadedConfig,
+    profile_patterns: Option<&BTreeSet<String>>,
+    run_summary: &crate::diagnostics::RunSummary,
     diagnostics: Vec<Diagnostic>,
 ) -> Result<BaselineApplied> {
     if !args.baseline {
@@ -3881,7 +3956,15 @@ fn apply_baseline(
     }
 
     let config = load_baseline(root)?;
-    let classification = classify_diagnostics(&diagnostics, &config);
+    let scope = BaselineScope::from_run(
+        loaded,
+        &args.paths,
+        profile_patterns,
+        args.only_rule.as_deref(),
+        run_summary,
+        &diagnostics,
+    )?;
+    let classification = classify_diagnostics_in_scope(&diagnostics, &config, &scope);
     let failure_diagnostics = classification.new_diagnostics.clone();
     let diagnostics = if args.new_only {
         classification.new_diagnostics
@@ -3899,12 +3982,18 @@ fn baseline_path(root: &Path) -> PathBuf {
     root.join(DEFAULT_BASELINE_PATH)
 }
 
+struct BaselineCollection {
+    diagnostics: Vec<Diagnostic>,
+    scope: BaselineScope,
+}
+
 fn collect_diagnostics_for_baseline(
     root: &Path,
     paths: &[PathBuf],
     profile: Option<&str>,
+    only_rule: Option<&str>,
     no_cache: bool,
-) -> Result<Vec<Diagnostic>> {
+) -> Result<BaselineCollection> {
     let check_args = CheckArgs {
         paths: paths.to_vec(),
         profile: profile.map(ToString::to_string),
@@ -3912,34 +4001,53 @@ fn collect_diagnostics_for_baseline(
         color: ColorArg::Never,
         no_cache,
         fail_on: FailOn::None,
-        only_rule: None,
+        only_rule: only_rule.map(ToString::to_string),
         max_diagnostics: None,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: true,
     };
     let local_rule_hosts = discover_local_rule_hosts(root)?;
-    let mut diagnostics = if local_rule_hosts.is_empty() {
-        let (diagnostics, db, loaded) = analyze_and_run(root, &check_args, true)?;
-        apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics
+    let (mut diagnostics, loaded, enabled, run_summary) = if local_rule_hosts.is_empty() {
+        let (diagnostics, db, loaded, summary) = analyze_and_run(root, &check_args, true)?;
+        let enabled = selected_rule_patterns(&loaded, profile)?;
+        let diagnostics = apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics;
+        (diagnostics, loaded, enabled, summary)
     } else {
         let config = load_config_for_check(root, paths)?;
         let enabled = selected_rule_patterns(&config, profile)?;
         let mut diagnostics = Vec::new();
+        let mut run_summary = crate::diagnostics::RunSummary::default();
         for manifest in &local_rule_hosts {
-            let (host_diagnostics, _) = run_local_rule_host(root, manifest, &check_args, false)?;
+            let (host_diagnostics, host_summary) =
+                run_local_rule_host(root, manifest, &check_args, false)?;
             diagnostics.extend(host_diagnostics);
+            run_summary.rules.extend(host_summary.rules);
+            run_summary.providers.extend(host_summary.providers);
+            run_summary.budgets.extend(host_summary.budgets);
         }
+        merge_run_summary(&mut run_summary);
         // Same scope narrowing as `check_local_rule_hosts`.
         let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
         let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
         backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-        apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics
+        let diagnostics =
+            apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics;
+        (diagnostics, config, enabled, run_summary)
     };
-    diagnostics = apply_report_filters(diagnostics, None);
-    Ok(diagnostics)
+    diagnostics = apply_report_filters(diagnostics, only_rule);
+    let scope = BaselineScope::from_run(
+        &loaded,
+        paths,
+        enabled.as_ref(),
+        only_rule,
+        &run_summary,
+        &diagnostics,
+    )?;
+    Ok(BaselineCollection { diagnostics, scope })
 }
 
 fn analyze_and_run(
@@ -3950,6 +4058,7 @@ fn analyze_and_run(
     Vec<crate::diagnostics::Diagnostic>,
     crate::core::AnalysisDb,
     LoadedConfig,
+    crate::diagnostics::RunSummary,
 )> {
     let loaded = load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
@@ -3968,6 +4077,14 @@ fn analyze_and_run(
         plan: &plan,
         parallel,
     })?;
+    let summary = crate::diagnostics::RunSummary {
+        rules: Vec::new(),
+        providers: crate::analysis_kernel::provider_outcome_rows(
+            &output.run_report.provider_outcomes,
+            &output.run_report.provider_telemetry,
+        ),
+        budgets: Vec::new(),
+    };
     let mut diagnostics = output.diagnostics;
     diagnostics.extend(run_rules(
         &output.db,
@@ -3976,7 +4093,7 @@ fn analyze_and_run(
         enabled.as_ref(),
         parallel,
     ));
-    Ok((diagnostics, output.db, loaded))
+    Ok((diagnostics, output.db, loaded, summary))
 }
 
 fn selected_rule_patterns(
@@ -4155,7 +4272,14 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
         db = Some(loaded_db);
     }
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
-    let baseline = apply_baseline(root, args, diagnostics)?;
+    let baseline = apply_baseline(
+        root,
+        args,
+        &config,
+        enabled.as_ref(),
+        &run_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics = limit_report_diagnostics(diagnostics.clone(), args.max_diagnostics);
     let source_map = if matches!(args.format, FormatArg::Human) {
@@ -4208,6 +4332,9 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
         );
         print!("{}", render_check_stats(&stats, args.stat, args.shortstat));
     }
+    if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
+        print!("{}", render_rule_timings(&run_summary.rules));
+    }
     if matches!(args.format, FormatArg::Human)
         && let Some(summary) = &baseline.summary
     {
@@ -4252,6 +4379,7 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
         max_diagnostics: args.max_diagnostics,
         stat: false,
         shortstat: false,
+        timings: false,
         baseline: false,
         new_only: false,
         ignore_comments: true,
@@ -4287,7 +4415,14 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     }
 
     diagnostics = apply_report_filters(diagnostics, check_args.only_rule.as_deref());
-    let baseline = apply_baseline(&root, &check_args, diagnostics)?;
+    let baseline = apply_baseline(
+        &root,
+        &check_args,
+        &config,
+        enabled.as_ref(),
+        &run_summary,
+        diagnostics,
+    )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics =
         limit_report_diagnostics(diagnostics.clone(), check_args.max_diagnostics);
@@ -4669,6 +4804,7 @@ fn run_leased_local_rule_host(
                 &cargo,
                 &cache_layout,
                 &host_args,
+                args.timings,
             );
         }
     }
@@ -4682,7 +4818,14 @@ fn run_leased_local_rule_host(
         return result;
     }
 
-    run_local_rule_host_through_cargo(root, manifest, &cargo, &cache_layout, &host_args)
+    run_local_rule_host_through_cargo(
+        root,
+        manifest,
+        &cargo,
+        &cache_layout,
+        &host_args,
+        args.timings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4728,7 +4871,14 @@ fn execute_compiled_rule_host(
     if through_cargo {
         return None;
     }
-    run_local_rule_host_binary(root, manifest, binary, cache_layout, host_args)
+    run_local_rule_host_binary(
+        root,
+        manifest,
+        binary,
+        cache_layout,
+        host_args,
+        args.timings,
+    )
 }
 
 /// The environment `cargo run` gives the rule host, as the host reports it.
@@ -4928,6 +5078,14 @@ fn local_rule_host_arguments(
     }
     if args.no_cache {
         out.push(OsString::from("--no-cache"));
+    }
+    // Embedded hosts emit JSON on stdout; ask for per-rule timings both when
+    // `--timings` was requested explicitly and when building an `ai-friendly`
+    // report (which carries per-rule timings for thin-SDK and embedded hosts
+    // alike). Older embedded hosts that do not understand `--timings` degrade
+    // gracefully on `ai-friendly` and surface an upgrade hint on `--timings`.
+    if args.timings || matches!(args.format, FormatArg::AiFriendly) {
+        out.push(OsString::from("--timings"));
     }
     if let Some(pattern) = &args.only_rule {
         out.push(OsString::from("--only-rule"));
@@ -5159,16 +5317,31 @@ fn run_local_rule_host_binary(
     binary: &Path,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
     let mut command = ProcessCommand::new(binary);
     command.current_dir(root).args(host_args);
     apply_local_rule_host_env(&mut command, cache_layout);
     let output = command.output().ok()?;
-    // Cargo adds its own process-failure diagnostic when a host exits nonzero.
-    // Re-enter the original path so that stderr and the final error remain
-    // byte-for-byte identical instead of reporting only the direct child's
-    // streams. A successful process has no Cargo wrapper output to reproduce.
     if !output.status.success() {
+        if embedded_host_rejected_timings(host_args, &output.stderr) {
+            if !timings_explicit {
+                let fallback_args = host_args_without_timings(host_args);
+                let mut retry = ProcessCommand::new(binary);
+                retry.current_dir(root).args(&fallback_args);
+                apply_local_rule_host_env(&mut retry, cache_layout);
+                let retry_output = retry.output().ok()?;
+                if retry_output.status.success() {
+                    return Some(local_rule_host_report(manifest, &retry_output));
+                }
+            } else {
+                return Some(Err(unsupported_timings_host_error(manifest)));
+            }
+        }
+        // Cargo adds its own process-failure diagnostic when a host exits nonzero.
+        // Re-enter the original path so that stderr and the final error remain
+        // byte-for-byte identical instead of reporting only the direct child's
+        // streams. A successful process has no Cargo wrapper output to reproduce.
         return None;
     }
     Some(local_rule_host_report(manifest, &output))
@@ -5185,25 +5358,67 @@ fn run_local_rule_host_through_cargo(
     cargo: &str,
     cache_layout: &CacheLayout,
     host_args: &[OsString],
+    timings_explicit: bool,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
-    let mut command = ProcessCommand::new(cargo);
-    command.current_dir(root).args(["run", "--quiet"]);
-    rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
-        &mut command,
-        root,
-        manifest,
-    );
-    command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
-    command.args(host_args);
-    apply_local_rule_host_env(&mut command, cache_layout);
+    let run_once = |args: &[OsString]| -> Result<std::process::Output> {
+        let mut command = ProcessCommand::new(cargo);
+        command.current_dir(root).args(["run", "--quiet"]);
+        rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(
+            &mut command,
+            root,
+            manifest,
+        );
+        command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
+        command.args(args);
+        apply_local_rule_host_env(&mut command, cache_layout);
 
-    let output = command.output().with_context(|| {
-        format!(
-            "failed to run local rule host {} with `{cargo}`",
-            manifest.display()
-        )
-    })?;
+        command.output().with_context(|| {
+            format!(
+                "failed to run local rule host {} with `{cargo}`",
+                manifest.display()
+            )
+        })
+    };
+
+    let output = run_once(host_args)?;
+    if !output.status.success() && embedded_host_rejected_timings(host_args, &output.stderr) {
+        if !timings_explicit {
+            let fallback_args = host_args_without_timings(host_args);
+            let retry_output = run_once(&fallback_args)?;
+            return local_rule_host_report(manifest, &retry_output);
+        }
+        return Err(unsupported_timings_host_error(manifest));
+    }
     local_rule_host_report(manifest, &output)
+}
+
+fn unsupported_timings_host_error(manifest: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "local rule host `{}` does not support `--timings` (built against an older `polint` dependency); upgrade `polint` in its Cargo.toml or switch to the thin SDK (`default-features = false, features = [\"sdk\"]`)",
+        manifest.display()
+    )
+}
+
+fn embedded_host_rejected_timings(host_args: &[OsString], stderr: &[u8]) -> bool {
+    if !host_args.iter().any(|arg| arg == "--timings") {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    ["`--timings`", "'--timings'", "\"--timings\""]
+        .iter()
+        .any(|flag| {
+            stderr.contains(&format!("unexpected argument {flag}"))
+                || stderr.contains(&format!("unknown option {flag}"))
+                || stderr.contains(&format!("unknown argument {flag}"))
+        })
+}
+
+fn host_args_without_timings(host_args: &[OsString]) -> Vec<OsString> {
+    host_args
+        .iter()
+        .filter(|arg| *arg != "--timings")
+        .cloned()
+        .collect()
 }
 
 /// A rule host's manifest as a `--manifest-path` argument.
@@ -6169,5 +6384,30 @@ mod tests {
                 .is_none(),
             "symlink target must remain untouched"
         );
+    }
+
+    #[test]
+    fn embedded_host_rejected_timings_matches_runner_and_clap_messages() {
+        use super::embedded_host_rejected_timings;
+        use std::ffi::OsString;
+
+        let with_timings = vec![OsString::from("check"), OsString::from("--timings")];
+        let without_timings = vec![OsString::from("check")];
+
+        // Exact format emitted by `polint::runner::parse_check_args`.
+        let runner_stderr = b"polint-local-rules: unexpected argument `--timings` for `check`\n";
+        assert!(embedded_host_rejected_timings(&with_timings, runner_stderr));
+        assert!(!embedded_host_rejected_timings(
+            &without_timings,
+            runner_stderr
+        ));
+
+        // Clap-style single-quoted format.
+        let clap_stderr = b"error: unexpected argument '--timings' found\n";
+        assert!(embedded_host_rejected_timings(&with_timings, clap_stderr));
+
+        // Unrelated failure must not trigger fallback.
+        let other_stderr = b"polint-local-rules: failed to read config\n";
+        assert!(!embedded_host_rejected_timings(&with_timings, other_stderr));
     }
 }

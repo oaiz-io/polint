@@ -13,7 +13,7 @@ use crate::core::{Rule, RuleRuntimeViews};
 use crate::diagnostics::{
     ColorChoice, JsonReportMeta, OutputFormat, RenderOpts, Severity, apply_report_filters,
     build_ai_friendly_report, limit_report_diagnostics, render_ai_friendly_stdout,
-    render_with_sarif_help,
+    render_rule_timings, render_with_sarif_help,
 };
 #[cfg(feature = "engine")]
 use crate::ignores::apply_ignores;
@@ -77,6 +77,8 @@ struct CheckArgs {
     only_rule: Option<String>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     max_diagnostics: Option<usize>,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    timings: bool,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     ignore_comments: bool,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
@@ -157,6 +159,7 @@ Options:
       --fail-on <FAIL_ON>              Diagnostic level that fails [possible values: warn, error, none]
       --only-rule <PATTERN>            Only include diagnostics matching rule pattern
       --max-diagnostics <N>            Emit at most this many diagnostics after stable sort
+      --timings                        Report per-rule execution timings
   -j, --jobs <JOBS>                    Cap parallel work
   -h, --help                           Print help
 
@@ -241,6 +244,7 @@ fn parse_check_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Comm
         fail_on: FailOn::Error,
         only_rule: None,
         max_diagnostics: None,
+        timings: false,
         ignore_comments: true,
         kind: KindArg::Check,
         changed_files: None,
@@ -269,6 +273,11 @@ fn parse_check_args(args: &[OsString], jobs: &mut Option<String>) -> Result<Comm
         }
         if token == "--no-cache" {
             out.no_cache = true;
+            index += 1;
+            continue;
+        }
+        if token == "--timings" {
+            out.timings = true;
             index += 1;
             continue;
         }
@@ -864,6 +873,7 @@ fn check(root: PathBuf, args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
         sources,
         rule_execution: &rule_execution,
         run_summary: &run_summary,
+        include_timings: args.timings,
     };
     if matches!(args.format, FormatArg::AiFriendly) {
         let report = write_ai_friendly_report(
@@ -882,6 +892,9 @@ fn check(root: PathBuf, args: &CheckArgs, rules: &[Rule]) -> Result<u8> {
             "{}",
             render_with_sarif_help(format, &rendered_diagnostics, opts, sarif_map)
         );
+    }
+    if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
+        print!("{}", render_rule_timings(&run_summary.rules));
     }
 
     // The fact database is by far the largest structure in the process, and the
@@ -1080,6 +1093,7 @@ fn analyze_and_run(
             &file_paths,
             &diagnostics,
             &rule_run.observed_events,
+            &rule_run.timings,
         ),
         providers: crate::analysis_kernel::provider_outcome_rows(
             &output.run_report.provider_outcomes,
@@ -1237,8 +1251,16 @@ mod parse_cli_tests {
 
     #[test]
     fn paths_follow_options_and_a_double_dash() {
-        let parsed = check(&["check", "--no-cache", "src", "--", "--not-a-flag"]);
+        let parsed = check(&[
+            "check",
+            "--no-cache",
+            "--timings",
+            "src",
+            "--",
+            "--not-a-flag",
+        ]);
         assert!(parsed.contains("no_cache: true"), "{parsed}");
+        assert!(parsed.contains("timings: true"), "{parsed}");
         assert!(
             parsed.contains(r#"paths: ["src", "--not-a-flag"]"#),
             "{parsed}"

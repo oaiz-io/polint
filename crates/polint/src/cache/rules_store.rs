@@ -212,6 +212,13 @@ impl RuleHostStore {
         self
     }
 
+    /// Read-only status of the configured machine-global store, or `None` when
+    /// sharing is disabled or has no resolvable location.
+    pub(crate) fn status_from_env() -> Option<super::SharedStoreStatus> {
+        let store = Self::from_env()?;
+        Some(status_at(&store.root, store.budget))
+    }
+
     /// The bytes recorded for `key`, or `None` when nothing is recorded.
     fn read(&self, key: &str) -> Option<Vec<u8>> {
         std::fs::read(self.entry_path(key)?).ok()
@@ -592,6 +599,78 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Read-only disk-usage summary of a rule-host store at `root`, without
+/// creating directories or taking locks.
+///
+/// Follows `root` itself when the configured store path is a symlink to a
+/// directory, then never follows symbolic links inside the store tree.
+pub(crate) fn status_at(root: &Path, budget_bytes: Option<u64>) -> super::SharedStoreStatus {
+    let exists = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
+    if !exists {
+        return super::SharedStoreStatus {
+            root: root.display().to_string(),
+            exists: false,
+            budget_bytes,
+            bytes: 0,
+            files: 0,
+            entries: 0,
+            blobs: 0,
+        };
+    }
+
+    let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (bytes, files) = super::rules_budget::tree_bytes_and_files(&resolved);
+    let entries = count_sharded_files(&resolved.join("rule-hosts"), Some("json"));
+    let blobs = count_sharded_files(&resolved.join("blobs"), None);
+    super::SharedStoreStatus {
+        root: root.display().to_string(),
+        exists: true,
+        budget_bytes,
+        bytes,
+        files,
+        entries,
+        blobs,
+    }
+}
+
+fn count_sharded_files(dir: &Path, extension: Option<&str>) -> u64 {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return 0;
+    }
+    let Ok(shards) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0_u64;
+    for shard in shards.flatten() {
+        let shard_path = shard.path();
+        if !std::fs::symlink_metadata(&shard_path).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&shard_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if let Some(expected_ext) = extension
+                && path.extension().and_then(|ext| ext.to_str()) != Some(expected_ext)
+            {
+                continue;
+            }
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Where the store lives, given what the environment says — a pure function of
