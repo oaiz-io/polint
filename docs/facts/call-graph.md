@@ -348,6 +348,10 @@ also overrides `map`, both roles can reach the same target. Binding a
 hook can supply its callback before the hook runs. For example,
 `useCallback.bind(null, visit)` returns a hook whose result can reach
 `visit`, even when the later call passes only a dependency array.
+For `Function.prototype.call.bind(useCallback)`, the first argument
+supplies the receiver and the second supplies the callback. A bound
+`apply` reads the callback from the first element of its argument list.
+If the list can change, other elements can also appear as candidates.
 Passing query options directly can preserve a callback that spreading
 the same imported object loses. An alias of a timer or a qualified
 access such as `window.setTimeout` can miss the scheduling model.

@@ -15,7 +15,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 mod effects;
 mod forward;
 mod packages;
-use packages::Boundary;
+use packages::{Boundary, Prefix};
 
 use super::copies::{Reaching, Substitutions};
 use super::{
@@ -651,10 +651,10 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
-    bound_results: HashMap<usize, Vec<Option<usize>>>,
+    bound_results: HashMap<usize, Vec<[Option<usize>; 2]>>,
     /// Binding call or apply captures the target separately from the
-    /// forwarder itself. These links carry identity, never source positions.
-    bound_links: BTreeMap<usize, BTreeSet<usize>>,
+    /// forwarder itself. Record where its first argument comes from.
+    bound_links: BTreeMap<usize, BTreeSet<(usize, Prefix)>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     numeric: Vec<bool>,
@@ -1391,9 +1391,9 @@ impl<'a> Solve<'a> {
                 });
             }
             for &(var, kind) in &flows.intrinsic_roots {
-                if let Intrinsic::BoundResult(first) = kind {
+                if let Intrinsic::BoundResult(args) = kind {
                     let result = self.var(file, var);
-                    let captured = first.map(|var| self.var(file, var));
+                    let captured = args.map(|arg| arg.map(|var| self.var(file, var)));
                     self.bound_results.entry(result).or_default().push(captured);
                 }
             }
@@ -2661,7 +2661,7 @@ impl<'a> Solve<'a> {
                     if start > 0 || self.files[file].calls[index].model.is_some() {
                         // A forwarder supplied the method as bind's receiver.
                         // A lowered model already removed the forwarding prefix.
-                        bound_links.insert((method, call.result));
+                        call.link_bound(method, start + 1, Prefix::Bound, &mut bound_links);
                     }
                     // Binding bind itself captures the method to bind on
                     // the next call. Process newly discovered bindings
@@ -2677,7 +2677,12 @@ impl<'a> Solve<'a> {
                     for kind in [Intrinsic::Call, Intrinsic::Apply] {
                         if seen.contains(&(method, kind)) {
                             for &target in call.candidates(start) {
-                                bound_links.insert((target, call.result));
+                                let prefix = if kind == Intrinsic::Apply {
+                                    Prefix::Apply
+                                } else {
+                                    Prefix::Call
+                                };
+                                call.link_bound(target, start + 1, prefix, &mut bound_links);
                                 if kind == Intrinsic::Call && !call.candidates(start + 1).is_empty()
                                 {
                                     for position in forward::destinations(&seen, target) {
@@ -2709,7 +2714,7 @@ impl<'a> Solve<'a> {
                             pending.push((call.result, Intrinsic::ReflectApply));
                         }
                         for &target in call.candidates(first) {
-                            bound_links.insert((target, call.result));
+                            call.link_bound(target, first + 1, Prefix::Apply, &mut bound_links);
                             call.bind_forwarder(target, first + 1, true, &mut pending);
                         }
                     }
@@ -2958,7 +2963,7 @@ impl<'a> Solve<'a> {
                     Intrinsic::Bind | Intrinsic::BoundBind(_) => {
                         let method = match kind {
                             Intrinsic::BoundBind(captured) => {
-                                bound_links.insert((captured, call.result));
+                                call.link_bound(captured, 1, Prefix::Bound, &mut bound_links);
                                 Some(captured)
                             }
                             _ => call.receiver,
@@ -3166,8 +3171,12 @@ impl<'a> Solve<'a> {
         // Package names travel separately from points-to tokens. A new
         // wrapper can propagate a label without enqueuing a token.
         let mut new_bound_link = false;
-        for (target, wrapper) in bound_links {
-            new_bound_link |= self.bound_links.entry(target).or_default().insert(wrapper);
+        for (target, wrapper, prefix) in bound_links {
+            new_bound_link |= self
+                .bound_links
+                .entry(target)
+                .or_default()
+                .insert((wrapper, prefix));
         }
         let changed = (new_bound_link && !self.boundary.is_empty())
             || self.edges.len() != before
@@ -3660,7 +3669,7 @@ impl<'a> Solve<'a> {
                         pending.push((source, id, true));
                     }
                     if let Some(results) = self.bound_links.get(&source) {
-                        pending.extend(results.iter().map(|&dst| (dst, id, true)));
+                        pending.extend(results.iter().map(|&(dst, _)| (dst, id, true)));
                     }
                     if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
                     {
@@ -3680,7 +3689,7 @@ impl<'a> Solve<'a> {
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, id, bound)));
             if let Some(results) = self.bound_links.get(&node) {
-                pending.extend(results.iter().map(|&dst| (dst, id, true)));
+                pending.extend(results.iter().map(|&(dst, _)| (dst, id, true)));
             }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;

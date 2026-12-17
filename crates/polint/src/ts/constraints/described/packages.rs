@@ -108,13 +108,64 @@ impl Boundary {
     }
 }
 
-/// Only the first argument selects a package callback. An earlier bind
-/// takes precedence over any arguments supplied by a later bind.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Prefix {
+/// How to obtain the first package argument. A call or apply wrapper
+/// consumes its receiver before the first argument or argument list.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Prefix {
     Direct,
     Bound,
+    Call,
+    Apply,
+    List,
     Captured(usize),
+    CapturedList(usize),
+}
+
+impl Prefix {
+    fn capture(self, arg: usize) -> Self {
+        match self {
+            Self::Direct | Self::Bound => Self::Captured(arg),
+            Self::Call => Self::Bound,
+            Self::Apply => Self::List,
+            Self::List => Self::CapturedList(arg),
+            Self::Captured(_) | Self::CapturedList(_) => self,
+        }
+    }
+
+    fn bind(self, args: [Option<usize>; 2]) -> Self {
+        args.into_iter().flatten().fold(self, Self::capture)
+    }
+}
+
+impl Call {
+    pub(super) fn link_bound(
+        &self,
+        target: usize,
+        first: usize,
+        prefix: Prefix,
+        links: &mut BTreeSet<(usize, usize, Prefix)>,
+    ) {
+        let fixed = self.spread_from.unwrap_or(self.arguments.len());
+        if fixed <= first {
+            links.insert((target, self.result, prefix));
+        }
+        let (position, prefix) = match prefix {
+            Prefix::Call | Prefix::Apply => {
+                let Some(&receiver) = self.candidates(first).first() else {
+                    return;
+                };
+                let after_receiver = prefix.capture(receiver);
+                if fixed <= first + 1 {
+                    links.insert((target, self.result, after_receiver));
+                }
+                (first + 1, after_receiver)
+            }
+            _ => (first, prefix),
+        };
+        for &arg in self.candidates(position) {
+            links.insert((target, self.result, prefix.capture(arg)));
+        }
+    }
 }
 
 impl Solve<'_> {
@@ -146,26 +197,29 @@ impl Solve<'_> {
                 continue;
             }
             for &dst in &self.successors[node] {
-                if let Some(arguments) = self.bound_results.get(&dst)
-                    && !matches!(prefix, Prefix::Captured(_))
-                {
-                    for &arg in arguments {
-                        pending.push((
-                            dst,
-                            value.clone(),
-                            arg.map_or(Prefix::Bound, Prefix::Captured),
-                        ));
+                if let Some(arguments) = self.bound_results.get(&dst) {
+                    let bound = if prefix == Prefix::Direct {
+                        Prefix::Bound
+                    } else {
+                        prefix
+                    };
+                    for &args in arguments {
+                        pending.push((dst, value.clone(), bound.bind(args)));
                     }
                 } else {
                     pending.push((dst, value.clone(), prefix));
                 }
             }
             if let Some(results) = self.bound_links.get(&node) {
-                pending.extend(
-                    results
-                        .iter()
-                        .map(|&dst| (dst, value.clone(), Prefix::Bound)),
-                );
+                for &(dst, forwarded) in results {
+                    // A target already bound to its callback ignores any
+                    // later receiver and prefix supplied by a forwarder.
+                    let next = match prefix {
+                        Prefix::Captured(_) | Prefix::CapturedList(_) => prefix,
+                        _ => forwarded,
+                    };
+                    pending.push((dst, value.clone(), next));
+                }
             }
             // The unknown token cannot distinguish packages. Match writes
             // by the imported path or the producing factory call instead.
@@ -237,14 +291,24 @@ impl Solve<'_> {
                         ));
                     }
                 }
-                let candidates = match &prefix {
-                    Prefix::Captured(first) => std::slice::from_ref(first),
-                    _ => &call.arguments[..flow.first_argument_candidates().len()],
-                };
                 for callback in &app.callbacks {
                     if !callback.names.iter().any(|n| n == label) {
                         continue;
                     }
+                    let slots;
+                    let candidates = match &prefix {
+                        Prefix::Direct | Prefix::Bound => call.candidates(0),
+                        Prefix::Captured(arg) => std::slice::from_ref(arg),
+                        Prefix::Call => call.candidates(1),
+                        Prefix::List | Prefix::Apply | Prefix::CapturedList(_) => {
+                            let lists = match &prefix {
+                                Prefix::CapturedList(list) => std::slice::from_ref(list),
+                                _ => call.candidates(usize::from(prefix == Prefix::Apply)),
+                            };
+                            slots = self.first_list_arguments(lists);
+                            &slots
+                        }
+                    };
                     for &arg in candidates {
                         for slot in self.callback_slots(arg, callback) {
                             scheduled.entry(slot).or_default().push(call.origin);
@@ -264,14 +328,19 @@ impl Solve<'_> {
                         // A captured callback can come from another module.
                         // Keep its tokens for projection and link its original
                         // node for package names and bound argument paths.
-                        if let Prefix::Captured(first) = prefix {
+                        if matches!(prefix, Prefix::Direct | Prefix::Bound) {
+                            self.descriptions[file].identities.insert(index);
+                        } else {
                             self.descriptions[file]
                                 .captured_identities
                                 .entry(index)
                                 .or_default()
-                                .extend(self.sets[first].iter().map(|id| self.tokens[id as usize]));
-                        } else {
-                            self.descriptions[file].identities.insert(index);
+                                .extend(
+                                    candidates
+                                        .iter()
+                                        .flat_map(|&node| self.sets[node].iter())
+                                        .map(|id| self.tokens[id as usize]),
+                                );
                         }
                         links.extend(candidates.iter().map(|&arg| (arg, call.result)));
                     }
@@ -315,6 +384,23 @@ impl Solve<'_> {
             self.edge(src, dst);
         }
         self.edges.len() != before
+    }
+
+    /// Apply reads its first argument from index zero. A list without
+    /// known positions can still contribute its possible elements.
+    fn first_list_arguments(&self, lists: &[usize]) -> Vec<usize> {
+        let first = self.fields.get("exact:0");
+        lists
+            .iter()
+            .flat_map(|&list| self.sets[list].iter())
+            .filter_map(|token| {
+                first
+                    .filter(|_| !self.rewritten_objects[token as usize])
+                    .and_then(|&field| self.slots.get(&(token, field)))
+                    .or_else(|| self.slots.get(&(token, self.elements)))
+                    .copied()
+            })
+            .collect()
     }
 
     fn callback_slots(

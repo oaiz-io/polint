@@ -4760,6 +4760,73 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
 }
 
 #[test]
+fn forwarded_hooks_take_the_callback_after_the_receiver() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+import {save} from "pkg";
+function guard(x){} function visit(x){} function other(x){}
+export function App(){
+    const token=5;
+    const call=Function.prototype.call.bind(useCallback);
+    const apply=Function.prototype.apply.bind(useCallback);
+    const reflect=Reflect.apply.bind(null,useCallback);
+    const a=call(other,visit,[]);
+    const b=apply(other,[visit,[]]);
+    const c=reflect(other,[visit.bind(null,0),[]]);
+    const d=call.bind(null,other,visit)([]);
+    const e=apply.bind(null,other)([save,[]]);
+    const f=Function.prototype.call.bind(useCallback.bind(null,visit))(other,[]);
+    guard(token);
+    a(token);
+    b(token);
+    c(token);
+    d(token);
+    e(token);
+    f(token);
+}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Trace forwarded hooks", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for name in ["visit","other","pkg#save"] {
+        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
+        query.argument_binding = Some(ArgumentBinding::new(0,0));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {:?}", result.outcome())));
+        }
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,0));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{name} flow")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    assert!(
+        rows.iter()
+            .all(|d| !d["message"].as_str().unwrap().starts_with("other ")),
+        "{rows:?}"
+    );
+    for line in 16..=21 {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = match line {
+            18 => &["visit Unknown"],
+            20 => &["pkg#save Covered", "pkg#save flow"],
+            _ => &["visit Covered", "visit flow"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
 fn bound_target_evidence_preserves_the_spread_tier() {
     let calls = edges(
         r#"function visit(){} function other(){}

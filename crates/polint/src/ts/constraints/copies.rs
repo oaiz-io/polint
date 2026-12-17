@@ -296,8 +296,8 @@ fn copy_function(
         .iter()
         .map(|&(var, kind)| {
             let kind = match kind {
-                Intrinsic::BoundResult(first) => {
-                    Intrinsic::BoundResult(first.map(|var| renaming.var(var)))
+                Intrinsic::BoundResult(args) => {
+                    Intrinsic::BoundResult(args.map(|arg| arg.map(|var| renaming.var(var))))
                 }
                 Intrinsic::ApplySource(list) => Intrinsic::ApplySource(renaming.var(list)),
                 Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {
