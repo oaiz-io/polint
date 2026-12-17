@@ -4371,12 +4371,36 @@ export function App(){return <button onClick={()=>{
     );
     for name in ["sync", "asyncMethod", "other"] {
         assert!(
+            calls.contains(&format!("{name} Conservative PointsTo")),
+            "{calls:?}"
+        );
+        assert!(
             !calls
                 .iter()
                 .any(|c| c.starts_with(&format!("{name} Exact"))),
             "{calls:?}"
         );
     }
+}
+
+#[test]
+fn conditional_overrides_preserve_implicit_object_and_function_methods() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){}
+export function App(flag){return <>
+<button onClick={()=>{const o={};if(flag)o.toString=localGuard;o.toString();save()}}/>
+<button onClick={()=>{const a=[];if(flag)a.valueOf=localGuard;a.valueOf();save()}}/>
+<button onClick={()=>{class K{}const o=new K();if(flag)o.hasOwnProperty=localGuard;o.hasOwnProperty("x");save()}}/>
+<button onClick={()=>{function f(){}if(flag)f.call=localGuard;f.call();save()}}/>
+<button onClick={()=>{function f(){}const g=f;if(flag)g.bind=localGuard;f.bind();save()}}/>
+<button onClick={()=>{function f(){}if(flag)f.apply=localGuard;f.apply();save()}}/>
+</>}"#;
+    assert_uncertain_handler_guards(source, 4..=9);
+    let own = edges(
+        "function local(){} const o={toString:local}; o.toString()",
+        &[],
+    );
+    assert!(own.iter().any(|c| c == "local Exact PointsTo"), "{own:?}");
 }
 
 #[test]

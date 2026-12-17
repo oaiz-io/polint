@@ -489,7 +489,12 @@ property. A read on a rewritten object can therefore retain both the
 candidate own property and an inherited method. This includes numeric
 keys supplied to `Object.defineProperty` and `Reflect.defineProperty`.
 An ordinary assignment in a branch, in a helper or after a read can
-also leave the inherited method visible. A direct method assignment
+also leave the inherited method visible. For implicit methods such as
+`Object.prototype.toString`, `Function.prototype.call` and
+`Array.prototype.values`, the analysis keeps an unknown alternative
+alongside a possible override. It can therefore weaken an assignment
+even when the built-in cannot run, for example on a null-prototype object.
+A direct method assignment
 immediately after a plain object literal can establish an own method.
 This also works for `Object.create` with a null prototype or a fresh
 literal containing only named data properties. A frozen prototype or a

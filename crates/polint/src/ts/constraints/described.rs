@@ -477,30 +477,44 @@ struct Load {
 /// The requirement of a [`Load`] any outside instance meets.
 const NO_REQUIREMENT: u32 = u32::MAX;
 
-/// The members a function has from the built-in `Function.prototype` and
-/// `Object.prototype`, and its own built-in fields.
-const FUNCTION_MEMBERS: &[&str] = &[
-    "apply",
-    "arguments",
-    "bind",
-    "call",
-    "caller",
-    "constructor",
-    "hasOwnProperty",
-    "isPrototypeOf",
-    "length",
-    "name",
-    "propertyIsEnumerable",
-    "prototype",
-    "toLocaleString",
-    "toString",
-    "valueOf",
-    "__proto__",
-    "__defineGetter__",
-    "__defineSetter__",
-    "__lookupGetter__",
-    "__lookupSetter__",
-];
+/// Implicit members have no prototype allocation for an ordinary lookup
+/// to follow. Classify each field once when interning its name.
+#[derive(Clone, Copy)]
+enum Builtin {
+    Object,
+    Function,
+    Array,
+    Unnamed,
+    Other,
+}
+
+impl Builtin {
+    fn for_field(field: &str) -> Self {
+        let Some(name) = field.strip_prefix("exact:") else {
+            return Self::Unnamed;
+        };
+        match name {
+            "constructor"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "toString"
+            | "valueOf"
+            | "__proto__"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__" => Self::Object,
+            "apply" | "arguments" | "bind" | "call" | "caller" | "length" | "name"
+            | "prototype" => Self::Function,
+            _ if super::platform::embedded().is_some_and(|p| p.array_prototype.contains(name)) => {
+                Self::Array
+            }
+            _ => Self::Other,
+        }
+    }
+}
 
 /// The file of a [`Load`] that reads a field from the outside instances.
 const OUTSIDE_FIELD: usize = usize::MAX;
@@ -650,9 +664,7 @@ struct Solve<'a> {
     /// Source to destination of a shallow copy. Only subsequent reads
     /// through the copy can affect the original's nested objects.
     snapshot_copies: HashMap<usize, Vec<usize>>,
-    /// By field: whether a function has it without storing it: a member of
-    /// the built-in prototypes, or a field the rows do not name.
-    function_builtin: Vec<bool>,
+    builtin: Vec<Builtin>,
     slots: HashMap<(Tok, usize), usize>,
     /// By token: the slots of its fields.
     slots_of: Vec<Vec<usize>>,
@@ -790,7 +802,7 @@ impl<'a> Solve<'a> {
             implicit_properties: BTreeMap::new(),
             enumerated: HashSet::new(),
             snapshot_copies: HashMap::new(),
-            function_builtin: Vec::new(),
+            builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
             stored: HashSet::new(),
@@ -905,11 +917,7 @@ impl<'a> Solve<'a> {
         // Internal slots other than the prototype link hold primitives only.
         self.internal
             .push(field.starts_with('$') && field != "$proto");
-        self.function_builtin.push(
-            field
-                .strip_prefix("exact:")
-                .is_none_or(|name| FUNCTION_MEMBERS.contains(&name)),
-        );
+        self.builtin.push(Builtin::for_field(field));
         id
     }
 
@@ -1931,7 +1939,7 @@ impl<'a> Solve<'a> {
             // `Function.prototype`, the field is absent and reads undefined.
             let function = matches!(self.tokens[token as usize], Token::Function(..));
             if function
-                && !self.function_builtin[field]
+                && matches!(self.builtin[field], Builtin::Other | Builtin::Array)
                 && !self.outside_writes(token)
                 && !self.rewritten_objects[token as usize]
             {
@@ -3017,7 +3025,7 @@ impl<'a> Solve<'a> {
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
-        self.open_array_overrides(open);
+        self.open_builtin_overrides(open);
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
         for node in prototypes {
@@ -3067,24 +3075,18 @@ impl<'a> Solve<'a> {
         changed
     }
 
-    // Array.prototype has no allocation in the graph. A possible store
-    // through any alias can leave its inherited method as an alternative.
-    fn open_array_overrides(&mut self, open: usize) {
-        let (Some(&array), Some(platform)) =
-            (self.fields.get("$array"), super::platform::embedded())
-        else {
-            return;
-        };
-        let methods = platform
-            .array_prototype
-            .iter()
-            .filter_map(|name| self.fields.get(format!("exact:{name}").as_str()).copied())
-            .collect::<BTreeSet<_>>();
+    // A possible store through any alias can leave an implicit member
+    // visible. Definite own properties on literals do not open the slot.
+    fn open_builtin_overrides(&mut self, open: usize) {
+        let array = self.fields.get("$array").copied();
         let slots = self
             .open_fields
             .iter()
-            .filter(|&&(token, field)| {
-                methods.contains(&field) && self.stored.contains(&(token, array))
+            .filter(|&&(token, field)| match self.builtin[field] {
+                Builtin::Object => true,
+                Builtin::Function => matches!(self.tokens[token as usize], Token::Function(..)),
+                Builtin::Array => array.is_some_and(|id| self.stored.contains(&(token, id))),
+                Builtin::Unnamed | Builtin::Other => false,
             })
             .filter_map(|key| self.slots.get(key).copied())
             .collect::<BTreeSet<_>>();
