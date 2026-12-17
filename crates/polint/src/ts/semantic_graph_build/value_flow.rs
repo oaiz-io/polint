@@ -32,7 +32,7 @@ use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::internal_core::{FileId, FunctionId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
-    Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
+    Capture, Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
 };
 use crate::ts::constraints::{
     CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
@@ -111,6 +111,10 @@ struct Pending {
     shared: HashSet<SemanticNodeId>,
     /// The model edges added so far; see `FileProjection::push_model_edge`.
     model_edges: HashSet<ConstraintKind>,
+    /// A bind and the hook call can live in different modules. Resolve
+    /// these references once both files have projected their places.
+    capture_sources: BTreeMap<(usize, FlowVar), SemanticNodeId>,
+    capture_reads: Vec<((usize, FlowVar), SemanticNodeId, String)>,
 }
 
 impl GraphBuilder {
@@ -418,10 +422,19 @@ impl GraphBuilder {
                 pending: &mut pending,
                 rows: 0,
                 held_field: None,
+                direct_targets: HashSet::new(),
                 identity_buf: String::new(),
             };
             projection.project(flows, &described[file_index], &results_by_callsite);
             described_sites.extend(flows.calls.iter().map(|call| (file, call.site)));
+        }
+
+        for (input, dst, key) in pending.capture_reads.drain(..) {
+            if let Some(&src) = pending.capture_sources.get(&input) {
+                pending
+                    .constraints
+                    .push((ConstraintKind::CopyEdge { dst, src }, key));
+            }
         }
 
         // A call the rows do not describe may call a lowered function with
@@ -449,7 +462,7 @@ impl GraphBuilder {
             named,
             returns,
             shared,
-            model_edges: _,
+            ..
         } = pending;
         // At a site copies share, the earlier calls bind at a place of their
         // own as well: it holds what the earlier projections wrote into the
@@ -587,6 +600,7 @@ struct FileProjection<'b, 'n> {
     rows: usize,
     /// The place [`Self::held_field`] made, once it has.
     held_field: Option<SemanticNodeId>,
+    direct_targets: HashSet<(FlowSpan, SemanticNodeId)>,
     identity_buf: String,
 }
 
@@ -734,6 +748,22 @@ impl FileProjection<'_, '_> {
             });
         }
 
+        for &var in &described.capture_sources {
+            let src = self.var(var, false);
+            self.pending
+                .capture_sources
+                .insert((self.file_index, var), src);
+        }
+        // Roles belong to the function the user sees, even when each
+        // invocation of the factory has a separate function object.
+        for &(site, token) in &described.direct_targets {
+            if let Token::Function(file, span) = token
+                && let Some(target) = self.function_target(file, span)
+            {
+                self.direct_targets.insert((site, target));
+            }
+        }
+
         // The sites a copy calls from: every call there binds its own values
         // to its own callees.
         let shared = flows
@@ -806,8 +836,7 @@ impl FileProjection<'_, '_> {
                     && let Token::Function(file, span) = token
                     && let Some(target) = self.function_target(*file, *span)
                 {
-                    let role = if paths.direct
-                        || described.direct_targets.contains(&(call.site, *token))
+                    let role = if paths.direct || self.direct_targets.contains(&(call.site, target))
                     {
                         "ambiguous:bound"
                     } else {
@@ -845,10 +874,24 @@ impl FileProjection<'_, '_> {
         }
         if let Some(captured) = described.captured_identities.get(&index) {
             let dst = self.var(call.result, true);
-            for &token in captured {
-                if matches!(token, Token::Function(..) | Token::Object(..)) {
-                    let src = self.token_value(token);
-                    self.push(ConstraintKind::CopyEdge { dst, src });
+            for &input in captured {
+                match input {
+                    Capture::Variable(file, var) if file == self.file_index => {
+                        let src = self.var(var, false);
+                        self.push(ConstraintKind::CopyEdge { dst, src });
+                    }
+                    Capture::Variable(file, var) => {
+                        let key = self.next_row_key();
+                        self.pending.capture_reads.push(((file, var), dst, key));
+                    }
+                    Capture::Field(token, field) => {
+                        let base = self.token_value(token);
+                        self.push(ConstraintKind::FieldLoad {
+                            dst,
+                            base,
+                            field: field.into(),
+                        });
+                    }
                 }
             }
         }
@@ -878,7 +921,7 @@ impl FileProjection<'_, '_> {
                             // Even synchronous invocations (including call,
                             // apply and bound functions) have their own argument
                             // list. Keep that distinction on the source edge.
-                            let role = if described.direct_targets.contains(&(call.site, *token)) {
+                            let role = if self.direct_targets.contains(&(call.site, target)) {
                                 "ambiguous"
                             } else {
                                 "invocation"
@@ -1391,9 +1434,14 @@ impl FileProjection<'_, '_> {
         }
     }
 
-    fn push(&mut self, kind: ConstraintKind) {
+    fn next_row_key(&mut self) -> String {
         let identity = format!("value_flow:{}#row#{}", self.path, self.rows);
         self.rows += 1;
+        identity
+    }
+
+    fn push(&mut self, kind: ConstraintKind) {
+        let identity = self.next_row_key();
         self.pending.constraints.push((kind, identity));
     }
 }

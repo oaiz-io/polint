@@ -66,6 +66,14 @@ pub(crate) enum ExternalOrigin {
     Invocation,
 }
 
+/// The original source of a hook's identity result. Reading it again
+/// during projection preserves the evidence that brought it to the hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Capture {
+    Variable(usize, FlowVar),
+    Field(Token, &'static str),
+}
+
 /// A direct path suffices for a possible argument flow. A bound path
 /// prevents proof of argument identity, even when both paths exist.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -98,7 +106,8 @@ pub(crate) struct Described {
     pub(crate) external: BTreeMap<usize, BTreeMap<(String, ExternalOrigin), ArgumentPaths>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
     pub(crate) identities: BTreeSet<usize>,
-    pub(crate) captured_identities: BTreeMap<usize, BTreeSet<Token>>,
+    pub(crate) captured_identities: BTreeMap<usize, BTreeSet<Capture>>,
+    pub(crate) capture_sources: BTreeSet<FlowVar>,
     /// Targets reached through bind. The ordinary callee copy keeps
     /// the target but cannot establish positional argument identity.
     pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
@@ -652,6 +661,7 @@ struct Solve<'a> {
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
     bound_results: HashMap<usize, Vec<[Option<usize>; 2]>>,
+    callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
     /// forwarder itself. Record where its first argument comes from.
     bound_links: BTreeMap<usize, BTreeSet<(usize, Prefix)>>,
@@ -806,6 +816,7 @@ impl<'a> Solve<'a> {
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
             bound_results: HashMap::new(),
+            callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
@@ -2649,9 +2660,7 @@ impl<'a> Solve<'a> {
                 // of a writer's arguments. Each rebind shifts the remaining
                 // destinations by the number of newly captured values.
                 for &(target, first, call) in &bound_writers {
-                    for position in forward::destinations(&seen, target) {
-                        call.bind_destination(first, position, &mut targets, &mut pending);
-                    }
+                    call.bind_writer(target, first, &seen, &mut targets, &mut pending);
                 }
                 // An indirect bind receives the method as this. It can
                 // capture a mutator receiver or part of a writer's prefix.
@@ -2685,14 +2694,13 @@ impl<'a> Solve<'a> {
                                 call.link_bound(target, start + 1, prefix, &mut bound_links);
                                 if kind == Intrinsic::Call && !call.candidates(start + 1).is_empty()
                                 {
-                                    for position in forward::destinations(&seen, target) {
-                                        call.bind_destination(
-                                            start + 1,
-                                            position,
-                                            &mut targets,
-                                            &mut pending,
-                                        );
-                                    }
+                                    call.bind_writer(
+                                        target,
+                                        start + 1,
+                                        &seen,
+                                        &mut targets,
+                                        &mut pending,
+                                    );
                                 }
                                 call.bind_forwarder(
                                     target,
@@ -3691,9 +3699,28 @@ impl<'a> Solve<'a> {
             if let Some(results) = self.bound_links.get(&node) {
                 pending.extend(results.iter().map(|&(dst, _)| (dst, id, true)));
             }
+            // A forwarded function can be the callback itself. Its
+            // wrapper may carry no ordinary function token at all.
+            let token = self.tokens[id as usize];
+            if bound {
+                for (file, index, label) in self.callback_uses.get(&node).into_iter().flatten() {
+                    self.descriptions[*file]
+                        .callbacks
+                        .entry(*index)
+                        .or_default()
+                        .insert((label.clone(), token));
+                }
+            }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;
                 if self.files[file].calls[index].model.is_some() {
+                    if bound {
+                        self.descriptions[file]
+                            .model_targets
+                            .entry(index)
+                            .or_default()
+                            .insert(token);
+                    }
                     continue;
                 }
                 let paths = self.descriptions[file]
@@ -3771,8 +3798,12 @@ impl<'a> Solve<'a> {
             let modeled = flows
                 .calls
                 .iter()
-                .filter(|call| call.model.is_some())
-                .map(|call| call.site)
+                .enumerate()
+                .filter(|(index, call)| {
+                    call.model.is_some()
+                        || self.descriptions[file].bound_targets.contains_key(index)
+                })
+                .map(|(_, call)| call.site)
                 .collect::<HashSet<_>>();
             // An outside instance or a named package value can hold local
             // functions alongside the unknown value. Keep those candidates
@@ -3805,12 +3836,11 @@ impl<'a> Solve<'a> {
                 }
                 let set = &self.sets[self.index[&(callee_file, call.callee)]];
                 if call.model.is_some() {
-                    self.descriptions[file].model_targets.insert(
-                        index,
-                        set.iter()
-                            .map(|token| self.tokens[token as usize])
-                            .collect(),
-                    );
+                    self.descriptions[file]
+                        .model_targets
+                        .entry(index)
+                        .or_default()
+                        .extend(set.iter().map(|token| self.tokens[token as usize]));
                     sites.insert(call.site, None);
                     continue;
                 }

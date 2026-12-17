@@ -352,6 +352,11 @@ For `Function.prototype.call.bind(useCallback)`, the first argument
 supplies the receiver and the second supplies the callback. A bound
 `apply` reads the callback from the first element of its argument list.
 If the list can change, other elements can also appear as candidates.
+A wrapper such as `visit.call.bind(visit, null, 0)` can reach `visit`
+when passed to a JSX event, timer, array method or hook. When a hook
+returns its callback, the graph follows the original argument through
+the bind, including across modules. A heuristic spread candidate stays
+heuristic at a later call through that result.
 Passing query options directly can preserve a callback that spreading
 the same imported object loses. An alias of a timer or a qualified
 access such as `window.setTimeout` can miss the scheduling model.

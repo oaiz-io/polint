@@ -4827,6 +4827,124 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
 }
 
 #[test]
+fn copied_local_functions_and_forwarded_callbacks_keep_both_argument_roles() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+function guard(x){} function id(v){return v}
+function bind(v){return v.call.bind(v,null,0)}
+function make(transform){
+    function visit(x){}
+    const f=transform(visit);
+    return ()=>{const token=5;guard(token);f(token)}
+}
+make(id)();make(bind)();
+function handle(x){}
+export function App(flag){
+    const token=handle.call.bind(handle,null,0);
+    const target=useCallback.bind(null,handle)([]);
+    const rows=[1];if(flag)rows.map=target;
+    guard(token);
+    rows.map(token);
+}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Trace argument roles", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for name in ["visit","handle"] {
+        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
+        query.argument_binding = Some(ArgumentBinding::new(0,0));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {:?}", result.outcome())));
+        }
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,0));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{name} flow")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for (line, name) in [(7, "visit"), (16, "handle")] {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        assert_eq!(
+            messages,
+            [format!("{name} Unknown"), format!("{name} flow")],
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_callbacks_reach_scheduled_and_synchronous_consumers() {
+    let files = [(
+        "callbacks.ts",
+        r#"function dangerous(){} function visit(){dangerous()}
+export const handler=visit.call.bind(visit,null,0);"#,
+    )];
+    for usage in [
+        "return <button onClick={handler}/>",
+        "setTimeout(handler,0)",
+        "[1].map(handler)",
+        "useCallback(handler,[])",
+    ] {
+        let source = format!(
+            r#"import {{handler}} from "./callbacks";import {{useCallback}} from "react";
+export function App(){{{usage}}}"#
+        );
+        assert_jsx_reaches_dangerous(&source, &files);
+    }
+}
+
+#[test]
+fn captured_hook_results_retain_the_original_spread_evidence() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+import {bindHook} from "./hook";
+function visit(){} function fresh(){}
+function run(f,g){
+    f();
+    const cb=useCallback.bind(null,f)([]);
+    cb();
+    const alt=useCallback(f,[]);
+    alt();
+    const viaList=Function.prototype.apply.bind(useCallback)(null,[f,[]]);
+    viaList();
+    const imported=bindHook(f)([]);
+    imported();
+}
+run(...[visit.bind(null,0),fresh]);"#,
+        &[(
+            "hook.ts",
+            r#"import {useCallback} from "react";
+export function bindHook(f){return useCallback.bind(null,f)}"#,
+        )],
+        EDGE_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in [5, 7, 9, 11, 13] {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        assert_eq!(
+            messages,
+            ["fresh Heuristic PointsTo", "visit Heuristic PointsTo"],
+            "line {line}: {rows:?}"
+        );
+    }
+}
+
+#[test]
 fn bound_target_evidence_preserves_the_spread_tier() {
     let calls = edges(
         r#"function visit(){} function other(){}
@@ -4851,6 +4969,15 @@ const args=[visit.bind(null,0),other];run(...args)"#,
 
 #[test]
 fn helper_installed_bound_apply_can_reorder_array_targets() {
+    let nested = r#"import {save} from "pkg";
+function localGuard(){} function fresh(){}
+function reverse(){return Function.prototype.call.bind(Reflect.apply,null,Array.prototype.reverse)}
+function write(){return Function.prototype.call.bind(Reflect.apply,null,Reflect.set,null)}
+export function App(){return <>
+<button onClick={()=>{const a=[localGuard,fresh];const op=reverse();op(a,[]);a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const op=write();op([a,0,fresh]);a[0]();save()}}/>
+</>}"#;
+    assert_uncertain_handler_guards(nested, 6..=7);
     let source = r#"import {save} from "pkg";
 function localGuard(){} function fresh(){}
 function install(obj){obj.values=Reflect.apply.bind(null,Array.prototype.reverse)}

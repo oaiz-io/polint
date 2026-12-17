@@ -68,6 +68,26 @@ pub(super) fn destinations(
 }
 
 impl Call {
+    /// Binding call to Reflect.apply can also capture the inner method
+    /// and receiver. Keep the remaining list argument for a later call.
+    pub(super) fn bind_writer(
+        &self,
+        target: usize,
+        first: usize,
+        seen: &HashSet<(usize, Intrinsic)>,
+        targets: &mut BTreeSet<usize>,
+        pending: &mut Vec<(usize, Intrinsic)>,
+    ) {
+        if seen.contains(&(target, Intrinsic::ReflectApply)) {
+            for &method in self.candidates(first + 1) {
+                self.bind_forwarder(method, first + 2, true, pending);
+            }
+        }
+        for position in destinations(seen, target) {
+            self.bind_destination(first, position, targets, pending);
+        }
+    }
+
     pub(super) fn bind_forwarder(
         &self,
         method: usize,

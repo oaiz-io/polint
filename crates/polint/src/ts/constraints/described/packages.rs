@@ -296,6 +296,7 @@ impl Solve<'_> {
                         continue;
                     }
                     let slots;
+                    let mut captures = BTreeSet::new();
                     let candidates = match &prefix {
                         Prefix::Direct | Prefix::Bound => call.candidates(0),
                         Prefix::Captured(arg) => std::slice::from_ref(arg),
@@ -305,13 +306,20 @@ impl Solve<'_> {
                                 Prefix::CapturedList(list) => std::slice::from_ref(list),
                                 _ => call.candidates(usize::from(prefix == Prefix::Apply)),
                             };
-                            slots = self.first_list_arguments(lists);
+                            slots = self.first_list_arguments(lists, &mut captures);
                             &slots
                         }
                     };
                     for &arg in candidates {
                         for slot in self.callback_slots(arg, callback) {
                             scheduled.entry(slot).or_default().push(call.origin);
+                            if !self.bound_links.is_empty() {
+                                self.callback_uses.entry(slot).or_default().insert((
+                                    file,
+                                    index,
+                                    label.to_owned(),
+                                ));
+                            }
                             for token in self.sets[slot].iter() {
                                 if let function @ Token::Function(..) = self.tokens[token as usize]
                                 {
@@ -325,22 +333,26 @@ impl Solve<'_> {
                         }
                     }
                     if callback.identity {
-                        // A captured callback can come from another module.
-                        // Keep its tokens for projection and link its original
-                        // node for package names and bound argument paths.
+                        // Project the same input links as the name solver.
+                        // Copying a function token would erase spread evidence.
                         if matches!(prefix, Prefix::Direct | Prefix::Bound) {
                             self.descriptions[file].identities.insert(index);
                         } else {
+                            for &arg in candidates {
+                                if let Some((origin, var)) = self.vars[arg]
+                                    && origin != usize::MAX
+                                {
+                                    if origin != file {
+                                        self.descriptions[origin].capture_sources.insert(var);
+                                    }
+                                    captures.insert(Capture::Variable(origin, var));
+                                }
+                            }
                             self.descriptions[file]
                                 .captured_identities
                                 .entry(index)
                                 .or_default()
-                                .extend(
-                                    candidates
-                                        .iter()
-                                        .flat_map(|&node| self.sets[node].iter())
-                                        .map(|id| self.tokens[id as usize]),
-                                );
+                                .extend(captures);
                         }
                         links.extend(candidates.iter().map(|&arg| (arg, call.result)));
                     }
@@ -388,17 +400,27 @@ impl Solve<'_> {
 
     /// Apply reads its first argument from index zero. A list without
     /// known positions can still contribute its possible elements.
-    fn first_list_arguments(&self, lists: &[usize]) -> Vec<usize> {
+    fn first_list_arguments(
+        &self,
+        lists: &[usize],
+        captures: &mut BTreeSet<Capture>,
+    ) -> Vec<usize> {
         let first = self.fields.get("exact:0");
         lists
             .iter()
             .flat_map(|&list| self.sets[list].iter())
             .filter_map(|token| {
-                first
+                let (slot, field) = first
                     .filter(|_| !self.rewritten_objects[token as usize])
                     .and_then(|&field| self.slots.get(&(token, field)))
-                    .or_else(|| self.slots.get(&(token, self.elements)))
-                    .copied()
+                    .map(|slot| (slot, "exact:0"))
+                    .or_else(|| {
+                        self.slots
+                            .get(&(token, self.elements))
+                            .map(|slot| (slot, "$elements"))
+                    })?;
+                captures.insert(Capture::Field(self.tokens[token as usize], field));
+                Some(*slot)
             })
             .collect()
     }

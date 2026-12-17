@@ -61,7 +61,9 @@ that this happens on both paths. The same distinction applies when a
 function can be both a method override and a callback at one call site.
 Separate closures from the same factory share the source site of the
 call in the closure body. A direct path in one closure can support a
-possible flow even if another closure calls a bound function.
+possible flow even if another closure calls a bound function. This also
+applies when the factory declares the target function inside its body.
+The analysis compares paths to the same declaration across factory calls.
 
 In call-based barrier checks, a sanitizer must match every direct TS/JS target at a site before it can
 suppress flow through the whole site. An open site may have additional
