@@ -464,9 +464,9 @@ pub(crate) fn restore(
     // OS refuses to replace a running executable, persistence fails as a miss.
     let destination = target_dir.join(relative);
     let parent = destination.parent()?;
-    // Mark the target directory dirty before writing any restored bytes so
-    // concurrent eviction scans cannot certify clean across the restore.
-    super::rules_budget::mark_rules_target_dirty(target_dir);
+    // Hold the target mutation guard across the restore and stamp update so
+    // concurrent eviction scans cannot certify clean mid-restore.
+    let _mutation = super::rules_budget::begin_rules_target_mutation(target_dir);
     std::fs::create_dir_all(parent).ok()?;
     let temporary = tempfile::Builder::new()
         .prefix(".polint-restore-")
@@ -814,8 +814,6 @@ pub(crate) struct BuildEnvironment {
     cargo_flags: Vec<String>,
     /// Target- and profile-specific Cargo environment overrides, sorted by name.
     cargo_overrides: Vec<(String, String)>,
-    /// Cargo's user-wide configuration/source root for this build.
-    cargo_home: Option<PathBuf>,
     /// The `--config` settings polint adds to this build, from
     /// [`LocalRuleHostProfile::cargo_config_settings`].
     profile_settings: Vec<&'static str>,
@@ -856,7 +854,6 @@ impl BuildEnvironment {
             toolchain,
             cargo_flags,
             cargo_overrides,
-            cargo_home: cargo_home(),
             profile_settings,
         })
     }
@@ -982,20 +979,18 @@ impl ReuseSurface {
     pub(crate) fn profile_settings(&self, profile: &LocalRuleHostProfile) -> Vec<&'static str> {
         let env_is_set = |name: &str| std::env::var_os(name).is_some();
         match profile {
-            LocalRuleHostProfile::Dev => {
-                let mut documents = self.profile_settings_cache_tables.clone();
-                documents.extend(self.governing_manifests.tables.clone());
-                DEV_PROFILE_DEFAULTS
-                    .iter()
-                    .filter(|(key, _)| {
-                        !env_is_set(&format!("CARGO_PROFILE_DEV_{}", key.to_ascii_uppercase()))
-                            && !documents
-                                .iter()
-                                .any(|document| dev_profile_sets(document, key))
-                    })
-                    .map(|(_, setting)| *setting)
-                    .collect()
-            }
+            LocalRuleHostProfile::Dev => DEV_PROFILE_DEFAULTS
+                .iter()
+                .filter(|(key, _)| {
+                    !env_is_set(&format!("CARGO_PROFILE_DEV_{}", key.to_ascii_uppercase()))
+                        && !self
+                            .profile_settings_cache_tables
+                            .iter()
+                            .chain(&self.governing_manifests.tables)
+                            .any(|document| dev_profile_sets(document, key))
+                })
+                .map(|(_, setting)| *setting)
+                .collect(),
             LocalRuleHostProfile::Release => {
                 if RELEASE_INCREMENTAL_ENV_VARS
                     .iter()
@@ -1307,6 +1302,12 @@ fn prepare_reuse_surface_with(
     }
     if let Some(workspace_dir) = &governing_manifests.explicit_workspace_dir {
         let manifest_path = workspace_dir.join("Cargo.toml");
+        if std::fs::symlink_metadata(&manifest_path)
+            .ok()
+            .is_none_or(|meta| !meta.is_file() || meta.file_type().is_symlink())
+        {
+            return None;
+        }
         let text = std::fs::read_to_string(&manifest_path).ok()?;
         let value = toml::from_str::<toml::Value>(&text).ok()?;
         if !manifest_paths_stay_put_value(
@@ -1339,164 +1340,6 @@ fn prepare_reuse_surface_with(
     })
 }
 
-/// The digests over every input a rule-host build reads, or `None` when the
-/// surface could not be read.
-///
-/// Everything is hashed from bytes. A modification time says when a file was
-/// written, not what is in it, and a restored checkout or a same-length rewrite
-/// would pass as unchanged.
-///
-/// `None` means "no key for this build", which sends the caller to cargo. That
-/// is the answer for every failure here, because a key computed over a surface
-/// this run could not read would name a build it cannot stand for.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn build_fingerprint(
-    repo_root: &Path,
-    rule_pkg_dir: &Path,
-    environment: &BuildEnvironment,
-) -> Option<BuildFingerprint> {
-    let effective_cargo_home = resolve_cargo_home_for(environment.cargo_home.clone(), repo_root);
-    // Validate every Cargo config and governing manifest before trusting a
-    // fingerprint: an unreadable, malformed, or `include`-bearing config leaves
-    // the effective build surface unknown, so no stamp or store entry may answer
-    // for it.
-    let config_files = cargo_config_files(rule_pkg_dir, repo_root, effective_cargo_home.clone());
-    let config_tables = read_cargo_config_tables(&config_files)?;
-    for table in &config_tables {
-        if config_release_incremental_choice(table) == IncrementalChoice::Malformed
-            || dev_profile_is_malformed(table)
-        {
-            return None;
-        }
-    }
-    let governing_manifests = read_governing_manifests(rule_pkg_dir)?;
-    for table in &governing_manifests.tables {
-        if release_profile_incremental_choice(table) == IncrementalChoice::Malformed
-            || dev_profile_is_malformed(table)
-        {
-            return None;
-        }
-    }
-    let canonical_pkg = std::fs::canonicalize(rule_pkg_dir).ok()?;
-    let scan = scan_package_inputs(
-        rule_pkg_dir,
-        &canonical_pkg,
-        governing_workspace_dependencies(&governing_manifests),
-    )?;
-
-    let mut digest = FingerprintDigest::new();
-    digest.line("polint", env!("CARGO_PKG_VERSION"));
-    digest.line("profile", &environment.profile);
-    digest.line("os", std::env::consts::OS);
-    digest.line("arch", std::env::consts::ARCH);
-    digest.line("rustc", &environment.toolchain.rustc);
-    digest.line("cargo", &environment.toolchain.cargo);
-    digest.line(
-        "rustup_toolchain",
-        environment
-            .toolchain
-            .rustup_toolchain
-            .as_deref()
-            .unwrap_or(UNSET),
-    );
-    for ((key, _), value) in CARGO_FLAG_VARIABLES.iter().zip(&environment.cargo_flags) {
-        digest.line(key, value);
-    }
-    for (name, value) in &environment.cargo_overrides {
-        digest.line(&format!("cargo_override_{name}"), value);
-    }
-    for setting in &environment.profile_settings {
-        digest.line("profile_setting", setting);
-    }
-    // The files cargo and rustup discover from the directory polint spawns cargo
-    // in, and then the rule package's own. Both lockfiles matter: the one beside
-    // the manifest cargo actually uses pins every registry and git dependency by
-    // checksum, which is what lets a digest over these files stand for the whole
-    // of what the build compiles.
-    digest.line(
-        "repo_cargo_toml",
-        &optional_file_digest(&repo_root.join("Cargo.toml"))?,
-    );
-    digest.lockfile_line(
-        "repo_cargo_lock",
-        &optional_file_digest(&repo_root.join("Cargo.lock"))?,
-    );
-    for (key, relative) in [
-        ("rust_toolchain_toml", "rust-toolchain.toml"),
-        ("rust_toolchain", "rust-toolchain"),
-    ] {
-        digest.line(key, &optional_file_digest(&repo_root.join(relative))?);
-    }
-    for name in CARGO_CONFIG_NAMES {
-        let path = rule_pkg_dir.join(".cargo").join(name);
-        digest.line(
-            &format!("package_cargo_config_{name}"),
-            &optional_file_digest(&path)?,
-        );
-    }
-    for (index, (name, config)) in ancestor_cargo_config_files(repo_root)?.iter().enumerate() {
-        digest.line(
-            &format!("ancestor_cargo_config_{index:03}_{name}"),
-            &file_digest(config).ok()?,
-        );
-    }
-    for name in CARGO_CONFIG_NAMES {
-        let value = match &effective_cargo_home {
-            Some(home) => optional_file_digest(&home.join(name))?,
-            None => ABSENT.to_string(),
-        };
-        digest.line(&format!("cargo_home_cargo_config_{name}"), &value);
-    }
-    for (index, manifest) in ancestor_files(rule_pkg_dir, "Cargo.toml")?
-        .iter()
-        .enumerate()
-    {
-        digest.line(
-            &format!("ancestor_manifest_{index:03}"),
-            &file_digest(manifest).ok()?,
-        );
-    }
-    for (index, lockfile) in ancestor_files(rule_pkg_dir, "Cargo.lock")?
-        .iter()
-        .enumerate()
-    {
-        digest.lockfile_line(
-            &format!("ancestor_lockfile_{index:03}"),
-            &file_digest(lockfile).ok()?,
-        );
-    }
-    if let Some(workspace_dir) = &governing_manifests.explicit_workspace_dir {
-        digest.line(
-            "explicit_workspace_cargo_toml",
-            &file_digest(&workspace_dir.join("Cargo.toml")).ok()?,
-        );
-        digest.lockfile_line(
-            "explicit_workspace_cargo_lock",
-            &optional_file_digest(&workspace_dir.join("Cargo.lock"))?,
-        );
-    }
-    digest.line("package", &package_label(repo_root, rule_pkg_dir));
-    digest.line("package_cargo_toml", &scan.package_cargo_toml_digest);
-    digest.lockfile_line("package_cargo_lock", &scan.package_cargo_lock_digest);
-    digest.line(
-        "embeds_checkout_paths",
-        if scan.embeds_checkout_paths {
-            "true"
-        } else {
-            "false"
-        },
-    );
-    for (relative, source) in &scan.rule_inputs {
-        digest.line(relative, source);
-    }
-    for (relative, lock_digest) in &scan.nested_lockfiles {
-        digest.lockfile_line(&format!("nested_lockfile_{relative}"), lock_digest);
-    }
-    digest.line("bin", &scan.bin_identity.bin_names);
-
-    Some(digest.finish())
-}
-
 /// How the rule package is named in a fingerprint: its path relative to the
 /// repository root, or the path as given when it is somewhere else entirely.
 fn package_label(repo_root: &Path, rule_pkg_dir: &Path) -> String {
@@ -1519,20 +1362,11 @@ fn scan_package_inputs(
     let root_manifest_bytes = std::fs::read(&root_manifest_path).ok()?;
     let root_manifest_text = std::str::from_utf8(&root_manifest_bytes).ok()?;
     let root_manifest_value = toml::from_str::<toml::Value>(root_manifest_text).ok()?;
-    let custom_build_rel = root_manifest_value
-        .get("package")
-        .and_then(|pkg| pkg.get("build"))
-        .and_then(toml::Value::as_str)
-        .map(|value| value.replace('\\', "/"));
-    let default_build_disabled = root_manifest_value
-        .get("package")
-        .and_then(|pkg| pkg.get("build"))
-        .and_then(toml::Value::as_bool)
-        == Some(false);
     let bin_identity = manifest_bin_identity_from_value(&root_manifest_value)?;
 
     let mut embeds_checkout_paths = false;
-    let mut has_external_build_inputs = false;
+    let mut has_external_build_inputs =
+        manifest_declares_build_script_or_proc_macro(rule_pkg_dir, &root_manifest_value);
     let mut all_package_manifests_stay_put = true;
 
     // Preserve the structural fail-closed checks on conventional Cargo source
@@ -1594,15 +1428,9 @@ fn scan_package_inputs(
                 }
 
                 let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
-                let is_build_script = (!default_build_disabled && relative == "build.rs")
-                    || path.file_name().is_some_and(|name| name == "build.rs")
-                        && relative != "build.rs"
-                    || custom_build_rel
-                        .as_deref()
-                        .is_some_and(|custom| custom.trim_start_matches("./") == relative);
                 let is_rust_source = relative.ends_with(".rs");
 
-                if is_manifest || is_build_script || is_rust_source {
+                if is_manifest || is_rust_source {
                     let bytes = if relative == "Cargo.toml" {
                         root_manifest_bytes.clone()
                     } else {
@@ -1621,33 +1449,36 @@ fn scan_package_inputs(
                         }
                     } else if is_manifest {
                         let manifest_dir = path.parent()?;
-                        let stayed_put = std::str::from_utf8(&bytes)
+                        let parsed = std::str::from_utf8(&bytes)
                             .ok()
-                            .and_then(|text| toml::from_str::<toml::Value>(text).ok())
-                            .is_some_and(|value| {
-                                manifest_paths_stay_put_value(
+                            .and_then(|text| toml::from_str::<toml::Value>(text).ok());
+                        match parsed {
+                            Some(value) => {
+                                if !manifest_paths_stay_put_value(
                                     canonical_pkg,
                                     manifest_dir,
                                     &value,
                                     Some(governing_workspace_deps),
-                                )
-                            });
-                        if !stayed_put {
-                            all_package_manifests_stay_put = false;
+                                ) {
+                                    all_package_manifests_stay_put = false;
+                                }
+                                if manifest_declares_build_script_or_proc_macro(
+                                    manifest_dir,
+                                    &value,
+                                ) {
+                                    has_external_build_inputs = true;
+                                }
+                            }
+                            None => all_package_manifests_stay_put = false,
                         }
                     }
 
-                    if is_build_script || is_rust_source {
+                    if is_rust_source {
                         if bytes_embed_checkout_paths(&bytes) {
                             embeds_checkout_paths = true;
                         }
                         let file_dir = path.parent()?;
-                        if bytes_have_external_build_inputs(
-                            &bytes,
-                            file_dir,
-                            canonical_pkg,
-                            is_build_script,
-                        ) {
+                        if bytes_have_external_build_inputs(&bytes, file_dir, canonical_pkg) {
                             has_external_build_inputs = true;
                         }
                     }
@@ -1678,6 +1509,44 @@ fn scan_package_inputs(
     })
 }
 
+/// Whether `manifest` (living in `manifest_dir`) activates a Cargo build script
+/// (`build.rs` or explicit `package.build`) or compiles a procedural macro
+/// crate (`[lib] proc-macro = true`).
+///
+/// Both execute arbitrary Rust code at compile time and can read arbitrary
+/// files or environment variables outside the fingerprinted package surface, so
+/// any crate declaring either declines direct stamp/store reuse.
+fn manifest_declares_build_script_or_proc_macro(manifest_dir: &Path, value: &toml::Value) -> bool {
+    if let Some(lib) = value.get("lib") {
+        let Some(lib_table) = lib.as_table() else {
+            return true;
+        };
+        for key in ["proc-macro", "proc_macro"] {
+            if let Some(flag) = lib_table.get(key)
+                && flag.as_bool() != Some(false)
+            {
+                return true;
+            }
+        }
+    }
+
+    if let Some(package) = value.get("package") {
+        let Some(pkg_table) = package.as_table() else {
+            return true;
+        };
+        match pkg_table.get("build") {
+            Some(toml::Value::Boolean(false)) => return false,
+            Some(_) => return true,
+            None => {}
+        }
+    }
+
+    !matches!(
+        std::fs::symlink_metadata(manifest_dir.join("build.rs")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn bytes_embed_checkout_paths(bytes: &[u8]) -> bool {
     CHECKOUT_PATH_TOKENS.iter().any(|token| {
         bytes
@@ -1686,160 +1555,397 @@ fn bytes_embed_checkout_paths(bytes: &[u8]) -> bool {
     })
 }
 
-/// Conservative check for Rust source constructs that can pull in files or
-/// compile-time environment values outside the fingerprinted package surface.
-fn bytes_have_external_build_inputs(
-    bytes: &[u8],
-    file_dir: &Path,
-    canonical_pkg: &Path,
-    is_build_script: bool,
-) -> bool {
+/// Conservative heuristic check for Rust source constructs that can pull in
+/// files or compile-time environment values outside the fingerprinted package
+/// surface.
+///
+/// Uses a single-pass Rust lexer so comments and string literals do not break
+/// token matching, optional whitespace or comments before `!` are handled, any
+/// delimiter other than `(...)` on inspected macros fails closed, and
+/// `#[cfg_attr(..., path = ...)]` fails closed.
+fn bytes_have_external_build_inputs(bytes: &[u8], file_dir: &Path, canonical_pkg: &Path) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return true;
     };
+    scan_rust_source_for_external_build_inputs(text, file_dir, canonical_pkg)
+}
 
-    if is_build_script {
-        for token in [
-            "rerun-if-changed",
-            "rerun-if-env-changed",
-            "env::var",
-            "env::vars",
-            "std::fs",
-            "File::open",
-        ] {
-            if text.contains(token) {
-                return true;
+#[derive(Clone, PartialEq, Eq)]
+enum RustScanToken<'a> {
+    Ident(&'a str),
+    Punct(char),
+    /// Plain or raw unescaped string literal (`Some`), or escaped/non-plain
+    /// string literal (`None`, failing closed when inspected as a path/env arg).
+    StringLit(Option<String>),
+    Other,
+}
+
+fn tokenize_rust_source(text: &str) -> Option<Vec<RustScanToken<'_>>> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
             }
+            continue;
         }
+        // Nested block comment.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1_usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            continue;
+        }
+        // Raw string / raw byte string / raw C string / raw identifier (`r#ident`).
+        if let Some((token, next)) = try_scan_prefixed_string_or_raw_ident(text, i) {
+            tokens.push(token);
+            i = next;
+            continue;
+        }
+        // Plain string literal `"..."`.
+        if b == b'"' {
+            let (lit, next) = scan_quoted_string(text, i)?;
+            tokens.push(RustScanToken::StringLit(lit));
+            i = next;
+            continue;
+        }
+        // Character literal `'a'` / `'\n'` vs lifetime `'a`.
+        if b == b'\'' {
+            if let Some(next) = try_scan_char_literal(text, i) {
+                tokens.push(RustScanToken::Other);
+                i = next;
+                continue;
+            }
+            i += 1;
+            if i < len && is_ident_start_byte(bytes[i]) {
+                while i < len && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+            }
+            tokens.push(RustScanToken::Other);
+            continue;
+        }
+        // ASCII / UTF-8 identifier.
+        if is_ident_start_byte(b) || !b.is_ascii() {
+            let start = i;
+            let ch = text[i..].chars().next()?;
+            i += ch.len_utf8();
+            while i < len {
+                let next_ch = text[i..].chars().next()?;
+                if next_ch.is_ascii_alphanumeric() || next_ch == '_' || !next_ch.is_ascii() {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(RustScanToken::Ident(&text[start..i]));
+            continue;
+        }
+        // Punctuation of interest.
+        match b {
+            b'!' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'#' | b'=' | b',' | b':' => {
+                tokens.push(RustScanToken::Punct(char::from(b)));
+            }
+            _ => tokens.push(RustScanToken::Other),
+        }
+        i += 1;
     }
 
-    for macro_name in ["include!", "include_str!", "include_bytes!"] {
-        if macro_invocations_escape_package(text, macro_name, file_dir, canonical_pkg) {
-            return true;
-        }
-    }
-    if path_attributes_escape_package(text, file_dir, canonical_pkg) {
-        return true;
-    }
-    if compile_time_env_macros_use_external_vars(text) {
-        return true;
-    }
-    false
+    Some(tokens)
+}
+
+fn is_ident_start_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
 }
 
 fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn macro_invocations_escape_package(
+fn try_scan_prefixed_string_or_raw_ident(
     text: &str,
-    macro_name: &str,
-    file_dir: &Path,
-    canonical_pkg: &Path,
-) -> bool {
+    start: usize,
+) -> Option<(RustScanToken<'_>, usize)> {
     let bytes = text.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = text[offset..].find(macro_name) {
-        let start = offset + pos;
-        offset = start + macro_name.len();
-        if start > 0 && is_ident_byte(bytes[start - 1]) {
-            continue;
-        }
-        let rest = text[offset..].trim_start();
-        let Some(after_open) = rest.strip_prefix('(') else {
-            continue;
-        };
-        let Some((literal, after_literal)) =
-            parse_plain_rust_string_literal(after_open.trim_start())
-        else {
-            return true;
-        };
-        if !after_literal.trim_start().starts_with(')') {
-            return true;
-        }
-        if !relative_path_stays_in_package(file_dir, &literal, canonical_pkg) {
-            return true;
-        }
+    let len = bytes.len();
+    let b = bytes[start];
+    // Byte char literal `b'x'`.
+    if b == b'b'
+        && start + 1 < len
+        && bytes[start + 1] == b'\''
+        && let Some(next) = try_scan_char_literal(text, start + 1)
+    {
+        return Some((RustScanToken::Other, next));
     }
-    false
+    // Byte / C string `"..."`: `b"..."`, `c"..."`.
+    if (b == b'b' || b == b'c') && start + 1 < len && bytes[start + 1] == b'"' {
+        let (_, next) = scan_quoted_string(text, start + 1)?;
+        return Some((RustScanToken::StringLit(None), next));
+    }
+    // Raw string `r"..."` / `r#"..."#` or raw byte/C string `br"..."` / `cr"..."`.
+    let (raw_pos, is_plain_raw) = if b == b'r' {
+        (start, true)
+    } else if (b == b'b' || b == b'c') && start + 1 < len && bytes[start + 1] == b'r' {
+        (start + 1, false)
+    } else {
+        return None;
+    };
+    let mut pos = raw_pos + 1;
+    let mut hashes = 0_usize;
+    while pos < len && bytes[pos] == b'#' {
+        hashes += 1;
+        pos += 1;
+    }
+    if pos < len && bytes[pos] == b'"' {
+        let content_start = pos + 1;
+        let mut cursor = content_start;
+        while cursor < len {
+            if bytes[cursor] == b'"' {
+                let mut closing = 0_usize;
+                while closing < hashes && cursor + 1 + closing < len {
+                    if bytes[cursor + 1 + closing] == b'#' {
+                        closing += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if closing == hashes {
+                    let value = is_plain_raw.then(|| text[content_start..cursor].to_string());
+                    return Some((RustScanToken::StringLit(value), cursor + 1 + hashes));
+                }
+            }
+            cursor += 1;
+        }
+        // Unterminated raw string: fail closed by leaving rest unparseable.
+        return Some((RustScanToken::Other, len));
+    }
+    // Raw identifier `r#ident`.
+    if is_plain_raw && hashes == 1 && pos < len && is_ident_start_byte(bytes[pos]) {
+        let ident_start = pos;
+        while pos < len && is_ident_byte(bytes[pos]) {
+            pos += 1;
+        }
+        return Some((RustScanToken::Ident(&text[ident_start..pos]), pos));
+    }
+    None
 }
 
-fn path_attributes_escape_package(text: &str, file_dir: &Path, canonical_pkg: &Path) -> bool {
-    let mut offset = 0;
-    while let Some(pos) = text[offset..].find('#') {
-        let start = offset + pos;
-        offset = start + 1;
-        let rest = text[offset..].trim_start();
-        let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
-        let Some(rest) = rest.strip_prefix('[') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix("path") else {
-            continue;
-        };
-        if rest
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| is_ident_byte(*byte))
-        {
-            continue;
-        }
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let Some((literal, after_literal)) = parse_plain_rust_string_literal(rest.trim_start())
-        else {
-            return true;
-        };
-        if !after_literal.trim_start().starts_with(']') {
-            return true;
-        }
-        if !relative_path_stays_in_package(file_dir, &literal, canonical_pkg) {
-            return true;
-        }
-    }
-    false
-}
-
-fn compile_time_env_macros_use_external_vars(text: &str) -> bool {
+fn scan_quoted_string(text: &str, start: usize) -> Option<(Option<String>, usize)> {
     let bytes = text.as_bytes();
-    for macro_name in ["option_env!", "env!"] {
-        let mut offset = 0;
-        while let Some(pos) = text[offset..].find(macro_name) {
-            let start = offset + pos;
-            offset = start + macro_name.len();
-            if start > 0 && is_ident_byte(bytes[start - 1]) {
-                continue;
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                has_escape = true;
+                i = i.checked_add(2)?;
             }
-            let rest = text[offset..].trim_start();
-            let Some(after_open) = rest.strip_prefix('(') else {
-                continue;
-            };
-            let Some((var_name, _)) = parse_plain_rust_string_literal(after_open.trim_start())
-            else {
-                return true;
-            };
-            if !var_name.starts_with("CARGO_PKG_") {
-                return true;
+            b'"' => {
+                let value = (!has_escape).then(|| text[start + 1..i].to_string());
+                return Some((value, i + 1));
             }
-        }
-    }
-    false
-}
-
-fn parse_plain_rust_string_literal(input: &str) -> Option<(String, &str)> {
-    let rest = input.strip_prefix('"')?;
-    let mut out = String::new();
-    for (index, ch) in rest.char_indices() {
-        match ch {
-            '"' => return Some((out, &rest[index + 1..])),
-            '\\' => return None,
-            other => out.push(other),
+            _ => i += 1,
         }
     }
     None
+}
+
+fn try_scan_char_literal(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start + 1..)?;
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\'' {
+        return None;
+    }
+    if first == '\\' {
+        for (idx, ch) in chars {
+            if ch == '\'' {
+                return Some(start + 1 + idx + 1);
+            }
+            if ch == '\n' {
+                return None;
+            }
+        }
+        return None;
+    }
+    let (end_idx, second) = chars.next()?;
+    (second == '\'').then_some(start + 1 + end_idx + 1)
+}
+
+fn scan_rust_source_for_external_build_inputs(
+    text: &str,
+    file_dir: &Path,
+    canonical_pkg: &Path,
+) -> bool {
+    let Some(tokens) = tokenize_rust_source(text) else {
+        // Malformed comments or unterminated strings fail closed.
+        return true;
+    };
+    let len = tokens.len();
+    let mut i = 0;
+    while i < len {
+        // 1. Attributes: `#[...]` and `#![...]`.
+        if tokens[i] == RustScanToken::Punct('#') {
+            let mut attr_start = i + 1;
+            if attr_start < len && tokens[attr_start] == RustScanToken::Punct('!') {
+                attr_start += 1;
+            }
+            if attr_start < len && tokens[attr_start] == RustScanToken::Punct('[') {
+                let Some(attr_end) = find_matching_bracket(&tokens, attr_start) else {
+                    return true;
+                };
+                let inner = &tokens[attr_start + 1..attr_end];
+                if attribute_has_external_build_input(inner, file_dir, canonical_pkg) {
+                    return true;
+                }
+                i = attr_end + 1;
+                continue;
+            }
+        }
+
+        // 2. Macro invocations: `<ident> ! <delim>...`.
+        if let RustScanToken::Ident(name) = tokens[i]
+            && i + 1 < len
+            && tokens[i + 1] == RustScanToken::Punct('!')
+        {
+            match name {
+                "include" | "include_str" | "include_bytes" => {
+                    // Fail closed on ANY delimiter other than `(...)` (rejects
+                    // `[...]`, `{...}`, or missing delimiter) and any argument
+                    // other than a single plain/raw string literal staying in
+                    // the package.
+                    if i + 4 >= len || tokens[i + 2] != RustScanToken::Punct('(') {
+                        return true;
+                    }
+                    let RustScanToken::StringLit(Some(literal)) = &tokens[i + 3] else {
+                        return true;
+                    };
+                    if tokens[i + 4] != RustScanToken::Punct(')') {
+                        return true;
+                    }
+                    if !relative_path_stays_in_package(file_dir, literal, canonical_pkg) {
+                        return true;
+                    }
+                    i += 5;
+                    continue;
+                }
+                "env" | "option_env" => {
+                    // Fail closed on ANY delimiter other than `(...)` (rejects
+                    // `[...]`, `{...}`), any non-literal variable name, or any
+                    // variable outside `CARGO_PKG_*`.
+                    if i + 4 >= len || tokens[i + 2] != RustScanToken::Punct('(') {
+                        return true;
+                    }
+                    let RustScanToken::StringLit(Some(var_name)) = &tokens[i + 3] else {
+                        return true;
+                    };
+                    if !var_name.starts_with("CARGO_PKG_") {
+                        return true;
+                    }
+                    // Accept `env!("CARGO_PKG_*")`, `env!("CARGO_PKG_*",)`,
+                    // `env!("CARGO_PKG_*", "msg")`, `env!("CARGO_PKG_*", "msg",)`.
+                    let next = match tokens.get(i + 4) {
+                        Some(RustScanToken::Punct(')')) => i + 5,
+                        Some(RustScanToken::Punct(',')) => match tokens.get(i + 5) {
+                            Some(RustScanToken::Punct(')')) => i + 6,
+                            Some(RustScanToken::StringLit(_)) => match tokens.get(i + 6) {
+                                Some(RustScanToken::Punct(')')) => i + 7,
+                                Some(RustScanToken::Punct(','))
+                                    if tokens.get(i + 7) == Some(&RustScanToken::Punct(')')) =>
+                                {
+                                    i + 8
+                                }
+                                _ => return true,
+                            },
+                            _ => return true,
+                        },
+                        _ => return true,
+                    };
+                    i = next;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_matching_bracket(tokens: &[RustScanToken<'_>], open_index: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (idx, token) in tokens.iter().enumerate().skip(open_index) {
+        match token {
+            RustScanToken::Punct('[') => depth += 1,
+            RustScanToken::Punct(']') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn attribute_has_external_build_input(
+    inner: &[RustScanToken<'_>],
+    file_dir: &Path,
+    canonical_pkg: &Path,
+) -> bool {
+    let Some(first) = inner.first() else {
+        return false;
+    };
+    // Any `#[cfg_attr(..., path = ...)]` (including nested `cfg_attr`) fails
+    // closed because the conditional module path is not evaluated statically.
+    let is_cfg_attr = matches!(first, RustScanToken::Ident("cfg_attr"))
+        || inner
+            .iter()
+            .take_while(|tok| !matches!(tok, RustScanToken::Punct('(')))
+            .any(|tok| matches!(tok, RustScanToken::Ident("cfg_attr")));
+    if is_cfg_attr {
+        return inner
+            .iter()
+            .any(|tok| matches!(tok, RustScanToken::Ident("path")));
+    }
+
+    if matches!(first, RustScanToken::Ident("path")) {
+        if inner.len() != 3 || inner[1] != RustScanToken::Punct('=') {
+            return true;
+        }
+        let RustScanToken::StringLit(Some(literal)) = &inner[2] else {
+            return true;
+        };
+        return !relative_path_stays_in_package(file_dir, literal, canonical_pkg);
+    }
+
+    false
 }
 
 fn relative_path_stays_in_package(base_dir: &Path, literal: &str, canonical_pkg: &Path) -> bool {
@@ -2059,7 +2165,19 @@ fn manifest_paths_stay_put_value(
             let Some(text) = workspace.as_str().filter(|text| !text.is_empty()) else {
                 return false;
             };
-            declared.push(text.to_string());
+            if Path::new(text).is_absolute() {
+                return false;
+            }
+            // The root package's relative `package.workspace` is validated and
+            // fingerprinted explicitly by `read_governing_manifests` +
+            // `prepare_reuse_surface`; any nested manifest's `package.workspace`
+            // must stay inside the package.
+            let is_root_manifest = std::fs::canonicalize(manifest_dir)
+                .ok()
+                .is_some_and(|dir| dir == canonical_pkg);
+            if !is_root_manifest {
+                declared.push(text.to_string());
+            }
         }
         if let Some(build) = pkg_table.get("build") {
             match build {
@@ -2334,18 +2452,6 @@ fn config_root_dir(config_path: &Path) -> PathBuf {
         return grandparent.to_path_buf();
     }
     parent.to_path_buf()
-}
-
-/// Whether a cargo config that applies to this build prevents direct reuse.
-#[cfg_attr(not(test), allow(dead_code))]
-fn a_cargo_config_prevents_direct_reuse(
-    rule_pkg_dir: &Path,
-    repo_root: &Path,
-    cargo_home: Option<PathBuf>,
-) -> bool {
-    cargo_config_files(rule_pkg_dir, repo_root, cargo_home)
-        .iter()
-        .any(|path| cargo_config_prevents_direct_reuse(path))
 }
 
 fn cargo_config_files_in_dirs(
@@ -3006,36 +3112,6 @@ fn cargo_config_sets_runtime(path: &Path) -> bool {
             })
 }
 
-/// A file that IS there and cannot be read or parsed is treated as if it did
-/// redirect: the store may only ever make a run faster, so a config whose effect
-/// this run could not establish is never one it claims to have proven.
-#[cfg_attr(not(test), allow(dead_code))]
-fn cargo_config_prevents_direct_reuse(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-        Ok(metadata) if !metadata.is_file() => return true,
-        Ok(_) => {}
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return true;
-    };
-    let Ok(config) = toml::from_str::<toml::Value>(&text) else {
-        return true;
-    };
-    CARGO_UNSHAREABLE_KEYS
-        .iter()
-        .any(|key| config.get(key).is_some())
-        || config
-            .get("target")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|targets| {
-                targets
-                    .values()
-                    .any(|target| target.get("runner").is_some())
-            })
-}
-
 // ---------------------------------------------------------------------------
 // Stat-validated toolchain probe memo (`rustc -vV` + `cargo -V`)
 // ---------------------------------------------------------------------------
@@ -3190,18 +3266,9 @@ impl ToolchainResolutionEnv {
         let raw = self
             .userprofile
             .as_deref()
-            .filter(|value| !value.is_empty())
-            .or_else(|| self.home.as_deref().filter(|value| !value.is_empty()));
+            .filter(|value| !value.is_empty());
         #[cfg(not(windows))]
-        let raw = self
-            .home
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                self.userprofile
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-            });
+        let raw = self.home.as_deref().filter(|value| !value.is_empty());
         raw.map(PathBuf::from)
     }
 
@@ -3347,7 +3414,8 @@ where
 
     match evaluate_toolchain_memo_validation(env) {
         Err((reason, resolved_rustc)) => {
-            let rustc = resolved_rustc.as_deref().unwrap_or(&fallback_rustc);
+            let config_rustc = resolved_rustc.or_else(|| fallback_rustc_from_cargo_configs(env));
+            let rustc = config_rustc.as_deref().unwrap_or(&fallback_rustc);
             let identity = probe(rustc, &fallback_cargo, effective_tc.as_deref())?;
             Some((identity, ToolchainMemoOutcome::Bypassed(reason)))
         }
@@ -3451,6 +3519,13 @@ fn evaluate_toolchain_memo_validation(
 
     let cargo_program = env.effective_cargo().to_string();
     let rustc_program = build_tools.rustc.clone();
+
+    #[cfg(windows)]
+    if windows_bare_program_lookup_ambiguous(&cargo_program, &canonical_cwd)
+        || windows_bare_program_lookup_ambiguous(&rustc_program, &canonical_cwd)
+    {
+        return Err(fail("windows_search_path_ambiguous"));
+    }
 
     let located_cargo = locate_executable(
         &cargo_program,
@@ -3614,9 +3689,19 @@ fn validate_rustup_proxy_resolution(
         }
     };
 
-    // 2. Track ancestor rust-toolchain.toml and rust-toolchain presence and
-    //    contents from `canonical_cwd` up to filesystem root.
-    let mut file_selector: Option<RustupToolchainSelector> = None;
+    // 2. Parse directory overrides from settings.toml so we can resolve
+    //    overrides and `rust-toolchain*` files in one upward directory walk.
+    let overrides = match &settings_table {
+        Some(table) => parse_rustup_overrides(table)?,
+        None => Vec::new(),
+    };
+
+    // 3. Single upward walk from `canonical_cwd` to filesystem root: at each
+    //    directory level, rustup checks directory overrides first, then
+    //    `rust-toolchain.toml` / `rust-toolchain` at that same level (closest
+    //    directory wins). Always probe every ancestor's toolchain-file presence
+    //    so adding a closer file invalidates the memo state.
+    let mut dir_selector: Option<RustupToolchainSelector> = None;
     for ancestor in canonical_cwd.ancestors() {
         let toml_path = ancestor.join("rust-toolchain.toml");
         let plain_path = ancestor.join("rust-toolchain");
@@ -3635,27 +3720,32 @@ fn validate_rustup_proxy_resolution(
         if toml_exists && plain_exists {
             return Err("ambiguous_rust_toolchain_files");
         }
-        if file_selector.is_none() && (toml_exists || plain_exists) {
-            let chosen = if toml_exists { &toml_path } else { &plain_path };
-            let (stat, bytes) = read_optional_file_stat_and_bytes(chosen)?
-                .ok_or("rust_toolchain_file_disappeared")?;
-            hash_kv(state, "rust_toolchain_file", &chosen.to_string_lossy());
-            hash_kv(state, "rust_toolchain_file_stat", &stat.encode());
-            hash_kv(state, "rust_toolchain_file_sha256", &sha256_hex(&bytes));
-            let text = std::str::from_utf8(&bytes).map_err(|_| "rust_toolchain_file_utf8")?;
-            file_selector = Some(parse_rust_toolchain_file(
-                text,
-                chosen.parent().unwrap_or(ancestor),
-                toml_exists,
-            )?);
+        if dir_selector.is_none() {
+            if let Some((_, tc)) = overrides.iter().find(|(path, _)| path == ancestor) {
+                hash_kv(state, "rustup_override_dir", &ancestor.to_string_lossy());
+                hash_kv(state, "rustup_override_tc", tc);
+                dir_selector = Some(if has_path_separator(tc) {
+                    RustupToolchainSelector::Path(PathBuf::from(tc))
+                } else {
+                    RustupToolchainSelector::Channel(tc.clone())
+                });
+            } else if toml_exists || plain_exists {
+                let chosen = if toml_exists { &toml_path } else { &plain_path };
+                let (stat, bytes) = read_optional_file_stat_and_bytes(chosen)?
+                    .ok_or("rust_toolchain_file_disappeared")?;
+                hash_kv(state, "rust_toolchain_file", &chosen.to_string_lossy());
+                hash_kv(state, "rust_toolchain_file_stat", &stat.encode());
+                hash_kv(state, "rust_toolchain_file_sha256", &sha256_hex(&bytes));
+                let text = std::str::from_utf8(&bytes).map_err(|_| "rust_toolchain_file_utf8")?;
+                dir_selector = Some(parse_rust_toolchain_file(
+                    text,
+                    chosen.parent().unwrap_or(ancestor),
+                    toml_exists,
+                )?);
+            }
         }
     }
 
-    // 3. Evaluate directory overrides and default toolchain from settings.toml.
-    let override_selector = match &settings_table {
-        Some(table) => matching_rustup_override(table, canonical_cwd)?,
-        None => None,
-    };
     let default_toolchain = settings_table
         .as_ref()
         .and_then(|table| table.get("default_toolchain"))
@@ -3679,20 +3769,14 @@ fn validate_rustup_proxy_resolution(
         })
         .transpose()?;
 
-    // Rustup precedence: env > directory override > rust-toolchain* > default.
+    // Rustup precedence: env > closest directory (override then rust-toolchain*) > default.
     let selector = if let Some(tc) = env_toolchain {
         if has_path_separator(tc) {
             RustupToolchainSelector::Path(resolve_against_cwd(canonical_cwd, Path::new(tc)))
         } else {
             RustupToolchainSelector::Channel(tc.to_string())
         }
-    } else if let Some(tc) = override_selector {
-        if has_path_separator(&tc) {
-            RustupToolchainSelector::Path(PathBuf::from(tc))
-        } else {
-            RustupToolchainSelector::Channel(tc)
-        }
-    } else if let Some(tc) = file_selector {
+    } else if let Some(tc) = dir_selector {
         tc
     } else if let Some(tc) = default_toolchain {
         if has_path_separator(&tc) {
@@ -3833,12 +3917,9 @@ fn parse_rust_toolchain_file(
     }
 }
 
-fn matching_rustup_override(
-    settings: &toml::Table,
-    canonical_cwd: &Path,
-) -> Result<Option<String>, &'static str> {
+fn parse_rustup_overrides(settings: &toml::Table) -> Result<Vec<(PathBuf, String)>, &'static str> {
     let Some(overrides_val) = settings.get("overrides") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let overrides = overrides_val
         .as_table()
@@ -3853,12 +3934,93 @@ fn matching_rustup_override(
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         normalized.push((canonical, tc.to_string()));
     }
-    for ancestor in canonical_cwd.ancestors() {
-        if let Some((_, tc)) = normalized.iter().find(|(path, _)| path == ancestor) {
-            return Ok(Some(tc.clone()));
+    Ok(normalized)
+}
+
+/// Best-effort Cargo config `[build].rustc` lookup used when toolchain memo
+/// validation bypasses before reading Cargo configs (for example due to an
+/// unmodeled `RUSTUP_*` env var).
+fn fallback_rustc_from_cargo_configs(env: &ToolchainResolutionEnv) -> Option<String> {
+    if env
+        .rustc_env
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        || env
+            .cargo_build_rustc
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    {
+        return None;
+    }
+    let canonical_cwd = std::fs::canonicalize(&env.invocation_cwd).ok()?;
+    let effective_cargo_home = env.resolved_cargo_home(&canonical_cwd);
+    let config_files = match &env.rule_pkg_dir {
+        Some(pkg_dir) => cargo_config_files(pkg_dir, &canonical_cwd, effective_cargo_home),
+        None => cargo_config_files_in_dirs(
+            canonical_cwd.ancestors().map(|dir| dir.join(".cargo")),
+            effective_cargo_home,
+        ),
+    };
+    let mut tables = Vec::new();
+    let mut paths = Vec::new();
+    for path in &config_files {
+        if let Some(Some((table, _))) = read_config_file_with_digest(path) {
+            if table.contains_key("include") {
+                return None;
+            }
+            tables.push(table);
+            paths.push(path.clone());
         }
     }
-    Ok(None)
+    let tools = resolve_cargo_build_tools(&tables, &paths, &|name| env.env_lookup(name))?;
+    let candidate = tools.rustc.as_str();
+    if candidate == "rustc" {
+        return None;
+    }
+    if has_path_separator(candidate) && Path::new(candidate).is_relative() {
+        Some(
+            tools
+                .rustc_config_base
+                .as_deref()
+                .unwrap_or(&canonical_cwd)
+                .join(candidate)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+/// On Windows, `std::process::Command::new("cargo")` resolves bare executable
+/// names using `CreateProcessW` / `SearchPathW`, which checks the current
+/// executable's directory, Windows system directories, and potentially the
+/// current working directory before `PATH`. Bypass the memo whenever a bare
+/// program name could be shadowed in any of those directories.
+#[cfg(windows)]
+fn windows_bare_program_lookup_ambiguous(program: &str, canonical_cwd: &Path) -> bool {
+    if program.is_empty() || has_path_separator(program) {
+        return false;
+    }
+    let mut search_dirs = vec![canonical_cwd.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        search_dirs.push(parent.to_path_buf());
+    }
+    if let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let root = PathBuf::from(sys_root);
+        search_dirs.push(root.join("System32"));
+        search_dirs.push(root);
+    }
+    for dir in search_dirs {
+        for suffix in ["", ".exe", ".com", ".bat", ".cmd"] {
+            if dir.join(format!("{program}{suffix}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn fold_toolchain_manifests_and_update_hash(
@@ -4445,7 +4607,6 @@ mod tests {
                 .map(|_| UNSET.to_string())
                 .collect(),
             cargo_overrides: Vec::new(),
-            cargo_home: None,
             profile_settings: Vec::new(),
         }
     }
@@ -4466,6 +4627,26 @@ mod tests {
     /// cannot decide a test.
     fn shareable(rule_pkg_dir: &Path, repo_root: &Path) -> bool {
         shareable_with_cargo_home(rule_pkg_dir, repo_root, None)
+    }
+
+    /// Compute a build fingerprint through the production `ReuseSurface` path
+    /// without consulting the host user's `~/.cargo`.
+    fn build_fingerprint(
+        repo_root: &Path,
+        rule_pkg_dir: &Path,
+        environment: &BuildEnvironment,
+    ) -> Option<BuildFingerprint> {
+        build_fingerprint_with_cargo_home(repo_root, rule_pkg_dir, None, environment)
+    }
+
+    fn build_fingerprint_with_cargo_home(
+        repo_root: &Path,
+        rule_pkg_dir: &Path,
+        cargo_home: Option<PathBuf>,
+        environment: &BuildEnvironment,
+    ) -> Option<BuildFingerprint> {
+        prepare_reuse_surface_with(rule_pkg_dir, repo_root, cargo_home, &|_| None, &|| false)?
+            .build_fingerprint(repo_root, environment)
     }
 
     /// A repository with one rule package that depends only on a registry crate.
@@ -4836,21 +5017,21 @@ mod tests {
             "a rule source added in a subdirectory is a new key"
         );
 
-        // A build script runs in the compiler and decides what the crate
-        // becomes; it lives beside the manifest rather than under `src/`.
+        // A build script runs arbitrary Rust code at compile time, so its
+        // presence declines direct stamp/store reuse.
         write(&package.join("build.rs"), "fn main() {}\n");
-        let with_build_script =
-            build_fingerprint(root, &package, &environment).expect("a fingerprint");
-        assert_ne!(
-            nested, with_build_script,
-            "a build script is part of what the package compiles to"
+        assert_eq!(
+            build_fingerprint(root, &package, &environment),
+            None,
+            "an active build script declines direct reuse"
         );
+        std::fs::remove_file(package.join("build.rs")).expect("remove build.rs");
 
         // Cargo's own output under the package is not a source.
         write(&package.join("target/debug/build/stale.rs"), "// output\n");
         assert_eq!(
             build_fingerprint(root, &package, &environment),
-            Some(with_build_script.clone()),
+            Some(nested.clone()),
             "a package-local cargo target directory is output, not input"
         );
 
@@ -4860,8 +5041,8 @@ mod tests {
         );
         let with_asset = build_fingerprint(root, &package, &environment).expect("a fingerprint");
         assert_ne!(
-            with_build_script, with_asset,
-            "non-Rust files can be consumed by include_bytes! or build scripts"
+            nested, with_asset,
+            "non-Rust files can be consumed by include_bytes! or include_str!"
         );
 
         std::fs::write(package.join("assets/raw.bin"), [0_u8, 0xff, 0x7f])
@@ -4879,44 +5060,59 @@ mod tests {
         let temp = temp_dir("cargo-config-fingerprint");
         let root = temp.path().join("repo");
         let package = rule_package(&root);
-        let mut environment = release_environment();
-        environment.cargo_home = Some(temp.path().join("cargo-home"));
+        let environment = release_environment();
+        let home = Some(temp.path().join("cargo-home"));
 
-        let baseline = build_fingerprint(&root, &package, &environment).expect("a fingerprint");
+        let baseline =
+            build_fingerprint_with_cargo_home(&root, &package, home.clone(), &environment)
+                .expect("a fingerprint");
         write(
             &temp.path().join(".cargo/config.toml"),
             "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
         );
-        let ancestor = build_fingerprint(&root, &package, &environment).expect("a fingerprint");
+        let ancestor =
+            build_fingerprint_with_cargo_home(&root, &package, home.clone(), &environment)
+                .expect("a fingerprint");
         assert_ne!(
             baseline, ancestor,
             "a config above the repository changes Cargo's build"
         );
 
         // A cargo home is read for its configuration, and both names cargo still
-        // honors there are read, so a registry mirror configured under either one
-        // moves the key rather than hiding behind a path that no longer does.
-        for name in CARGO_CONFIG_NAMES {
-            let before = build_fingerprint(&root, &package, &environment).expect("a fingerprint");
+        // honors there are read, so build flags configured under either one
+        // move the key rather than hiding behind a path that no longer does.
+        for (index, name) in CARGO_CONFIG_NAMES.iter().enumerate() {
+            let before =
+                build_fingerprint_with_cargo_home(&root, &package, home.clone(), &environment)
+                    .expect("a fingerprint");
             write(
                 &temp.path().join("cargo-home").join(name),
-                "[source.crates-io]\nreplace-with = \"mirror\"\n",
+                &format!("[build]\njobs = {}\n", index + 2),
             );
             assert_ne!(
                 before,
-                build_fingerprint(&root, &package, &environment).expect("a fingerprint"),
+                build_fingerprint_with_cargo_home(&root, &package, home.clone(), &environment)
+                    .expect("a fingerprint"),
                 "a Cargo home config named {name} is part of the build identity"
             );
         }
 
         // The location carries nothing the contents do not: two cargo homes that
         // hold no configuration at all are the same build from both paths.
-        let mut empty_home = release_environment();
-        empty_home.cargo_home = Some(temp.path().join("empty-cargo-home"));
-        let from_one = build_fingerprint(&root, &package, &empty_home).expect("a fingerprint");
-        empty_home.cargo_home = Some(temp.path().join("another-empty-cargo-home"));
+        let from_one = build_fingerprint_with_cargo_home(
+            &root,
+            &package,
+            Some(temp.path().join("empty-cargo-home")),
+            &environment,
+        )
+        .expect("a fingerprint");
         assert_eq!(
-            build_fingerprint(&root, &package, &empty_home),
+            build_fingerprint_with_cargo_home(
+                &root,
+                &package,
+                Some(temp.path().join("another-empty-cargo-home")),
+                &environment,
+            ),
             Some(from_one),
             "an empty Cargo home is the same input wherever it sits"
         );
@@ -4931,16 +5127,17 @@ mod tests {
         let package = rule_package(&root);
         let configuration = "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n";
 
-        let mut environment = release_environment();
+        let environment = release_environment();
         let mut fingerprints = Vec::new();
         for home in ["home-a", "deeply/nested/home-b"] {
             let home = temp.path().join(home);
             for name in CARGO_CONFIG_NAMES {
                 write(&home.join(name), configuration);
             }
-            environment.cargo_home = Some(home);
-            fingerprints
-                .push(build_fingerprint(&root, &package, &environment).expect("a fingerprint"));
+            fingerprints.push(
+                build_fingerprint_with_cargo_home(&root, &package, Some(home), &environment)
+                    .expect("a fingerprint"),
+            );
         }
 
         assert_eq!(
@@ -5221,7 +5418,7 @@ mod tests {
         let root = temp.path();
         let package = rule_package(root);
         write(&root.join(".cargo/config.toml"), "[build]\njobs = 2\n");
-        assert!(!a_cargo_config_prevents_direct_reuse(&package, root, None));
+        assert!(shareable(&package, root));
     }
 
     #[test]
@@ -6529,6 +6726,312 @@ mod tests {
         assert_eq!(
             resolve_once(&wrapper_env, "wrapper"),
             ToolchainMemoOutcome::Bypassed("compiler_wrapper")
+        );
+    }
+
+    #[test]
+    fn reuse_gate_rejects_build_scripts_proc_macros_delimiters_whitespace_and_cfg_attr_path() {
+        // 1. Default `build.rs` and custom `package.build` on root or nested crate decline reuse.
+        {
+            let temp = temp_dir("gate-build-script");
+            let root = temp.path();
+            let package = rule_package(root);
+            write(&package.join("build.rs"), "fn main() {}\n");
+            assert!(
+                !shareable(&package, root),
+                "root build.rs must decline reuse"
+            );
+
+            // Explicit `package.build = false` disables Cargo's build.rs discovery.
+            write(
+                &package.join("Cargo.toml"),
+                "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 build = false\n\n[dependencies]\npolint = \"0.3.1\"\n\n[workspace]\n",
+            );
+            assert!(
+                shareable(&package, root),
+                "build = false with unused build.rs remains self-contained"
+            );
+
+            // Explicit custom build script declines reuse.
+            write(
+                &package.join("Cargo.toml"),
+                "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 build = \"gen.rs\"\n\n[dependencies]\npolint = \"0.3.1\"\n\n[workspace]\n",
+            );
+            write(&package.join("gen.rs"), "fn main() {}\n");
+            assert!(
+                !shareable(&package, root),
+                "custom package.build must decline reuse"
+            );
+        }
+
+        // 2. Nested crate with `build.rs` or `[lib] proc-macro = true` declines reuse.
+        for nested_manifest in [
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc_macro = true\n",
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"custom.rs\"\n",
+        ] {
+            let temp = temp_dir("gate-nested-proc-macro");
+            let root = temp.path();
+            let package = rule_package(root);
+            write(
+                &package.join("Cargo.toml"),
+                "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nsub = { path = \"sub\" }\n\n[workspace]\n",
+            );
+            write(&package.join("sub/Cargo.toml"), nested_manifest);
+            write(&package.join("sub/src/lib.rs"), "pub fn x() {}\n");
+            assert!(
+                !shareable(&package, root),
+                "nested proc-macro or custom build manifest must decline reuse: {nested_manifest}"
+            );
+        }
+        {
+            let temp = temp_dir("gate-nested-build-rs");
+            let root = temp.path();
+            let package = rule_package(root);
+            write(
+                &package.join("Cargo.toml"),
+                "[package]\nname = \"polint-local-rules\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nsub = { path = \"sub\" }\n\n[workspace]\n",
+            );
+            write(
+                &package.join("sub/Cargo.toml"),
+                "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            write(&package.join("sub/src/lib.rs"), "pub fn x() {}\n");
+            write(&package.join("sub/build.rs"), "fn main() {}\n");
+            assert!(
+                !shareable(&package, root),
+                "nested crate build.rs must decline reuse"
+            );
+        }
+
+        // 3–6. Whitespace/comments before `!`, non-paren delimiters (`[...]` / `{...}`),
+        //      non-literal macro args, `env!{...}` / `option_env![...]`, and
+        //      `#[cfg_attr(..., path = ...)]` all decline reuse.
+        for bad_source in [
+            "const S: &str = include_str ! (\"../../../outside.txt\");\nfn main() {}\n",
+            "const S: &str = include_str /* comment */ ! (\"../../../outside.txt\");\nfn main() {}\n",
+            "const S: &str = include_str![\"local.txt\"];\nfn main() {}\n",
+            "const S: &str = include_str!{\"local.txt\"};\nfn main() {}\n",
+            "const B: &[u8] = include_bytes![\"local.txt\"];\nfn main() {}\n",
+            "include!{\"local.rs\"}\nfn main() {}\n",
+            "const S: &str = include_str!(concat!(\"local\", \".txt\"));\nfn main() {}\n",
+            "const V: &str = env!{\"CARGO_PKG_VERSION\"};\nfn main() {}\n",
+            "const V: &str = env ! [\"CARGO_PKG_VERSION\"];\nfn main() {}\n",
+            "const V: Option<&str> = option_env!{\"CARGO_PKG_VERSION\"};\nfn main() {}\n",
+            "const V: Option<&str> = option_env ! (\"OUTSIDE_SECRET\");\nfn main() {}\n",
+            "#[cfg_attr(unix, path = \"local.rs\")] mod m;\nfn main() {}\n",
+            "#[cfg_attr(all(), path = \"../../../outside.rs\")] mod m;\nfn main() {}\n",
+            "#[cfg_attr(unix, cfg_attr(target_arch = \"aarch64\", path = \"local.rs\"))] mod m;\nfn main() {}\n",
+        ] {
+            let temp = temp_dir("gate-rust-syntax");
+            let root = temp.path();
+            let package = rule_package(root);
+            write(&package.join("src/local.txt"), "hello\n");
+            write(&package.join("src/local.rs"), "pub fn ok() {}\n");
+            write(&package.join("src/main.rs"), bad_source);
+            assert!(
+                !shareable(&package, root),
+                "unresolved macro/attribute form must decline reuse: {bad_source}"
+            );
+        }
+
+        // Positive sanity checks: in-package plain/raw `include_str!(...)`,
+        // `env!("CARGO_PKG_VERSION", "err")`, in-package `#[path = "local.rs"]`,
+        // and commented/quoted macro names stay eligible.
+        let temp = temp_dir("gate-rust-safe");
+        let root = temp.path();
+        let package = rule_package(root);
+        write(&package.join("src/local.txt"), "hello\n");
+        write(&package.join("src/local.rs"), "pub fn ok() {}\n");
+        write(
+            &package.join("src/main.rs"),
+            "// include_str!(\"../../../outside.txt\")\n\
+             /* env!{\"SECRET\"} */\n\
+             #[path = \"local.rs\"] mod m;\n\
+             const A: &str = include_str!(\"local.txt\");\n\
+             const B: &str = include_str!(r\"local.txt\");\n\
+             const V: &str = env!(\"CARGO_PKG_VERSION\", \"missing version\");\n\
+             const LIT: &str = \"include_str!{\\\"../x\\\"} env!{\\\"SECRET\\\"}\";\n\
+             fn main() { let _ = (A, B, V, LIT); }\n",
+        );
+        assert!(
+            shareable(&package, root),
+            "in-package literal includes, CARGO_PKG_* env!, comments, and string literals stay eligible"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustup_precedence_prefers_closer_cwd_toolchain_file_over_ancestor_override() {
+        let temp = temp_dir("rustup-precedence");
+        let root = temp.path();
+        let (mut env, rustup_home, _) = base_rustup_memo_fixture(root);
+        let memo_path = root.join("memo").join(TOOLCHAIN_MEMO_FILE_NAME);
+
+        // Parent directory has a rustup directory override -> `nightly-test-host`.
+        // Closer child directory has `rust-toolchain.toml` -> `stable-test-host`.
+        let parent_dir = root.join("workspace");
+        let child_dir = parent_dir.join("child-app");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let canonical_parent = std::fs::canonicalize(&parent_dir).unwrap();
+        write(
+            &rustup_home.join("settings.toml"),
+            &format!(
+                "version = \"12\"\ndefault_toolchain = \"stable-test-host\"\n\
+                 default_host_triple = \"test-host\"\n\n\
+                 [overrides]\n\"{}\" = \"nightly-test-host\"\n",
+                canonical_parent.to_string_lossy()
+            ),
+        );
+        write(
+            &child_dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable-test-host\"\n",
+        );
+
+        env.invocation_cwd = child_dir.clone();
+        let resolve_tag = |tag: &str| {
+            resolve_toolchain_with_probe(&env, &memo_path, |_, _, tc| {
+                Some(ToolchainIdentity {
+                    rustc: format!("rustc {tag}"),
+                    cargo: format!("cargo {tag}"),
+                    rustup_toolchain: tc.map(str::to_string),
+                })
+            })
+            .expect("resolve")
+            .1
+        };
+
+        assert_eq!(resolve_tag("v1"), ToolchainMemoOutcome::MissProbed);
+        assert_eq!(resolve_tag("stale"), ToolchainMemoOutcome::Hit);
+
+        // Mutating the `stable-test-host` binary MUST invalidate the memo,
+        // proving `child-app/rust-toolchain.toml` won over `workspace` override!
+        write_dummy_binary(
+            &rustup_home.join("toolchains/stable-test-host/bin/rustc"),
+            b"stable-v2-updated",
+        );
+        assert_eq!(
+            resolve_tag("v2"),
+            ToolchainMemoOutcome::MissProbed,
+            "closer cwd rust-toolchain.toml must beat ancestor settings.toml override"
+        );
+        assert_eq!(resolve_tag("stale"), ToolchainMemoOutcome::Hit);
+
+        // Removing the closer `rust-toolchain.toml` falls back to the ancestor
+        // override (`nightly-test-host`) and invalidates the memo.
+        std::fs::remove_file(child_dir.join("rust-toolchain.toml")).unwrap();
+        assert_eq!(resolve_tag("v3"), ToolchainMemoOutcome::MissProbed);
+        assert_eq!(resolve_tag("stale"), ToolchainMemoOutcome::Hit);
+
+        // Now mutating `nightly-test-host` invalidates the memo.
+        write_dummy_binary(
+            &rustup_home.join("toolchains/nightly-test-host/bin/rustc"),
+            b"nightly-v2-updated",
+        );
+        assert_eq!(resolve_tag("v4"), ToolchainMemoOutcome::MissProbed);
+
+        // When BOTH a directory override and a `rust-toolchain.toml` exist at
+        // the SAME directory, the override wins.
+        let canonical_child = std::fs::canonicalize(&child_dir).unwrap();
+        write(
+            &rustup_home.join("settings.toml"),
+            &format!(
+                "version = \"12\"\ndefault_toolchain = \"stable-test-host\"\n\
+                 default_host_triple = \"test-host\"\n\n\
+                 [overrides]\n\"{}\" = \"nightly-test-host\"\n",
+                canonical_child.to_string_lossy()
+            ),
+        );
+        write(
+            &child_dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable-test-host\"\n",
+        );
+        assert_eq!(resolve_tag("v5"), ToolchainMemoOutcome::MissProbed);
+        assert_eq!(resolve_tag("stale"), ToolchainMemoOutcome::Hit);
+        write_dummy_binary(
+            &rustup_home.join("toolchains/nightly-test-host/bin/rustc"),
+            b"nightly-v3-same-dir-override",
+        );
+        assert_eq!(
+            resolve_tag("v6"),
+            ToolchainMemoOutcome::MissProbed,
+            "same-directory override must win over same-directory rust-toolchain.toml"
+        );
+    }
+
+    #[test]
+    fn resolved_home_is_platform_strict_and_early_bypass_honors_config_build_rustc() {
+        let temp = temp_dir("home-and-early-bypass");
+        let root = temp.path();
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let custom_rustc = root.join("custom/rustc");
+        write(
+            &cwd.join(".cargo/config.toml"),
+            &format!(
+                "[build]\nrustc = \"{}\"\n",
+                custom_rustc.to_string_lossy().replace('\\', "/")
+            ),
+        );
+
+        let env = ToolchainResolutionEnv {
+            invocation_cwd: cwd,
+            rule_pkg_dir: None,
+            polint_cargo: None,
+            cargo_env: None,
+            rustc_env: None,
+            cargo_build_rustc: None,
+            rustc_wrapper: None,
+            cargo_build_rustc_wrapper: None,
+            rustc_workspace_wrapper: None,
+            cargo_build_rustc_workspace_wrapper: None,
+            path_env: None,
+            pathext_env: None,
+            polint_rules_toolchain: None,
+            rustup_toolchain: None,
+            rustup_home: None,
+            cargo_home: None,
+            #[cfg(windows)]
+            home: Some("C:\\wrong-unix-home".to_string()),
+            #[cfg(not(windows))]
+            home: None,
+            #[cfg(windows)]
+            userprofile: None,
+            #[cfg(not(windows))]
+            userprofile: Some("/wrong-windows-profile".to_string()),
+            unmodeled_rustup_override: true,
+            non_utf8_input: false,
+        };
+
+        assert_eq!(
+            env.resolved_home(),
+            None,
+            "resolved_home must fail closed when the platform primary home variable is unset"
+        );
+
+        let memo_path = root.join("memo").join(TOOLCHAIN_MEMO_FILE_NAME);
+        let mut probed_rustc = None;
+        let (_, outcome) = resolve_toolchain_with_probe(&env, &memo_path, |rustc, _, _| {
+            probed_rustc = Some(rustc.to_string());
+            Some(ToolchainIdentity {
+                rustc: "rustc custom".to_string(),
+                cargo: "cargo 1.95".to_string(),
+                rustup_toolchain: None,
+            })
+        })
+        .expect("bypass probe");
+        assert_eq!(
+            outcome,
+            ToolchainMemoOutcome::Bypassed("unmodeled_rustup_env")
+        );
+        assert_eq!(
+            probed_rustc.as_deref(),
+            Some(custom_rustc.to_string_lossy().replace('\\', "/").as_str()),
+            "early memo bypass must still honor Cargo config [build].rustc"
         );
     }
 }

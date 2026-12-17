@@ -2883,7 +2883,7 @@ fn test_rule_pack_units(root: &Path) -> Result<u8> {
     let mut failed = false;
     for manifest in &manifests {
         let _lease = rules_budget::HostLease::acquire(&cache_layout.rules_target_dir(), manifest);
-        rules_budget::mark_rules_target_dirty(&cache_layout.rules_target_dir());
+        let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
         let mut command = ProcessCommand::new(&cargo);
         command.current_dir(root).args(["test", "--quiet"]);
         profile.apply_to_cargo_command(&mut command, root, manifest);
@@ -4820,9 +4820,9 @@ pub(crate) fn resolve_local_rule_host(
         }
 
         // Eligible for local stamping (and store publishing when enabled):
-        // mark dirty before building, then recheck authored inputs before
-        // recording the stamp/entry.
-        rules_budget::mark_rules_target_dirty(&rules_target_dir);
+        // hold the target mutation guard across build and stamp recording so
+        // concurrent eviction scans cannot certify clean mid-build.
+        let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
         if let Ok(Some(binary)) = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
         {
             record_built_rule_host(root, &plan, &rules_target_dir, &binary);
@@ -4847,7 +4847,7 @@ pub(crate) fn resolve_local_rule_host(
     let through_cargo = manifest.parent().is_some_and(|rule_package_dir| {
         rules_store::cargo_config_shapes_runtime(rule_package_dir, root)
     });
-    rules_budget::mark_rules_target_dirty(&rules_target_dir);
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
     let binary = build_local_rule_host_binary(root, manifest, &cargo, cache_layout)
         .ok()
         .flatten();
@@ -4890,7 +4890,7 @@ fn run_leased_local_rule_host(
         return result;
     }
 
-    rules_budget::mark_rules_target_dirty(&rules_target_dir);
+    let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
     run_local_rule_host_through_cargo(
         root,
         manifest,
@@ -5605,7 +5605,7 @@ fn run_leased_local_rule_host_inspect(
         }
     }
 
-    rules_budget::mark_rules_target_dirty(&cache_layout.rules_target_dir());
+    let _mutation = rules_budget::begin_rules_target_mutation(&cache_layout.rules_target_dir());
     let mut command = ProcessCommand::new(&resolved.cargo);
     command.current_dir(root).args(["run", "--quiet"]);
     rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(

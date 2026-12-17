@@ -212,7 +212,7 @@ pub(crate) fn run_rule_tests(root: &Path, options: RuleTestOptions) -> Result<Ru
     }
 
     let host_cache = CacheLayout::for_repo(root);
-    let results = if manifests_have_colliding_package_names(&options.rule_host_manifests) {
+    let results = if manifests_have_colliding_output_binaries(&options.rule_host_manifests) {
         run_cases_per_manifest_serialized(root, &cases, &options, &host_cache)?
     } else {
         run_cases_with_shared_prepared_hosts(root, &cases, &options, &host_cache)?
@@ -310,21 +310,78 @@ fn host_group_key(root: &Path, manifest: &Path, host_cache: &CacheLayout) -> Hos
     }
 }
 
-/// Whether two distinct manifests in the same rules target directory declare
-/// the same Cargo package name and therefore would clobber each other's output
-/// binary if built up front together.
-fn manifests_have_colliding_package_names(manifests: &[PathBuf]) -> bool {
-    let mut seen_packages: BTreeMap<String, PathBuf> = BTreeMap::new();
+/// Collect all Cargo output binary names (and the package name itself) that a
+/// rule manifest may produce under `<target>/<profile>/`, or `None` when the
+/// manifest cannot be inspected safely (fail-closed).
+fn manifest_output_binary_names(manifest: &Path) -> Option<BTreeSet<String>> {
+    let text = fs::read_to_string(manifest).ok()?;
+    let document = text.parse::<toml::Table>().ok()?;
+    let package = document.get("package")?.as_table()?;
+    let package_name = package.get("name")?.as_str()?;
+    let mut names = BTreeSet::new();
+    names.insert(package_name.to_ascii_lowercase());
+
+    if let Some(default_run) = package.get("default-run") {
+        let name = default_run.as_str()?;
+        names.insert(name.to_ascii_lowercase());
+    }
+
+    if let Some(bins) = document.get("bin") {
+        let bins = bins.as_array()?;
+        for bin in bins {
+            let name = bin.as_table()?.get("name")?.as_str()?;
+            names.insert(name.to_ascii_lowercase());
+        }
+    }
+
+    let autobins = match package.get("autobins") {
+        Some(value) => value.as_bool()?,
+        None => true,
+    };
+    if autobins && let Some(package_dir) = manifest.parent() {
+        let bin_dir = package_dir.join("src/bin");
+        if bin_dir.is_dir() {
+            let entries = fs::read_dir(&bin_dir).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                let found = if path.is_dir() && path.join("main.rs").is_file() {
+                    path.file_name().and_then(|name| name.to_str())
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    path.file_stem().and_then(|name| name.to_str())
+                } else {
+                    None
+                };
+                if let Some(name) = found {
+                    names.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    Some(names)
+}
+
+/// Whether two distinct manifests in the same rules target directory may
+/// produce the same Cargo output binary name (via `[package].name`,
+/// `default-run`, explicit `[[bin]]` targets, or autobins) and therefore would
+/// clobber each other's output binary if built up front together.
+fn manifests_have_colliding_output_binaries(manifests: &[PathBuf]) -> bool {
+    let mut seen_outputs: BTreeMap<String, PathBuf> = BTreeMap::new();
     for manifest in manifests {
         if crate::cli::is_delegated_host_binary(manifest) {
             continue;
         }
         let canonical = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
-        if let Some(package) = crate::cache::rules_budget::manifest_package_name(manifest)
-            && let Some(existing) = seen_packages.insert(package, canonical.clone())
-            && existing != canonical
-        {
+        let Some(outputs) = manifest_output_binary_names(manifest) else {
             return true;
+        };
+        for output in outputs {
+            if let Some(existing) = seen_outputs.insert(output, canonical.clone())
+                && existing != canonical
+            {
+                return true;
+            }
         }
     }
     false
@@ -403,12 +460,33 @@ fn run_cases_with_shared_prepared_hosts(
         None
     };
 
+    let manifest_keys: Vec<(&PathBuf, HostGroupKey)> = options
+        .rule_host_manifests
+        .iter()
+        .map(|manifest| (manifest, host_group_key(root, manifest, host_cache)))
+        .collect();
+
     let mut prepared_by_group: BTreeMap<HostGroupKey, PreparedTestHost> = BTreeMap::new();
-    for manifest in &options.rule_host_manifests {
-        let key = host_group_key(root, manifest, host_cache);
+    for (manifest, key) in &manifest_keys {
         prepared_by_group
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| prepare_test_host(root, manifest, host_cache));
+    }
+
+    // Belt-and-suspenders guard: if two distinct host groups resolved to the
+    // exact same output binary path on disk, serialize per manifest instead of
+    // executing a clobbered binary.
+    let mut seen_binaries: BTreeSet<PathBuf> = BTreeSet::new();
+    let has_duplicate_binary = prepared_by_group.values().any(|prepared| {
+        prepared.binary.as_deref().is_some_and(|binary| {
+            let canonical = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+            !seen_binaries.insert(canonical)
+        })
+    });
+    if has_duplicate_binary {
+        drop(target_lock);
+        drop(leases);
+        return run_cases_per_manifest_serialized(root, cases, options, host_cache);
     }
 
     let mut results = Vec::with_capacity(cases.len());
@@ -419,9 +497,8 @@ fn run_cases_with_shared_prepared_hosts(
 
         let mut diagnostics = Vec::new();
         let mut failed_error = None;
-        for manifest in &options.rule_host_manifests {
-            let key = host_group_key(root, manifest, host_cache);
-            let Some(prepared) = prepared_by_group.get(&key) else {
+        for (manifest, key) in &manifest_keys {
+            let Some(prepared) = prepared_by_group.get(key) else {
                 continue;
             };
             match run_prepared_host_for_fixture(
@@ -736,7 +813,8 @@ fn run_rule_host_through_cargo(
     host_cache: &CacheLayout,
     test_cache: &CacheLayout,
 ) -> Result<Vec<Diagnostic>> {
-    crate::cache::rules_budget::mark_rules_target_dirty(&host_cache.rules_target_dir());
+    let _mutation =
+        crate::cache::rules_budget::begin_rules_target_mutation(&host_cache.rules_target_dir());
     let mut command = ProcessCommand::new(cargo);
     command.current_dir(temp_root).args(["run", "--quiet"]);
     crate::cache::rules_store::LocalRuleHostProfile::from_env().apply_to_cargo_command(

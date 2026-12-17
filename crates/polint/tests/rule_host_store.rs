@@ -2086,4 +2086,150 @@ fn polint_test_builds_once_across_fixtures_and_packs_and_preserves_errors() {
         ext_after_report["summary"]["failed"], 3,
         "edited external path dep must rebuild and break old expectations: {ext_after}"
     );
+
+    // 7. Two packs with DIFFERENT `[package].name` that both declare
+    //    `[[bin]] name = "rules"` share the same output binary filename and
+    //    must serialize rather than clobber each other.
+    let bin_collide_temp = tempfile::tempdir().expect("bin-colliding-pack");
+    let bin_collide_root = bin_collide_temp.path();
+    let bin_collide_target = tempfile::tempdir().expect("bin colliding target");
+    write_file(
+        &bin_collide_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/pack-alpha\", \".polint/pack-beta\"]\n",
+    );
+    for (dir, pkg, rule_id, file, msg) in [
+        (
+            "pack-alpha",
+            "pack-alpha",
+            "local/rule-alpha",
+            "src/a.ts",
+            "from-bin-alpha",
+        ),
+        (
+            "pack-beta",
+            "pack-beta",
+            "local/rule-beta",
+            "src/b.ts",
+            "from-bin-beta",
+        ),
+    ] {
+        write_file(
+            &bin_collide_root.join(format!(".polint/{dir}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                 default-run = \"rules\"\n\n\
+                 [[bin]]\nname = \"rules\"\npath = \"src/main.rs\"\n\n[workspace]\n"
+            ),
+        );
+        write_file(
+            &bin_collide_root.join(format!(".polint/{dir}/src/main.rs")),
+            &format!(
+                "fn main() {{\n    \
+                 let args: Vec<String> = std::env::args().collect();\n    \
+                 let only_rule = args.windows(2).find(|w| w[0] == \"--only-rule\").map(|w| w[1].as_str()).unwrap_or(\"\");\n    \
+                 if only_rule == \"{rule_id}\" && std::path::Path::new(\"{file}\").is_file() {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[{{{{\\\"rule_id\\\":\\\"{rule_id}\\\",\\\"file\\\":\\\"{file}\\\",\\\"severity\\\":\\\"error\\\",\\\"message\\\":\\\"{msg}\\\",\\\"range\\\":{{{{\\\"start_line\\\":1,\\\"start_col\\\":1,\\\"end_line\\\":1,\\\"end_col\\\":2}}}}}}}}]}}}}\");\n    \
+                 }} else {{\n        \
+                     println!(\"{{{{\\\"version\\\":1,\\\"tool\\\":{{{{\\\"name\\\":\\\"{pkg}\\\",\\\"version\\\":\\\"0.1.0\\\"}}}},\\\"diagnostics\\\":[]}}}}\");\n    \
+                 }}\n\
+                 }}\n"
+            ),
+        );
+    }
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_alpha/case1/polint-test.toml"),
+        "rule = \"local/rule-alpha\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-alpha\"\nfile = \"src/a.ts\"\nseverity = \"error\"\nmessage_contains = \"from-bin-alpha\"\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_alpha/case1/src/a.ts"),
+        "export const a = 1;\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_beta/case2/polint-test.toml"),
+        "rule = \"local/rule-beta\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/rule-beta\"\nfile = \"src/b.ts\"\nseverity = \"error\"\nmessage_contains = \"from-bin-beta\"\n",
+    );
+    write_file(
+        &bin_collide_root.join(".polint/tests/rules/rule_beta/case2/src/b.ts"),
+        "export const b = 1;\n",
+    );
+    let bin_collide_out = stdout_string(
+        polint_cmd()
+            .current_dir(bin_collide_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", bin_collide_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let bin_collide_report: serde_json::Value =
+        serde_json::from_str(&bin_collide_out).expect("bin collide json");
+    assert_eq!(bin_collide_report["summary"]["total"], 2);
+    assert_eq!(bin_collide_report["summary"]["passed"], 2);
+    assert_eq!(bin_collide_report["summary"]["failed"], 0);
+
+    // 8. A fixture with its own `.cargo/config.toml` `[env]` entry must still
+    //    receive that fixture's Cargo runtime environment during `polint test`.
+    let fix_env_temp = tempfile::tempdir().expect("fixture-cargo-env");
+    let fix_env_root = fix_env_temp.path();
+    let fix_env_target = tempfile::tempdir().expect("fixture cargo env target");
+    write_file(
+        &fix_env_root.join(".polint.toml"),
+        "[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/rules/Cargo.toml"),
+        "[package]\nname = \"fixture-env-pack\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/rules/src/main.rs"),
+        r##"fn main() {
+    let token = std::env::var("POLINT_FIXTURE_RUNTIME_TOKEN").unwrap_or_else(|_| "missing".to_string());
+    if std::path::Path::new("src/check.ts").is_file() {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"fixture-env-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[{{\"rule_id\":\"local/env-check\",\"file\":\"src/check.ts\",\"severity\":\"error\",\"message\":\"token={token}\",\"range\":{{\"start_line\":1,\"start_col\":1,\"end_line\":1,\"end_col\":2}}}}]}}");
+    } else {
+        println!("{{\"version\":1,\"tool\":{{\"name\":\"fixture-env-pack\",\"version\":\"0.1.0\"}},\"diagnostics\":[]}}");
+    }
+}
+"##,
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/polint-test.toml"),
+        "rule = \"local/env-check\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/env-check\"\nfile = \"src/check.ts\"\nseverity = \"error\"\nmessage_contains = \"token=from-fixture-cargo-config\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/.cargo/config.toml"),
+        "[env]\nPOLINT_FIXTURE_RUNTIME_TOKEN = \"from-fixture-cargo-config\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/with_cargo_env/src/check.ts"),
+        "export const x = 1;\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/without_cargo_env/polint-test.toml"),
+        "rule = \"local/env-check\"\npaths = [\"src/**\"]\n\n\
+         [[expect.diagnostic]]\nrule_id = \"local/env-check\"\nfile = \"src/check.ts\"\nseverity = \"error\"\nmessage_contains = \"token=missing\"\n",
+    );
+    write_file(
+        &fix_env_root.join(".polint/tests/rules/env_check/without_cargo_env/src/check.ts"),
+        "export const x = 1;\n",
+    );
+    let fix_env_out = stdout_string(
+        polint_cmd()
+            .current_dir(fix_env_root)
+            .env("POLINT_CACHE_STORE", "off")
+            .env("POLINT_RULES_TARGET_DIR", fix_env_target.path())
+            .env("CARGO_HOME", home.path())
+            .args(["test", "--format", "json"])
+            .assert()
+            .success(),
+    );
+    let fix_env_report: serde_json::Value =
+        serde_json::from_str(&fix_env_out).expect("fixture env json");
+    assert_eq!(fix_env_report["summary"]["total"], 2);
+    assert_eq!(fix_env_report["summary"]["passed"], 2);
+    assert_eq!(fix_env_report["summary"]["failed"], 0);
 }

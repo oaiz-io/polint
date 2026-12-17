@@ -304,12 +304,18 @@ any process is never evicted, and eviction only runs after the host finishes.
 To avoid walking the entire rules target directory on clean, unchanged stamp
 hits within a positive budget, polint tracks a per-target mutation generation,
 verified budget, reconciliation timestamp, and pending-retry flag in
-`rules-target/polint-budget-state.json`. Every build, store restore, or Cargo
-fallback marks the directory dirty before mutating it; zero budget, budget
-changes, concurrent writes, failed measurements or deletions, leased excess,
-missing or corrupt state, and periodic reconciliation all force a full scan and
-recheck actual disk usage after removals. An evicted host is rebuilt the next
-time it is needed. Publishing a host to the store evicts the store's least recently
+`rules-target/polint-budget-state.json`, synchronized with
+`rules-target/polint-budget-state.lock` and a shared mutation lock
+`rules-target/polint-budget-mutating.lock`. Every build, store restore, or Cargo
+fallback holds `polint-budget-mutating.lock` shared across the mutation and
+advances the dirty generation both before and after mutating (removing
+`polint-budget-state.json` if marking dirty fails so a stale clean certificate
+cannot survive). An eviction scan certifies the target clean only when the
+generation did not change during the scan and an exclusive non-blocking lock on
+`polint-budget-mutating.lock` succeeds; zero budget, budget changes, concurrent
+writes, failed measurements or deletions, leased excess, missing or corrupt
+state, and periodic reconciliation all force a full scan and recheck actual disk
+usage after removals. An evicted host is rebuilt the next time it is needed. Publishing a host to the store evicts the store's least recently
 restored entries and the blobs no remaining entry names. A store entry or blob
 removed while another process is about to restore it is a miss that builds
 locally, so eviction changes only where a host comes from, never which host a
@@ -335,7 +341,7 @@ Windows. `off`, `disabled`, or `none` turns sharing off; so does any value that
 is not an absolute path, because a relative one would name a different store
 from every directory.
 
-For packages whose effective build inputs are fully covered by the fingerprint,
+For packages whose effective build inputs pass the conservative reuse gate,
 each entry is keyed by a deterministic build fingerprint over its recorded
 build inputs: the polint version, the resolved `rustc` and `cargo`, any
 toolchain override, the Cargo profile and any injected `dev` or `release`
@@ -349,8 +355,8 @@ variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`,
 the repository's `Cargo.toml`/`Cargo.lock`/`rust-toolchain*`, every applicable
 package, ancestor, and Cargo-home `.cargo/config*`, ancestor and package
 manifests and lockfiles, declared binary target names, and the content of every
-file in the package, including Rust sources, `build.rs`, and data consumed by
-`include_bytes!` or a build script. Everything is hashed from bytes, never
+file in the package, including Rust sources and data consumed by
+`include_bytes!` or `include_str!`. Everything is hashed from bytes, never
 modification times. Eligible self-contained packages also record and reuse a
 local target stamp (`rules-target/polint-store-stamp.json`) even when
 `POLINT_CACHE_STORE=off`. Local stamps bind canonical checkout, rule package,
@@ -372,21 +378,31 @@ configuration is hashed by content and never by location, so two machines or
 containers whose cargo homes sit at different paths but hold the same
 `config*` files compute the same key and share one compiled host.
 
-Direct reuse (both local stamps and the machine-global store) is declined —
-sending the build straight through Cargo without reading or writing stamps —
-whenever any effective input lies outside the fingerprinted package surface:
-any `path` dependency that leaves the rule package (including absolute,
-workspace-inherited, target-specific, patched, nested, or symlink-escaping
-paths, or unresolved `workspace = true` dependencies); a Cargo config with
-`patch`, `replace`, `paths`, source replacement, `include`, `[env]`, or a
-target runner; an active compiler or workspace wrapper (`RUSTC_WRAPPER`,
-`RUSTC_WORKSPACE_WRAPPER`, or `[build]` equivalents); extra build inputs such
-as `package.links`, escaping `package.build`/`readme`/`license-file`, escaping
-or dynamic `include*!`/`#[path]`, build scripts with rerun directives or
-external reads, or compile-time `env!`/`option_env!` outside `CARGO_PKG_*`;
-and Rust sources that can embed checkout-specific Cargo values
-(`CARGO_MANIFEST_DIR`, `OUT_DIR`, `CARGO`, `RUSTC`). Anything unreadable,
-unparseable, or symlinked under the rule package fails closed to Cargo as well.
+Direct reuse (both local stamps and the machine-global store) is guarded by a
+conservative heuristic that declines reuse — sending the build straight through
+Cargo without reading or writing stamps — whenever it detects or cannot rule out
+an input outside the fingerprinted package surface: any `path` dependency that
+leaves the rule package (including absolute, workspace-inherited,
+target-specific, patched, nested, or symlink-escaping paths, or unresolved
+`workspace = true` dependencies); any build script (`build.rs` or custom
+`package.build` on the root or any nested crate) or local procedural-macro crate
+(`[lib] proc-macro = true`); a Cargo config with `patch`, `replace`, `paths`,
+source replacement, `include`, `[env]`, or a target runner; an active compiler
+or workspace wrapper (`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, or `[build]`
+equivalents — including tools such as `sccache`, whose external caching or
+wrapper behavior polint cannot verify from the rule package alone); extra build
+inputs such as `package.links`, escaping `readme`/`license-file`, escaping,
+non-parenthesized, or dynamic `include*!`/`env!`/`option_env!` macros (outside
+`CARGO_PKG_*`), escaping `#[path = "..."]`, or `#[cfg_attr(..., path = ...)]`;
+and Rust sources containing checkout-path tokens (`CARGO_MANIFEST_DIR`,
+`OUT_DIR`, `CARGO`, `RUSTC`). Anything unreadable, unparseable, or symlinked
+under the rule package fails closed to Cargo as well. Known heuristic limit:
+registry or git dependency crates (in particular third-party procedural-macro
+dependencies that read external files or environment variables at compile time)
+are not statically analyzed by the source scan; rule packs relying on
+compile-time external reads from dependency procedural macros should expose an
+explicit local `build.rs` or external `path` crate so Cargo always evaluates
+freshness.
 
 The store is one user's state on one machine, at the trust level of
 `~/.cargo/registry`: polint creates it `0700` on Unix and never shares it between
