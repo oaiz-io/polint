@@ -252,6 +252,7 @@ pub fn derive_refined_calls_with_cache_stats(
     );
     checkpoint("ts_types");
     tier_edges("ts_types", &output.edges);
+    mark_forwarded_targets(&mut output.edges);
     output = finalized_output(interner, output);
     checkpoint("normalize");
 
@@ -297,6 +298,30 @@ pub fn derive_refined_calls_with_cache_stats(
                 reason: ProviderFailureReason::ValidationRejected,
             },
         },
+    }
+}
+
+/// A bound function can reach the same target through the ordinary
+/// points-to copy and the invocation model. Neither row establishes the
+/// original source positions. Other targets at this site keep their own
+/// arguments, as do calls to this function at other sites.
+fn mark_forwarded_targets(edges: &mut [RefinedCallEdgeFact]) {
+    let forwarded = edges
+        .iter()
+        .filter(|edge| edge.has_remapped_arguments() && !edge.is_scheduled_callback())
+        .filter_map(|edge| Some((edge.site, edge.target_function?)))
+        .collect::<BTreeSet<_>>();
+    if forwarded.is_empty() {
+        return;
+    }
+    for edge in edges {
+        if let Some(target) = edge.target_function
+            && forwarded.contains(&(edge.site, target))
+            && !edge.has_remapped_arguments()
+        {
+            edge.evidence
+                .push("platform:invocation:shared_target".into());
+        }
     }
 }
 

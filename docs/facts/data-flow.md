@@ -44,8 +44,11 @@ Synchronous platform callbacks also have their own argument positions.
 For example, `rows.map(visit, context)` supplies an index as the second
 argument of `visit` and uses `context` as its receiver. The call graph can
 reach `visit`, but bounded flow checks skip this callback edge instead of
-using the outer arguments as callback parameters. They can miss flows
-that depend on the modeled argument mapping.
+using the outer arguments as callback parameters. The same applies to
+modeled forwarding through `call`, `apply`, `Reflect.apply` and bound
+functions. In `Reflect.apply(save, context, args)`, the arguments to
+`save` come from `args`. These checks can miss flows that depend on the
+modeled argument mapping.
 
 In call-based barrier checks, a sanitizer must match every direct TS/JS target at a site before it can
 suppress flow through the whole site. An open site may have additional

@@ -840,8 +840,13 @@ impl FileProjection<'_, '_> {
                     {
                         if jsx {
                             self.push_model_edge(source, target, &format!("callback:{model}"));
-                        } else {
+                        } else if model.starts_with("callback:") {
                             self.push_model_edge(source, target, model);
+                        } else {
+                            // Even synchronous invocations (including call,
+                            // apply and bound functions) have their own argument
+                            // list. Keep that distinction on the source edge.
+                            self.push_model_edge(source, target, &format!("invocation:{model}"));
                         }
                     }
                 }

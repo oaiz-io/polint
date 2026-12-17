@@ -4434,9 +4434,11 @@ export function App(){return <>
 <button onClick={()=>{const a=[1].slice();queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
 <button onClick={()=>{const a=[1];queueMicrotask(()=>Object.setPrototypeOf(a,{values:localGuard}));a.values();save()}}/>
 <button onClick={()=>{const a=[1];queueMicrotask(()=>a.constructor=localGuard);a.constructor();save()}}/>
+<button onClick={()=>{const a=Object.create([1]);queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
+<button onClick={()=>{const a=Object.create(Object.create([1]));queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
 <button onClick={()=>{const a={map:localGuard};a.map(visit)}}/>
 </>}"#;
-    assert_uncertain_handler_guards(source, 4..=9);
+    assert_uncertain_handler_guards(source, 4..=11);
     let report = check_report(source, &[], EDGE_RULE);
     let mut visits: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
         .into_iter()
@@ -4444,7 +4446,7 @@ export function App(){return <>
         .map(|d| d["range"]["start_line"].as_u64().unwrap())
         .collect();
     visits.sort_unstable();
-    assert_eq!(visits, [4, 5, 6, 7]);
+    assert_eq!(visits, [4, 5, 6, 7, 10, 11]);
 }
 
 #[test]
@@ -4458,6 +4460,11 @@ export function App(){ return <button onClick={()=>{
     [1].map(visit, token);
     [1].forEach(visit, token);
     visit(0, token);
+    const b=[]; b.values=Reflect.apply;
+    b.values(visit,token,[1,2]);
+    Reflect.apply(visit,token,[1,2]);
+    visit.call(null,token,0);
+    const bound=visit.bind(null,0);bound(1,token);
 }}/>}"#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -4477,6 +4484,69 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, data: DataFlow<'_>, _graph: CallGr
         .map(|d| d["range"]["start_line"].as_u64().unwrap())
         .collect();
     assert_eq!(lines, [8]);
+}
+
+#[test]
+fn forwarded_calls_preserve_order_without_proving_argument_identity() {
+    let report = check_report(
+        r#"function guard(x,y){} function visit(x,y){} function replacement(){}
+export function App(){return <button onClick={()=>{
+    const token=5;
+    const a={xs:[1]}.xs;queueMicrotask(()=>a.map=replacement);
+    const b=[]; b.values=Reflect.apply;
+    guard(0,token);
+    a.map(visit,token);
+    b.values(visit,token,[1,2]);
+    visit.call(null,token,0);
+    const bound=visit.bind(null,0);bound(1,token);
+    visit(0,token);
+}}/>}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check invocation identity", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("visit"), GuardPattern::call_any(["guard"]));
+    for (kind,binding) in [("order", None), ("identity", Some(ArgumentBinding::new(1,1)))] {
+        query.argument_binding = binding;
+        for result in control.guard_outcomes(query.clone()) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(),
+                format!("{kind} {:?}", result.outcome())));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in 7..=11 {
+        let mut outcomes: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        outcomes.sort_unstable();
+        let identity = if line == 11 {
+            "identity Covered"
+        } else {
+            "identity Unknown"
+        };
+        assert_eq!(
+            outcomes,
+            [identity, "order Covered"],
+            "line {line}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn helper_installed_bound_apply_can_reorder_array_targets() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function fresh(){}
+function install(obj){obj.values=Reflect.apply.bind(null,Array.prototype.reverse)}
+export function App(){return <button onClick={()=>{
+    const a=[localGuard,fresh],b=[];install(b);b.values(a,[]);a[0]();save()
+}}/>}"#;
+    assert_uncertain_handler_guards(source, 5..=5);
 }
 
 #[test]

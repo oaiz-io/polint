@@ -524,21 +524,14 @@ impl Lowerer<'_> {
         let this = call.this.as_ref().map_or(FlowVar::Prim, |path| {
             self.model_value(path, receiver, arguments, result, called)
         });
-        // A synchronous callback also has its own arguments. For example,
-        // map passes an index where the outer call receives a thisArg.
-        let role = if call.scheduled {
-            "callback"
+        let scheduled;
+        let model = if call.scheduled {
+            scheduled = format!("callback:{model}");
+            &scheduled
         } else {
-            "invocation"
+            model
         };
-        self.model_invoke(
-            site,
-            &format!("{role}:{model}"),
-            callee,
-            this,
-            args,
-            forwarded_spread,
-        )
+        self.model_invoke(site, model, callee, this, args, forwarded_spread)
     }
 
     #[expect(
@@ -809,7 +802,7 @@ impl Lowerer<'_> {
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,
-                        &format!("invocation:{model}"),
+                        model,
                         arg(1),
                         arg(2),
                         vec![elements, FlowVar::Prim],
@@ -878,14 +871,7 @@ impl Lowerer<'_> {
                 // `newListener` itself.
                 if event != Some("newListener") {
                     let callee = self.load(receiver, "$event:newListener".into());
-                    self.model_invoke(
-                        site,
-                        &format!("invocation:{model}"),
-                        callee,
-                        receiver,
-                        vec![arg(0), arg(1)],
-                        None,
-                    );
+                    self.model_invoke(site, model, callee, receiver, vec![arg(0), arg(1)], None);
                 }
                 if let Some(event) = event {
                     self.store(receiver, format!("$event:{event}").into(), arg(1));
@@ -898,7 +884,7 @@ impl Lowerer<'_> {
                     let callee = self.load(receiver, format!("$event:{event}").into());
                     self.model_invoke(
                         site,
-                        &format!("invocation:{model}"),
+                        model,
                         callee,
                         receiver,
                         arguments.iter().skip(1).copied().collect(),

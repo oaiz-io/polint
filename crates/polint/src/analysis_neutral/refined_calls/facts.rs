@@ -85,9 +85,9 @@ impl RefinedCallEdgeFact {
                 .any(|e| e.starts_with("platform:callback:"))
     }
 
-    /// Both synchronous and scheduled callbacks receive model arguments,
-    /// not the positional arguments or result of the enclosing call.
-    pub(crate) fn has_callback_arguments(&self) -> bool {
+    /// Callbacks and forwarded invocations can use a different argument
+    /// list from the one recorded at the enclosing source call.
+    pub(crate) fn has_remapped_arguments(&self) -> bool {
         self.is_scheduled_callback()
             || (self.language.is_ts_family()
                 && self

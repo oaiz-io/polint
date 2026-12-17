@@ -129,7 +129,7 @@ impl Icfg {
         for refined in refined_calls.iter().filter(|edge| {
             edge.status == CallTargetStatus::Resolved
                 && edge.target_function.is_some()
-                && !edge.has_callback_arguments()
+                && !edge.has_remapped_arguments()
         }) {
             graph
                 .calls

@@ -21,6 +21,14 @@ on the next line. When the scheduled callback itself is the protected
 operation, `guard_outcomes` reports `Unknown`. Set `report_unknown_coverage`
 for the same evidence in `missing_guard` or `missing_cleanup`.
 
+Synchronous platform callbacks and forwarded calls preserve call order.
+For example, a guard before `rows.map(visit, context)` precedes a synchronous
+invocation of `visit`. Its second argument is an index. Comparing it with
+`context` would give a false identity proof. When either side of an
+`ArgumentBinding` uses modeled arguments, the query reports `Unknown`
+for that comparison. This also applies to `call`, `apply`, `Reflect.apply`
+and invocations of bound functions recognized by the model.
+
 If a protected target matches both the direct call and a scheduled
 callback at one site, `guard_outcomes` and `missing_guard` each count the
 site once toward `max_paths`. A refuted guard

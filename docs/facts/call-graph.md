@@ -496,7 +496,8 @@ An ordinary assignment in a branch, in a helper or after a read can
 also leave the inherited method visible. For implicit methods such as
 `Object.prototype.toString`, `Function.prototype.call` and
 `Array.prototype.values`, the analysis keeps an unknown alternative
-alongside a possible override. It can therefore weaken an assignment
+alongside a possible override. This includes receivers that inherit
+from an array through `Object.create`. It can therefore weaken an assignment
 even when the built-in cannot run, for example on a null-prototype object.
 A direct method assignment
 immediately after a plain object literal can establish an own method.

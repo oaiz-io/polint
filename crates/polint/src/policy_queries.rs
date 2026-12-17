@@ -909,6 +909,9 @@ fn identity_answer(
     index: &GuardOutcomeIndex<'_>,
     dominators: &BlockRelation,
 ) -> IdentityAnswer {
+    if candidate.remapped_arguments || event.remapped_arguments {
+        return IdentityAnswer::Indeterminate(REASON_ALIAS_INDETERMINATE);
+    }
     let (Some(guard_argument), Some(event_argument)) = (
         candidate.arguments.get(binding.guard_position).copied(),
         event.arguments.get(binding.event_position).copied(),
@@ -2491,7 +2494,7 @@ fn matching_flow_sinks(
     let mut sinks = BTreeMap::<(CallSiteId, DataFlowNodeId), FlowSink>::new();
 
     for edge in db.refined_call_edges() {
-        if edge.has_callback_arguments() {
+        if edge.has_remapped_arguments() {
             continue;
         }
         let Some(site) = site_by_id.get(&edge.site).copied() else {
@@ -2644,7 +2647,7 @@ fn barrier_matches_call_site(
     for edge in db
         .refined_call_edges()
         .iter()
-        .filter(|edge| edge.site == site && !edge.has_callback_arguments())
+        .filter(|edge| edge.site == site && !edge.has_remapped_arguments())
     {
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
         // The barrier kills every transfer for the site, so matching just
@@ -3079,7 +3082,9 @@ struct ControlCallEvent {
     /// Place holding the call's returned value, when the frontend recorded one.
     result: Option<PlaceId>,
     direct_identifier: bool,
-    /// Argument places in source order.
+    /// Synchronous invocation preserves ordering even if the source
+    /// arguments cannot establish the identities of the actual arguments.
+    remapped_arguments: bool,
     arguments: Vec<PlaceId>,
     file: String,
     range: crate::diagnostics::TextRange,
@@ -3293,6 +3298,7 @@ fn control_event_for_edge(
         // place. For complex callees it records only the evidence "call".
         direct_identifier: site.receiver.is_none()
             && matches!(&site.callee, CallCallee::Identifier { name, .. } if name != "call"),
+        remapped_arguments: edge.has_remapped_arguments(),
         arguments: site.arguments.clone(),
         file: db.path_for(site.file),
         range: site.span.diagnostic_range(),
