@@ -100,6 +100,8 @@ pub(crate) struct Described {
     /// Targets reached through bind. The ordinary callee copy keeps
     /// the target but cannot establish positional argument identity.
     pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
+    /// Direct alternatives at sites which also have a modeled invocation.
+    pub(crate) direct_targets: BTreeSet<(FlowSpan, Token)>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -648,6 +650,9 @@ struct Solve<'a> {
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
     bound_results: HashSet<usize>,
+    /// Binding call or apply captures the target separately from the
+    /// forwarder itself. These links carry identity, never source positions.
+    bound_links: BTreeMap<usize, BTreeSet<usize>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     numeric: Vec<bool>,
@@ -799,6 +804,7 @@ impl<'a> Solve<'a> {
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
             bound_results: HashSet::new(),
+            bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
             numeric: Vec::new(),
@@ -2578,6 +2584,7 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut forwarded = Vec::<forward::Invocation<'_>>::new();
         let mut linked_binds = 0;
+        let mut bound_links = BTreeSet::new();
         let mut bindings = Vec::new();
         let mut reflective_reads = BTreeSet::new();
         let mut descriptor_copies = None;
@@ -2638,6 +2645,12 @@ impl<'a> Solve<'a> {
                 // capture a mutator receiver or part of a writer's prefix.
                 // Propagate only the remaining destination positions.
                 for &(method, call, start) in &bindings {
+                    let (file, index) = call.origin;
+                    if start > 0 || self.files[file].calls[index].model.is_some() {
+                        // A forwarder supplied the method as bind's receiver.
+                        // A lowered model already removed the forwarding prefix.
+                        bound_links.insert((method, call.result));
+                    }
                     // Binding bind itself captures the method to bind on
                     // the next call. Process newly discovered bindings
                     // until no new intrinsic reaches a call.
@@ -2652,6 +2665,7 @@ impl<'a> Solve<'a> {
                     for kind in [Intrinsic::Call, Intrinsic::Apply] {
                         if seen.contains(&(method, kind)) {
                             for &target in call.candidates(start) {
+                                bound_links.insert((target, call.result));
                                 call.bind_forwarder(
                                     target,
                                     start + 1,
@@ -2672,6 +2686,7 @@ impl<'a> Solve<'a> {
                             pending.push((call.result, Intrinsic::ReflectApply));
                         }
                         for &target in call.candidates(first) {
+                            bound_links.insert((target, call.result));
                             call.bind_forwarder(target, first + 1, true, &mut pending);
                         }
                     }
@@ -2913,7 +2928,10 @@ impl<'a> Solve<'a> {
                     // Its first argument can become the method of a forwarder.
                     Intrinsic::Bind | Intrinsic::BoundBind(_) => {
                         let method = match kind {
-                            Intrinsic::BoundBind(captured) => Some(captured),
+                            Intrinsic::BoundBind(captured) => {
+                                bound_links.insert((captured, call.result));
+                                Some(captured)
+                            }
                             _ => call.receiver,
                         };
                         if let Some(method) = method {
@@ -3116,7 +3134,14 @@ impl<'a> Solve<'a> {
         self.link_getter_writes(&targets);
         self.link_descriptor_entries();
         self.link_snapshot_writes(&targets, &seen);
-        let changed = self.edges.len() != before
+        // Package names travel separately from points-to tokens. A new
+        // wrapper can propagate a label without enqueuing a token.
+        let mut new_bound_link = false;
+        for (target, wrapper) in bound_links {
+            new_bound_link |= self.bound_links.entry(target).or_default().insert(wrapper);
+        }
+        let changed = (new_bound_link && !self.boundary.is_empty())
+            || self.edges.len() != before
             || self.indirect_reads.len() != reads_before
             || self.accessor_effects.len() != effects_before;
         for node in targets {
@@ -3598,10 +3623,16 @@ impl<'a> Solve<'a> {
     /// paths. Visit only functions that were actually bound.
     fn bound_calls(&mut self) {
         let mut pending = Vec::new();
-        for &result in &self.bound_results {
-            for id in self.sets[result].iter() {
+        let sources = self.bound_results.iter().chain(self.bound_links.keys());
+        for &source in sources {
+            for id in self.sets[source].iter() {
                 if let Token::Function(file, span) = self.tokens[id as usize] {
-                    pending.push((result, id, true));
+                    if self.bound_results.contains(&source) {
+                        pending.push((source, id, true));
+                    }
+                    if let Some(results) = self.bound_links.get(&source) {
+                        pending.extend(results.iter().map(|&dst| (dst, id, true)));
+                    }
                     if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
                     {
                         pending.push((source, id, false));
@@ -3619,6 +3650,9 @@ impl<'a> Solve<'a> {
                 continue;
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, id, bound)));
+            if let Some(results) = self.bound_links.get(&node) {
+                pending.extend(results.iter().map(|&dst| (dst, id, true)));
+            }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;
                 if self.files[file].calls[index].model.is_some() {
@@ -3684,6 +3718,12 @@ impl<'a> Solve<'a> {
                 continue;
             }
             let mut sites = BTreeMap::<FlowSpan, Option<u8>>::new();
+            let modeled = flows
+                .calls
+                .iter()
+                .filter(|call| call.model.is_some())
+                .map(|call| call.site)
+                .collect::<HashSet<_>>();
             // An outside instance or a named package value can hold local
             // functions alongside the unknown value. Keep those candidates
             // without closing the site.
@@ -3723,6 +3763,18 @@ impl<'a> Solve<'a> {
                     );
                     sites.insert(call.site, None);
                     continue;
+                }
+                if modeled.contains(&call.site) {
+                    let description = &mut self.descriptions[file];
+                    let bound = description.bound_targets.get(&index);
+                    for id in set.iter() {
+                        let token = self.tokens[id as usize];
+                        if matches!(token, Token::Function(..))
+                            && bound.and_then(|m| m.get(&token)).is_none_or(|p| p.direct)
+                        {
+                            description.direct_targets.insert((call.site, token));
+                        }
+                    }
                 }
                 // A callee that holds nothing never runs: the call adds
                 // nothing to its site. A site whose calls all hold nothing

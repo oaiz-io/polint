@@ -143,6 +143,9 @@ impl Solve<'_> {
                     bound || self.bound_results.contains(&dst),
                 ));
             }
+            if let Some(results) = self.bound_links.get(&node) {
+                pending.extend(results.iter().map(|&dst| (dst, value.clone(), true)));
+            }
             // The unknown token cannot distinguish packages. Match writes
             // by the imported path or the producing factory call instead.
             // Keep the outside value too, since the write may not execute.

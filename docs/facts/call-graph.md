@@ -464,8 +464,9 @@ if the actual receiver is an unrelated object. A stored override can also
 forward calls through `Reflect.apply` or a bound function. The graph can
 follow a bound function through properties, parameters and returns.
 The target can be known even when its argument positions are uncertain.
-The graph can miss the target of an indirect bind such as
-`Function.prototype.bind.call(f, null, x)`. It can also miss a callback
+For example, both `f.call.bind(f)` and
+`Function.prototype.bind.call(f, null, x)` can produce a wrapper that
+reaches `f`. The graph can still miss a callback
 passed to a helper-installed wrapper around `Array.prototype.map` even
 when it can track a mutation through the same kind of wrapper.
 

@@ -4627,6 +4627,62 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
 }
 
 #[test]
+fn imported_forwarders_preserve_only_real_direct_argument_paths() {
+    let report = check_report(
+        r#"import {visit} from "./c";
+function guard(x,y){}
+export function App(flag){return <button onClick={()=>{
+    const token=5;
+    guard(token,token);
+    visit.call(null,token,0);
+    visit.call(null,1,token);
+    visit.call(token,1,token);
+    visit.call.bind(visit)(1,token);
+    const a=flag?visit:visit.call.bind(visit);a(1,token);
+    const b=flag?visit:Function.prototype.bind.call(visit,null,0);b(1,token);
+    const c=flag?visit:Reflect.apply(Function.prototype.bind,visit,[null,0]);c(1,token);
+    const o={f:visit.call};const d=flag?visit:o.f.bind(visit);d(1,token);
+    const obj={call:visit};obj.call(1,token);
+    visit(1,token);
+}}/>}"#,
+        &[("c.ts", "export function visit(x,y){}")],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Trace forwarded arguments", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut query = GuardQuery::new(EventPattern::call("visit"), GuardPattern::call_any(["guard"]));
+    query.argument_binding = Some(ArgumentBinding::new(1,1));
+    for result in control.guard_outcomes(query) {
+        ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{:?}", result.outcome())));
+    }
+    for i in 0..3 {
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument("visit",i));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("flow {i}")));
+        }
+    }
+    Ok(())
+}
+"#,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in 6..=15 {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = match line {
+            6..=9 => &["Unknown"],
+            10..=13 => &["Unknown", "flow 1"],
+            _ => &["Covered", "flow 1"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
 fn helper_installed_bound_apply_can_reorder_array_targets() {
     let source = r#"import {save} from "pkg";
 function localGuard(){} function fresh(){}

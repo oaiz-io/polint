@@ -301,47 +301,32 @@ pub fn derive_refined_calls_with_cache_stats(
     }
 }
 
-/// A synchronous callback and a direct method can have the same target.
-/// The direct row still describes a possible flow unless all paths to
-/// that function pass through bind. Neither case proves argument identity.
+/// Import and type refinements can duplicate a forwarded target. Only
+/// the frontend can tell whether a direct call to that function also
+/// reaches the site. Preserve that distinction on all ordinary rows.
 fn mark_forwarded_targets(edges: &mut [RefinedCallEdgeFact]) {
-    #[derive(Default)]
-    struct Paths {
-        bound_only: bool,
-        also_direct: bool,
-    }
-
-    let mut forwarded = BTreeMap::<_, Paths>::new();
+    let mut direct = BTreeMap::new();
     for edge in edges
         .iter()
         .filter(|e| e.may_remap_arguments() && !e.is_scheduled_callback())
     {
         if let Some(target) = edge.target_function {
-            let paths = forwarded.entry((edge.site, target)).or_default();
-            paths.bound_only |= edge
-                .evidence
-                .iter()
-                .any(|e| e == "platform:invocation:bound");
-            paths.also_direct |= edge
-                .evidence
-                .iter()
-                .any(|e| e == "platform:ambiguous:bound");
+            *direct.entry((edge.site, target)).or_default() |= !edge.has_remapped_arguments();
         }
     }
-    if forwarded.is_empty() {
+    if direct.is_empty() {
         return;
     }
     for edge in edges {
         if let Some(target) = edge.target_function
-            && let Some(paths) = forwarded.get(&(edge.site, target))
+            && let Some(&possible) = direct.get(&(edge.site, target))
             && !edge.may_remap_arguments()
         {
-            edge.evidence
-                .push(if paths.bound_only && !paths.also_direct {
-                    "platform:invocation:shared_target".into()
-                } else {
-                    "platform:ambiguous:shared_target".into()
-                });
+            edge.evidence.push(if possible {
+                "platform:ambiguous:shared_target".into()
+            } else {
+                "platform:invocation:shared_target".into()
+            });
         }
     }
 }

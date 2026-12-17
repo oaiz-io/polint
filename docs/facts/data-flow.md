@@ -47,7 +47,9 @@ reach `visit`, but bounded flow checks skip this callback edge instead of
 using the outer arguments as callback parameters. The same applies to
 modeled forwarding through `call`, `apply`, `Reflect.apply` and bound
 functions, including wrappers loaded from properties or returned from
-helpers. In `Reflect.apply(save, context, args)`, the arguments to
+helpers. An import that resolves to the same target as the forwarder
+does not establish an independent direct path. In
+`Reflect.apply(save, context, args)`, the arguments to
 `save` come from `args`. These checks can miss flows that depend on the
 modeled argument mapping.
 

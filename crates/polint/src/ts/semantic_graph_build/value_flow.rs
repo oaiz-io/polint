@@ -866,7 +866,12 @@ impl FileProjection<'_, '_> {
                             // Even synchronous invocations (including call,
                             // apply and bound functions) have their own argument
                             // list. Keep that distinction on the source edge.
-                            self.push_model_edge(source, target, &format!("invocation:{model}"));
+                            let role = if described.direct_targets.contains(&(call.site, *token)) {
+                                "ambiguous"
+                            } else {
+                                "invocation"
+                            };
+                            self.push_model_edge(source, target, &format!("{role}:{model}"));
                         }
                     }
                 }

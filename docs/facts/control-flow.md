@@ -32,7 +32,9 @@ function can reach its call through a property, array element, argument
 or return value. A separate direct call to that function keeps its own
 arguments. For `flag ? save : save.bind(null, 0)`, the graph can
 identify the same target on both paths. The bound path still prevents
-an identity proof. This also applies to package exports, platform
+an identity proof. For `flag ? save : save.call.bind(save)`, the second
+path uses the first argument as the receiver, so the query also reports
+`Unknown`. This distinction also applies to package exports, platform
 functions and callbacks returned through `useCallback`.
 
 If a protected target matches both the direct call and a scheduled
