@@ -78,22 +78,24 @@ fn children<'a>(nodes: &'a [JSXChild<'a>], visit: &mut impl FnMut(&'a Expression
 
 /// Classic JSX invokes a lexical factory. Its name is implicit in the
 /// syntax, so the parser does not produce an identifier reference for it.
-#[derive(Clone, Copy)]
+#[derive(Default)]
 pub(super) struct Runtime<'a> {
-    pub(super) factory: &'a str,
-    pub(super) fragment: &'a str,
+    pub(super) factories: Vec<&'a str>,
+    pub(super) fragments: Vec<&'a str>,
 }
 
 impl<'a> Runtime<'a> {
     pub(super) fn read(program: &oxc_ast::ast::Program<'_>, source: &'a str) -> Self {
         use oxc_span::GetSpan;
-        let mut runtime = Self {
-            factory: "React.createElement",
-            fragment: "React.Fragment",
-        };
         if !program.source_type.is_jsx() {
-            return runtime;
+            return Self::default();
         }
+        // Classic transforms differ on line comments, case and whether
+        // the first or last directive wins. Keep the lexical default too.
+        let mut runtime = Self {
+            factories: vec!["React.createElement"],
+            fragments: vec!["React.Fragment"],
+        };
         let start = program
             .directives
             .first()
@@ -104,12 +106,21 @@ impl<'a> Runtime<'a> {
             if comment.span.start >= start {
                 break;
             }
-            for line in comment.content_span().source_text(source).lines() {
-                let mut words = line.trim_start().trim_start_matches('*').split_whitespace();
-                match (words.next(), words.next()) {
-                    (Some("@jsx"), Some(path)) => runtime.factory = path,
-                    (Some("@jsxFrag"), Some(path)) => runtime.fragment = path,
-                    _ => {}
+            let text = comment.content_span().source_text(source);
+            for directive in text.split('@').skip(1) {
+                let mut words = directive.split_whitespace();
+                let (Some(name), Some(path)) = (words.next(), words.next()) else {
+                    continue;
+                };
+                let paths = if name.eq_ignore_ascii_case("jsx") {
+                    &mut runtime.factories
+                } else if name.eq_ignore_ascii_case("jsxFrag") {
+                    &mut runtime.fragments
+                } else {
+                    continue;
+                };
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
         }
@@ -130,14 +141,7 @@ pub(super) fn binding(
     if !flags.is_value() || flags.is_ambient() || flags.is_type_import() {
         return None;
     }
-    // React's package runtime is already represented by the component
-    // and event models. A local binding with the same spelling can run
-    // arbitrary application code, including writes to captured state.
-    if flags.is_import()
-        && matches!(nodes.parent_kind(scoping.symbol_declaration(symbol)),
-        oxc_ast::AstKind::ImportDeclaration(import) if import.source.value == "react")
-    {
-        return None;
-    }
+    // A package specifier can resolve to a local factory via tsconfig.
+    // The solver distinguishes external runtimes after module resolution.
     Some(symbol)
 }

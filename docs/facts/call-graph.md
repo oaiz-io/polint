@@ -291,6 +291,17 @@ props and children. A fragment uses `React.Fragment` or the name in a leading
 use a different transform. It does not infer a custom factory from build
 configuration alone.
 
+Classic transforms differ in how they recognize JSX directives. The graph
+keeps the default factory and named alternatives from leading comments,
+including line comments and repeated directives. When a transform may drop
+a child containing only Unicode indentation, later arguments can reach
+more than one factory parameter. Ordinary indentation between lines is
+ignored and a space on the same line is a text child.
+
+A path mapping for `react` can select an application implementation of
+`createElement`. Its body can reach callbacks passed as children. The
+external React runtime is represented by component and event edges.
+
 A factory can replace `C.run` on `<C/>`, copy a prop into a captured object,
 or call a prop with a value from the enclosing scope. Inherited properties,
 shallow copies and callback results can also expose mutable values. Later

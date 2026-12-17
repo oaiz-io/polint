@@ -709,13 +709,15 @@ impl TsMirLowering {
             access_may_throw: &access_may_throw,
             local_factory: &|node| {
                 parsed.fully_parsed
-                    && crate::ts::jsx::binding(
-                        jsx.factory,
-                        semantic.scoping(),
-                        semantic.nodes(),
-                        node.get(),
-                    )
-                    .is_some()
+                    && jsx.factories.iter().any(|path| {
+                        crate::ts::jsx::binding(
+                            path,
+                            semantic.scoping(),
+                            semantic.nodes(),
+                            node.get(),
+                        )
+                        .is_some()
+                    })
             },
         };
         if let Some(module_function) = matching_module_function(index, file.id, file.language) {

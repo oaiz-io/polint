@@ -225,6 +225,14 @@ impl Solve<'_> {
                     && let Some((label, _)) = value.label()
                 {
                     for &(file, index) in sites {
+                        // Only suppress the package runtime after resolving
+                        // imports. Local implementations still receive the
+                        // tag, props and children through ordinary flow.
+                        if self.files[file].calls[index].model.as_deref() == Some(&app.jsx_factory)
+                            && app.jsx_runtime.iter().any(|name| name == label)
+                        {
+                            continue;
+                        }
                         self.descriptions[file]
                             .external
                             .entry(index)

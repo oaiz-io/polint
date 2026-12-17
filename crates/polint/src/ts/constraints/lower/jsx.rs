@@ -53,11 +53,37 @@ impl Lowerer<'_> {
         Some((value, receiver))
     }
 
+    fn jsx_alternatives(
+        &mut self,
+        node: oxc_semantic::NodeId,
+        paths: &[&str],
+    ) -> Option<(FlowVar, Option<FlowVar>)> {
+        let mut result = None;
+        for path in paths {
+            let Some((value, receiver)) = self.jsx_path(node, path) else {
+                continue;
+            };
+            result = Some(match result {
+                None => (value, receiver),
+                Some((other, base)) => {
+                    let this = match (receiver, base) {
+                        (None, None) => None,
+                        (a, b) => {
+                            Some(self.join(a.unwrap_or(FlowVar::Open), b.unwrap_or(FlowVar::Open)))
+                        }
+                    };
+                    (self.join(value, other), this)
+                }
+            });
+        }
+        result
+    }
+
     /// The classic transform passes (tag, props, ...children). Keep the
     /// factory separate from the renderer's possible later callbacks.
     fn jsx_factory(&mut self, node: oxc_semantic::NodeId, site: FlowSpan) -> Option<FlowCall> {
         let app = crate::ts::constraints::platform::embedded()?.app.as_ref()?;
-        let (callee, receiver) = self.jsx_path(node, self.jsx.factory)?;
+        let (callee, receiver) = self.jsx_alternatives(node, &self.jsx.factories)?;
         Some(FlowCall {
             site,
             callee,
@@ -76,7 +102,7 @@ impl Lowerer<'_> {
         let mut factory = self.jsx_factory(node, flow_span(fragment.opening_fragment.span));
         if let Some(call) = &mut factory {
             let tag = self
-                .jsx_path(node, self.jsx.fragment)
+                .jsx_alternatives(node, &self.jsx.fragments)
                 .map_or(FlowVar::Open, |(tag, _)| tag);
             self.consume(tag);
             call.arguments.extend([tag, FlowVar::Prim]);
@@ -203,6 +229,9 @@ impl Lowerer<'_> {
         children: &[JSXChild<'_>],
         mut factory: Option<FlowCall>,
     ) -> FlowVar {
+        // Keep both positional layouts without evaluating a child twice.
+        // `trimmed` counts the text children omitted in the shorter layout.
+        let mut trimmed = 0;
         for child in children {
             let value = match child {
                 JSXChild::Element(child) => self.jsx_element(child),
@@ -217,15 +246,29 @@ impl Lowerer<'_> {
                     let source = self.expression(&spread.expression);
                     self.consume(source);
                     let Some(call) = &mut factory else { continue };
-                    call.spread_from.get_or_insert(call.arguments.len());
+                    call.spread_from
+                        .get_or_insert(call.arguments.len() - trimmed);
                     self.iteration_values(source)
                 }
                 JSXChild::Text(text) => {
-                    // JSX drops empty indentation lines, but preserves an
-                    // explicit space between elements on the same line.
-                    if text.value.contains(['\n', '\r'])
-                        && text.value.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+                    // Classic transforms drop ordinary indentation, but
+                    // disagree about Unicode spaces and when to decode
+                    // entities. A possibly omitted child shifts later args.
+                    let raw = text.span.source_text(self.source);
+                    if raw.contains(['\n', '\r'])
+                        && raw.trim_matches([' ', '\t', '\r', '\n']).is_empty()
                     {
+                        continue;
+                    }
+                    if let Some(call) = &mut factory
+                        && text.value.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+                        && text
+                            .value
+                            .chars()
+                            .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+                    {
+                        call.arguments.push(FlowVar::Prim);
+                        trimmed += 1;
                         continue;
                     }
                     FlowVar::Prim
@@ -233,12 +276,19 @@ impl Lowerer<'_> {
             };
             self.consume(value);
             if let Some(call) = &mut factory {
+                if trimmed > 0 {
+                    let index = call.arguments.len() - trimmed;
+                    call.arguments[index] = self.join(call.arguments[index], value);
+                }
                 call.arguments.push(value);
             }
         }
-        let Some(call) = factory else {
+        let Some(mut call) = factory else {
             return FlowVar::Open;
         };
+        for arg in call.arguments.iter_mut().rev().take(trimmed) {
+            *arg = self.join(*arg, FlowVar::Open);
+        }
         let result = call.result;
         self.flows.calls.push(call);
         // An automatic runtime can produce a different value.

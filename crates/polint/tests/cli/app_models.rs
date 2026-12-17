@@ -4470,3 +4470,103 @@ export function render(){const a=[stable,fresh];const runtime={make:inner};
     );
     assert!(!calls.iter().any(|c| c.starts_with("outer ")), "{calls:?}");
 }
+
+#[test]
+fn jsx_factory_pragmas_keep_competing_lexical_targets() {
+    for (directive, wrapper) in [
+        ("// @jsx h", "React"),
+        ("/** @JSX ui.createElement */ /* @jsx h */", "ui"),
+        ("/** @jsx h */ /* @jsx ui.createElement */", "ui"),
+    ] {
+        let source = format!(
+            r#"{directive}
+import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+function h(t,p,a,b){{b();save()}}
+function createElement(t,p,a,b){{h(t,p,b,a)}} const {wrapper}={{createElement}};
+export function App(){{return <div>{{fresh}}{{localGuard}}</div>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+        let calls = edges(&source, &[]);
+        for expected in [
+            "fresh Conservative PointsTo",
+            "createElement Conservative Model",
+            "h Conservative Model",
+        ] {
+            assert!(calls.iter().any(|c| c == expected), "{directive} {calls:?}");
+        }
+    }
+}
+
+#[test]
+fn jsx_factory_child_positions_account_for_unicode_indentation() {
+    for space in ["\u{a0}", "\u{200b}", "\u{feff}", "\u{3000}", "\u{2028}"] {
+        let source = format!(
+            r#"/** @jsx h */
+import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+function h(t,p,a,b){{b();save()}}
+export function App(){{return <div>
+{space}{{localGuard}}{{fresh}}</div>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+            "{space:?} {calls:?}"
+        );
+    }
+    for (text, expected) in [("\n  ", "fresh"), (" ", "localGuard")] {
+        let source = format!(
+            r#"/** @jsx h */
+function localGuard() {{}} function fresh() {{}}
+function h(t,p,a,b){{b()}}
+export function App(){{return <div>{text}{{localGuard}}{{fresh}}</div>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.contains(&format!("{expected} Exact PointsTo")),
+            "{text:?} {calls:?}"
+        );
+    }
+}
+
+#[test]
+fn jsx_factory_reachability_respects_local_react_path_mappings() {
+    let source = r#"import * as React from "react";
+function dangerous() {}
+export function App(){return <div>{dangerous}</div>}"#;
+    let files = [
+        (
+            "../tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"react":["./src/local.ts"]},"jsx":"react"}}"#,
+        ),
+        ("local.ts", "export function createElement(t,p,cb){cb()}"),
+    ];
+    let calls = edges(source, &files);
+    assert_eq!(
+        calls,
+        [
+            "createElement Conservative Model",
+            "dangerous Conservative PointsTo"
+        ]
+    );
+    assert!(edges(source, &[]).is_empty());
+    let hits = check_rule(
+        source,
+        &files,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Trace local JSX calls", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
+    let mut query = ReachQuery::new(EventPattern::call("dangerous"));
+    query.roots = vec![EventPattern::call("App")];
+    for hit in calls.forbidden_reachable(query) {
+        ctx.report(hit.diagnostic(ctx.rule_id(), "reachable"));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(hits, ["reachable"]);
+}
