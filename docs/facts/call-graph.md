@@ -283,20 +283,26 @@ not select runtime models or shadow runtime exports from another module.
 Without type information, a plain `export {X}` can still hide a runtime
 star export when TypeScript erases `X`.
 
-For classic JSX, a local `React.createElement` or a leading `@jsx` comment
+For classic JSX, a local `React.createElement` or a `@jsx` comment
 naming a local factory (such as `/** @jsx ui.make */`) can add a conservative
 `Model` edge at the opening tag or fragment. The factory receives the tag,
-props and children. A fragment uses `React.Fragment` or the name in a leading
+props and children. A fragment uses `React.Fragment` or the name in a
 `@jsxFrag` comment. The graph keeps the result open because the build can
 use a different transform. It does not infer a custom factory from build
 configuration alone.
 
 Classic transforms differ in how they recognize JSX directives. The graph
-keeps the default factory and named alternatives from leading comments,
-including line comments and repeated directives. When a transform may drop
-a child containing only Unicode indentation, later arguments can reach
-more than one factory parameter. Ordinary indentation between lines is
-ignored and a space on the same line is a text child.
+keeps the default factory and named alternatives from line and block
+comments anywhere in the file. Babel can use a directive after an import
+or after the JSX itself. TypeScript reads leading comments only.
+
+Ordinary indentation between lines is ignored and a space on the same
+line is a text child. Unicode whitespace and character references can
+shift arguments. For example, Babel decodes `&#10;` before trimming and
+can drop that child, while TypeScript keeps a newline argument. The graph
+allows later children to reach either parameter. When several children can
+disappear independently, it combines the remaining argument positions,
+which can add extra conservative targets.
 
 A path mapping for `react` can select an application implementation of
 `createElement`. Its body can reach callbacks passed as children. The

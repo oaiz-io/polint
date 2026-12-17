@@ -4516,7 +4516,13 @@ export function App(){{return <div>
             "{space:?} {calls:?}"
         );
     }
-    for (text, expected) in [("\n  ", "fresh"), (" ", "localGuard")] {
+    for (text, expected) in [
+        ("\n  ", "fresh"),
+        (" ", "localGuard"),
+        ("&#9;", "localGuard"),
+        ("\n &amp;\n", "localGuard"),
+        ("&#10;text", "localGuard"),
+    ] {
         let source = format!(
             r#"/** @jsx h */
 function localGuard() {{}} function fresh() {{}}
@@ -4528,6 +4534,63 @@ export function App(){{return <div>{text}{{localGuard}}{{fresh}}</div>}}"#
             calls.contains(&format!("{expected} Exact PointsTo")),
             "{text:?} {calls:?}"
         );
+    }
+}
+
+#[test]
+fn jsx_factory_decoding_can_remove_text_before_a_callback() {
+    for text in ["&#10;", "&#xA;", "\n  &#32;\n  ", "&#13;&#9;"] {
+        let source = format!(
+            r#"/** @jsx h */
+import {{save}} from "pkg";
+function localGuard() {{}} function fresh() {{}}
+function h(t,p,a,b){{b();save()}}
+export function App(){{return <div>{text}{{localGuard}}{{fresh}}</div>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 4..=4);
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+            "{text:?} {calls:?}"
+        );
+    }
+    // Dropping either the entity or the Unicode indentation makes fresh
+    // the fourth child. Keeping or dropping both selects localGuard.
+    let mixed = r#"/** @jsx h */
+import {save} from "pkg";
+function localGuard() {} function fresh() {}
+function h(t,p,a,b,c,d){d();save()}
+export function App(){return <div>&#10;{1}
+SPACE{localGuard}{fresh}{localGuard}</div>}"#
+        .replace("SPACE", "\u{a0}");
+    assert_uncertain_handler_guards(&mixed, 4..=4);
+    let calls = edges(&mixed, &[]);
+    assert!(
+        calls.iter().any(|c| c == "fresh Conservative PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn jsx_factory_reachability_includes_late_directives_and_decoded_children() {
+    for source in [
+        r#"import {x} from "pkg";
+/** @jsx q */
+function dangerous() {} function q(t,p,a){a()}
+export function App(){return <div>{dangerous}</div>}"#,
+        r#"/** @jsx h */
+function dangerous() {} function h() {} function q(t,p,a){a()}
+export function App(){return <div>{dangerous}</div>}
+// @jsx q"#,
+        r#"/** @jsx h */
+function dangerous() {} function h(t,p,x,y){y()}
+export function App(){return <div>{1}&#10;&#32;{dangerous}</div>}"#,
+        r#"function dangerous() {} function q(t){t()}
+export function App(){return <></>}
+// @jsx q
+// @jsxFrag dangerous"#,
+    ] {
+        assert_jsx_reaches_dangerous(source, &[]);
     }
 }
 
@@ -4552,9 +4615,13 @@ export function App(){return <div>{dangerous}</div>}"#;
         ]
     );
     assert!(edges(source, &[]).is_empty());
+    assert_jsx_reaches_dangerous(source, &files);
+}
+
+fn assert_jsx_reaches_dangerous(source: &str, files: &[(&str, &str)]) {
     let hits = check_rule(
         source,
-        &files,
+        files,
         r#"use polint::sdk::prelude::*;
 
 #[polint::rule(id = "local/boundary", description = "Trace local JSX calls", severity = "info")]

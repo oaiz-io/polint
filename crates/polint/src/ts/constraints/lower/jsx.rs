@@ -7,6 +7,47 @@ use oxc_ast::ast::{
     JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
 };
 
+/// JSX text is raw in Oxc. TypeScript trims before decoding references,
+/// whereas Babel can turn a numeric reference into indentation first.
+/// Only whitespace containing a line break can disappear entirely.
+fn optional_indentation(mut raw: &str) -> bool {
+    let mut multiline = false;
+    while let Some(c) = raw.chars().next() {
+        raw = &raw[c.len_utf8()..];
+        let c = if c == '&' {
+            let Some((entity, rest)) = raw.split_once(';') else {
+                return false;
+            };
+            raw = rest;
+            match entity {
+                "nbsp" => '\u{a0}',
+                "Tab" => '\t',
+                "NewLine" => '\n',
+                _ => {
+                    let Some(number) = entity.strip_prefix('#') else {
+                        return false;
+                    };
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => number.parse(),
+                    };
+                    let Some(decoded) = code.ok().and_then(char::from_u32) else {
+                        return false;
+                    };
+                    decoded
+                }
+            }
+        } else {
+            c
+        };
+        if !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}') {
+            return false;
+        }
+        multiline |= matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+    }
+    multiline
+}
+
 impl Lowerer<'_> {
     fn jsx_member(&mut self, member: &JSXMemberExpression<'_>) -> FlowVar {
         let base = match &member.object {
@@ -229,9 +270,10 @@ impl Lowerer<'_> {
         children: &[JSXChild<'_>],
         mut factory: Option<FlowCall>,
     ) -> FlowVar {
-        // Keep both positional layouts without evaluating a child twice.
-        // `trimmed` counts the text children omitted in the shorter layout.
+        // Evaluate each child once, keeping the earliest possible position
+        // as well as its position when all optional text is retained.
         let mut trimmed = 0;
+        let mut shared_tail = None;
         for child in children {
             let value = match child {
                 JSXChild::Element(child) => self.jsx_element(child),
@@ -261,12 +303,14 @@ impl Lowerer<'_> {
                         continue;
                     }
                     if let Some(call) = &mut factory
-                        && text.value.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-                        && text
-                            .value
-                            .chars()
-                            .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+                        && optional_indentation(raw)
                     {
+                        if trimmed == 1 {
+                            // Different transforms may drop different subsets.
+                            // Share the remaining positions to avoid quadratic
+                            // copy edges for long runs of ambiguous children.
+                            shared_tail = Some(call.arguments.len() - trimmed);
+                        }
                         call.arguments.push(FlowVar::Prim);
                         trimmed += 1;
                         continue;
@@ -276,7 +320,7 @@ impl Lowerer<'_> {
             };
             self.consume(value);
             if let Some(call) = &mut factory {
-                if trimmed > 0 {
+                if trimmed == 1 {
                     let index = call.arguments.len() - trimmed;
                     call.arguments[index] = self.join(call.arguments[index], value);
                 }
@@ -286,8 +330,17 @@ impl Lowerer<'_> {
         let Some(mut call) = factory else {
             return FlowVar::Open;
         };
-        for arg in call.arguments.iter_mut().rev().take(trimmed) {
-            *arg = self.join(*arg, FlowVar::Open);
+        if let Some(start) = shared_tail {
+            let tail = self.temp();
+            self.copy(tail, FlowVar::Open);
+            for arg in &mut call.arguments[start..] {
+                self.copy(tail, *arg);
+                *arg = tail;
+            }
+        } else if trimmed == 1
+            && let Some(last) = call.arguments.last_mut()
+        {
+            *last = self.join(*last, FlowVar::Open);
         }
         let result = call.result;
         self.flows.calls.push(call);

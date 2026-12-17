@@ -86,7 +86,6 @@ pub(super) struct Runtime<'a> {
 
 impl<'a> Runtime<'a> {
     pub(super) fn read(program: &oxc_ast::ast::Program<'_>, source: &'a str) -> Self {
-        use oxc_span::GetSpan;
         if !program.source_type.is_jsx() {
             return Self::default();
         }
@@ -96,16 +95,9 @@ impl<'a> Runtime<'a> {
             factories: vec!["React.createElement"],
             fragments: vec!["React.Fragment"],
         };
-        let start = program
-            .directives
-            .first()
-            .map(|d| d.span.start)
-            .or_else(|| program.body.first().map(|s| s.span().start))
-            .unwrap_or_default();
+        // Babel also considers directives after imports or even after
+        // the JSX expression. TypeScript only reads leading comments.
         for comment in &program.comments {
-            if comment.span.start >= start {
-                break;
-            }
             let text = comment.content_span().source_text(source);
             for directive in text.split('@').skip(1) {
                 let mut words = directive.split_whitespace();
