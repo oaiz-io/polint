@@ -477,9 +477,23 @@ if the actual receiver is an unrelated object. A stored override can also
 forward calls through `Reflect.apply` or a bound function. The graph can
 follow a bound function through properties, parameters and returns.
 The target can be known even when its argument positions are uncertain.
-Tracking a bound function through an argument spread preserves the
-heuristic tier when the spread leaves the target heuristic.
-For example, both `f.call.bind(f)` and
+A direct call of a bound function received through a spread retains
+the spread's heuristic tier. A hook that returns the same function can
+preserve that tier too. Separate model edges through `call`, `Reflect.apply`
+or array callbacks can still report conservative candidates.
+For a package callback passed through bound forwarders, the model can
+skip two receivers and read up to two nested argument lists. Deeper
+wrappers can leave the callback unidentified. An indexed getter on an
+argument list can supply a callback, including through a prototype.
+
+When a bound local function captures a callback, the solver can recover
+the captured arguments after the function passes through a hook or a
+property. It repeats parameter binding with the recovered inputs. This
+can cost another solve. The recovery tracks the first three captured
+arguments and combines alternatives at each position. Further binds,
+unresolved callbacks and wrappers discovered only on the second pass
+can still leave a target missing or give it the wrong arguments.
+Both `f.call.bind(f)` and
 `Function.prototype.bind.call(f, null, x)` can produce a wrapper that
 reaches `f`. The graph can still miss a callback
 passed to a helper-installed wrapper around `Array.prototype.map` even

@@ -962,11 +962,32 @@ impl FileProjection<'_, '_> {
         }
         let callee = self.var(call.callee, false);
         let receiver = call.receiver.map(|receiver| self.var(receiver, false));
-        let mut arguments = call
-            .arguments
-            .iter()
-            .map(|argument| self.var(*argument, false))
-            .collect::<Vec<_>>();
+        let (mut arguments, spread_from) = if let Some(inputs) = described.bound_inputs.get(&index)
+        {
+            let mut arguments = Vec::new();
+            for (position, sources) in inputs.positions.iter().enumerate() {
+                let dst = self.place(format!("bound#{index}#{position}"));
+                for &(file, var) in sources {
+                    if file == self.file_index || file == usize::MAX {
+                        let src = self.var(var, false);
+                        self.push(ConstraintKind::CopyEdge { dst, src });
+                    } else {
+                        let key = self.next_row_key();
+                        self.pending.capture_reads.push(((file, var), dst, key));
+                    }
+                }
+                arguments.push(dst);
+            }
+            (arguments, inputs.spread_from)
+        } else {
+            (
+                call.arguments
+                    .iter()
+                    .map(|argument| self.var(*argument, false))
+                    .collect::<Vec<_>>(),
+                call.spread_from,
+            )
+        };
         let result = self.var(call.result, true);
         let named = described.named.get(&call.site).copied();
         if named.is_none() {
@@ -1015,7 +1036,7 @@ impl FileProjection<'_, '_> {
                 }
             }
         }
-        if let (Some(params), None) = (named, call.spread_from) {
+        if let (Some(params), None) = (named, spread_from) {
             // A parameter the call leaves out is `undefined`.
             let prim = self.var(FlowVar::Prim, false);
             arguments.resize(arguments.len().max(usize::from(params)), prim);
@@ -1075,7 +1096,7 @@ impl FileProjection<'_, '_> {
             callee: Some(callee),
             receiver,
             arguments,
-            spread_from: call.spread_from,
+            spread_from,
             result: Some(result),
         });
         for substitution in self.substitutions.get(&call.site).into_iter().flatten() {

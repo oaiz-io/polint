@@ -78,6 +78,20 @@ impl Call {
         targets: &mut BTreeSet<usize>,
         pending: &mut Vec<(usize, Intrinsic)>,
     ) {
+        // Binding call to another call or apply can capture the inner
+        // method as the outer receiver and a separate receiver for it.
+        for kind in [Intrinsic::Call, Intrinsic::Apply] {
+            if seen.contains(&(target, kind)) {
+                for &method in self.candidates(first) {
+                    self.bind_forwarder(method, first + 1, kind == Intrinsic::Apply, pending);
+                    if kind == Intrinsic::Call {
+                        for position in destinations(seen, method) {
+                            self.bind_destination(first + 1, position, targets, pending);
+                        }
+                    }
+                }
+            }
+        }
         if seen.contains(&(target, Intrinsic::ReflectApply)) {
             for &method in self.candidates(first + 1) {
                 self.bind_forwarder(method, first + 2, true, pending);

@@ -4759,6 +4759,26 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
     }
 }
 
+const HOOK_ARGUMENT_RULE: &str = r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Trace forwarded hooks", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    for name in ["visit","other","pkg#save"] {
+        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
+        query.max_paths = 32;
+        query.argument_binding = Some(ArgumentBinding::new(0,0));
+        for result in control.guard_outcomes(query) {
+            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {:?}", result.outcome())));
+        }
+        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,0));
+        flow.minimum_precision = PolicyPrecision::Heuristic;
+        for hit in data.forbidden(flow) {
+            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{name} flow")));
+        }
+    }
+    Ok(())
+}
+"#;
+
 #[test]
 fn forwarded_hooks_take_the_callback_after_the_receiver() {
     let report = check_report(
@@ -4783,26 +4803,21 @@ export function App(){
     d(token);
     e(token);
     f(token);
+    const g=Function.prototype.apply.bind(call)(null,[other,visit,[]]);
+    const h=Function.prototype.call.bind(call)(null,other,visit,[]);
+    const i=Function.prototype.call.bind(apply)(null,other,[visit,[]]);
+    const j=Function.prototype.apply.bind(apply)(null,[other,[visit,[]]]);
+    const k=Function.prototype.call.bind(call,null,other,visit)([]);
+    const l=Function.prototype.apply.bind(call,null,[other,visit,[]])();
+    g(token);
+    h(token);
+    i(token);
+    j(token);
+    k(token);
+    l(token);
 }"#,
         &[],
-        r#"use polint::sdk::prelude::*;
-#[polint::rule(id = "local/boundary", description = "Trace forwarded hooks", severity = "info")]
-pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
-    for name in ["visit","other","pkg#save"] {
-        let mut query = GuardQuery::new(EventPattern::call(name), GuardPattern::call_any(["guard"]));
-        query.argument_binding = Some(ArgumentBinding::new(0,0));
-        for result in control.guard_outcomes(query) {
-            ctx.report(Diagnostic::info(ctx.rule_id(), result.file(), result.range(), format!("{name} {:?}", result.outcome())));
-        }
-        let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument(name,0));
-        flow.minimum_precision = PolicyPrecision::Heuristic;
-        for hit in data.forbidden(flow) {
-            ctx.report(hit.diagnostic(ctx.rule_id(), format!("{name} flow")));
-        }
-    }
-    Ok(())
-}
-"#,
+        HOOK_ARGUMENT_RULE,
     );
     let rows = diagnostics_for_rule(&report, "local/boundary");
     assert!(
@@ -4810,7 +4825,7 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
             .all(|d| !d["message"].as_str().unwrap().starts_with("other ")),
         "{rows:?}"
     );
-    for line in 16..=21 {
+    for line in (16..=21).chain(28..=33) {
         let mut messages: Vec<_> = rows
             .iter()
             .filter(|d| d["range"]["start_line"] == line)
@@ -4821,6 +4836,91 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, data: Da
             18 => &["visit Unknown"],
             20 => &["pkg#save Covered", "pkg#save flow"],
             _ => &["visit Covered", "visit flow"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
+fn nested_forwarders_and_indexed_getters_keep_bound_callback_roles() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+import {save} from "pkg";
+function guard(x){} function visit(x){}
+export function App(flag){
+    const token=5;
+    const call=Function.prototype.call.bind(useCallback);
+    const apply=Function.prototype.apply.bind(useCallback);
+    const outer=Function.prototype.call.bind(call);
+    const a=outer(null,visit,visit.bind(null,0),[]);
+    const b=Function.prototype.bind.call(call,null,visit,visit.bind(null,0))([]);
+    const list={get 0(){return visit.bind(null,0)},1:[],length:2};
+    const c=apply(null,flag?list:[visit,[]]);
+    const d=apply(null,Object.create(list));
+    const e=Function.prototype.bind.bind(save)(null,0);
+    guard(token);
+    a(token);
+    b(token);
+    c(token);
+    d(token);
+    e(token);
+}"#,
+        &[],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in 16..=20 {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = match line {
+            18 => &["visit Unknown", "visit flow"],
+            20 => &["pkg#save Unknown"],
+            _ => &["visit Unknown"],
+        };
+        assert_eq!(messages, expected, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
+fn memoized_dispatch_receives_captured_callbacks_before_written_arguments() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+import {make} from "./make";
+function guard(x){} function visit(x){} function other(x){}
+function dispatch(f,g){const token=5;guard(token);f(token);g(token)}
+function send(f){const token=5;guard(token);f(token)}
+function direct(f){const token=5;guard(token);f(token)}
+export function App(){
+    const a=useCallback(dispatch.bind(null,visit.bind(null,0)),[]);
+    a(other);
+    const call=Function.prototype.call.bind(useCallback);
+    const b=call(null,send.bind(null,visit),[]);
+    b(other);
+    make(direct,visit)(other);
+}"#,
+        &[(
+            "make.ts",
+            r#"import {useCallback} from "react";
+export function make(f,v){return useCallback(f.bind(null,v),[])}"#,
+        )],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in 4..=6 {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["file"] == "src/main.tsx" && d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        let expected: &[&str] = if line == 4 {
+            &["other Covered", "other flow", "visit Unknown"]
+        } else {
+            &["visit Covered", "visit flow"]
         };
         assert_eq!(messages, expected, "line {line}: {rows:?}");
     }
@@ -4976,8 +5076,10 @@ function write(){return Function.prototype.call.bind(Reflect.apply,null,Reflect.
 export function App(){return <>
 <button onClick={()=>{const a=[localGuard,fresh];const op=reverse();op(a,[]);a[0]();save()}}/>
 <button onClick={()=>{const a=[localGuard,fresh];const op=write();op([a,0,fresh]);a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];const rev=Function.prototype.call.bind(Array.prototype.reverse);const op=Function.prototype.bind.call(rev,null,a);op();a[0]();save()}}/>
+<button onClick={()=>{const a=[localGuard,fresh];function make(){return Function.prototype.call.bind(Function.prototype.call,Reflect.set,null)}make()(a,0,fresh);a[0]();save()}}/>
 </>}"#;
-    assert_uncertain_handler_guards(nested, 6..=7);
+    assert_uncertain_handler_guards(nested, 6..=9);
     let source = r#"import {save} from "pkg";
 function localGuard(){} function fresh(){}
 function install(obj){obj.values=Reflect.apply.bind(null,Array.prototype.reverse)}

@@ -142,9 +142,8 @@ pub(crate) enum Intrinsic {
     /// Binding bind to a forwarding method creates a function that can
     /// bind the method supplied to its next call.
     BoundBind(usize),
-    /// The first two captured arguments can supply the receiver and
-    /// callback of a forwarded package call.
-    BoundResult([Option<FlowVar>; 2]),
+    /// Two forwarding receivers can precede a captured callback.
+    BoundResult([Option<FlowVar>; 3]),
     /// A bound call or apply can capture the method and its receiver.
     BoundForward {
         method: usize,

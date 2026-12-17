@@ -12,10 +12,11 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod bindings;
 mod effects;
 mod forward;
 mod packages;
-use packages::{Boundary, Prefix};
+use packages::{Binding, Boundary, Forwarder};
 
 use super::copies::{Reaching, Substitutions};
 use super::{
@@ -82,8 +83,17 @@ pub(crate) struct ArgumentPaths {
     pub(crate) bound: bool,
 }
 
+/// Argument sources at a call through a bound local function, including
+/// the arguments supplied before the wrapper reached its call site.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoundInputs {
+    pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
+    pub(crate) spread_from: Option<usize>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
+    pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
     pub(crate) named: BTreeMap<FlowSpan, u8>,
     /// Local candidates of open calls on outside instances and named
     /// package values, indexed by call. Neither has a local allocation
@@ -132,9 +142,9 @@ pub(crate) fn describe_program(
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
     let mut solve = Solve::new(files, substitutions);
-    solve.seed(has_node, request_target);
+    solve.seed(&has_node, &request_target);
     solve.run();
-    solve.finish()
+    solve.resolve(has_node, request_target)
 }
 
 /// Describes the program as [`describe_program`] does without copies, unless
@@ -153,7 +163,7 @@ pub(crate) fn describe_or_copy<T>(
     copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
 ) -> Result<Vec<Described>, T> {
     let mut solve = Solve::new(files, &[]);
-    solve.seed(has_node, request_target);
+    solve.seed(&has_node, &request_target);
     let factories = files
         .iter()
         .enumerate()
@@ -226,7 +236,7 @@ pub(crate) fn describe_or_copy<T>(
         }
     }
     solve.run();
-    Ok(solve.finish())
+    Ok(solve.resolve(has_node, request_target))
 }
 
 #[cfg(test)]
@@ -660,11 +670,11 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
-    bound_results: HashMap<usize, Vec<[Option<usize>; 2]>>,
+    bound_results: HashMap<usize, Vec<[Option<usize>; 3]>>,
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
     /// forwarder itself. Record where its first argument comes from.
-    bound_links: BTreeMap<usize, BTreeSet<(usize, Prefix)>>,
+    bound_links: BTreeMap<usize, BTreeSet<(usize, Binding)>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     numeric: Vec<bool>,
@@ -920,12 +930,16 @@ impl<'a> Solve<'a> {
         node
     }
 
-    fn var(&mut self, file: usize, var: FlowVar) -> usize {
-        let file = if matches!(var, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
+    fn var_file(file: usize, var: FlowVar) -> usize {
+        if matches!(var, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
             usize::MAX
         } else {
             file
-        };
+        }
+    }
+
+    fn var(&mut self, file: usize, var: FlowVar) -> usize {
+        let file = Self::var_file(file, var);
         if let Some(&node) = self.index.get(&(file, var)) {
             return node;
         }
@@ -2180,11 +2194,7 @@ impl<'a> Solve<'a> {
                 matches!(value, Token::Function(..)).then_some(value)
             }));
         };
-        let base_file = if matches!(base, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
-            usize::MAX
-        } else {
-            file
-        };
+        let base_file = Self::var_file(file, base);
         let Some(&node) = self.index.get(&(base_file, base)) else {
             return getters;
         };
@@ -2598,6 +2608,8 @@ impl<'a> Solve<'a> {
         let mut insertions = BTreeSet::new();
         let mut forwarded = Vec::<forward::Invocation<'_>>::new();
         let mut linked_binds = 0;
+        let mut wrappers = HashMap::<usize, Vec<(usize, bool, Option<usize>)>>::new();
+        let mut rebound = HashSet::new();
         let mut bound_writers = Vec::<(usize, usize, &Call)>::new();
         let mut bound_links = BTreeSet::new();
         let mut bindings = Vec::new();
@@ -2670,7 +2682,39 @@ impl<'a> Solve<'a> {
                     if start > 0 || self.files[file].calls[index].model.is_some() {
                         // A forwarder supplied the method as bind's receiver.
                         // A lowered model already removed the forwarding prefix.
-                        call.link_bound(method, start + 1, Prefix::Bound, &mut bound_links);
+                        call.link_bound(method, start + 1, Forwarder::Bound, &mut bound_links);
+                    }
+                    // An indirect bind can capture the missing receiver of
+                    // a previously forwarded call, just like method.bind.
+                    for &(target, apply, receiver) in wrappers.get(&method).into_iter().flatten() {
+                        if !rebound.insert((call.origin, start, target, apply, receiver)) {
+                            continue;
+                        }
+                        if receiver.is_none() {
+                            call.bind_forwarder(target, start + 1, apply, &mut pending);
+                        } else {
+                            pending.push((
+                                call.result,
+                                Intrinsic::BoundForward {
+                                    method: target,
+                                    apply,
+                                    receiver,
+                                },
+                            ));
+                        }
+                        forwarded.push(forward::Invocation {
+                            method: target,
+                            call,
+                            start: start + 1,
+                            apply,
+                            receiver,
+                        });
+                        if !apply {
+                            let first = start + usize::from(receiver.is_none());
+                            if !call.candidates(first).is_empty() {
+                                call.bind_writer(target, first, &seen, &mut targets, &mut pending);
+                            }
+                        }
                     }
                     // Binding bind itself captures the method to bind on
                     // the next call. Process newly discovered bindings
@@ -2687,9 +2731,9 @@ impl<'a> Solve<'a> {
                         if seen.contains(&(method, kind)) {
                             for &target in call.candidates(start) {
                                 let prefix = if kind == Intrinsic::Apply {
-                                    Prefix::Apply
+                                    Forwarder::Apply
                                 } else {
-                                    Prefix::Call
+                                    Forwarder::Call
                                 };
                                 call.link_bound(target, start + 1, prefix, &mut bound_links);
                                 if kind == Intrinsic::Call && !call.candidates(start + 1).is_empty()
@@ -2722,7 +2766,7 @@ impl<'a> Solve<'a> {
                             pending.push((call.result, Intrinsic::ReflectApply));
                         }
                         for &target in call.candidates(first) {
-                            call.link_bound(target, first + 1, Prefix::Apply, &mut bound_links);
+                            call.link_bound(target, first + 1, Forwarder::Apply, &mut bound_links);
                             call.bind_forwarder(target, first + 1, true, &mut pending);
                         }
                     }
@@ -2753,6 +2797,17 @@ impl<'a> Solve<'a> {
             };
             if node == self.sink || node == self.export || !seen.insert((node, kind)) {
                 continue;
+            }
+            if let Intrinsic::BoundForward {
+                method,
+                apply,
+                receiver,
+            } = kind
+            {
+                wrappers
+                    .entry(node)
+                    .or_default()
+                    .push((method, apply, receiver));
             }
             if kind == Intrinsic::ImplicitPrototype {
                 prototypes.insert(node);
@@ -2971,7 +3026,7 @@ impl<'a> Solve<'a> {
                     Intrinsic::Bind | Intrinsic::BoundBind(_) => {
                         let method = match kind {
                             Intrinsic::BoundBind(captured) => {
-                                call.link_bound(captured, 1, Prefix::Bound, &mut bound_links);
+                                call.link_bound(captured, 1, Forwarder::Bound, &mut bound_links);
                                 Some(captured)
                             }
                             _ => call.receiver,
@@ -3669,35 +3724,37 @@ impl<'a> Solve<'a> {
     /// paths. Visit only functions that were actually bound.
     fn bound_calls(&mut self) {
         let mut pending = Vec::new();
+        let mut prefixes = BTreeMap::<_, BTreeSet<_>>::new();
         let sources = self.bound_results.keys().chain(self.bound_links.keys());
         for &source in sources {
             for id in self.sets[source].iter() {
                 if let Token::Function(file, span) = self.tokens[id as usize] {
                     if self.bound_results.contains_key(&source) {
-                        pending.push((source, id, true));
+                        pending.push((source, id, Some(source)));
                     }
                     if let Some(results) = self.bound_links.get(&source) {
-                        pending.extend(results.iter().map(|&(dst, _)| (dst, id, true)));
+                        pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
                     }
                     if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
                     {
-                        pending.push((source, id, false));
+                        pending.push((source, id, None));
                     }
                 }
             }
         }
         let mut visited = HashSet::new();
-        while let Some((node, id, bound)) = pending.pop() {
+        while let Some((node, id, binding)) = pending.pop() {
+            let bound = binding.is_some();
             if node == self.sink
                 || node == self.export
                 || (!bound && self.bound_results.contains_key(&node))
-                || !visited.insert((node, id, bound))
+                || !visited.insert((node, id, binding))
             {
                 continue;
             }
-            pending.extend(self.successors[node].iter().map(|&dst| (dst, id, bound)));
+            pending.extend(self.successors[node].iter().map(|&dst| (dst, id, binding)));
             if let Some(results) = self.bound_links.get(&node) {
-                pending.extend(results.iter().map(|&(dst, _)| (dst, id, true)));
+                pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
             }
             // A forwarded function can be the callback itself. Its
             // wrapper may carry no ordinary function token at all.
@@ -3723,6 +3780,12 @@ impl<'a> Solve<'a> {
                     }
                     continue;
                 }
+                if let Some(source) = binding {
+                    prefixes
+                        .entry(call.origin)
+                        .or_default()
+                        .insert((id, source));
+                }
                 let paths = self.descriptions[file]
                     .bound_targets
                     .entry(index)
@@ -3732,6 +3795,9 @@ impl<'a> Solve<'a> {
                 paths.bound |= bound;
                 paths.direct |= !bound;
             }
+        }
+        for (origin, sources) in prefixes {
+            self.collect_bound_inputs(origin, sources);
         }
         // Copies of a closure share one source site. A separate copy
         // can call the same target without going through a wrapper.
@@ -3818,12 +3884,7 @@ impl<'a> Solve<'a> {
                 }
             }
             for (index, call) in flows.calls.iter().enumerate() {
-                let callee_file =
-                    if matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
-                        usize::MAX
-                    } else {
-                        file
-                    };
+                let callee_file = Self::var_file(file, call.callee);
                 if call.model.is_none() {
                     for &(row, base) in loads_by_dst.get(&call.callee).into_iter().flatten() {
                         let getters = self.getters_read(file, row, base);

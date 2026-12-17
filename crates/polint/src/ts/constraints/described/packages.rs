@@ -108,33 +108,20 @@ impl Boundary {
     }
 }
 
-/// How to obtain the first package argument. A call or apply wrapper
-/// consumes its receiver before the first argument or argument list.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Prefix {
-    Direct,
+/// A wrapper can forward arguments to an already wrapped function. Keep
+/// the binding site until the inner function's argument position is known.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Forwarder {
     Bound,
     Call,
     Apply,
-    List,
-    Captured(usize),
-    CapturedList(usize),
 }
 
-impl Prefix {
-    fn capture(self, arg: usize) -> Self {
-        match self {
-            Self::Direct | Self::Bound => Self::Captured(arg),
-            Self::Call => Self::Bound,
-            Self::Apply => Self::List,
-            Self::List => Self::CapturedList(arg),
-            Self::Captured(_) | Self::CapturedList(_) => self,
-        }
-    }
-
-    fn bind(self, args: [Option<usize>; 2]) -> Self {
-        args.into_iter().flatten().fold(self, Self::capture)
-    }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Binding {
+    kind: Forwarder,
+    origin: (usize, usize),
+    first: usize,
 }
 
 impl Call {
@@ -142,28 +129,94 @@ impl Call {
         &self,
         target: usize,
         first: usize,
-        prefix: Prefix,
-        links: &mut BTreeSet<(usize, usize, Prefix)>,
+        kind: Forwarder,
+        links: &mut BTreeSet<(usize, usize, Binding)>,
     ) {
-        let fixed = self.spread_from.unwrap_or(self.arguments.len());
-        if fixed <= first {
-            links.insert((target, self.result, prefix));
-        }
-        let (position, prefix) = match prefix {
-            Prefix::Call | Prefix::Apply => {
-                let Some(&receiver) = self.candidates(first).first() else {
-                    return;
-                };
-                let after_receiver = prefix.capture(receiver);
-                if fixed <= first + 1 {
-                    links.insert((target, self.result, after_receiver));
-                }
-                (first + 1, after_receiver)
-            }
-            _ => (first, prefix),
+        links.insert((
+            target,
+            self.result,
+            Binding {
+                kind,
+                origin: self.origin,
+                first,
+            },
+        ));
+    }
+}
+
+// Bound the selector even when wrappers flow back into their own inputs.
+// An unsupported position cannot supply a callback or an identity result.
+type ListPath = [Option<u8>; 2];
+const VALUE: ListPath = [None, None];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prefix {
+    Direct,
+    Argument(usize, ListPath),
+    Captured(usize, ListPath),
+    Unknown,
+}
+
+impl Prefix {
+    fn forward(self, kind: Forwarder) -> Self {
+        let (position, path) = match self {
+            Self::Direct => (0, VALUE),
+            Self::Argument(position, path) => (position, path),
+            Self::Captured(..) | Self::Unknown => return self,
         };
-        for &arg in self.candidates(position) {
-            links.insert((target, self.result, prefix.capture(arg)));
+        match kind {
+            Forwarder::Bound => Self::Argument(position, path),
+            Forwarder::Call if position < 2 => Self::Argument(position + 1, path),
+            Forwarder::Apply if path[1].is_none() => {
+                Self::Argument(1, [Some(position as u8), path[0]])
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn bind(self, args: [Option<usize>; 3]) -> Self {
+        let Self::Argument(position, path) = self.forward(Forwarder::Bound) else {
+            return self;
+        };
+        if let Some(arg) = args[position] {
+            Self::Captured(arg, path)
+        } else {
+            Self::Argument(position - args[..position].iter().flatten().count(), path)
+        }
+    }
+}
+
+impl Binding {
+    fn apply(self, solve: &Solve<'_>, prefix: Prefix, mut emit: impl FnMut(Prefix)) {
+        let next = prefix.forward(self.kind);
+        let Prefix::Argument(position, path) = next else {
+            emit(next);
+            return;
+        };
+        let (file, index) = self.origin;
+        let call = &solve.files[file].calls[index];
+        let fixed = call.spread_from.unwrap_or(call.arguments.len());
+        let at = self.first + position;
+        if at < fixed {
+            let var = call.arguments[at];
+            let arg = solve.index[&(Solve::var_file(file, var), var)];
+            emit(Prefix::Captured(arg, path));
+        } else {
+            // A spread can supply the argument, or leave some
+            // or all of the remaining prefix to a later call.
+            let remaining = position - fixed.saturating_sub(self.first);
+            let first = if call.spread_from.is_some() {
+                0
+            } else {
+                remaining
+            };
+            for offset in first..=remaining {
+                emit(Prefix::Argument(offset, path));
+            }
+            for &var in &call.arguments[fixed..] {
+                let arg = solve.index[&(Solve::var_file(file, var), var)];
+                emit(Prefix::Captured(arg, path));
+            }
         }
     }
 }
@@ -198,27 +251,18 @@ impl Solve<'_> {
             }
             for &dst in &self.successors[node] {
                 if let Some(arguments) = self.bound_results.get(&dst) {
-                    let bound = if prefix == Prefix::Direct {
-                        Prefix::Bound
-                    } else {
-                        prefix
-                    };
                     for &args in arguments {
-                        pending.push((dst, value.clone(), bound.bind(args)));
+                        pending.push((dst, value.clone(), prefix.bind(args)));
                     }
                 } else {
                     pending.push((dst, value.clone(), prefix));
                 }
             }
             if let Some(results) = self.bound_links.get(&node) {
-                for &(dst, forwarded) in results {
-                    // A target already bound to its callback ignores any
-                    // later receiver and prefix supplied by a forwarder.
-                    let next = match prefix {
-                        Prefix::Captured(_) | Prefix::CapturedList(_) => prefix,
-                        _ => forwarded,
-                    };
-                    pending.push((dst, value.clone(), next));
+                for &(dst, binding) in results {
+                    binding.apply(self, prefix, |next| {
+                        pending.push((dst, value.clone(), next))
+                    });
                 }
             }
             // The unknown token cannot distinguish packages. Match writes
@@ -295,21 +339,21 @@ impl Solve<'_> {
                     if !callback.names.iter().any(|n| n == label) {
                         continue;
                     }
-                    let slots;
-                    let mut captures = BTreeSet::new();
-                    let candidates = match &prefix {
-                        Prefix::Direct | Prefix::Bound => call.candidates(0),
-                        Prefix::Captured(arg) => std::slice::from_ref(arg),
-                        Prefix::Call => call.candidates(1),
-                        Prefix::List | Prefix::Apply | Prefix::CapturedList(_) => {
-                            let lists = match &prefix {
-                                Prefix::CapturedList(list) => std::slice::from_ref(list),
-                                _ => call.candidates(usize::from(prefix == Prefix::Apply)),
-                            };
-                            slots = self.first_list_arguments(lists, &mut captures);
-                            &slots
-                        }
+                    let (inputs, path) = match &prefix {
+                        Prefix::Direct => (call.candidates(0), VALUE),
+                        Prefix::Argument(position, path) => (call.candidates(*position), *path),
+                        Prefix::Captured(arg, path) => (std::slice::from_ref(arg), *path),
+                        Prefix::Unknown => continue,
                     };
+                    let mut captures = BTreeSet::new();
+                    let mut slots = std::borrow::Cow::Borrowed(inputs);
+                    for index in path.into_iter().flatten() {
+                        let field = ["exact:0", "exact:1", "exact:2"][usize::from(index)];
+                        // Only the final load supplies the identity result.
+                        captures.clear();
+                        slots = self.list_arguments(&slots, field, &mut captures).into();
+                    }
+                    let candidates = slots.as_ref();
                     for &arg in candidates {
                         for slot in self.callback_slots(arg, callback) {
                             scheduled.entry(slot).or_default().push(call.origin);
@@ -335,7 +379,7 @@ impl Solve<'_> {
                     if callback.identity {
                         // Project the same input links as the name solver.
                         // Copying a function token would erase spread evidence.
-                        if matches!(prefix, Prefix::Direct | Prefix::Bound) {
+                        if matches!(prefix, Prefix::Direct | Prefix::Argument(0, [None, None])) {
                             self.descriptions[file].identities.insert(index);
                         } else {
                             for &arg in candidates {
@@ -398,31 +442,52 @@ impl Solve<'_> {
         self.edges.len() != before
     }
 
-    /// Apply reads its first argument from index zero. A list without
+    /// Apply reads a positional argument from a list. A list without
     /// known positions can still contribute its possible elements.
-    fn first_list_arguments(
+    fn list_arguments(
         &self,
         lists: &[usize],
+        key: &'static str,
         captures: &mut BTreeSet<Capture>,
     ) -> Vec<usize> {
-        let first = self.fields.get("exact:0");
-        lists
-            .iter()
-            .flat_map(|&list| self.sets[list].iter())
-            .filter_map(|token| {
-                let (slot, field) = first
+        let position = self.fields.get(key).copied();
+        let getter = self
+            .fields
+            .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
+        let mut pending = lists.to_vec();
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                // A getter supplies its return value, not the function
+                // object stored in the accessor slot.
+                if let Some(slot) = getter.and_then(|&field| self.slots.get(&(token, field))) {
+                    sources.extend(self.getter_results(*slot));
+                }
+                if let Some((&slot, field)) = position
                     .filter(|_| !self.rewritten_objects[token as usize])
-                    .and_then(|&field| self.slots.get(&(token, field)))
-                    .map(|slot| (slot, "exact:0"))
+                    .and_then(|field| self.slots.get(&(token, field)))
+                    .map(|slot| (slot, key))
                     .or_else(|| {
                         self.slots
                             .get(&(token, self.elements))
                             .map(|slot| (slot, "$elements"))
-                    })?;
-                captures.insert(Capture::Field(self.tokens[token as usize], field));
-                Some(*slot)
-            })
-            .collect()
+                    })
+                {
+                    captures.insert(Capture::Field(self.tokens[token as usize], field));
+                    sources.push(slot);
+                }
+                if position.is_none_or(|field| self.may_inherit(token, field)) {
+                    for link in [self.proto, self.copied, self.snapshot] {
+                        pending.extend(self.slots.get(&(token, link)));
+                    }
+                }
+            }
+        }
+        sources
     }
 
     fn callback_slots(

@@ -608,9 +608,9 @@ impl Lowerer<'_> {
                 if matches!(method.operation, Some(Operation::Bind)) {
                     self.copy(result, receiver);
                     // The spread tail has already been joined into each
-                    // possible slot. It can supply zero, one or both values.
-                    let fixed = spread.unwrap_or(arguments.len()).saturating_sub(1).min(2);
-                    for count in fixed..=values.len().min(2) {
+                    // possible slot. Two receivers can precede the callback.
+                    let fixed = spread.unwrap_or(arguments.len()).saturating_sub(1).min(3);
+                    for count in fixed..=values.len().min(3) {
                         let prefix = std::array::from_fn(|i| (i < count).then(|| values[i]));
                         self.flows
                             .intrinsic_roots
