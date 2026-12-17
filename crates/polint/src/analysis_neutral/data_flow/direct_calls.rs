@@ -98,7 +98,7 @@ pub fn derive_direct_call_edges(db: &impl AnalysisHost, output: &mut DataFlowOut
     let inputs = CallInputs::new(db);
     let mut output = CallProjection::new(output);
     for edge in db.refined_call_edges() {
-        if edge.is_scheduled_callback() {
+        if edge.has_callback_arguments() {
             continue;
         }
         if edge.status == CallTargetStatus::Resolved {

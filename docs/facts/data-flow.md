@@ -40,8 +40,14 @@ A TS/JS callback registration does not bind the callback's parameters or
 return value to the registering call. For instance, the delay in
 `setTimeout(save, delay)` is not an argument to `save`. A bounded
 `forbidden` query for `save` cannot use the timer registration as a sink.
-In call-based barrier checks, a
-sanitizer must match every direct TS/JS target at a site before it can
+Synchronous platform callbacks also have their own argument positions.
+For example, `rows.map(visit, context)` supplies an index as the second
+argument of `visit` and uses `context` as its receiver. The call graph can
+reach `visit`, but bounded flow checks skip this callback edge instead of
+using the outer arguments as callback parameters. They can miss flows
+that depend on the modeled argument mapping.
+
+In call-based barrier checks, a sanitizer must match every direct TS/JS target at a site before it can
 suppress flow through the whole site. An open site may have additional
 targets, so its known sanitizers cannot suppress the flow.
 

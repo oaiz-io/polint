@@ -674,7 +674,8 @@ impl<'a> SolverProjectionIndex<'a> {
                     .strip_prefix(crate::analysis_neutral::adaptation::platform::EVIDENCE_PREFIX)
                 && (name.starts_with("import:")
                     || name.starts_with("external:")
-                    || name.starts_with("callback:"))
+                    || name.starts_with("callback:")
+                    || name.starts_with("invocation:"))
             {
                 platform.insert(constraint.stable_key, name);
             }

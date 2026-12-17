@@ -4404,6 +4404,82 @@ export function App(flag){return <>
 }
 
 #[test]
+fn overridden_array_members_still_forward_intrinsics_and_bound_arguments() {
+    for call in [
+        "a.values=Reflect.apply.bind(null,Array.prototype.reverse); const b=[localGuard,dangerous];a.values(b,[]);b[0]()",
+        "a.values=Reflect.apply; a.values(dangerous,null,[])",
+        "a[Symbol.iterator]=Reflect.apply; a[Symbol.iterator](dangerous,null,[])",
+    ] {
+        let source = format!(
+            r#"function localGuard(){{}} function dangerous(){{}}
+export function App(){{return <button onClick={{()=>{{const a=[]; {call}}}}}/>}}"#
+        );
+        assert_jsx_reaches_dangerous(&source, &[]);
+        let calls = edges(&source, &[]);
+        assert!(
+            !calls.iter().any(|c| c.starts_with("localGuard Exact")),
+            "{call}: {calls:?}"
+        );
+    }
+}
+
+#[test]
+fn future_writes_keep_inherited_array_methods_and_callbacks_reachable() {
+    let source = r#"import {save} from "pkg";
+function localGuard(){} function visit(){}
+export function App(){return <>
+<button onClick={()=>{const a=((...xs)=>xs)(1);queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
+<button onClick={()=>{const a={xs:[1]}.xs;queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
+<button onClick={()=>{const a=Array.from([1]);queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
+<button onClick={()=>{const a=[1].slice();queueMicrotask(()=>a.map=localGuard);a.map(visit);save()}}/>
+<button onClick={()=>{const a=[1];queueMicrotask(()=>Object.setPrototypeOf(a,{values:localGuard}));a.values();save()}}/>
+<button onClick={()=>{const a=[1];queueMicrotask(()=>a.constructor=localGuard);a.constructor();save()}}/>
+<button onClick={()=>{const a={map:localGuard};a.map(visit)}}/>
+</>}"#;
+    assert_uncertain_handler_guards(source, 4..=9);
+    let report = check_report(source, &[], EDGE_RULE);
+    let mut visits: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+        .into_iter()
+        .filter(|d| d["message"] == "visit Conservative PointsTo")
+        .map(|d| d["range"]["start_line"].as_u64().unwrap())
+        .collect();
+    visits.sort_unstable();
+    assert_eq!(visits, [4, 5, 6, 7]);
+}
+
+#[test]
+fn modeled_callback_arguments_do_not_reuse_the_outer_call_positions() {
+    let report = check_report(
+        r#"function visit(value,index){} function replacement(){}
+export function App(){ return <button onClick={()=>{
+    const token=5;
+    const a=[1];queueMicrotask(()=>a.map=replacement);
+    a.map(visit, token);
+    [1].map(visit, token);
+    [1].forEach(visit, token);
+    visit(0, token);
+}}/>}"#,
+        &[],
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check callback arguments", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, data: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let mut flow = FlowQuery::new(SourcePattern::secret_like(["token"]), SinkPattern::call_argument("visit", 1));
+    flow.minimum_precision = PolicyPrecision::Heuristic;
+    for hit in data.forbidden(flow) {
+        ctx.report(hit.diagnostic(ctx.rule_id(), "flow"));
+    }
+    Ok(())
+}
+"#,
+    );
+    let lines: Vec<_> = diagnostics_for_rule(&report, "local/boundary")
+        .into_iter()
+        .map(|d| d["range"]["start_line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [8]);
+}
+
+#[test]
 fn conditional_array_overrides_leave_the_inherited_method_possible() {
     let source = r#"import {save} from "pkg";
 function localGuard(){} function visit(){}

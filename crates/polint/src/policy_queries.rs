@@ -2491,7 +2491,7 @@ fn matching_flow_sinks(
     let mut sinks = BTreeMap::<(CallSiteId, DataFlowNodeId), FlowSink>::new();
 
     for edge in db.refined_call_edges() {
-        if edge.is_scheduled_callback() {
+        if edge.has_callback_arguments() {
             continue;
         }
         let Some(site) = site_by_id.get(&edge.site).copied() else {
@@ -2644,7 +2644,7 @@ fn barrier_matches_call_site(
     for edge in db
         .refined_call_edges()
         .iter()
-        .filter(|edge| edge.site == site && !edge.is_scheduled_callback())
+        .filter(|edge| edge.site == site && !edge.has_callback_arguments())
     {
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
         // The barrier kills every transfer for the site, so matching just

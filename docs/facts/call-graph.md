@@ -457,7 +457,11 @@ A local iterator method can still contribute its own return value.
 Assigning an array method such as `values` or `map` can leave the inherited
 method in place. The graph keeps this possibility even for an unconditional
 assignment because it combines writes across paths. A modeled method such
-as `map` can still reach its callback.
+as `map` can still reach its callback through a rest parameter, a property
+read or a call result. An object literal with its own `map` method can
+suppress the array model. An uncertain receiver can add a callback even
+if the actual receiver is an unrelated object. A stored override can also
+forward calls through `Reflect.apply` or a bound function.
 Changing an array's prototype through `Object.setPrototypeOf`
 or `Reflect.setPrototypeOf` can replace that iterator without writing any
 numeric slot. A literal string or integer key in `Reflect.set` supplies a

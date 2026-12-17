@@ -85,6 +85,17 @@ impl RefinedCallEdgeFact {
                 .any(|e| e.starts_with("platform:callback:"))
     }
 
+    /// Both synchronous and scheduled callbacks receive model arguments,
+    /// not the positional arguments or result of the enclosing call.
+    pub(crate) fn has_callback_arguments(&self) -> bool {
+        self.is_scheduled_callback()
+            || (self.language.is_ts_family()
+                && self
+                    .evidence
+                    .iter()
+                    .any(|e| e.starts_with("platform:invocation:")))
+    }
+
     pub fn normalized(mut self) -> Self {
         self.evidence.sort();
         self.evidence.dedup();

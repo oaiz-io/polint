@@ -203,14 +203,24 @@ impl Lowerer<'_> {
             let receiver = self.expression(object);
             let fields = self.known_fields(receiver);
             let mutates = matches!(selector.operation, Some(Operation::ArrayMutation));
-            // An own write on an array might be conditional or store the
-            // built-in itself. Keep the platform behavior alongside the
-            // ordinary call, including callbacks and mutation effects.
-            let inherited = symbol
-                || mutates
-                || (fields.contains_key("$array") && embedded()?.array_prototype.contains(&name));
-            if !inherited && fields.contains_key(format!("exact:{name}").as_str()) {
-                return Some(self.ordinary_member_call(call, receiver, &name));
+            // A write indexed at a binding can be conditional or happen later.
+            // Only a method supplied by every literal source rules out the
+            // inherited array behavior, including callbacks on heap loads.
+            if !symbol
+                && !mutates
+                && fields.contains_key(format!("exact:{name}").as_str())
+                && (!embedded()?.array_prototype.contains(&name)
+                    || self.literal_method(receiver, &name))
+            {
+                let (arguments, spread) = self.arguments_of(&call.arguments);
+                let site = flow_span(normalized_call_expression_span(self.source, call));
+                return Some(self.ordinary_member_call(
+                    site,
+                    receiver,
+                    format!("exact:{name}").into(),
+                    arguments,
+                    spread,
+                ));
             }
             if mutates {
                 self.rewrite_array_slots(receiver, fields);
@@ -322,43 +332,49 @@ impl Lowerer<'_> {
             } else {
                 format!("exact:{name}").into()
             };
-            let callee = self.load(receiver, field);
-            let ordinary = self.temp();
-            self.flows.calls.push(FlowCall {
-                site,
-                callee,
-                receiver: Some(receiver),
-                arguments,
-                spread_from: spread,
-                result: ordinary,
-                constructs: None,
-                construct: false,
-                model: None,
-            });
+            let ordinary = self.ordinary_member_call(site, receiver, field, arguments, spread);
             return Some(self.join(value, ordinary));
         }
         Some(value)
     }
 
+    fn literal_method(&self, receiver: FlowVar, name: &str) -> bool {
+        let mut found = false;
+        for value in self.sources(receiver) {
+            if self.copy_sources.contains_key(&value) {
+                continue;
+            }
+            if !self
+                .literal_methods
+                .get(&value)
+                .is_some_and(|methods| methods.contains(name))
+            {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    // Even when a platform selector matches, the actual member can be a
+    // stored intrinsic or a bound function with its own receiver and prefix.
     fn ordinary_member_call(
         &mut self,
-        call: &CallExpression<'_>,
+        site: FlowSpan,
         receiver: FlowVar,
-        name: &str,
+        field: Box<str>,
+        arguments: Vec<FlowVar>,
+        spread_from: Option<usize>,
     ) -> FlowVar {
-        let callee = self.load(receiver, format!("exact:{name}").into());
-        let (arguments, spread_from) = self.arguments_of(&call.arguments);
-        self.invalidate_receiver(callee, receiver, &arguments);
+        let forwards = self.intrinsic_fields.contains(&field) || !self.bound_values.is_empty();
+        let callee = self.load(receiver, field);
         let result = self.temp();
-        self.forward_bound_calls(
-            callee,
-            flow_span(normalized_call_expression_span(self.source, call)),
-            &arguments,
-            spread_from,
-            result,
-        );
+        if forwards {
+            self.invalidate_receiver(callee, receiver, &arguments);
+            self.forward_bound_calls(callee, site, &arguments, spread_from, result);
+        }
         self.flows.calls.push(FlowCall {
-            site: flow_span(normalized_call_expression_span(self.source, call)),
+            site,
             callee,
             receiver: Some(receiver),
             arguments,
@@ -508,16 +524,21 @@ impl Lowerer<'_> {
         let this = call.this.as_ref().map_or(FlowVar::Prim, |path| {
             self.model_value(path, receiver, arguments, result, called)
         });
-        // Preserve the model's own argument mapping for points-to analysis.
-        // At the source site, only registration takes place.
-        let scheduled;
-        let model = if call.scheduled {
-            scheduled = format!("callback:{model}");
-            &scheduled
+        // A synchronous callback also has its own arguments. For example,
+        // map passes an index where the outer call receives a thisArg.
+        let role = if call.scheduled {
+            "callback"
         } else {
-            model
+            "invocation"
         };
-        self.model_invoke(site, model, callee, this, args, forwarded_spread)
+        self.model_invoke(
+            site,
+            &format!("{role}:{model}"),
+            callee,
+            this,
+            args,
+            forwarded_spread,
+        )
     }
 
     #[expect(
@@ -657,6 +678,9 @@ impl Lowerer<'_> {
                 // A new prototype may supply a different Symbol.iterator.
                 // Own numeric slots still answer direct indexed reads.
                 self.open_iteration(arg(0));
+                // The change can occur after a read. The original built-in
+                // prototype has no allocation for lookup to visit.
+                self.store(arg(0), "$proto".into(), FlowVar::Open);
             }
             Some(Operation::OwnDescriptor | Operation::OwnDescriptors) => {
                 // Reading a descriptor can extract a built-in method
@@ -785,7 +809,7 @@ impl Lowerer<'_> {
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,
-                        model,
+                        &format!("invocation:{model}"),
                         arg(1),
                         arg(2),
                         vec![elements, FlowVar::Prim],
@@ -854,7 +878,14 @@ impl Lowerer<'_> {
                 // `newListener` itself.
                 if event != Some("newListener") {
                     let callee = self.load(receiver, "$event:newListener".into());
-                    self.model_invoke(site, model, callee, receiver, vec![arg(0), arg(1)], None);
+                    self.model_invoke(
+                        site,
+                        &format!("invocation:{model}"),
+                        callee,
+                        receiver,
+                        vec![arg(0), arg(1)],
+                        None,
+                    );
                 }
                 if let Some(event) = event {
                     self.store(receiver, format!("$event:{event}").into(), arg(1));
@@ -867,7 +898,7 @@ impl Lowerer<'_> {
                     let callee = self.load(receiver, format!("$event:{event}").into());
                     self.model_invoke(
                         site,
-                        model,
+                        &format!("invocation:{model}"),
                         callee,
                         receiver,
                         arguments.iter().skip(1).copied().collect(),
@@ -975,6 +1006,7 @@ impl Lowerer<'_> {
             dst: pair,
             object: FlowObject::Site((site.0, site.0)),
         });
+        self.store(pair, "$array".into(), FlowVar::Prim);
         self.store(pair, "exact:0".into(), key);
         self.store(pair, "exact:1".into(), value);
         self.store(pair, "$elements".into(), value);

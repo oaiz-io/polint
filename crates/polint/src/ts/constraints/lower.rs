@@ -91,6 +91,7 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
+        literal_methods: BTreeMap::new(),
         spreads: BTreeMap::new(),
         bound_values: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
@@ -219,6 +220,8 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
+    /// Array method names supplied by a literal itself, before possible writes.
+    literal_methods: BTreeMap<FlowVar, BTreeSet<Box<str>>>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     bound_values: BTreeMap<FlowVar, platform::BoundValue>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
@@ -504,7 +507,7 @@ impl Lowerer<'_> {
 
     fn store_value(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
         if !self.intrinsics.is_empty()
-            && field.starts_with("exact:")
+            && (field.starts_with("exact:") || &*field == SYMBOL_KEY)
             && !self.intrinsic_fields.contains(&field)
             && (self.intrinsics.contains_key(&src)
                 || (self.copy_sources.contains_key(&src)
@@ -673,6 +676,8 @@ impl Lowerer<'_> {
                 dst: array,
                 object: FlowObject::Site(flow_span(rest.span)),
             });
+            self.store(array, "$array".into(), FlowVar::Prim);
+            self.store(array, "$spread".into(), FlowVar::Prim);
             self.store(array, "$elements".into(), FlowVar::Rest(span));
             self.flows.rests.push(span);
             if let Some(frame) = self.frames.last_mut() {
@@ -2502,7 +2507,17 @@ impl Lowerer<'_> {
             && !property.shorthand
             && field.as_deref() == Some("exact:__proto__");
         match field {
-            Some(field) if !sets_prototype => self.store(instance, field, value),
+            Some(field) if !sets_prototype => {
+                if let Some(name) = field.strip_prefix("exact:")
+                    && super::platform::embedded().is_some_and(|p| p.array_prototype.contains(name))
+                {
+                    self.literal_methods
+                        .entry(instance)
+                        .or_default()
+                        .insert(name.into());
+                }
+                self.store(instance, field, value);
+            }
             Some(_) => {
                 // A literal __proto__ initializer is a prototype link,
                 // never an own property that a later spread can copy.
