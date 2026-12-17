@@ -6,7 +6,8 @@ use crate::diagnostics::{
 use crate::repo_fs::{read_repo_file_to_string_with_limit, write_repo_file_atomic};
 use globset::GlobSet;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -33,7 +34,7 @@ pub(crate) enum BaselineError {
     MultilineEntry(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BaselineEntry {
     pub(crate) rule_id: String,
     pub(crate) fingerprint: String,
@@ -41,14 +42,15 @@ pub(crate) struct BaselineEntry {
 }
 
 impl BaselineEntry {
-    fn from_identity(identity: &DiagnosticIdentity) -> Self {
+    fn from_identity(identity: &DiagnosticIdentity<'_>) -> Self {
         Self {
-            rule_id: identity.rule_id.clone(),
+            rule_id: identity.rule_id.to_string(),
             fingerprint: identity.baseline_fingerprint.clone(),
-            file: identity.file.clone(),
+            file: identity.file.to_string(),
         }
     }
 
+    #[cfg(test)]
     fn key(&self) -> BaselineKey {
         BaselineKey {
             rule_id: self.rule_id.clone(),
@@ -194,16 +196,18 @@ impl BaselineScope {
                 return false;
             }
         }
-        let normalized_file = normalize_baseline_file_path(&entry.file);
-        if let Some(include_paths) = &self.include_paths
-            && !matches_globset(include_paths, &normalized_file)
-        {
-            return false;
-        }
-        if let Some(rule_scope_paths) = &self.rule_scope_paths
-            && !matches_globset(rule_scope_paths, &normalized_file)
-        {
-            return false;
+        if self.include_paths.is_some() || self.rule_scope_paths.is_some() {
+            let normalized_file = normalize_baseline_file_path(&entry.file);
+            if let Some(include_paths) = &self.include_paths
+                && !matches_globset(include_paths, normalized_file.as_ref())
+            {
+                return false;
+            }
+            if let Some(rule_scope_paths) = &self.rule_scope_paths
+                && !matches_globset(rule_scope_paths, normalized_file.as_ref())
+            {
+                return false;
+            }
         }
         true
     }
@@ -249,8 +253,11 @@ fn baseline_cli_include_set(patterns: &[String]) -> anyhow::Result<Option<GlobSe
     Ok(Some(crate::config::build_glob_set(&expanded)?))
 }
 
-fn normalize_baseline_file_path(file: &str) -> String {
-    file.replace('\\', "/").trim_start_matches("./").to_string()
+fn normalize_baseline_file_path(file: &str) -> Cow<'_, str> {
+    if !file.contains('\\') {
+        return Cow::Borrowed(file.trim_start_matches("./"));
+    }
+    Cow::Owned(file.replace('\\', "/").trim_start_matches("./").to_string())
 }
 
 fn matches_globset(globs: &GlobSet, normalized_path: &str) -> bool {
@@ -356,9 +363,9 @@ impl BaselineConfig {
             .map(|entry| scope.contains_entry(entry))
             .collect();
         let ignore_matches =
-            match_entries_to_diagnostics(&self.ignore, &identities, &BTreeSet::new(), false, None);
+            match_entries_to_diagnostics(&self.ignore, &identities, &[], false, None);
         let baseline_matches = match_entries_to_diagnostics(
-            &baseline_entries,
+            baseline_entries.as_ref(),
             &identities,
             &ignore_matches.matched_diagnostics,
             true,
@@ -367,8 +374,7 @@ impl BaselineConfig {
         let mut baseline = BTreeSet::new();
         let mut replacements = BTreeMap::new();
         for (entry_index, entry) in baseline_entries.iter().enumerate() {
-            if let Some(&diagnostic_index) = baseline_matches.entry_to_diagnostic.get(&entry_index)
-            {
+            if let Some(diagnostic_index) = baseline_matches.entry_to_diagnostic[entry_index] {
                 let refreshed = BaselineEntry::from_identity(&identities[diagnostic_index]);
                 if refreshed != *entry {
                     replacements.insert(entry.clone(), refreshed.clone());
@@ -397,23 +403,33 @@ impl BaselineConfig {
 
 #[derive(Debug, Clone)]
 struct EntryMatches {
-    matched_diagnostics: BTreeSet<usize>,
-    entry_to_diagnostic: BTreeMap<usize, usize>,
+    matched_diagnostics: Vec<bool>,
+    matched_count: usize,
+    entry_to_diagnostic: Vec<Option<usize>>,
     stale_path_entries: BTreeSet<BaselineEntry>,
 }
 
 impl EntryMatches {
-    fn new() -> Self {
+    fn new(entry_count: usize, diagnostic_count: usize) -> Self {
         Self {
-            matched_diagnostics: BTreeSet::new(),
-            entry_to_diagnostic: BTreeMap::new(),
+            matched_diagnostics: vec![false; diagnostic_count],
+            matched_count: 0,
+            entry_to_diagnostic: vec![None; entry_count],
             stale_path_entries: BTreeSet::new(),
         }
     }
 
-    fn insert(&mut self, entry_index: usize, identity: &DiagnosticIdentity, entry: &BaselineEntry) {
-        self.matched_diagnostics.insert(identity.index);
-        self.entry_to_diagnostic.insert(entry_index, identity.index);
+    fn insert(
+        &mut self,
+        entry_index: usize,
+        identity: &DiagnosticIdentity<'_>,
+        entry: &BaselineEntry,
+    ) {
+        if !self.matched_diagnostics[identity.index] {
+            self.matched_diagnostics[identity.index] = true;
+            self.matched_count += 1;
+        }
+        self.entry_to_diagnostic[entry_index] = Some(identity.index);
         if entry.file != identity.file {
             self.stale_path_entries.insert(entry.clone());
         }
@@ -421,43 +437,58 @@ impl EntryMatches {
 }
 
 #[derive(Debug, Clone)]
-struct DiagnosticIdentity {
+struct DiagnosticIdentity<'a> {
     index: usize,
-    rule_id: String,
-    file: String,
+    rule_id: &'a str,
+    file: &'a str,
+    stable_fingerprint: &'a str,
     baseline_fingerprint: String,
-    keys: BTreeSet<BaselineKey>,
 }
 
-impl DiagnosticIdentity {
-    fn new(index: usize, diagnostic: &Diagnostic, baseline_fingerprint: String) -> Self {
-        let mut keys = BTreeSet::new();
-        keys.insert(BaselineKey::from_stable_diagnostic(diagnostic));
-        keys.insert(BaselineKey {
-            rule_id: diagnostic.rule_id.clone(),
-            fingerprint: baseline_fingerprint.clone(),
-        });
+impl<'a> DiagnosticIdentity<'a> {
+    fn new(index: usize, diagnostic: &'a Diagnostic, baseline_fingerprint: String) -> Self {
         Self {
             index,
-            rule_id: diagnostic.rule_id.clone(),
-            file: diagnostic.file.clone(),
+            rule_id: diagnostic.rule_id.as_str(),
+            file: diagnostic.file.as_str(),
+            stable_fingerprint: diagnostic.stable_fingerprint.as_str(),
             baseline_fingerprint,
-            keys,
         }
     }
 
+    /// Returns the diagnostic's distinct fingerprint aliases: the stable
+    /// fingerprint and, when different, the occurrence-qualified baseline
+    /// fingerprint.
+    fn distinct_fingerprints(&self) -> (&str, Option<&str>) {
+        if self.baseline_fingerprint == self.stable_fingerprint {
+            (self.stable_fingerprint, None)
+        } else {
+            (
+                self.stable_fingerprint,
+                Some(self.baseline_fingerprint.as_str()),
+            )
+        }
+    }
+
+    #[cfg(test)]
+    fn matches_key(&self, rule_id: &str, fingerprint: &str) -> bool {
+        self.rule_id == rule_id
+            && (self.stable_fingerprint == fingerprint || self.baseline_fingerprint == fingerprint)
+    }
+
+    #[cfg(test)]
     fn matches_entry(&self, entry: &BaselineEntry) -> bool {
-        self.keys.contains(&entry.key())
+        self.matches_key(&entry.rule_id, &entry.fingerprint)
     }
 }
 
 #[derive(Debug, Clone)]
-struct DiagnosticIdentitySeed {
+struct DiagnosticIdentitySeed<'a> {
     index: usize,
-    rule_id: String,
-    file: String,
+    rule_id: &'a str,
+    file: &'a str,
     range: (u32, u32, u32, u32),
-    stable_fingerprint: String,
+    stable_fingerprint: &'a str,
     baseline_base: BaselineFingerprint,
 }
 
@@ -467,31 +498,36 @@ struct BaselineFingerprint {
     is_custom: bool,
 }
 
-fn active_baseline_entries(config: &BaselineConfig) -> Vec<BaselineEntry> {
-    let ignored_entries = config.ignore.iter().cloned().collect::<BTreeSet<_>>();
-    config
-        .baseline
-        .iter()
-        .filter(|entry| !ignored_entries.contains(*entry))
-        .cloned()
-        .collect()
+fn active_baseline_entries(config: &BaselineConfig) -> Cow<'_, [BaselineEntry]> {
+    if config.ignore.is_empty() {
+        return Cow::Borrowed(&config.baseline);
+    }
+    let ignored_entries = config.ignore.iter().collect::<HashSet<&BaselineEntry>>();
+    Cow::Owned(
+        config
+            .baseline
+            .iter()
+            .filter(|entry| !ignored_entries.contains(*entry))
+            .cloned()
+            .collect(),
+    )
 }
 
-fn diagnostic_identities(diagnostics: &[Diagnostic]) -> Vec<DiagnosticIdentity> {
+fn diagnostic_identities(diagnostics: &[Diagnostic]) -> Vec<DiagnosticIdentity<'_>> {
     let seeds = diagnostics
         .iter()
         .enumerate()
         .map(|(index, diagnostic)| DiagnosticIdentitySeed {
             index,
-            rule_id: diagnostic.rule_id.clone(),
-            file: diagnostic.file.clone(),
+            rule_id: diagnostic.rule_id.as_str(),
+            file: diagnostic.file.as_str(),
             range: (
                 diagnostic.range.start_line,
                 diagnostic.range.start_col,
                 diagnostic.range.end_line,
                 diagnostic.range.end_col,
             ),
-            stable_fingerprint: diagnostic.stable_fingerprint.clone(),
+            stable_fingerprint: diagnostic.stable_fingerprint.as_str(),
             baseline_base: baseline_fingerprint_base(diagnostic),
         })
         .collect::<Vec<_>>();
@@ -502,40 +538,41 @@ fn diagnostic_identities(diagnostics: &[Diagnostic]) -> Vec<DiagnosticIdentity> 
         let left = &seeds[*left];
         let right = &seeds[*right];
         (
-            left.rule_id.as_str(),
-            left.file.as_str(),
+            left.rule_id,
+            left.file,
             left.baseline_base.value.as_str(),
             left.range,
-            left.stable_fingerprint.as_str(),
+            left.stable_fingerprint,
             left.index,
         )
             .cmp(&(
-                right.rule_id.as_str(),
-                right.file.as_str(),
+                right.rule_id,
+                right.file,
                 right.baseline_base.value.as_str(),
                 right.range,
-                right.stable_fingerprint.as_str(),
+                right.stable_fingerprint,
                 right.index,
             ))
     });
 
-    let mut next_occurrence_by_scope = BTreeMap::<(String, String, String), usize>::new();
+    // `ordered_seed_indices` groups equal `(rule_id, file, baseline_base.value)`
+    // runs contiguously, so occurrence numbering needs only the previous run key.
+    let mut prev_scope: Option<(&str, &str, &str)> = None;
+    let mut next_occurrence = 0usize;
     for seed_index in ordered_seed_indices {
         let seed = &seeds[seed_index];
         if seed.baseline_base.is_custom {
             baseline_fingerprints[seed_index] = seed.baseline_base.value.clone();
             continue;
         }
-        let occurrence = next_occurrence_by_scope
-            .entry((
-                seed.rule_id.clone(),
-                seed.file.clone(),
-                seed.baseline_base.value.clone(),
-            ))
-            .or_default();
+        let scope = (seed.rule_id, seed.file, seed.baseline_base.value.as_str());
+        if prev_scope != Some(scope) {
+            prev_scope = Some(scope);
+            next_occurrence = 0;
+        }
         baseline_fingerprints[seed_index] =
-            baseline_fingerprint_for_occurrence(&seed.baseline_base.value, *occurrence);
-        *occurrence += 1;
+            baseline_fingerprint_for_occurrence(&seed.baseline_base.value, next_occurrence);
+        next_occurrence += 1;
     }
 
     seeds
@@ -547,63 +584,178 @@ fn diagnostic_identities(diagnostics: &[Diagnostic]) -> Vec<DiagnosticIdentity> 
         .collect()
 }
 
+#[derive(Default)]
+struct FifoIndices {
+    indices: Vec<usize>,
+    head: usize,
+}
+
+impl FifoIndices {
+    fn push(&mut self, index: usize) {
+        self.indices.push(index);
+    }
+
+    fn pop_unconsumed(&mut self, consumed: &[bool]) -> Option<usize> {
+        while self.head < self.indices.len() {
+            let idx = self.indices[self.head];
+            self.head += 1;
+            if !consumed[idx] {
+                return Some(idx);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnmatchedEntrySlot {
+    Single(usize),
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RelocationDiagSlot {
+    available: usize,
+    xor_indices: usize,
+}
+
 fn match_entries_to_diagnostics(
     entries: &[BaselineEntry],
-    identities: &[DiagnosticIdentity],
-    excluded_diagnostics: &BTreeSet<usize>,
+    identities: &[DiagnosticIdentity<'_>],
+    excluded_diagnostics: &[bool],
     allow_relocation: bool,
     relocatable_entries: Option<&[bool]>,
 ) -> EntryMatches {
-    let mut matches = EntryMatches::new();
+    let mut matches = EntryMatches::new(entries.len(), identities.len());
+    if entries.is_empty() || identities.is_empty() {
+        return matches;
+    }
+
+    let mut consumed = if excluded_diagnostics.len() == identities.len() {
+        excluded_diagnostics.to_vec()
+    } else {
+        vec![false; identities.len()]
+    };
+
+    // Stage 1: exact `(rule_id, fingerprint, file)` matching in entry order.
+    // Index both distinct aliases in diagnostic order so FIFO pops select the
+    // exact lowest-index unconsumed diagnostic.
+    let mut exact_index: HashMap<(&str, &str, &str), FifoIndices> =
+        HashMap::with_capacity(identities.len());
+    for identity in identities {
+        if consumed[identity.index] {
+            continue;
+        }
+        let (fp0, fp1) = identity.distinct_fingerprints();
+        exact_index
+            .entry((identity.rule_id, fp0, identity.file))
+            .or_default()
+            .push(identity.index);
+        if let Some(fp1) = fp1 {
+            exact_index
+                .entry((identity.rule_id, fp1, identity.file))
+                .or_default()
+                .push(identity.index);
+        }
+    }
 
     for (entry_index, entry) in entries.iter().enumerate() {
-        let Some(identity) = identities.iter().find(|identity| {
-            !excluded_diagnostics.contains(&identity.index)
-                && !matches.matched_diagnostics.contains(&identity.index)
-                && identity.matches_entry(entry)
-                && identity.file == entry.file
-        }) else {
+        let key = (
+            entry.rule_id.as_str(),
+            entry.fingerprint.as_str(),
+            entry.file.as_str(),
+        );
+        let Some(queue) = exact_index.get_mut(&key) else {
             continue;
         };
-        matches.insert(entry_index, identity, entry);
+        if let Some(diag_index) = queue.pop_unconsumed(&consumed) {
+            consumed[diag_index] = true;
+            matches.insert(entry_index, &identities[diag_index], entry);
+        }
     }
 
     if !allow_relocation {
         return matches;
     }
 
-    let mut unmatched_entries_by_key = BTreeMap::<BaselineKey, Vec<usize>>::new();
+    // Stage 2: unambiguous relocation over unmatched relocatable entries.
+    // Keep only keys with a single unmatched entry, then traverse in sorted
+    // `(rule_id, fingerprint)` order while updating both aliases whenever a
+    // diagnostic is claimed so mid-traversal ambiguity resolution matches
+    // sorted-key scanning identically.
+    let mut unmatched_by_key: HashMap<(&str, &str), UnmatchedEntrySlot> = HashMap::new();
     for (entry_index, entry) in entries.iter().enumerate() {
-        if !matches.entry_to_diagnostic.contains_key(&entry_index)
+        if matches.entry_to_diagnostic[entry_index].is_none()
             && relocatable_entries.is_none_or(|mask| mask[entry_index])
         {
-            unmatched_entries_by_key
-                .entry(entry.key())
-                .or_default()
-                .push(entry_index);
+            let key = (entry.rule_id.as_str(), entry.fingerprint.as_str());
+            unmatched_by_key
+                .entry(key)
+                .and_modify(|slot| *slot = UnmatchedEntrySlot::Ambiguous)
+                .or_insert(UnmatchedEntrySlot::Single(entry_index));
         }
     }
 
-    for (key, entry_indices) in unmatched_entries_by_key {
-        let diagnostic_indices = identities
-            .iter()
-            .enumerate()
-            .filter(|(_, identity)| {
-                !excluded_diagnostics.contains(&identity.index)
-                    && !matches.matched_diagnostics.contains(&identity.index)
-                    && identity.keys.contains(&key)
-            })
-            .map(|(identity_index, _)| identity_index)
-            .collect::<Vec<_>>();
-        if entry_indices.len() == 1 && diagnostic_indices.len() == 1 {
-            let entry_index = entry_indices[0];
-            let identity_index = diagnostic_indices[0];
-            matches.insert(
-                entry_index,
-                &identities[identity_index],
-                &entries[entry_index],
-            );
+    let mut single_relocation_keys: Vec<((&str, &str), usize)> = unmatched_by_key
+        .into_iter()
+        .filter_map(|(key, slot)| match slot {
+            UnmatchedEntrySlot::Single(entry_index) => Some((key, entry_index)),
+            UnmatchedEntrySlot::Ambiguous => None,
+        })
+        .collect();
+    if single_relocation_keys.is_empty() {
+        return matches;
+    }
+    single_relocation_keys.sort_unstable_by_key(|(left, _)| *left);
+
+    let mut reloc_diags: HashMap<(&str, &str), RelocationDiagSlot> =
+        HashMap::with_capacity(single_relocation_keys.len());
+    for &(key, _) in &single_relocation_keys {
+        reloc_diags.insert(key, RelocationDiagSlot::default());
+    }
+
+    for identity in identities {
+        if consumed[identity.index] {
+            continue;
         }
+        let (fp0, fp1) = identity.distinct_fingerprints();
+        if let Some(slot) = reloc_diags.get_mut(&(identity.rule_id, fp0)) {
+            slot.available += 1;
+            slot.xor_indices ^= identity.index;
+        }
+        if let Some(fp1) = fp1
+            && let Some(slot) = reloc_diags.get_mut(&(identity.rule_id, fp1))
+        {
+            slot.available += 1;
+            slot.xor_indices ^= identity.index;
+        }
+    }
+
+    for (key, entry_index) in single_relocation_keys {
+        let Some(slot) = reloc_diags.get(&key) else {
+            continue;
+        };
+        if slot.available != 1 {
+            continue;
+        }
+        let diag_index = slot.xor_indices;
+        debug_assert!(!consumed[diag_index]);
+        consumed[diag_index] = true;
+
+        let identity = &identities[diag_index];
+        let (fp0, fp1) = identity.distinct_fingerprints();
+        if let Some(alias_slot) = reloc_diags.get_mut(&(identity.rule_id, fp0)) {
+            alias_slot.available -= 1;
+            alias_slot.xor_indices ^= diag_index;
+        }
+        if let Some(fp1) = fp1
+            && let Some(alias_slot) = reloc_diags.get_mut(&(identity.rule_id, fp1))
+        {
+            alias_slot.available -= 1;
+            alias_slot.xor_indices ^= diag_index;
+        }
+
+        matches.insert(entry_index, identity, &entries[entry_index]);
     }
 
     matches
@@ -626,19 +778,11 @@ pub(crate) struct BaselineClassification {
     pub(crate) summary: BaselineSummary,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BaselineKey {
     rule_id: String,
     fingerprint: String,
-}
-
-impl BaselineKey {
-    fn from_stable_diagnostic(diagnostic: &Diagnostic) -> Self {
-        Self {
-            rule_id: diagnostic.rule_id.clone(),
-            fingerprint: diagnostic.stable_fingerprint.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -951,23 +1095,23 @@ pub(crate) fn classify_diagnostics_in_scope(
         .map(|entry| scope.contains_entry(entry))
         .collect();
     let ignore_matches =
-        match_entries_to_diagnostics(&config.ignore, &identities, &BTreeSet::new(), false, None);
+        match_entries_to_diagnostics(&config.ignore, &identities, &[], false, None);
     let baseline_matches = match_entries_to_diagnostics(
-        &baseline_entries,
+        baseline_entries.as_ref(),
         &identities,
         &ignore_matches.matched_diagnostics,
         true,
         Some(&in_scope_mask),
     );
-    let mut visible_diagnostics = Vec::new();
+    let mut visible_diagnostics = Vec::with_capacity(diagnostics.len());
     let mut new_diagnostics = Vec::new();
     let mut summary = BaselineSummary::default();
 
     for (index, diagnostic) in diagnostics.iter().enumerate() {
-        if ignore_matches.matched_diagnostics.contains(&index) {
+        if ignore_matches.matched_diagnostics[index] {
             continue;
         }
-        if baseline_matches.matched_diagnostics.contains(&index) {
+        if baseline_matches.matched_diagnostics[index] {
             visible_diagnostics.push(diagnostic.clone());
             continue;
         }
@@ -976,13 +1120,10 @@ pub(crate) fn classify_diagnostics_in_scope(
         new_diagnostics.push(diagnostic.clone());
     }
 
-    summary.ignored = ignore_matches.matched_diagnostics.len();
-    summary.existing = baseline_matches.matched_diagnostics.len();
+    summary.ignored = ignore_matches.matched_count;
+    summary.existing = baseline_matches.matched_count;
     for (entry_index, &in_scope) in in_scope_mask.iter().enumerate() {
-        if baseline_matches
-            .entry_to_diagnostic
-            .contains_key(&entry_index)
-        {
+        if baseline_matches.entry_to_diagnostic[entry_index].is_some() {
             continue;
         }
         if in_scope {
@@ -1949,5 +2090,407 @@ ignore:
                 .all(|entry| entry.file != "src/deleted/file.ts")
         );
         assert_eq!(deleted_update.config.baseline.len(), 3);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReferenceMatches {
+        matched_diagnostics: BTreeSet<usize>,
+        entry_to_diagnostic: BTreeMap<usize, usize>,
+        stale_path_entries: BTreeSet<BaselineEntry>,
+    }
+
+    fn match_entries_to_diagnostics_reference(
+        entries: &[BaselineEntry],
+        identities: &[DiagnosticIdentity<'_>],
+        excluded_diagnostics: &BTreeSet<usize>,
+        allow_relocation: bool,
+        relocatable_entries: Option<&[bool]>,
+    ) -> ReferenceMatches {
+        let mut matched_diagnostics = BTreeSet::new();
+        let mut entry_to_diagnostic = BTreeMap::new();
+        let mut stale_path_entries = BTreeSet::new();
+
+        for (entry_index, entry) in entries.iter().enumerate() {
+            let Some(identity) = identities.iter().find(|identity| {
+                !excluded_diagnostics.contains(&identity.index)
+                    && !matched_diagnostics.contains(&identity.index)
+                    && identity.matches_entry(entry)
+                    && identity.file == entry.file
+            }) else {
+                continue;
+            };
+            matched_diagnostics.insert(identity.index);
+            entry_to_diagnostic.insert(entry_index, identity.index);
+            if entry.file != identity.file {
+                stale_path_entries.insert(entry.clone());
+            }
+        }
+
+        if !allow_relocation {
+            return ReferenceMatches {
+                matched_diagnostics,
+                entry_to_diagnostic,
+                stale_path_entries,
+            };
+        }
+
+        let mut unmatched_entries_by_key = BTreeMap::<BaselineKey, Vec<usize>>::new();
+        for (entry_index, entry) in entries.iter().enumerate() {
+            if !entry_to_diagnostic.contains_key(&entry_index)
+                && relocatable_entries.is_none_or(|mask| mask[entry_index])
+            {
+                unmatched_entries_by_key
+                    .entry(entry.key())
+                    .or_default()
+                    .push(entry_index);
+            }
+        }
+
+        for (key, entry_indices) in unmatched_entries_by_key {
+            let diagnostic_indices = identities
+                .iter()
+                .enumerate()
+                .filter(|(_, identity)| {
+                    !excluded_diagnostics.contains(&identity.index)
+                        && !matched_diagnostics.contains(&identity.index)
+                        && identity.matches_key(&key.rule_id, &key.fingerprint)
+                })
+                .map(|(identity_index, _)| identity_index)
+                .collect::<Vec<_>>();
+            if entry_indices.len() == 1 && diagnostic_indices.len() == 1 {
+                let entry_index = entry_indices[0];
+                let identity_index = diagnostic_indices[0];
+                let identity = &identities[identity_index];
+                let entry = &entries[entry_index];
+                matched_diagnostics.insert(identity.index);
+                entry_to_diagnostic.insert(entry_index, identity.index);
+                if entry.file != identity.file {
+                    stale_path_entries.insert(entry.clone());
+                }
+            }
+        }
+
+        ReferenceMatches {
+            matched_diagnostics,
+            entry_to_diagnostic,
+            stale_path_entries,
+        }
+    }
+
+    fn normalize_indexed_matches(matches: &EntryMatches) -> ReferenceMatches {
+        let matched_diagnostics = matches
+            .matched_diagnostics
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &matched)| matched.then_some(idx))
+            .collect::<BTreeSet<_>>();
+        let entry_to_diagnostic = matches
+            .entry_to_diagnostic
+            .iter()
+            .enumerate()
+            .filter_map(|(entry_idx, diag_idx)| diag_idx.map(|diag_idx| (entry_idx, diag_idx)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(matched_diagnostics.len(), matches.matched_count);
+        ReferenceMatches {
+            matched_diagnostics,
+            entry_to_diagnostic,
+            stale_path_entries: matches.stale_path_entries.clone(),
+        }
+    }
+
+    fn assert_indexed_matches_reference(
+        entries: &[BaselineEntry],
+        identities: &[DiagnosticIdentity<'_>],
+        excluded: &BTreeSet<usize>,
+        allow_relocation: bool,
+        relocatable: Option<&[bool]>,
+    ) -> ReferenceMatches {
+        let mut excluded_bits = vec![false; identities.len()];
+        for &idx in excluded {
+            if idx < excluded_bits.len() {
+                excluded_bits[idx] = true;
+            }
+        }
+        let expected = match_entries_to_diagnostics_reference(
+            entries,
+            identities,
+            excluded,
+            allow_relocation,
+            relocatable,
+        );
+        let actual = normalize_indexed_matches(&match_entries_to_diagnostics(
+            entries,
+            identities,
+            &excluded_bits,
+            allow_relocation,
+            relocatable,
+        ));
+        assert_eq!(actual, expected);
+        actual
+    }
+
+    #[test]
+    fn indexed_matcher_updates_alternate_aliases_when_ambiguity_resolves_mid_traversal() {
+        // Construct two diagnostics whose alias keys intentionally interact in
+        // sorted-key order:
+        //   d0 has aliases ("local/r", "aaa-alias") and ("local/r", "mmm-shared")
+        //   d1 has aliases ("local/r", "mmm-shared") and ("local/r", "zzz-other")
+        // In sorted order, "aaa-alias" is visited before "mmm-shared".
+        // Initially "mmm-shared" has 2 available diagnostics (ambiguous), but
+        // matching "aaa-alias" -> d0 decrements "mmm-shared" to 1 (d1), allowing
+        // "mmm-shared" to match d1 mid-traversal.
+        let d0_diag = diagnostic("local/r", "aaa-alias", "src/new_a.ts");
+        let d1_diag = diagnostic("local/r", "mmm-shared", "src/new_b.ts");
+        let identities = vec![
+            DiagnosticIdentity {
+                index: 0,
+                rule_id: d0_diag.rule_id.as_str(),
+                file: d0_diag.file.as_str(),
+                stable_fingerprint: "aaa-alias",
+                baseline_fingerprint: "mmm-shared".to_string(),
+            },
+            DiagnosticIdentity {
+                index: 1,
+                rule_id: d1_diag.rule_id.as_str(),
+                file: d1_diag.file.as_str(),
+                stable_fingerprint: "mmm-shared",
+                baseline_fingerprint: "zzz-other".to_string(),
+            },
+        ];
+        let entries = vec![
+            BaselineEntry {
+                rule_id: "local/r".to_string(),
+                fingerprint: "mmm-shared".to_string(),
+                file: "src/old_b.ts".to_string(),
+            },
+            BaselineEntry {
+                rule_id: "local/r".to_string(),
+                fingerprint: "aaa-alias".to_string(),
+                file: "src/old_a.ts".to_string(),
+            },
+        ];
+
+        let matched =
+            assert_indexed_matches_reference(&entries, &identities, &BTreeSet::new(), true, None);
+        assert_eq!(matched.entry_to_diagnostic.get(&1), Some(&0));
+        assert_eq!(matched.entry_to_diagnostic.get(&0), Some(&1));
+        assert_eq!(matched.stale_path_entries.len(), 2);
+
+        // Reverse key ordering: "zzz-alias" sorts AFTER "mmm-shared", so when
+        // "mmm-shared" is visited it still sees 2 diagnostics and stays unmatched,
+        // while "zzz-alias" then matches d0.
+        let identities_rev = vec![
+            DiagnosticIdentity {
+                index: 0,
+                rule_id: d0_diag.rule_id.as_str(),
+                file: d0_diag.file.as_str(),
+                stable_fingerprint: "zzz-alias",
+                baseline_fingerprint: "mmm-shared".to_string(),
+            },
+            DiagnosticIdentity {
+                index: 1,
+                rule_id: d1_diag.rule_id.as_str(),
+                file: d1_diag.file.as_str(),
+                stable_fingerprint: "mmm-shared",
+                baseline_fingerprint: "yyy-other".to_string(),
+            },
+        ];
+        let entries_rev = vec![
+            BaselineEntry {
+                rule_id: "local/r".to_string(),
+                fingerprint: "mmm-shared".to_string(),
+                file: "src/old_b.ts".to_string(),
+            },
+            BaselineEntry {
+                rule_id: "local/r".to_string(),
+                fingerprint: "zzz-alias".to_string(),
+                file: "src/old_a.ts".to_string(),
+            },
+        ];
+        let matched_rev = assert_indexed_matches_reference(
+            &entries_rev,
+            &identities_rev,
+            &BTreeSet::new(),
+            true,
+            None,
+        );
+        assert_eq!(matched_rev.entry_to_diagnostic.get(&0), None);
+        assert_eq!(matched_rev.entry_to_diagnostic.get(&1), Some(&0));
+    }
+
+    #[test]
+    fn indexed_matcher_handles_duplicates_alternate_aliases_and_exclusions() {
+        // Two identical default diagnostics in the same file + one moved + one ignored.
+        let d0 = default_diagnostic("local/dup", "src/a.ts", 2, "same message");
+        let d1 = default_diagnostic("local/dup", "src/a.ts", 8, "same message");
+        let d2 = default_diagnostic("local/dup", "src/moved.ts", 4, "unique message");
+        let d3 = diagnostic("local/custom", "fp-1", "src/a.ts");
+        let d4 = diagnostic("local/custom", "fp-1", "src/a.ts");
+        let diagnostics = vec![d0.clone(), d1.clone(), d2.clone(), d3, d4];
+        let identities = diagnostic_identities(&diagnostics);
+
+        // Mix stable_fingerprint and occurrence-qualified baseline_fingerprint aliases,
+        // plus duplicate entries and excluded indices.
+        let entries = vec![
+            BaselineEntry {
+                rule_id: d0.rule_id.clone(),
+                fingerprint: d0.stable_fingerprint.clone(),
+                file: d0.file.clone(),
+            },
+            BaselineEntry {
+                rule_id: d0.rule_id,
+                fingerprint: identities[0].baseline_fingerprint.clone(),
+                file: d0.file,
+            },
+            BaselineEntry {
+                rule_id: d1.rule_id,
+                fingerprint: identities[1].baseline_fingerprint.clone(),
+                file: d1.file,
+            },
+            BaselineEntry {
+                rule_id: d2.rule_id,
+                fingerprint: identities[2].baseline_fingerprint.clone(),
+                file: "src/original.ts".to_string(),
+            },
+            BaselineEntry {
+                rule_id: "local/custom".to_string(),
+                fingerprint: "fp-1".to_string(),
+                file: "src/a.ts".to_string(),
+            },
+            BaselineEntry {
+                rule_id: "local/custom".to_string(),
+                fingerprint: "fp-1".to_string(),
+                file: "src/a.ts".to_string(),
+            },
+        ];
+
+        for excluded in [
+            BTreeSet::new(),
+            BTreeSet::from([0usize]),
+            BTreeSet::from([3usize]),
+        ] {
+            let _ = assert_indexed_matches_reference(&entries, &identities, &excluded, false, None);
+            let _ = assert_indexed_matches_reference(&entries, &identities, &excluded, true, None);
+            let mask = vec![true, false, true, true, false, true];
+            let _ = assert_indexed_matches_reference(
+                &entries,
+                &identities,
+                &excluded,
+                true,
+                Some(&mask),
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_matcher_matches_reference_across_randomized_reports() {
+        use proptest::prelude::*;
+
+        let arb_rule = prop_oneof![Just("local/a"), Just("local/b"), Just("local/c")];
+        let arb_file = prop_oneof![
+            Just("src/one.ts"),
+            Just("src/two.ts"),
+            Just("src/three.ts"),
+            Just("core/four.go"),
+        ];
+        let arb_msg = prop_oneof![Just("msg-1"), Just("msg-2"), Just("msg-3")];
+        let arb_custom_fp = prop::option::of(prop_oneof![
+            Just("fp-0"),
+            Just("fp-1"),
+            Just("fp-2"),
+            Just("fp-3"),
+        ]);
+
+        let diag_spec = (arb_rule, arb_file, 1u32..8u32, arb_msg, arb_custom_fp);
+        let config_strat = (
+            prop::collection::vec(diag_spec.clone(), 0..24),
+            prop::collection::vec(diag_spec, 0..24),
+            prop::collection::vec(any::<bool>(), 0..32),
+            any::<bool>(),
+        );
+
+        let mut runner =
+            proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(128));
+        runner
+            .run(
+                &config_strat,
+                |(old_specs, new_specs, reloc_bits, use_stable_alias)| {
+                    let build_diags = |specs: Vec<(&str, &str, u32, &str, Option<&str>)>| {
+                        specs
+                            .into_iter()
+                            .map(|(rule, file, line, msg, custom_fp)| {
+                                let d = default_diagnostic(rule, file, line, msg);
+                                if let Some(fp) = custom_fp {
+                                    d.with_fingerprint(fp)
+                                } else {
+                                    d
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    };
+
+                    let old_diags = build_diags(old_specs);
+                    let new_diags = build_diags(new_specs);
+                    let old_ids = diagnostic_identities(&old_diags);
+                    let new_ids = diagnostic_identities(&new_diags);
+
+                    let mut entries = Vec::with_capacity(old_ids.len());
+                    for (idx, id) in old_ids.iter().enumerate() {
+                        let fp = if use_stable_alias && idx % 2 == 0 {
+                            id.stable_fingerprint.to_string()
+                        } else {
+                            id.baseline_fingerprint.clone()
+                        };
+                        entries.push(BaselineEntry {
+                            rule_id: id.rule_id.to_string(),
+                            fingerprint: fp,
+                            file: id.file.to_string(),
+                        });
+                    }
+
+                    let excluded = new_ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| idx % 5 == 0)
+                        .map(|(idx, _)| idx)
+                        .collect::<BTreeSet<_>>();
+                    let mask: Vec<bool> = (0..entries.len())
+                        .map(|idx| reloc_bits.get(idx).copied().unwrap_or(true))
+                        .collect();
+
+                    let _ = assert_indexed_matches_reference(
+                        &entries, &new_ids, &excluded, false, None,
+                    );
+                    let _ = assert_indexed_matches_reference(
+                        &entries,
+                        &new_ids,
+                        &excluded,
+                        true,
+                        Some(&mask),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn indexed_baseline_handles_large_exact_match_sets_cleanly() {
+        let count = 5_000usize;
+        let diagnostics: Vec<Diagnostic> = (0..count)
+            .map(|idx| {
+                diagnostic(
+                    "local/scale",
+                    &format!("fp-{idx:06}"),
+                    &format!("src/pkg_{:03}/file_{idx:05}.ts", idx % 64),
+                )
+            })
+            .collect();
+        let config = BaselineConfig::from_diagnostics(&diagnostics);
+        let classified = classify_diagnostics(&diagnostics, &config);
+        assert_eq!(classified.summary.existing, count);
+        assert_eq!(classified.summary.new, 0);
+        assert_eq!(classified.summary.fixed, 0);
+        assert_eq!(classified.summary.stale_path, 0);
     }
 }

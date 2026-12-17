@@ -15721,3 +15721,344 @@ fn polint_test_real_thin_sdk_pack_builds_once_across_multiple_fixtures() {
     );
     assert!(lines[0].starts_with("build "), "{lines:?}");
 }
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn thin_sdk_stat_shortstat_ignores_baseline_and_formats_stay_consistent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_no_todo_rule_repo(root, false);
+    // Add an extra configured rule scope so `--only-rule` narrows the host plan
+    // relative to the full `.polint.toml` scope and exercises fallback behavior.
+    let polint_toml_path = root.join(".polint.toml");
+    let mut polint_toml = fs::read_to_string(&polint_toml_path).unwrap();
+    polint_toml.push_str(
+        r#"
+[[rules.config]]
+id = "local/other-unregistered-rule"
+severity = "warn"
+files = ["extra/**/*.ts"]
+"#,
+    );
+    polint_toml = polint_toml.replace(
+        "include = [\"src/**\"]",
+        "include = [\"src/**\", \"extra/**\"]",
+    );
+    fs::write(&polint_toml_path, polint_toml).unwrap();
+
+    write_file(
+        &root.join("src/a.ts"),
+        "// polint-ignore-next-line local/no-todo-literals -- suppressed\nexport const a = \"TODO\";\nexport const b = \"TODO\";\n",
+    );
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"TODO\";\n");
+    write_file(&root.join("extra/d.ts"), "export const d = \"DONE\";\n");
+    write_file(
+        &root.join("unrelated/ignored_by_include.ts"),
+        "export const u = \"TODO\";\n",
+    );
+
+    // 1. Narrowed CLI path prunes outside `src/sub` and reports JSON diagnostics cleanly.
+    let sub_json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "json", "--fail-on", "none", "src/sub"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        diagnostic_files(&sub_json, "local/no-todo-literals"),
+        vec!["src/sub/c.ts"]
+    );
+    assert!(
+        sub_json["summary"]["rules"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "JSON output must preserve summary.rules: {sub_json:#?}"
+    );
+
+    // 2. `--stat` and `--shortstat` with ignores on and off across the full workspace.
+    let stat_on = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--stat", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        stat_on.contains("Scanned 3 files; 2 diagnostics; 1 suppressed by 1 ignore directives"),
+        "unexpected --stat output with ignores on:\n{stat_on}"
+    );
+    assert!(stat_on.contains("By language\n  ts: 3\n"), "{stat_on}");
+
+    let shortstat_off = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--shortstat",
+                "--ignore-comments=false",
+                "--fail-on",
+                "none",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        shortstat_off
+            .contains("Scanned 3 files; 3 diagnostics; 0 suppressed by 0 ignore directives"),
+        "unexpected --shortstat output with ignores off:\n{shortstat_off}"
+    );
+
+    // 3. `--only-rule` with `--stat` keeps the configured scope fallback counts intact.
+    let only_rule_stat = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--stat",
+                "--only-rule",
+                "local/no-todo-literals",
+                "--fail-on",
+                "none",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        only_rule_stat
+            .contains("Scanned 3 files; 2 diagnostics; 1 suppressed by 1 ignore directives"),
+        "scope-mismatch fallback must preserve full configured counts:\n{only_rule_stat}"
+    );
+
+    // 4. `polint ignores --format json` works identically when scope matches or falls back.
+    let ignores_json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["ignores", "--format", "json", "src"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        ignores_json["summary"]["directives"], 1,
+        "{ignores_json:#?}"
+    );
+    assert_eq!(ignores_json["summary"]["active"], 1);
+    assert_eq!(ignores_json["summary"]["suppressed_diagnostics"], 1);
+
+    // 5. Baseline creation + scoped `--baseline --new-only` across Human, JSON, AI-friendly,
+    // Github, SARIF, and `--timings` (verifying summary is preserved whenever consumed).
+    polint_cmd()
+        .current_dir(root)
+        .args(["baseline", "create"])
+        .assert()
+        .success();
+
+    let human_baseline = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--baseline",
+                "--new-only",
+                "--timings",
+                "--fail-on",
+                "warn",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        human_baseline.contains("  existing: 1\n"),
+        "scoped human baseline must retain RunSummary for out_of_scope/existing:\n{human_baseline}"
+    );
+    assert!(
+        human_baseline.contains("  out_of_scope: 1\n"),
+        "scoped human baseline must count out-of-scope entries:\n{human_baseline}"
+    );
+    assert!(
+        human_baseline.contains("local/no-todo-literals"),
+        "--timings in human mode must retain rule execution rows:\n{human_baseline}"
+    );
+
+    let ai_stdout = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--baseline",
+                "--new-only",
+                "--format",
+                "ai-friendly",
+                "--fail-on",
+                "warn",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(!ai_stdout.is_empty());
+    let latest_ai: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".polint/output/latest.json")).unwrap())
+            .unwrap();
+    assert!(
+        latest_ai["summary"]["rules"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "ai-friendly report must retain summary.rules: {latest_ai:#?}"
+    );
+
+    // Github and SARIF formats without baseline/timings still succeed with full diagnostics.
+    let github_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "github",
+                "--fail-on",
+                "none",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(github_out.contains("file=src/sub/c.ts"), "{github_out}");
+
+    let sarif_out = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "sarif", "--fail-on", "none", "src/sub"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(sarif_out["runs"][0]["results"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn multi_host_stat_and_ignores_apply_across_combined_host_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules-a", ".polint/rules-b"]
+
+[[rules.config]]
+id = "local/rule-a"
+severity = "warn"
+files = ["src/**/*.ts"]
+
+[[rules.config]]
+id = "local/rule-b"
+severity = "warn"
+files = ["src/**/*.ts"]
+"#,
+    );
+
+    for (dir, pkg_name, rule_id, needle) in [
+        (".polint/rules-a", "polint-rules-a", "local/rule-a", "ALPHA"),
+        (".polint/rules-b", "polint-rules-b", "local/rule-b", "BETA"),
+    ] {
+        write_file(
+            &root.join(format!("{dir}/Cargo.toml")),
+            &format!(
+                r#"[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(
+            &root.join(format!("{dir}/src/main.rs")),
+            &format!(
+                r#"use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "{rule_id}",
+    description = "Disallow marker {needle}.",
+    severity = "warn"
+)]
+fn check_marker(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {{
+    let rule_id = ctx.rule_id().to_string();
+    for literal in literals.iter() {{
+        let file = ctx.file_path(literal.file);
+        if file_in_scope(ctx.options(), &file) && literal.value.contains("{needle}") {{
+            ctx.report(Diagnostic::warning(
+                rule_id.clone(),
+                file,
+                literal.span.diagnostic_range(),
+                "Found {needle} marker.",
+            ));
+        }}
+    }}
+    Ok(())
+}}
+
+fn main() -> ExitCode {{
+    polint::runner::run_cli(vec![check_marker()])
+}}
+"#
+            ),
+        );
+    }
+
+    write_file(
+        &root.join("src/app.ts"),
+        "// polint-ignore-next-line local/rule-b -- suppressed across second host\nexport const b = \"BETA\";\nexport const a = \"ALPHA\";\n",
+    );
+
+    let json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "local/rule-a").len(),
+        1,
+        "{json:#?}"
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "local/rule-b").len(),
+        0,
+        "{json:#?}"
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "polint/unused-ignore").len(),
+        0,
+        "multi-host ignore must see second host diagnostics: {json:#?}"
+    );
+
+    let stat_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--stat", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        stat_out.contains("Scanned 1 file; 1 diagnostics; 1 suppressed by 1 ignore directives"),
+        "multi-host --stat mismatch:\n{stat_out}"
+    );
+}
