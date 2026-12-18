@@ -252,11 +252,45 @@ impl Solve<'_> {
                 }
             }
         }
+        // A descriptor installation can itself mark the holder as
+        // rewritten. Require a separate operation that can read it.
+        self.nested_property_reads(&mut read, self.outside_arguments.iter().copied(), true);
+        self.nested_property_reads(&mut read, self.serialized.iter().copied(), false);
+        for &node in &self.copy_inputs {
+            read.extend(self.sets[node].iter().filter(|&token| token > PRIM));
+        }
         for &(target, source, invoked) in getters {
-            if self.sets[target].iter().any(|id| read.contains(&id)) {
+            if self.sets[target]
+                .iter()
+                .any(|id| read.contains(&id) || self.exported[id as usize])
+            {
                 self.edge(source, invoked);
             }
         }
+    }
+
+    fn nested_property_reads(
+        &self,
+        read: &mut HashSet<Tok>,
+        roots: impl Iterator<Item = usize>,
+        inherited: bool,
+    ) {
+        let mut pending = roots.collect::<Vec<_>>();
+        let mut inspected = HashSet::new();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token > PRIM && inspected.insert(token) {
+                    self.effect_slots(token, self.dynamic_value, &mut pending);
+                    for link in [self.copied, self.snapshot] {
+                        pending.extend(self.slots.get(&(token, link)));
+                    }
+                    if inherited {
+                        pending.extend(self.slots.get(&(token, self.proto)));
+                    }
+                }
+            }
+        }
+        read.extend(inspected);
     }
 
     /// Dynamic reads of known arrays can select both indexed and named

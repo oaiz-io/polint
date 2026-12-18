@@ -58,6 +58,7 @@ returns = ["$prim"]
 
 [[methods]]
 names = ["global:JSON.stringify"]
+operation = "stringify"
 calls = [{ param = 1, args = ["$prim", "$param0"], this = "$open" }]
 returns = ["$prim"]
 

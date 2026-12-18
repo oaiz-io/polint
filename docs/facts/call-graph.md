@@ -517,8 +517,12 @@ callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An accessor on the descriptor
 can itself return a getter with bound arguments. Installing the getter
-alone does not pass those arguments to it. A possible read of the object
-can activate several getters when the graph cannot separate their keys.
+alone does not pass those arguments to it. Object spread, rest and
+`Object.assign` can read getters on the source even if the program
+discards the copy. `JSON.stringify` can also read nested objects.
+An unresolved call or an export can expose getters to outside code.
+The graph can include extra callbacks when it cannot distinguish keys,
+enumerability or the properties that outside code reads.
 A named descriptor such as `label` alone does not supply an element.
 A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible

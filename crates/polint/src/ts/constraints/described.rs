@@ -725,6 +725,12 @@ struct Solve<'a> {
     /// Shared receiver and result nodes for each key on implicit prototypes.
     implicit_properties: BTreeMap<usize, (usize, usize)>,
     enumerated: HashSet<usize>,
+    /// Shallow copies read own values even if the result is discarded.
+    copy_inputs: HashSet<usize>,
+    /// Unknown callees can read inherited properties. JSON serialization
+    /// visits only the object's own enumerable values.
+    outside_arguments: HashSet<usize>,
+    serialized: Vec<usize>,
     /// Source to destination of a shallow copy. Only subsequent reads
     /// through the copy can affect the original's nested objects.
     snapshot_copies: HashMap<usize, Vec<usize>>,
@@ -877,6 +883,9 @@ impl<'a> Solve<'a> {
             setter_targets: HashMap::new(),
             implicit_properties: BTreeMap::new(),
             enumerated: HashSet::new(),
+            copy_inputs: HashSet::new(),
+            outside_arguments: HashSet::new(),
+            serialized: Vec::new(),
             snapshot_copies: HashMap::new(),
             builtin: Vec::new(),
             slots: HashMap::new(),
@@ -1430,6 +1439,9 @@ impl<'a> Solve<'a> {
                         if field == self.snapshot {
                             self.snapshot_copies.entry(src).or_default().push(base);
                         }
+                        if field == self.snapshot || field == self.copied {
+                            self.copy_inputs.insert(src);
+                        }
                         if self.getter[field]
                             || field == self.descriptor_entries
                             || field == self.keyed
@@ -1813,6 +1825,7 @@ impl<'a> Solve<'a> {
         let Token::Function(file, span) = self.tokens[token as usize] else {
             if token != PRIM {
                 for &src in call.receiver.iter().chain(&call.arguments) {
+                    self.outside_arguments.insert(src);
                     self.edge(src, self.sink);
                 }
                 self.outside_inputs.push(call.result);
@@ -2695,6 +2708,7 @@ impl<'a> Solve<'a> {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
                     Intrinsic::DescriptorMap(_)
+                    | Intrinsic::ReadProperties
                     | Intrinsic::Collection
                     | Intrinsic::DescriptorGetter { .. } => continue,
                     Intrinsic::ComputedArray(base) => {
@@ -4004,6 +4018,9 @@ impl<'a> Solve<'a> {
             for &(var, kind) in &flows.intrinsic_roots {
                 if let Intrinsic::DescriptorMap(map) = kind {
                     descriptors.push((self.var(file, var), self.var(file, map)));
+                } else if let Intrinsic::ReadProperties = kind {
+                    let node = self.var(file, var);
+                    self.serialized.push(node);
                 } else if let Intrinsic::DescriptorGetter { target, getter } = kind {
                     let invoked = self.var(file, var);
                     self.descriptor_inputs.insert(invoked);

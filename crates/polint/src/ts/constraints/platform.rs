@@ -105,6 +105,7 @@ pub(crate) enum Operation {
     ArrayFrom,
     ArrayMutation,
     Concat,
+    Stringify,
     Values,
     Entries,
     IteratorEntries,

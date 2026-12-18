@@ -771,7 +771,8 @@ impl Lowerer<'_> {
                     self.define_descriptor(site, model, arg(0), field, arg(2), StoreKind::Possible);
                 } else {
                     self.computed_write(arg(0));
-                    self.keyed_descriptor(arg(0), arg(2), KEYED_MEMBER);
+                    let getter = self.keyed_descriptor(arg(0), arg(2), KEYED_MEMBER);
+                    self.installed_getter(site, model, arg(0), getter);
                     self.sink(arg(2));
                 }
             }
@@ -821,6 +822,11 @@ impl Lowerer<'_> {
                     let keys = self.join(keys, FlowVar::Prim);
                     self.entry_pair(site, result, keys, values);
                 }
+            }
+            Some(Operation::Stringify) => {
+                self.flows
+                    .intrinsic_roots
+                    .push((arg(0), Intrinsic::ReadProperties));
             }
             Some(Operation::Values | Operation::Entries) => {
                 for (field, values) in self.known_fields(arg(0)) {
@@ -1268,8 +1274,8 @@ impl Lowerer<'_> {
         true
     }
 
-    fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) {
-        self.descriptor_fields(target, descriptor, slot, KEYED_MEMBER);
+    fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) -> FlowVar {
+        self.descriptor_fields(target, descriptor, slot, KEYED_MEMBER)
     }
 
     fn descriptor_fields(
@@ -1342,12 +1348,13 @@ impl Lowerer<'_> {
             // binding. Keep its effects even without a literal data field.
             // The getter may come from an accessor on the descriptor.
             // Retain the known property name when installing it.
-            self.descriptor_fields(
+            let getter = self.descriptor_fields(
                 target,
                 descriptor,
                 crate::ts::constraints::DESCRIPTOR_ENTRIES,
                 field,
             );
+            self.installed_getter(site, model, target, getter);
         }
         if fields.is_empty() {
             self.rewrite(target);

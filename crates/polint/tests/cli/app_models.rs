@@ -5325,10 +5325,55 @@ run({unrelated:other},0);run([visit],0)"#;
 }
 
 #[test]
+fn descriptor_getter_arguments_reach_copies_and_serialization() {
+    for (install, read) in [
+        ("Object.defineProperty(a,'p',d)", "void {...a}"),
+        ("Object.defineProperty(a,k,d)", "void {...a}"),
+        ("Object.defineProperties(a,{p:d})", "Object.assign({},a)"),
+        ("Object.defineProperties(a,{[k]:d})", "const {...b}=a"),
+        ("Object.defineProperty(a,'p',d)", "JSON.stringify(a)"),
+        ("Object.defineProperties(a,{[k]:d})", "JSON.stringify({a})"),
+        ("Object.defineProperties(a,{p:d})", "globalThis.show(a)"),
+        (
+            "Object.defineProperties(a,{p:d})",
+            "globalThis.show(Object.create(a))",
+        ),
+    ] {
+        let source = format!(
+            r#"function visit(x){{}} function other(x){{}}
+function get(f){{const token=7;f(token)}}
+function run(k){{
+    const a={{}},d={{get:get.bind(null,other),enumerable:true}}
+    get(visit)
+    {install}
+    {read}
+}}
+run("p")"#
+        );
+        check_callback_arguments(
+            &source,
+            &[(
+                2,
+                &[
+                    "other Violation",
+                    "other flow",
+                    "visit Violation",
+                    "visit flow",
+                ],
+            )],
+        );
+    }
+}
+
+#[test]
 fn descriptor_getter_arguments_require_a_possible_read() {
     for key in ["[k]", "0"] {
         for (read, expected) in [
             ("", &[][..]),
+            ("Object.keys(a)", &[][..]),
+            ("JSON.stringify(Object.create(a))", &[][..]),
+            ("void {...{a}}", &[][..]),
+            ("Object.assign(a,{q:1})", &[][..]),
             ("get(other)", &["other Violation", "other flow"][..]),
             (
                 "const b=a;Array.from(b)",
