@@ -493,13 +493,20 @@ impl Lowerer<'_> {
         self.emit_store(base, "$array".into(), FlowVar::Open, StoreKind::Unindexed);
     }
 
-    /// An iterator can yield unknown values without changing the array's
-    /// numeric contents. Only iterator consumers need the extra alternative.
-    fn iteration_values(&mut self, base: FlowVar) -> FlowVar {
+    /// Arrays can supply indexed writes in addition to the element union.
+    /// A property written on a Map or Set does not add a collection entry.
+    fn iteration_elements(&mut self, base: FlowVar) -> FlowVar {
         let elements = self.load(base, "$elements".into());
         self.flows
             .intrinsic_roots
             .push((elements, Intrinsic::IterationSource(base)));
+        elements
+    }
+
+    /// An iterator can yield unknown values without changing the array's
+    /// numeric contents. Only iterator consumers need the extra alternative.
+    fn iteration_values(&mut self, base: FlowVar) -> FlowVar {
+        let elements = self.iteration_elements(base);
         let marker = self.load(base, "$array".into());
         self.join(elements, marker)
     }

@@ -803,7 +803,7 @@ impl Lowerer<'_> {
                 | Operation::IteratorEntries,
             ) => {
                 self.store(result, "$iterator".into(), FlowVar::Prim);
-                let values = self.indexed_values(receiver);
+                let values = self.iteration_elements(receiver);
                 if !matches!(method.operation, Some(Operation::IteratorEntries)) {
                     self.store(result, "$elements".into(), values);
                 }
@@ -840,7 +840,10 @@ impl Lowerer<'_> {
             Some(Operation::ArrayFrom) => {
                 // Array.from also accepts array-like objects. Their indexed
                 // getters and computed fields can supply mutation receivers.
-                let elements = self.indexed_values(arg(0));
+                let elements = self.load(arg(0), "$elements".into());
+                self.flows
+                    .intrinsic_roots
+                    .push((elements, Intrinsic::IndexedSource(arg(0))));
                 let marker = self.load(arg(0), "$array".into());
                 let elements = self.join(elements, marker);
                 let elements = if arguments.len() > 1 {
@@ -1255,14 +1258,6 @@ impl Lowerer<'_> {
             }
         }
         true
-    }
-
-    fn indexed_values(&mut self, receiver: FlowVar) -> FlowVar {
-        let values = self.load(receiver, "$elements".into());
-        self.flows
-            .intrinsic_roots
-            .push((values, Intrinsic::IndexedSource(receiver)));
-        values
     }
 
     fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) {

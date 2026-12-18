@@ -5303,15 +5303,30 @@ run(1)"#
         );
         check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
     }
-    check_callback_arguments(
-        r#"function guard(x){} function visit(x){} function other(x){}
-function run(i){
-    const jobs={[i]:other,*[Symbol.iterator](){yield visit}}
-    for(const f of jobs){const token=7;guard(token);f(token)}
 }
-run(0)"#,
-        &[(4, &["visit Covered", "visit flow"])],
-    );
+
+#[test]
+fn iterator_values_do_not_include_unrelated_collection_properties() {
+    for (collection, iterable) in [
+        ("{*[Symbol.iterator](){yield visit}}", "jobs"),
+        ("new Map([[0,visit]])", "jobs.values()"),
+        ("new Set([visit])", "jobs.values()"),
+        ("new Set([visit])", "jobs[Symbol.iterator]()"),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}} function other(x){{}}
+function run(i){{
+    const jobs={collection};jobs[i]=other
+    for(const f of {iterable}){{
+        const token=7;guard(token);f(token)
+    }}
+}}
+run(0)"#
+        );
+        // The unknown key can replace the iterator method itself. Check
+        // only calls through yielded values, separately from that lookup.
+        check_callback_arguments(&source, &[(5, &["visit Covered", "visit flow"])]);
+    }
 }
 
 #[test]
