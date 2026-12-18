@@ -748,6 +748,10 @@ impl FileProjection<'_, '_> {
             });
         }
 
+        for &(values, file, var) in &described.element_returns {
+            let dst = self.var(values, true);
+            self.capture(file, var, dst);
+        }
         for &var in &described.capture_sources {
             let src = self.var(var, false);
             self.pending
@@ -876,14 +880,7 @@ impl FileProjection<'_, '_> {
             let dst = self.var(call.result, true);
             for &input in captured {
                 match input {
-                    Capture::Variable(file, var) if file == self.file_index => {
-                        let src = self.var(var, false);
-                        self.push(ConstraintKind::CopyEdge { dst, src });
-                    }
-                    Capture::Variable(file, var) => {
-                        let key = self.next_row_key();
-                        self.pending.capture_reads.push(((file, var), dst, key));
-                    }
+                    Capture::Variable(file, var) => self.capture(file, var, dst),
                     Capture::Field(token, field) => {
                         let base = self.token_value(token);
                         self.push(ConstraintKind::FieldLoad {
@@ -940,7 +937,7 @@ impl FileProjection<'_, '_> {
             // validated model edge reaches the source call site's targets.
             let callsite = self.place(format!("platform#{}:{}#{index}", call.site.0, call.site.1));
             let callee = self.var(call.callee, false);
-            let receiver = call.receiver.map(|var| self.var(var, false));
+            let receiver = self.call_receiver(index, call, described);
             let (arguments, spread_from) = self.call_arguments(index, call, described);
             let result = self.var(call.result, true);
             self.push(ConstraintKind::CallConstraint {
@@ -957,7 +954,7 @@ impl FileProjection<'_, '_> {
             self.accessor_call(index, call, *base, getters);
         }
         let callee = self.var(call.callee, false);
-        let receiver = call.receiver.map(|receiver| self.var(receiver, false));
+        let receiver = self.call_receiver(index, call, described);
         let (mut arguments, spread_from) = self.call_arguments(index, call, described);
         let result = self.var(call.result, true);
         let named = described.named.get(&call.site).copied();
@@ -1085,6 +1082,34 @@ impl FileProjection<'_, '_> {
         }
     }
 
+    fn capture(&mut self, file: usize, var: FlowVar, dst: SemanticNodeId) {
+        if file == self.file_index || file == usize::MAX {
+            let src = self.var(var, false);
+            self.push(ConstraintKind::CopyEdge { dst, src });
+        } else {
+            let key = self.next_row_key();
+            self.pending.capture_reads.push(((file, var), dst, key));
+        }
+    }
+
+    fn call_receiver(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        described: &Described,
+    ) -> Option<SemanticNodeId> {
+        if let Some(inputs) = described.bound_inputs.get(&index)
+            && !inputs.receivers.is_empty()
+        {
+            let dst = self.place(format!("bound#{index}#receiver"));
+            for &(file, var) in &inputs.receivers {
+                self.capture(file, var, dst);
+            }
+            return Some(dst);
+        }
+        call.receiver.map(|var| self.var(var, false))
+    }
+
     /// Both ordinary and modeled invocations can call a bound function.
     fn call_arguments(
         &mut self,
@@ -1097,13 +1122,7 @@ impl FileProjection<'_, '_> {
             for (position, sources) in inputs.positions.iter().enumerate() {
                 let dst = self.place(format!("bound#{index}#{position}"));
                 for &(file, var) in sources {
-                    if file == self.file_index || file == usize::MAX {
-                        let src = self.var(var, false);
-                        self.push(ConstraintKind::CopyEdge { dst, src });
-                    } else {
-                        let key = self.next_row_key();
-                        self.pending.capture_reads.push(((file, var), dst, key));
-                    }
+                    self.capture(file, var, dst);
                 }
                 arguments.push(dst);
             }

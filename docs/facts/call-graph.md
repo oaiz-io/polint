@@ -487,13 +487,18 @@ For a package callback passed through bound forwarders, the model can
 skip two receivers and read up to two nested argument lists. Deeper
 wrappers can leave the callback unidentified. An indexed or computed getter on
 an argument list can supply a callback, including through a prototype.
-For `Array.from`, an indexed getter can expose an object to mutation.
+For `Array.from`, an indexed or computed getter can supply a callback
+or expose an object to mutation. The graph can include extra candidates
+when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify
 the function that took its place.
 
 When a bound local function passes through a hook or a property, the
 solver can recover the arguments captured by each successive `bind`.
-It places written arguments after the full prefix, including literals.
+It keeps the first bound receiver even through a later `call`, `apply`
+or `bind`. A constructor call uses the new instance instead. If both bound
+and unbound paths reach a call, their receivers can be combined.
+Written arguments follow the full prefix, including literals.
 A spread of unknown length leaves positions uncertain from the spread
 onward.
 If a chain of bindings branches or cycles, the solver keeps the values

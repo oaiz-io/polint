@@ -5054,6 +5054,136 @@ export function App(flag){
     }
 }
 
+fn check_callback_arguments(source: &str, expected: &[(u64, &[&str])]) {
+    let report = check_report(source, &[], HOOK_ARGUMENT_RULE);
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for &(line, messages) in expected {
+        let mut actual: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, messages, "line {line}: {rows:?}");
+    }
+}
+
+#[test]
+fn captured_callbacks_keep_the_first_bound_receiver() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function dispatch(){const token=5;guard(token);this.f(token)}
+function send(){const token=5;guard(token);this.f(token)}
+function outer(a,b,c,g){g.call({f:visit})}
+function relay(g){g.bind({f:other}).apply({f:other},[])}
+export function App(){
+    ({h:outer.bind(null,1,2,3,dispatch.bind({f:visit.bind(null,0)}))}).h()
+    relay(send.bind({f:visit}))
+}"#,
+        &[
+            (2, &["visit Unknown"]),
+            (3, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
+fn bound_receivers_cross_files_but_do_not_replace_constructed_instances() {
+    let report = check_report(
+        r#"import {make} from "./make";
+function guard(x){} function visit(x){} function other(x){}
+function dispatch(){const token=5;guard(token);this.f(token)}
+function Construct(){const token=5;guard(token);this.f(token)}
+export function App(){
+    const run=make(dispatch,visit);
+    run.call({f:other});
+    Construct.prototype.f=visit;
+    const Bound=Construct.bind({f:other});
+    new Bound();
+}"#,
+        &[(
+            "make.ts",
+            "export function make(fn,f){return fn.bind({f:f.bind(null,0)})}",
+        )],
+        HOOK_ARGUMENT_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    let mut messages: Vec<_> = rows
+        .iter()
+        .map(|d| {
+            (
+                d["range"]["start_line"].as_u64().unwrap(),
+                d["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    messages.sort_unstable();
+    assert_eq!(
+        messages,
+        [
+            (3, "visit Unknown"),
+            (4, "visit Covered"),
+            (4, "visit flow")
+        ]
+    );
+}
+
+#[test]
+fn array_from_keeps_indexed_getter_returns_and_their_bindings() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function dispatch(_,f){const token=5;guard(token);f(token)}
+function send(_,f){const token=5;guard(token);f(token)}
+function plain(_,f){const token=5;guard(token);f(token)}
+export function App(k){
+    Array.from({0:visit,get 1(){return visit.bind(null,0)},length:2},dispatch.bind(null,1))
+    Array.from(Object.create({0:visit,get [k](){return other},length:2}),send.bind(null,1))
+    Array.from({0:visit,get unrelated(){return other},length:1},plain.bind(null,1))
+}"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (
+                3,
+                &["other Covered", "other flow", "visit Covered", "visit flow"],
+            ),
+            (4, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
+fn successive_binds_displace_later_arguments_only_on_the_rebound_path() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function dispatch(_,f){const token=5;f(token)}
+function send(_,f){const token=5;f(token)}
+function mixed(_,f){const token=5;f(token)}
+export function App(flag){
+    const run=dispatch.bind(null,1).bind(null,visit);
+    const xs=[other,visit];
+    run(...xs);
+    xs.push(other);
+    run(...xs);
+    send.bind(null,1).bind(null,visit)(other);
+    const inner=mixed.bind(null,1);
+    (flag?inner:inner.bind(null,visit))(other);
+}"#,
+        &[
+            (2, &["visit Violation", "visit flow"]),
+            (3, &["visit Violation", "visit flow"]),
+            (
+                4,
+                &[
+                    "other Violation",
+                    "other flow",
+                    "visit Violation",
+                    "visit flow",
+                ],
+            ),
+        ],
+    );
+}
+
 #[test]
 fn captured_dispatchers_can_reveal_more_bound_calls() {
     let report = check_report(

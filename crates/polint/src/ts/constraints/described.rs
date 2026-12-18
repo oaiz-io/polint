@@ -88,12 +88,15 @@ pub(crate) struct ArgumentPaths {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct BoundInputs {
     open_from: Option<usize>,
+    pub(crate) receivers: BTreeSet<(usize, FlowVar)>,
     pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
     pub(crate) spread_from: Option<usize>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
+    /// Array-like consumers read the results of indexed accessors.
+    pub(crate) element_returns: BTreeSet<(FlowVar, usize, FlowVar)>,
     pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
     pub(crate) named: BTreeMap<FlowSpan, u8>,
     /// Local candidates of open calls on outside instances and named
@@ -606,6 +609,13 @@ struct Found {
 }
 
 #[derive(Clone)]
+struct LocalInputs {
+    receiver: Option<usize>,
+    arguments: Vec<usize>,
+    spread_from: Option<usize>,
+}
+
+#[derive(Clone)]
 struct Call {
     origin: (usize, usize),
     result: usize,
@@ -614,7 +624,7 @@ struct Call {
     spread_from: Option<usize>,
     /// Only local function parameters consume the recovered prefix.
     /// Intrinsic and package alternatives use their own argument mapping.
-    local_inputs: Option<Box<(Vec<usize>, Option<usize>)>>,
+    local_inputs: Option<Box<LocalInputs>>,
     /// The functions the call runs a copy of, each with its copy.
     copies: Vec<(Tok, Tok)>,
 }
@@ -687,6 +697,7 @@ struct Solve<'a> {
     numeric: Vec<bool>,
     getter: Vec<bool>,
     getter_slots: HashMap<Tok, Vec<usize>>,
+    indexed_getters: Vec<usize>,
     /// Skip optional alias and accessor lookups for plain receivers.
     dynamic_members: Vec<bool>,
     /// Getter slot key by the key a property read uses.
@@ -841,6 +852,7 @@ impl<'a> Solve<'a> {
             numeric: Vec::new(),
             getter: Vec::new(),
             getter_slots: HashMap::new(),
+            indexed_getters: Vec::new(),
             dynamic_members: Vec::new(),
             accessors: HashMap::new(),
             initial_indices: HashSet::new(),
@@ -963,6 +975,14 @@ impl<'a> Solve<'a> {
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
         self.getter.push(field.starts_with(super::GETTER_PREFIX));
+        if let Some(key) = field.strip_prefix(super::GETTER_PREFIX)
+            && (key == super::KEYED_MEMBER
+                || key
+                    .strip_prefix("exact:")
+                    .is_some_and(|index| index.parse::<usize>().is_ok()))
+        {
+            self.indexed_getters.push(id);
+        }
         self.numeric.push(
             field
                 .strip_prefix("exact:")
@@ -1425,6 +1445,7 @@ impl<'a> Solve<'a> {
             }
             for (&var, binding) in &flows.bound_values {
                 let result = self.var(file, var);
+                self.var(file, binding.receiver);
                 for &arg in &binding.prefix {
                     self.var(file, arg);
                 }
@@ -1746,15 +1767,14 @@ impl<'a> Solve<'a> {
         };
         let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
         let this = self.var(file as usize, FlowVar::This(span));
-        match call.receiver {
+        let local = call.local_inputs.as_deref();
+        match local.and_then(|inputs| inputs.receiver).or(call.receiver) {
             Some(receiver) => self.edge(receiver, this),
             None => self.add_unknown(this),
         }
-        let (arguments, spread_from) = call
-            .local_inputs
-            .as_deref()
-            .map_or((&call.arguments, call.spread_from), |(args, spread)| {
-                (args, *spread)
+        let (arguments, spread_from) = local
+            .map_or((&call.arguments, call.spread_from), |inputs| {
+                (&inputs.arguments, inputs.spread_from)
             });
         let bound = spread_from.unwrap_or(arguments.len());
         let rest = self
@@ -2639,11 +2659,14 @@ impl<'a> Solve<'a> {
         let mut sent = HashSet::new();
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
+        let before_elements = self.edges.len();
         for (list, dst) in applied {
+            self.link_list_getters(list, dst);
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
         }
+        let new_elements = self.edges.len() != before_elements;
         let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
         let writes = loop {
             let Some((node, kind)) = pending.pop() else {
@@ -3260,7 +3283,8 @@ impl<'a> Solve<'a> {
                 .or_default()
                 .insert((wrapper, prefix));
         }
-        let changed = (new_bound_link && !self.boundary.is_empty())
+        let changed = new_elements
+            || (new_bound_link && !self.boundary.is_empty())
             || self.edges.len() != before
             || self.indirect_reads.len() != reads_before
             || self.accessor_effects.len() != effects_before;

@@ -1336,8 +1336,8 @@ impl Lowerer<'_> {
 
     fn apply_elements(&mut self, list: FlowVar) -> FlowVar {
         let values = self.load(list, "$elements".into());
-        // The element union lacks computed properties and getters. Retain
-        // their possible effects without naming them as actual arguments.
+        // The element union lacks indexed getter results. Resolve them
+        // together with the possible effects of computed properties.
         self.flows
             .intrinsic_roots
             .push((values, Intrinsic::ApplySource(list)));
@@ -1466,10 +1466,27 @@ impl Lowerer<'_> {
         if applies && let Some(returned) = self.reflect_apply(site, arguments) {
             self.copy(result, returned);
         }
-        let bound = sources
+        if !sources
             .iter()
-            .filter_map(|var| self.flows.bound_values.get(var).cloned())
-            .collect::<Vec<_>>();
+            .any(|var| self.flows.bound_values.contains_key(var))
+        {
+            return;
+        }
+        // Each path invokes only its outermost wrapper. Invoking an inner
+        // bind separately would drop later captures and shift the arguments.
+        let mut bound = Vec::new();
+        let mut pending = vec![callee];
+        let mut seen = BTreeSet::new();
+        while let Some(var) = pending.pop() {
+            if !seen.insert(var) {
+                continue;
+            }
+            if let Some(binding) = self.flows.bound_values.get(&var) {
+                bound.push(binding.clone());
+            } else if let Some(inputs) = self.copy_sources.get(&var) {
+                pending.extend(inputs);
+            }
+        }
         for binding in bound {
             let count = binding.prefix.len();
             let mut args = binding.prefix;

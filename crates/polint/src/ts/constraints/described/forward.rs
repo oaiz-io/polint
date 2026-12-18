@@ -130,6 +130,46 @@ impl Call {
 }
 
 impl Solve<'_> {
+    /// Keep the actual return links so a getter returning a bound function
+    /// preserves both its target and its captured arguments. Mutation-only
+    /// aliases and unrelated named getters cannot supply argument values.
+    pub(super) fn link_list_getters(&mut self, list: usize, dst: usize) {
+        if self.indexed_getters.is_empty() {
+            return;
+        }
+        let mut pending = vec![list];
+        let mut visited = HashSet::new();
+        let mut results = Vec::new();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                if self.getter_slots.contains_key(&token) {
+                    for &field in &self.indexed_getters {
+                        if let Some(&slot) = self.slots.get(&(token, field)) {
+                            results.extend(self.getter_results(slot));
+                        }
+                    }
+                }
+                for link in [self.proto, self.copied, self.snapshot] {
+                    pending.extend(self.slots.get(&(token, link)));
+                }
+            }
+        }
+        let (file, values) = self.vars[dst].expect("element load");
+        for src in results {
+            let (origin, var) = self.vars[src].expect("getter return");
+            self.edge(src, dst);
+            self.descriptions[file]
+                .element_returns
+                .insert((values, origin, var));
+            if file != origin {
+                self.descriptions[origin].capture_sources.insert(var);
+            }
+        }
+    }
+
     /// CreateListFromArrayLike uses ordinary property reads. Indexed
     /// values may come from a getter or an inherited property.
     pub(super) fn list_sources(
