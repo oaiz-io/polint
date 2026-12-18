@@ -517,6 +517,7 @@ pub(crate) struct SnapshotHeader {
 #[derive(Default)]
 pub(crate) struct SnapshotData {
     pub(crate) files: Vec<SourceFile>,
+    pub(crate) has_source_text: bool,
     pub(crate) path_contexts: Option<PathContextIndex>,
     pub(crate) changeset: Option<ReviewChangeset>,
     pub(crate) packages: Vec<PackageFact>,
@@ -876,7 +877,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
 
     let mut pos = count_end;
     let mut files_meta_bytes: Option<&[u8]> = None;
-    let mut source_blob_bytes: &[u8] = &[];
+    let mut source_blob_bytes: Option<&[u8]> = None;
     // Each section takes at least its 9-byte header, so the input bounds how
     // many a well-formed snapshot can hold; a corrupt count reserves no more.
     let mut other_sections: Vec<(u8, &[u8])> =
@@ -906,7 +907,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
         pos = payload_end;
         match sec_id {
             SEC_FILES_META => files_meta_bytes = Some(slice),
-            SEC_SOURCE_BLOB => source_blob_bytes = slice,
+            SEC_SOURCE_BLOB => source_blob_bytes = Some(slice),
             _ => other_sections.push((sec_id, slice)),
         }
     }
@@ -1070,7 +1071,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
         None
     };
 
-    let files = hydrate_snapshot_files(
+    let (files, has_source_text) = hydrate_snapshot_files(
         decoded_metas,
         source_blob_bytes,
         header.has_source_text,
@@ -1079,6 +1080,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
 
     let mut data = SnapshotData {
         files,
+        has_source_text,
         ..SnapshotData::default()
     };
     for result in decoded_iter {
@@ -1143,31 +1145,59 @@ fn hydrate_one_snapshot_file(
 }
 
 #[cfg(not(feature = "engine"))]
+fn hydrate_placeholder_files(metas: Vec<SnapshotFileMeta>) -> Vec<SourceFile> {
+    let empty: Arc<str> = Arc::from("");
+    metas
+        .into_iter()
+        .map(|meta| {
+            SourceFile::new_thin(
+                meta.id,
+                meta.path,
+                meta.relative_path,
+                meta.language,
+                Arc::clone(&empty),
+                meta.content_hash,
+            )
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "engine"))]
 fn hydrate_snapshot_files(
     metas: Option<Vec<SnapshotFileMeta>>,
-    source_blob: &[u8],
+    source_blob: Option<&[u8]>,
     has_source_text: bool,
     max_workers: usize,
-) -> Result<Vec<SourceFile>> {
+) -> Result<(Vec<SourceFile>, bool)> {
     let Some(metas) = metas else {
-        return Ok(Vec::new());
+        if has_source_text
+            && let Some(blob) = source_blob
+            && !blob.is_empty()
+        {
+            bail!("snapshot source blob length mismatch");
+        }
+        return Ok((Vec::new(), has_source_text));
     };
     if !has_source_text {
-        let empty: Arc<str> = Arc::from("");
-        return Ok(metas
-            .into_iter()
-            .map(|meta| {
-                SourceFile::new_thin(
-                    meta.id,
-                    meta.path,
-                    meta.relative_path,
-                    meta.language,
-                    Arc::clone(&empty),
-                    meta.content_hash,
-                )
-            })
-            .collect());
+        return Ok((hydrate_placeholder_files(metas), false));
     }
+    if metas.is_empty() {
+        if let Some(blob) = source_blob
+            && !blob.is_empty()
+        {
+            bail!("snapshot source blob length mismatch");
+        }
+        return Ok((Vec::new(), true));
+    }
+    let Some(source_blob) = source_blob else {
+        if metas.iter().any(|meta| meta.source_len > 0) {
+            bail!("snapshot source blob truncated");
+        }
+        // Source blob section was omitted even though file metadata is present:
+        // keep placeholder entries for file-path lookup, but mark source text
+        // unavailable so omitted text is never mistaken for an empty file.
+        return Ok((hydrate_placeholder_files(metas), false));
+    };
 
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(metas.len());
     let mut offset = 0usize;
@@ -1184,21 +1214,18 @@ fn hydrate_snapshot_files(
         bail!("snapshot source blob length mismatch");
     }
 
-    if metas.is_empty() {
-        return Ok(Vec::new());
-    }
-
     const PARALLEL_HYDRATE_MIN_FILES: usize = 32;
     const PARALLEL_HYDRATE_MIN_BYTES: usize = 64 * 1024;
     if max_workers <= 1
         || metas.len() < PARALLEL_HYDRATE_MIN_FILES
         || source_blob.len() < PARALLEL_HYDRATE_MIN_BYTES
     {
-        return metas
+        let files = metas
             .into_iter()
             .zip(ranges)
             .map(|(meta, range)| hydrate_one_snapshot_file(meta, range, source_blob))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((files, true));
     }
 
     const FILE_WEIGHT_OVERHEAD: usize = 256;
@@ -1267,7 +1294,7 @@ fn hydrate_snapshot_files(
     for chunk in chunk_results {
         files.extend(chunk?);
     }
-    Ok(files)
+    Ok((files, true))
 }
 
 /// Which fact families need to be materialized in a [`SnapshotRequest`] for a
@@ -1325,7 +1352,12 @@ impl SnapshotFactSelection {
             for demand in fact_demands_for_capabilities_and_views(*capabilities, fact_views) {
                 match demand {
                     FactDemand::SourceFiles => selection.source_text = true,
-                    FactDemand::ChangedFiles => selection.changeset = true,
+                    FactDemand::ChangedFiles => {
+                        selection.changeset = true;
+                        // `ChangedFiles::source()` and `ChangedFileRef::source()` borrow
+                        // eligible changed-file text from the snapshot's source table.
+                        selection.source_text = true;
+                    }
                     FactDemand::Packages => selection.packages = true,
                     FactDemand::GoTypeDecls => selection.go_type_decls = true,
                     FactDemand::GoTests => selection.tests = true,
@@ -2650,6 +2682,102 @@ mod snapshot_decode_tests {
             assert!(data.packages.is_empty());
         }
     }
+
+    #[test]
+    fn omitted_source_text_is_never_mistaken_for_empty_file_in_thin_db() {
+        use super::SEC_CHANGESET;
+        use crate::core::{AnalysisDb, ChangeStatus, ChangedFile, ReviewChangeset};
+        use crate::sdk::facts::{ChangedFiles, FactView, SourceFiles};
+
+        let changeset = ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "a.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "empty.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![],
+                },
+            ],
+        };
+        let changeset_bytes =
+            crate::bin_codec::fast_to_vec_with_capacity(&changeset, 256).expect("changeset");
+
+        // Case 1: older engine omits source text (`has_source_text = false`).
+        let omitted_layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(false),
+            sections: vec![
+                (SEC_FILES_META, files_meta(false)),
+                (SEC_CHANGESET, changeset_bytes.clone()),
+            ],
+        };
+        let (header, data) =
+            decode_snapshot_bytes(&snapshot_layout::build(&omitted_layout), |_| {})
+                .expect("decode omitted");
+        assert!(!data.has_source_text);
+        let db = AnalysisDb::from_snapshot_parts(&header, data, None);
+        let changes = ChangedFiles::build(&db);
+        assert_eq!(changes.source("a.ts"), None);
+        for entry in changes.iter() {
+            assert_eq!(entry.source(), None);
+        }
+
+        // Case 2: empty file with `has_source_text = true` and empty `SEC_SOURCE_BLOB` yields `Some("")`.
+        let empty_meta = vec![FileMeta {
+            id: FileId::from_raw(0),
+            path: "/repo/empty.ts".into(),
+            relative_path: "empty.ts".to_string(),
+            language: Language::TypeScript,
+            content_hash: "empty-hash".to_string(),
+            source_len: 0,
+        }];
+        let empty_meta_bytes =
+            crate::bin_codec::fast_to_vec_with_capacity(&empty_meta, 256).expect("empty meta");
+        let present_empty_layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: vec![
+                (SEC_FILES_META, empty_meta_bytes.clone()),
+                (SEC_CHANGESET, changeset_bytes.clone()),
+                (SEC_SOURCE_BLOB, Vec::new()),
+            ],
+        };
+        let (header, data) =
+            decode_snapshot_bytes(&snapshot_layout::build(&present_empty_layout), |_| {})
+                .expect("decode empty");
+        assert!(data.has_source_text);
+        let db = AnalysisDb::from_snapshot_parts(&header, data, None);
+        let changes = ChangedFiles::build(&db);
+        assert_eq!(changes.source("empty.ts"), Some(""));
+        assert_eq!(
+            SourceFiles::build(&db)
+                .by_path("empty.ts")
+                .map(|file| file.source.as_ref()),
+            Some("")
+        );
+
+        // Case 3: `has_source_text = true` with zero lengths but omitted `SEC_SOURCE_BLOB`
+        // must still report source text unavailable (`None`).
+        let missing_blob_layout = Layout {
+            version: SNAPSHOT_PROTOCOL_VERSION,
+            header: header_bytes(true),
+            sections: vec![
+                (SEC_FILES_META, empty_meta_bytes),
+                (SEC_CHANGESET, changeset_bytes),
+            ],
+        };
+        let (header, data) =
+            decode_snapshot_bytes(&snapshot_layout::build(&missing_blob_layout), |_| {})
+                .expect("decode missing blob");
+        assert!(!data.has_source_text);
+        let db = AnalysisDb::from_snapshot_parts(&header, data, None);
+        let changes = ChangedFiles::build(&db);
+        assert_eq!(changes.source("empty.ts"), None);
+    }
 }
 
 #[cfg(test)]
@@ -2720,7 +2848,7 @@ mod host_environment_tests {
             &[("ChangedFiles", "changeset")],
         );
         assert!(changed_only.changeset);
-        assert!(!changed_only.source_text);
+        assert!(changed_only.source_text);
         assert!(!changed_only.packages);
         assert!(!changed_only.functions);
 

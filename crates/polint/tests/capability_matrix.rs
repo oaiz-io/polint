@@ -1073,10 +1073,18 @@ const LANGUAGES: [Language; 5] = [
 
 #[polint::rule(id = "parity/SourceFiles", description = "SourceFiles parity", severity = "info")]
 fn source_files(ctx: &mut RuleCtx<'_>, files: SourceFiles<'_>) -> RuleResult {
+    let by_path_hits: Vec<Option<String>> = files
+        .iter()
+        .map(|file| files.by_path(&file.relative_path).map(file_key))
+        .chain(std::iter::once(
+            files.by_path("no/such/file.ts").map(file_key),
+        ))
+        .collect();
     report(ctx, "SourceFiles", vec![
         ("all", digest(files.all().iter().map(file_key))),
         ("iter", digest(files.iter().map(file_key))),
         ("get", digest(file_ids().map(|id| files.get(id).map(file_key)))),
+        ("by_path", digest(by_path_hits)),
         ("language", digest(file_ids().map(|id| files.language(id)))),
         ("path_for", digest(file_ids().map(|id| files.path_for(id)))),
     ]);
@@ -1574,8 +1582,10 @@ fn changed_files(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult
     let rendered: Vec<String> = changes
         .iter()
         .map(|change| {
+            let copied: polint::sdk::facts::ChangedFileRef<'_> = change;
+            assert_eq!(copied.source(), changes.source(copied.path()));
             format!(
-                "{}|{:?}|{:?}|{}|{}|{}|{}|{}",
+                "{}|{:?}|{:?}|{}|{}|{}|{}|{}|{:?}",
                 change.path(),
                 change.status(),
                 change.lines(),
@@ -1583,7 +1593,8 @@ fn changed_files(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult
                 change.is_added(),
                 change.is_modified(),
                 change.is_deleted(),
-                change.is_renamed()
+                change.is_renamed(),
+                change.source(),
             )
         })
         .collect();
@@ -1595,7 +1606,9 @@ fn changed_files(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult
             .with_evidence("is_empty", changes.is_empty().to_string())
             .with_evidence("contains_path", changes.contains_path(first.path()).to_string())
             .with_evidence("matches_glob", changes.matches_glob("**/*.ts").to_string())
-            .with_evidence("lines_for", format!("{:?}", changes.lines_for(first.path()))),
+            .with_evidence("lines_for", format!("{:?}", changes.lines_for(first.path())))
+            .with_evidence("source", format!("{:?}", changes.source(first.path())))
+            .with_evidence("source_miss", format!("{:?}", changes.source("no/such/file.go"))),
     );
     Ok(())
 }
@@ -2249,6 +2262,7 @@ fn demand_review_changed_only(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) 
     let Some(first) = changes.iter().next() else {
         return Ok(());
     };
+    assert_eq!(first.source(), changes.source(first.path()));
     let line = first.lines().first().map(|(start, _)| *start).unwrap_or(1).max(1);
     ctx.report(
         Diagnostic::info(
@@ -2257,7 +2271,8 @@ fn demand_review_changed_only(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) 
             DiagnosticRange::point(line, 1),
             "review changed probe",
         )
-        .with_evidence("changed_count", changes.iter().count().to_string()),
+        .with_evidence("changed_count", changes.iter().count().to_string())
+        .with_evidence("source_len", first.source().map(|s| s.len()).unwrap_or(usize::MAX).to_string()),
     );
     Ok(())
 }

@@ -1,17 +1,20 @@
 use crate::config::{DiscoveryScope, LoadedConfig};
-use crate::core::{AnalysisDb, Language};
+use crate::core::{AnalysisDb, ChangeStatus, Language, ReviewChangeset};
 use crate::diagnostics::{Diagnostic, TextRange, fingerprint};
 use crate::path_context::PathContextIndex;
 use crate::repo_fs::{self, RepoFileReadError};
 use anyhow::{Result, anyhow};
 use globset::GlobSet;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{
     DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -739,6 +742,608 @@ pub(crate) fn load_analysis_files_scoped_with_deferred_metadata(
     let (db, _, diagnostics) =
         load_analysis_files_with_timings_scoped(config, scope, defer_metadata)?;
     Ok((db, diagnostics))
+}
+
+/// Result of attempting the zero-discovery changed-only source load for
+/// eligible `ChangedFiles`-only `polint review` runs.
+pub(crate) enum ChangedOnlyLoadResult {
+    Loaded {
+        db: Box<AnalysisDb>,
+        diagnostics: Vec<Diagnostic>,
+        #[cfg(test)]
+        stats: ChangedOnlyLoadStats,
+    },
+    /// Ignore rules or repository root state could not be proved equivalent to
+    /// full discovery without walking; fall back to ordinary full discovery.
+    FallbackToFullDiscovery,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChangedOnlyLoadStats {
+    pub(crate) candidate_paths: usize,
+    pub(crate) validated_paths: usize,
+    pub(crate) source_reads: usize,
+}
+
+/// Validates and loads only eligible non-deleted changed files from `changeset`
+/// without walking the repository.
+///
+/// Honors the exact same language extension, workspace include/exclude, rule
+/// scope, regular-file, symlink-escape, ancestor `.ignore`/`.gitignore`/
+/// `.git/info/exclude`/global ignore, UTF-8, and file-size rules as full
+/// discovery. Returns [`ChangedOnlyLoadResult::FallbackToFullDiscovery`] on any
+/// ambiguous ignore file or root/directory metadata error so callers fall back
+/// cleanly to full discovery.
+pub(crate) fn load_changed_analysis_files_scoped_with_deferred_metadata(
+    config: &LoadedConfig,
+    changeset: &ReviewChangeset,
+    scope: Option<&DiscoveryScope>,
+    defer_metadata: bool,
+) -> Result<ChangedOnlyLoadResult> {
+    load_changed_analysis_files_with_jobs(
+        config,
+        changeset,
+        scope,
+        defer_metadata,
+        crate::jobs::resolved_job_count(),
+    )
+}
+
+fn load_changed_analysis_files_with_jobs(
+    config: &LoadedConfig,
+    changeset: &ReviewChangeset,
+    scope: Option<&DiscoveryScope>,
+    defer_metadata: bool,
+    jobs: usize,
+) -> Result<ChangedOnlyLoadResult> {
+    let t0 = Instant::now();
+    let include = config.include_set()?;
+    let exclude = config.exclude_set()?;
+    let mut dot_slash_scratch = String::new();
+    let mut candidates = BTreeSet::<&str>::new();
+
+    for entry in &changeset.files {
+        if entry.status == ChangeStatus::Deleted {
+            continue;
+        }
+        let relative_path = entry.path.as_str();
+        if !is_strict_repo_relative_path(relative_path) {
+            continue;
+        }
+        if Language::from_path(Path::new(relative_path)) == Language::Unknown {
+            continue;
+        }
+        if !should_include_relative_path_with_scratch(
+            &include,
+            &exclude,
+            relative_path,
+            &mut dot_slash_scratch,
+        ) {
+            continue;
+        }
+        if let Some(scope) = scope
+            && !matches_any_with_scratch(&scope.glob_set, relative_path, &mut dot_slash_scratch)
+        {
+            continue;
+        }
+        candidates.insert(relative_path);
+    }
+
+    let candidate_paths = candidates.len();
+    if candidates.is_empty() {
+        let mut db = AnalysisDb::new();
+        if defer_metadata {
+            db.defer_syntax_fact_metadata();
+        }
+        tracing::debug!(
+            target: "polint::fs",
+            changed_only = true,
+            candidate_paths = 0usize,
+            validated_paths = 0usize,
+            loaded_files = 0usize,
+            read_bytes = 0usize,
+            elapsed_us = t0.elapsed().as_micros() as u64,
+            "changed-only source load complete"
+        );
+        return Ok(ChangedOnlyLoadResult::Loaded {
+            db: Box::new(db),
+            diagnostics: Vec::new(),
+            #[cfg(test)]
+            stats: ChangedOnlyLoadStats::default(),
+        });
+    }
+
+    let Ok(canonical_root) = config.root.canonicalize() else {
+        return Ok(ChangedOnlyLoadResult::FallbackToFullDiscovery);
+    };
+    let Some(mut ignore_eval) =
+        ChangedPathIgnoreEvaluator::new(&canonical_root, config.respect_gitignore)
+    else {
+        return Ok(ChangedOnlyLoadResult::FallbackToFullDiscovery);
+    };
+
+    let mut validated = Vec::with_capacity(candidates.len());
+    for relative_path in candidates {
+        match validate_changed_regular_file(
+            &config.root,
+            &canonical_root,
+            relative_path,
+            &mut ignore_eval,
+        ) {
+            ChangedPathValidation::Eligible(file) => validated.push(file),
+            ChangedPathValidation::Skip => {}
+            ChangedPathValidation::Fallback => {
+                return Ok(ChangedOnlyLoadResult::FallbackToFullDiscovery);
+            }
+        }
+    }
+
+    let validated_paths = validated.len();
+    if validated.is_empty() {
+        let mut db = AnalysisDb::new();
+        if defer_metadata {
+            db.defer_syntax_fact_metadata();
+        }
+        tracing::debug!(
+            target: "polint::fs",
+            changed_only = true,
+            candidate_paths,
+            validated_paths = 0usize,
+            loaded_files = 0usize,
+            read_bytes = 0usize,
+            elapsed_us = t0.elapsed().as_micros() as u64,
+            "changed-only source load complete"
+        );
+        return Ok(ChangedOnlyLoadResult::Loaded {
+            db: Box::new(db),
+            diagnostics: Vec::new(),
+            #[cfg(test)]
+            stats: ChangedOnlyLoadStats {
+                candidate_paths,
+                validated_paths: 0,
+                source_reads: 0,
+            },
+        });
+    }
+
+    let t1 = Instant::now();
+    let outcomes = if validated.len() == 1 || jobs <= 1 {
+        validated
+            .into_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        validated
+            .into_par_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    };
+    let read_us = t1.elapsed().as_micros() as u64;
+
+    let mut db = AnalysisDb::new();
+    if defer_metadata {
+        db.defer_syntax_fact_metadata();
+    }
+    db.reserve_files(outcomes.len());
+    let mut diagnostics = Vec::new();
+    let mut read_bytes = 0usize;
+    for outcome in outcomes {
+        match outcome {
+            SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            } => {
+                read_bytes += source.len();
+                db.add_source_file(
+                    file.path,
+                    file.relative_path,
+                    language,
+                    source,
+                    content_hash,
+                );
+            }
+            SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
+        }
+    }
+
+    tracing::debug!(
+        target: "polint::fs",
+        changed_only = true,
+        candidate_paths,
+        validated_paths,
+        loaded_files = db.files().len(),
+        read_bytes,
+        read_us,
+        elapsed_us = t0.elapsed().as_micros() as u64,
+        "changed-only source load complete"
+    );
+
+    Ok(ChangedOnlyLoadResult::Loaded {
+        db: Box::new(db),
+        diagnostics,
+        #[cfg(test)]
+        stats: ChangedOnlyLoadStats {
+            candidate_paths,
+            validated_paths,
+            source_reads: validated_paths,
+        },
+    })
+}
+
+struct ValidatedChangedFile {
+    file: DiscoveredFile,
+    read_path: PathBuf,
+}
+
+enum ChangedPathValidation {
+    Eligible(ValidatedChangedFile),
+    Skip,
+    Fallback,
+}
+
+fn is_strict_repo_relative_path(relative_path: &str) -> bool {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.ends_with('/')
+        || relative_path.contains('\\')
+        || relative_path.contains('\0')
+    {
+        return false;
+    }
+    for segment in relative_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    let mut saw_normal = false;
+    for component in Path::new(relative_path).components() {
+        match component {
+            Component::Normal(_) => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+struct DirIgnoreMatchers {
+    ignore: Gitignore,
+    gitignore: Gitignore,
+    git_exclude: Gitignore,
+}
+
+struct ChangedPathIgnoreEvaluator {
+    respect_gitignore: bool,
+    abs_parents: Vec<PathBuf>,
+    dir_cache: HashMap<PathBuf, DirIgnoreMatchers>,
+    git_global: Gitignore,
+}
+
+impl ChangedPathIgnoreEvaluator {
+    fn new(canonical_root: &Path, respect_gitignore: bool) -> Option<Self> {
+        let git_global = match std::env::current_dir() {
+            Ok(cwd) => {
+                let (gi, err) = GitignoreBuilder::new(cwd).build_global();
+                if err.is_some() {
+                    return None;
+                }
+                gi
+            }
+            Err(_) => Gitignore::empty(),
+        };
+
+        let mut abs_parents = Vec::new();
+        if respect_gitignore {
+            let mut current = canonical_root.parent();
+            while let Some(parent) = current {
+                abs_parents.push(parent.to_path_buf());
+                current = parent.parent();
+            }
+        }
+
+        let mut evaluator = Self {
+            respect_gitignore,
+            abs_parents,
+            dir_cache: HashMap::new(),
+            git_global,
+        };
+        if respect_gitignore {
+            // Preload outer ancestor ignore files once so any unreadable or
+            // malformed ignore file triggers full-discovery fallback immediately.
+            let parents: Vec<PathBuf> = evaluator.abs_parents.clone();
+            for parent in parents {
+                evaluator.ensure_dir_loaded(&parent, false)?;
+            }
+            evaluator.ensure_dir_loaded(canonical_root, true)?;
+        }
+        Some(evaluator)
+    }
+
+    fn ensure_dir_loaded(&mut self, dir: &Path, reject_symlink_ignore_files: bool) -> Option<()> {
+        if !self.respect_gitignore || self.dir_cache.contains_key(dir) {
+            return Some(());
+        }
+        let matchers = load_dir_ignore_matchers(dir, reject_symlink_ignore_files)?;
+        self.dir_cache.insert(dir.to_path_buf(), matchers);
+        Some(())
+    }
+
+    /// Evaluates ignore precedence identically to `WalkBuilder`:
+    /// `.ignore` > `.gitignore` > `.git/info/exclude` > global gitignore,
+    /// searching each layer from the innermost directory outward through
+    /// `canonical_root` and parent directories above `canonical_root`.
+    fn is_ignored(
+        &mut self,
+        ancestors_outer_to_inner: &[PathBuf],
+        canonical_candidate: &Path,
+        logical_candidate: &Path,
+        is_dir: bool,
+    ) -> Option<bool> {
+        let mut m_ignore = ignore::Match::None;
+        let mut m_gi = ignore::Match::None;
+        let mut m_gi_exclude = ignore::Match::None;
+
+        if self.respect_gitignore {
+            for dir in ancestors_outer_to_inner.iter().rev() {
+                self.ensure_dir_loaded(dir, true)?;
+            }
+            for dir in ancestors_outer_to_inner
+                .iter()
+                .rev()
+                .chain(self.abs_parents.iter())
+            {
+                let Some(matchers) = self.dir_cache.get(dir) else {
+                    continue;
+                };
+                if m_ignore.is_none() {
+                    m_ignore = matchers.ignore.matched(canonical_candidate, is_dir);
+                }
+                if m_gi.is_none() {
+                    m_gi = matchers.gitignore.matched(canonical_candidate, is_dir);
+                }
+                if m_gi_exclude.is_none() {
+                    m_gi_exclude = matchers.git_exclude.matched(canonical_candidate, is_dir);
+                }
+            }
+        }
+
+        let m_global = self.git_global.matched(logical_candidate, is_dir);
+        let matched = m_ignore.or(m_gi).or(m_gi_exclude).or(m_global);
+        Some(matched.is_ignore())
+    }
+}
+
+fn load_dir_ignore_matchers(
+    dir: &Path,
+    reject_symlink_ignore_files: bool,
+) -> Option<DirIgnoreMatchers> {
+    let ignore = load_single_ignore_file(dir, &dir.join(".ignore"), reject_symlink_ignore_files)?;
+    let gitignore =
+        load_single_ignore_file(dir, &dir.join(".gitignore"), reject_symlink_ignore_files)?;
+    let git_exclude = load_git_exclude_matcher(dir, reject_symlink_ignore_files)?;
+    Some(DirIgnoreMatchers {
+        ignore,
+        gitignore,
+        git_exclude,
+    })
+}
+
+fn load_git_exclude_matcher(dir: &Path, reject_symlink_ignore_files: bool) -> Option<Gitignore> {
+    let dot_git = dir.join(".git");
+    let metadata = match fs::symlink_metadata(&dot_git) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(Gitignore::empty());
+        }
+        Err(_) => return None,
+    };
+    if metadata.file_type().is_symlink() {
+        return if reject_symlink_ignore_files {
+            None
+        } else {
+            Some(Gitignore::empty())
+        };
+    }
+    if metadata.is_dir() {
+        return load_single_ignore_file(
+            dir,
+            &dot_git.join("info").join("exclude"),
+            reject_symlink_ignore_files,
+        );
+    }
+    if !metadata.is_file() {
+        return Some(Gitignore::empty());
+    }
+    // Mirror `ignore::WalkBuilder`'s worktree common-dir lookup when `.git` is
+    // a regular file (`gitdir: ...`) containing a `commondir` pointer.
+    let dot_git_contents = fs::read_to_string(&dot_git).ok()?;
+    let Some(first_line) = dot_git_contents.lines().next() else {
+        return Some(Gitignore::empty());
+    };
+    let Some(gitdir_raw) = first_line.strip_prefix("gitdir: ") else {
+        return Some(Gitignore::empty());
+    };
+    let real_git_dir = PathBuf::from(gitdir_raw);
+    let commondir_path = real_git_dir.join("commondir");
+    let Ok(commondir_contents) = fs::read_to_string(&commondir_path) else {
+        return Some(Gitignore::empty());
+    };
+    let Some(commondir_line) = commondir_contents.lines().next() else {
+        return Some(Gitignore::empty());
+    };
+    let commondir_abs = if commondir_line.starts_with('.') {
+        real_git_dir.join(commondir_line)
+    } else {
+        PathBuf::from(commondir_line)
+    };
+    load_single_ignore_file(dir, &commondir_abs.join("info").join("exclude"), false)
+}
+
+fn load_single_ignore_file(
+    base_dir: &Path,
+    file_path: &Path,
+    reject_symlink: bool,
+) -> Option<Gitignore> {
+    if reject_symlink {
+        match fs::symlink_metadata(file_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return None;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(Gitignore::empty());
+            }
+            Err(_) => return None,
+        }
+    } else {
+        match fs::metadata(file_path) {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    return Some(Gitignore::empty());
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(Gitignore::empty());
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut builder = GitignoreBuilder::new(base_dir);
+    if builder.add(file_path).is_some() {
+        return None;
+    }
+    builder.build().ok()
+}
+
+fn validate_changed_regular_file(
+    logical_root: &Path,
+    canonical_root: &Path,
+    relative_path: &str,
+    ignore_eval: &mut ChangedPathIgnoreEvaluator,
+) -> ChangedPathValidation {
+    let segments: Vec<&str> = relative_path.split('/').collect();
+    let Some((file_segment, dir_segments)) = segments.split_last() else {
+        return ChangedPathValidation::Skip;
+    };
+
+    let mut current_canonical = canonical_root.to_path_buf();
+    let mut current_logical = logical_root.to_path_buf();
+    let mut ancestors = Vec::with_capacity(dir_segments.len() + 1);
+    ancestors.push(canonical_root.to_path_buf());
+
+    for segment in dir_segments {
+        current_canonical.push(segment);
+        current_logical.push(segment);
+        match fs::symlink_metadata(&current_canonical) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return ChangedPathValidation::Skip;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return ChangedPathValidation::Skip;
+            }
+            Err(_) => return ChangedPathValidation::Fallback,
+        }
+        let Some(ignored) =
+            ignore_eval.is_ignored(&ancestors, &current_canonical, &current_logical, true)
+        else {
+            return ChangedPathValidation::Fallback;
+        };
+        if ignored {
+            return ChangedPathValidation::Skip;
+        }
+        ancestors.push(current_canonical.clone());
+    }
+
+    current_canonical.push(file_segment);
+    current_logical.push(file_segment);
+    match fs::symlink_metadata(&current_canonical) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return ChangedPathValidation::Skip;
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return ChangedPathValidation::Skip;
+        }
+        Err(_) => return ChangedPathValidation::Fallback,
+    }
+
+    let Ok(resolved) = current_canonical.canonicalize() else {
+        return ChangedPathValidation::Fallback;
+    };
+    if !resolved.starts_with(canonical_root) {
+        return ChangedPathValidation::Skip;
+    }
+
+    let Some(ignored) =
+        ignore_eval.is_ignored(&ancestors, &current_canonical, &current_logical, false)
+    else {
+        return ChangedPathValidation::Fallback;
+    };
+    if ignored {
+        return ChangedPathValidation::Skip;
+    }
+
+    ChangedPathValidation::Eligible(ValidatedChangedFile {
+        file: DiscoveredFile {
+            path: current_logical,
+            relative_path: relative_path.to_string(),
+        },
+        read_path: resolved,
+    })
+}
+
+fn read_validated_changed_source(entry: ValidatedChangedFile) -> Result<SourceReadOutcome> {
+    match repo_fs::read_file_to_string_with_limit(&entry.read_path, SOURCE_FILE_MAX_BYTES) {
+        Ok(source) => {
+            let language = Language::from_path(&entry.file.path);
+            let content_hash = fingerprint(&[&source]);
+            let source: Arc<str> = Arc::from(source);
+            Ok(SourceReadOutcome::Loaded {
+                file: entry.file,
+                language,
+                source,
+                content_hash,
+            })
+        }
+        Err(RepoFileReadError::TooLarge { max_bytes }) => Ok(SourceReadOutcome::Skipped(Box::new(
+            oversized_source_diagnostic(&entry.file.relative_path, max_bytes),
+        ))),
+        Err(error) => Err(anyhow!(
+            "failed to read {}: {error}",
+            entry.file.path.display()
+        )),
+    }
 }
 
 /// Same as in-module `load_analysis_files`, plus per-subphase timings (for profiling).
@@ -2111,6 +2716,356 @@ severity = "warn"
                     .collect::<Vec<_>>(),
                 vec!["target/in_scope.ts"]
             );
+        }
+    }
+
+    #[test]
+    fn changed_only_loader_matches_full_discovery_intersection_across_ignore_and_scope_rules() {
+        let outer = tempfile::tempdir().unwrap();
+        write_file(outer.path().join(".gitignore"), "*.outer_ignored.ts\n");
+
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        write_file(
+            repo.join(".polint.toml"),
+            r#"
+[workspace]
+include = ["src/**"]
+exclude = ["src/excluded/**", "**/*.gen.ts"]
+"#,
+        );
+        write_file(
+            repo.join(".gitignore"),
+            "src/ignored_dir/\nsrc/whitelisted_dir/*\n!src/whitelisted_dir/keep.ts\nsrc/overridden.ts\n",
+        );
+        write_file(repo.join(".ignore"), "!src/overridden.ts\n");
+        write_file(repo.join(".git/info/exclude"), "src/git_excluded.go\n");
+        write_file(repo.join("src/nested/.gitignore"), "local_ignored.go\n");
+        // Negation inside an ignored parent dir must NOT resurrect files.
+        write_file(repo.join("src/ignored_dir/.gitignore"), "!resurrect.go\n");
+
+        write_file(repo.join("src/a.go"), "package a\n");
+        write_file(repo.join("src/empty.ts"), "");
+        write_file(repo.join("src/renamed_new.go"), "package renamed\n");
+        write_file(repo.join("src/overridden.ts"), "export const ok = 1;\n");
+        write_file(
+            repo.join("src/whitelisted_dir/keep.ts"),
+            "export const k = 1;\n",
+        );
+        write_file(
+            repo.join("src/whitelisted_dir/drop.ts"),
+            "export const d = 1;\n",
+        );
+        write_file(repo.join("src/ignored_dir/resurrect.go"), "package nope\n");
+        write_file(repo.join("src/nested/local_ignored.go"), "package nope\n");
+        write_file(repo.join("src/nested/kept.go"), "package kept\n");
+        write_file(repo.join("src/git_excluded.go"), "package nope\n");
+        write_file(
+            repo.join("src/parent.outer_ignored.ts"),
+            "export const x = 1;\n",
+        );
+        write_file(repo.join("src/excluded/skip.go"), "package skip\n");
+        write_file(repo.join("src/auto.gen.ts"), "export const g = 1;\n");
+        write_file(repo.join("src/notes.md"), "# docs\n");
+        write_file(repo.join("other/outside_include.go"), "package out\n");
+        write_file(repo.join("src/unchanged.go"), "package unchanged\n");
+        fs::create_dir_all(repo.join("src/dir_not_file.go")).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        write_file(outside.path().join("secret.go"), "package secret\n");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.go"),
+                repo.join("src/symlink_escape.go"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.path(), repo.join("src/symlink_dir")).unwrap();
+            std::os::unix::fs::symlink(repo.join("src/a.go"), repo.join("src/in_repo_symlink.go"))
+                .unwrap();
+        }
+
+        let changeset = ReviewChangeset {
+            files: vec![
+                crate::core::ChangedFile {
+                    path: "src/renamed_new.go".to_string(),
+                    status: ChangeStatus::Renamed,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/a.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                // Duplicate path should be read once.
+                crate::core::ChangedFile {
+                    path: "src/a.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/empty.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![],
+                },
+                crate::core::ChangedFile {
+                    path: "src/overridden.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/whitelisted_dir/keep.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/whitelisted_dir/drop.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/ignored_dir/resurrect.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/nested/local_ignored.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/nested/kept.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/git_excluded.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/parent.outer_ignored.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/excluded/skip.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/auto.gen.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/notes.md".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "other/outside_include.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: vec![],
+                },
+                crate::core::ChangedFile {
+                    path: "src/absent_in_worktree.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/dir_not_file.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/symlink_escape.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/symlink_dir/secret.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/in_repo_symlink.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "../outside.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "/etc/passwd.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+            ],
+        };
+
+        let config = load_config(&repo).unwrap();
+        let (full_db, full_diags) = load_analysis_files_scoped(&config, None).unwrap();
+        assert!(full_diags.is_empty());
+
+        let non_deleted_changed: BTreeSet<&str> = changeset
+            .files
+            .iter()
+            .filter(|entry| entry.status != ChangeStatus::Deleted)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let expected: Vec<(String, String, String)> = full_db
+            .files()
+            .iter()
+            .filter(|file| non_deleted_changed.contains(file.relative_path.as_str()))
+            .map(|file| {
+                (
+                    file.relative_path.clone(),
+                    file.source.to_string(),
+                    file.content_hash.clone(),
+                )
+            })
+            .collect();
+
+        for jobs in [1usize, 4] {
+            let ChangedOnlyLoadResult::Loaded {
+                db,
+                diagnostics,
+                stats,
+            } = load_changed_analysis_files_with_jobs(&config, &changeset, None, true, jobs)
+                .unwrap()
+            else {
+                panic!("expected changed-only load without fallback");
+            };
+            assert!(diagnostics.is_empty());
+            assert_eq!(stats.source_reads, expected.len());
+            let actual: Vec<(String, String, String)> = db
+                .files()
+                .iter()
+                .map(|file| {
+                    (
+                        file.relative_path.clone(),
+                        file.source.to_string(),
+                        file.content_hash.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|(path, _, _)| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![
+                    "src/a.go",
+                    "src/empty.ts",
+                    "src/nested/kept.go",
+                    "src/overridden.ts",
+                    "src/renamed_new.go",
+                    "src/whitelisted_dir/keep.ts",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn changed_only_loader_handles_empty_diff_oversized_invalid_utf8_and_ambiguous_ignore() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path().join("src/ok.go"), "package ok\n");
+        let config = load_config(temp.path()).unwrap();
+
+        // Empty diff performs zero source reads.
+        let empty_cs = ReviewChangeset::default();
+        let ChangedOnlyLoadResult::Loaded {
+            db,
+            diagnostics,
+            stats,
+        } = load_changed_analysis_files_with_jobs(&config, &empty_cs, None, true, 2).unwrap()
+        else {
+            panic!("empty diff should not fall back");
+        };
+        assert!(db.files().is_empty());
+        assert!(diagnostics.is_empty());
+        assert_eq!(stats, ChangedOnlyLoadStats::default());
+
+        // Oversized changed file emits the same polint/capability diagnostic and is skipped.
+        let huge = temp.path().join("src/huge.go");
+        {
+            let file = fs::File::create(&huge).unwrap();
+            file.set_len(SOURCE_FILE_MAX_BYTES + 1).unwrap();
+        }
+        let huge_cs = ReviewChangeset {
+            files: vec![
+                crate::core::ChangedFile {
+                    path: "src/huge.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/ok.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+            ],
+        };
+        let ChangedOnlyLoadResult::Loaded {
+            db, diagnostics, ..
+        } = load_changed_analysis_files_with_jobs(&config, &huge_cs, None, true, 2).unwrap()
+        else {
+            panic!("oversized changed file should load with diagnostic");
+        };
+        assert_eq!(db.files().len(), 1);
+        assert_eq!(db.files()[0].relative_path, "src/ok.go");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "polint/capability");
+        assert_eq!(diagnostics[0].file, "src/huge.go");
+
+        // Invalid UTF-8 file errors identically to full discovery.
+        fs::write(temp.path().join("src/bad_utf8.go"), [0xffu8, 0xfeu8]).unwrap();
+        let bad_utf8_cs = ReviewChangeset {
+            files: vec![crate::core::ChangedFile {
+                path: "src/bad_utf8.go".to_string(),
+                status: ChangeStatus::Added,
+                new_line_ranges: vec![(1, 1)],
+            }],
+        };
+        assert!(
+            load_changed_analysis_files_with_jobs(&config, &bad_utf8_cs, None, true, 1).is_err()
+        );
+
+        // Malformed `.gitignore` triggers fallback to full discovery.
+        write_file(temp.path().join(".gitignore"), "{unclosed\n");
+        let ok_cs = ReviewChangeset {
+            files: vec![crate::core::ChangedFile {
+                path: "src/ok.go".to_string(),
+                status: ChangeStatus::Modified,
+                new_line_ranges: vec![(1, 1)],
+            }],
+        };
+        assert!(matches!(
+            load_changed_analysis_files_with_jobs(&config, &ok_cs, None, true, 1).unwrap(),
+            ChangedOnlyLoadResult::FallbackToFullDiscovery
+        ));
+
+        // Symlinked in-repo `.gitignore` also triggers fallback to full discovery.
+        #[cfg(unix)]
+        {
+            fs::remove_file(temp.path().join(".gitignore")).unwrap();
+            let external = tempfile::tempdir().unwrap();
+            let external_gi = external.path().join("ext.gitignore");
+            write_file(&external_gi, "*.go\n");
+            std::os::unix::fs::symlink(&external_gi, temp.path().join(".gitignore")).unwrap();
+            assert!(matches!(
+                load_changed_analysis_files_with_jobs(&config, &ok_cs, None, true, 1).unwrap(),
+                ChangedOnlyLoadResult::FallbackToFullDiscovery
+            ));
         }
     }
 }

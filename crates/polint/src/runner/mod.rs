@@ -35,6 +35,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const AI_FRIENDLY_OUTPUT_DIR: &str = ".polint/output";
 #[cfg(feature = "engine")]
 const AI_FRIENDLY_LATEST_OUTPUT: &str = ".polint/output/latest.json";
+/// Internal signal from `polint review` to an embedded rule host indicating
+/// that outer diff-gating, single-manifest execution, and reporting flags
+/// permit changed-only source loading when the active rule plan also permits it.
+#[cfg(feature = "engine")]
+pub(crate) const REVIEW_ALLOW_CHANGED_ONLY_ENV: &str = "POLINT_REVIEW_ALLOW_CHANGED_ONLY";
 
 #[derive(Debug)]
 struct Cli {
@@ -1106,22 +1111,46 @@ fn analyze_and_run(
     let rule_digest = plan_inputs.rule_digest(&options);
     let plan = AnalysisPlan::from_inputs(&plan_inputs, &options);
 
-    let mut diagnostics = plan_inputs.diagnostics();
-    diagnostics.extend(plan.diagnostics());
-    let mut output = AnalysisKernel::run_for_rule_check(KernelInput {
+    let plan_input_diagnostics = plan_inputs.diagnostics();
+    let plan_diagnostics = plan.diagnostics();
+    let mut diagnostics = plan_input_diagnostics.clone();
+    diagnostics.extend(plan_diagnostics.iter().cloned());
+
+    // Read and validate the `polint review` changeset ahead of the source
+    // loader so eligible `ChangedFiles`-only review runs can skip repository
+    // discovery while keeping the changeset out of all cache digests.
+    let changeset = match &args.changed_files {
+        Some(path) => Some(read_changeset(path)?),
+        None => None,
+    };
+    let allow_changed_only_load = wanted_kind == RuleKind::Review
+        && std::env::var_os(REVIEW_ALLOW_CHANGED_ONLY_ENV).is_some_and(|value| value == "1")
+        && plan_input_diagnostics.is_empty()
+        && plan_diagnostics.is_empty()
+        && loaded.config.path_contexts.pairs.is_empty()
+        && plan.is_exclusively_changed_files();
+    let changed_only_changeset = allow_changed_only_load
+        .then_some(changeset.as_ref())
+        .flatten();
+
+    let kernel_input = KernelInput {
         loaded: &loaded,
         cache: &cache,
         config_digest: &config_digest,
         rule_digest: &rule_digest,
         plan: &plan,
         parallel: true,
-    })?;
+    };
+    let mut output = if wanted_kind == RuleKind::Review {
+        AnalysisKernel::run_for_review(kernel_input, changed_only_changeset)?
+    } else {
+        AnalysisKernel::run_for_rule_check(kernel_input)?
+    };
     diagnostics.extend(std::mem::take(&mut output.diagnostics));
     // Inject the `polint review` changeset (if any) AFTER the kernel runs and
     // BEFORE rules execute, so the `ChangedFiles` fact view sees the diff. The
     // changeset is set post-kernel, so it never participates in cache identity.
-    if let Some(path) = &args.changed_files {
-        let changeset = read_changeset(path)?;
+    if let Some(changeset) = changeset {
         output.db.set_changeset(changeset);
     }
     let runtime = RuleRuntimeViews::new(

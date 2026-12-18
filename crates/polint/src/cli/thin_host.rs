@@ -170,22 +170,46 @@ fn run_thin_sdk_rule_host_inner(
     let rule_digest = plan_inputs.rule_digest(&options);
     let plan = AnalysisPlan::from_inputs(&plan_inputs, &options);
 
-    let mut diagnostics = plan_inputs.diagnostics();
-    diagnostics.extend(plan.diagnostics());
+    let plan_input_diagnostics = plan_inputs.diagnostics();
+    let plan_diagnostics = plan.diagnostics();
+    let mut diagnostics = plan_input_diagnostics.clone();
+    diagnostics.extend(plan_diagnostics.iter().cloned());
+
+    // Resolve and validate the review changeset ahead of the source loader so
+    // eligible `ChangedFiles`-only review runs can skip repository discovery.
+    let changeset = match (run.changeset, run.changed_files) {
+        (Some(changeset), _) => Some(changeset.clone()),
+        (None, Some(path)) => Some(crate::runner::read_changeset(path)?),
+        (None, None) => None,
+    };
+    let allow_changed_only_load = wanted_kind == RuleKind::Review
+        && run.allow_changed_only_load
+        && run.reuse_request.is_none()
+        && plan_input_diagnostics.is_empty()
+        && plan_diagnostics.is_empty()
+        && loaded.config.path_contexts.pairs.is_empty()
+        && plan.is_exclusively_changed_files();
+    let changed_only_changeset = allow_changed_only_load
+        .then_some(changeset.as_ref())
+        .flatten();
 
     let kernel_scope = AnalysisKernel::rule_discovery_scope(&plan).map(|scope| scope.pattern_set());
-    let mut output = AnalysisKernel::run_for_rule_check(KernelInput {
+    let kernel_input = KernelInput {
         loaded: &loaded,
         cache: &cache,
         config_digest: &config_digest,
         rule_digest: &rule_digest,
         plan: &plan,
         parallel: true,
-    })?;
+    };
+    let mut output = if wanted_kind == RuleKind::Review {
+        AnalysisKernel::run_for_review(kernel_input, changed_only_changeset)?
+    } else {
+        AnalysisKernel::run_for_rule_check(kernel_input)?
+    };
     diagnostics.extend(std::mem::take(&mut output.diagnostics));
 
-    if let Some(path) = run.changed_files {
-        let changeset = crate::runner::read_changeset(path)?;
+    if let Some(changeset) = changeset {
         output.db.set_changeset(changeset);
     }
 
@@ -237,13 +261,27 @@ fn run_thin_sdk_rule_host_inner(
         cargo_env,
     )?;
     let child_ms = child_t0.elapsed().as_millis();
+    if tracing::enabled!(target: "polint::thin_host", tracing::Level::DEBUG) {
+        let snapshot_bytes = fs::metadata(snapshot_file.path())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let source_files = output.db.files().len();
+        let source_bytes: usize = if selection.source_text {
+            output.db.files().iter().map(|file| file.source.len()).sum()
+        } else {
+            0
+        };
+        tracing::debug!(
+            target: "polint::thin_host",
+            snapshot_write_ms = snap_ms,
+            child_exec_ms = child_ms,
+            snapshot_bytes,
+            source_files,
+            source_bytes,
+            "thin-SDK snapshot round-trip complete"
+        );
+    }
     drop(snapshot_file);
-    tracing::debug!(
-        target: "polint::thin_host",
-        snapshot_write_ms = snap_ms,
-        child_exec_ms = child_ms,
-        "thin-SDK snapshot round-trip complete"
-    );
 
     let recorded_timings = timings_from_nanos(&wire_response.timings_nanos);
     write_rule_timings(&cache, &config_digest, &rule_digest, &recorded_timings);

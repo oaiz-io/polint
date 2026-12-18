@@ -1,6 +1,4 @@
-//! Review changeset types for `polint review` diffs.
-//!
-//! Extracted from the core monolith without behaviour changes.
+//! Review changeset types and validated path lookup for `polint review` diffs.
 
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;

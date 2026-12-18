@@ -12,15 +12,21 @@ polint runs only the providers required by the active rules' fact views; in
 particular, `SourceFiles<'_>`-only and `ChangedFiles<'_>`-only runs do not run
 language parsers or emit unrelated syntax parse diagnostics (see
 [Capability support](capability-plans.md#provider-scheduling-and-parser-diagnostics)).
+For `polint review` runs where active rules request exclusively
+`ChangedFiles<'_>` (and reporting, diff-gating, and config allow it), polint
+validates and loads only eligible non-deleted changed files instead of walking
+the repository, exposing their captured text via `ChangedFileRef::source()` and
+`ChangedFiles::source(path)`.
 
-Indexed lookup helpers on fact views (such as per-file queries, specifier and
-import-ID lookups on `ResolvedImports<'_>`, package/adjacency/reachability
-queries on `ModuleGraphFacts<'_>`, and path lookups on `ChangedFiles<'_>`) build
-any supporting indexes lazily on first use per analysis database without
-changing deterministic iteration order. Unused indexes are never built. For
-repeated path-scope filtering inside a rule, `SourceFiles::in_scope` and
-`SourceFiles::matching_globs` compile the rule's path patterns once and keep
-`allow_files` (glob) distinct from `allow` (exact path equality).
+Indexed lookup helpers on fact views (such as `SourceFiles::by_path`, per-file
+queries, specifier and import-ID lookups on `ResolvedImports<'_>`,
+package/adjacency/reachability queries on `ModuleGraphFacts<'_>`, and path and
+source lookups on `ChangedFiles<'_>`) build any supporting indexes lazily on
+first use per analysis database without changing deterministic iteration order.
+Unused indexes are never built. For repeated path-scope filtering inside a rule,
+`SourceFiles::in_scope` and `SourceFiles::matching_globs` compile the rule's
+path patterns once and keep `allow_files` (glob) distinct from `allow` (exact
+path equality).
 
 Promotion is explicit. Stable public rule-author views and preview policy,
 call-graph and Go type views are listed below. Raw CFG, semantic graph,

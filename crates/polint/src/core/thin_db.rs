@@ -27,7 +27,7 @@ use super::{
 use crate::path_context::PathContextIndex;
 use crate::sdk::facts::{
     CheckedDenseIdIndex, FlowAnswer, FlowSpec, IndexedFactIter, ModuleEdgeAdjacencyIndex,
-    StringRowIndex,
+    SourceFilePathIndex, StringRowIndex,
 };
 use crate::sdk::policy::{
     EventPattern, FlowQuery, GuardQuery, LifecycleQuery, PolicyResult, PolicyViolation, ReachQuery,
@@ -39,6 +39,7 @@ use crate::snapshot_protocol::{
 
 #[derive(Debug, Default)]
 struct ThinIndexes {
+    file_by_path: OnceLock<SourceFilePathIndex>,
     functions_by_file: OnceLock<DenseFileIndex>,
     package_by_id: OnceLock<CheckedDenseIdIndex>,
     imports_by_file: OnceLock<DenseFileIndex>,
@@ -75,6 +76,7 @@ struct ThinIndexes {
 /// Read-only fact database backing SDK fact views inside a thin-SDK rule host.
 pub struct AnalysisDb {
     files: Vec<SourceFile>,
+    has_source_text: bool,
     path_contexts: Option<PathContextIndex>,
     changeset: Option<IndexedChangeset>,
     unavailable_capabilities: BTreeSet<String>,
@@ -132,6 +134,7 @@ impl AnalysisDb {
     pub fn new() -> Self {
         Self {
             files: Vec::new(),
+            has_source_text: true,
             path_contexts: None,
             changeset: None,
             unavailable_capabilities: BTreeSet::new(),
@@ -183,6 +186,7 @@ impl AnalysisDb {
         };
         Self {
             files: data.files,
+            has_source_text: data.has_source_text,
             path_contexts: data.path_contexts,
             changeset: data.changeset.map(IndexedChangeset::new),
             unavailable_capabilities: header.unavailable_capabilities.clone(),
@@ -233,6 +237,23 @@ impl AnalysisDb {
 
     pub(crate) fn files(&self) -> &[SourceFile] {
         &self.files
+    }
+
+    pub(crate) fn file_by_path(&self, path: &str) -> Option<&SourceFile> {
+        if self.files.is_empty() {
+            return None;
+        }
+        self.indexes()
+            .file_by_path
+            .get_or_init(|| SourceFilePathIndex::build(&self.files))
+            .find(&self.files, path)
+    }
+
+    pub(crate) fn source_text_by_path(&self, path: &str) -> Option<&str> {
+        if !self.has_source_text {
+            return None;
+        }
+        self.file_by_path(path).map(|file| file.source.as_ref())
     }
 
     pub(crate) fn file(&self, id: FileId) -> Option<&SourceFile> {
