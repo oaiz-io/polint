@@ -5208,6 +5208,148 @@ App(1)"#,
 }
 
 #[test]
+fn unused_iterator_results_still_allow_mutation_of_the_receiver() {
+    for consume in ["Promise.race(a)", "Promise.any(a)", "const [,]=a", "[,]=a"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}} function skip(x){{}}
+function* take(){{yield this.shift()}}
+export function run(){{
+    const a=[guard,skip],key=Symbol.iterator;a[key]=take;{consume};
+    const token=7;a[0](token);visit(token)
+}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "guard Conservative PointsTo"),
+            "{consume}: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("guard Exact")),
+            "{consume}: {calls:?}"
+        );
+        check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn forwarded_hooks_reconsider_positions_after_generic_array_operations() {
+    for mutate in [
+        "Array.prototype.shift.call(args)",
+        "Array.prototype.reverse.call(args)",
+        "Reflect.apply(Array.prototype.shift,args,[])",
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}}
+export function App(){{
+    const args={{0:visit,1:visit.bind(null,0),length:2}}
+    {mutate}
+    const apply=Function.prototype.apply.bind(useCallback)
+    const f=apply(null,args), token=7;guard(token)
+    f(token)
+}}"#
+        );
+        check_callback_arguments(&source, &[(8, &["visit Unknown", "visit flow"])]);
+    }
+    check_callback_arguments(
+        r#"import {useCallback} from "react"
+function guard(x){} function visit(x){}
+export function App(){
+    const args={0:visit,get 1(){return visit.bind(null,0)},length:2}
+    Array.prototype.shift.call(args)
+    const apply=Function.prototype.apply.bind(useCallback)
+    const f=apply(null,args), token=7;guard(token)
+    f(token)
+}"#,
+        &[(8, &["visit Unknown", "visit flow"])],
+    );
+}
+
+#[test]
+fn computed_array_reads_follow_writes_copied_from_other_objects() {
+    for copy in [
+        "Object.assign(a,{[k]:visit.bind(null,0)})",
+        "Object.assign(a,{...{[k]:visit.bind(null,0)}})",
+        "function copy(dst,src){Object.assign(dst,src)}copy(a,{[k]:visit.bind(null,0)})",
+        "Object.assign(a,{get [k](){return visit.bind(null,0)}})",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(k){{
+    const a=[];a.open=visit;{copy}
+    const f=a[k],token=7;guard(token);f(token)
+}}
+run("open")"#
+        );
+        check_callback_arguments(&source, &[(4, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn iteration_keeps_callbacks_written_under_computed_indices() {
+    for iterable in [
+        "a",
+        "{[Symbol.iterator](){return a.values()}}",
+        "{[Symbol.iterator](){return a[Symbol.iterator]()}}",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(i){{
+    const a=[visit];a[i]=visit.bind(null,0)
+    const jobs={iterable}
+    for(const f of jobs){{const token=7;guard(token);f(token)}}
+}}
+run(1)"#
+        );
+        check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn descriptor_accessors_can_return_getters_with_bound_arguments() {
+    let calls = edges(
+        r#"function other(){}
+export function install(k){Object.defineProperties({}, {[k]:{get:other}})}"#,
+        &[],
+    );
+    assert!(
+        !calls.iter().any(|row| row.starts_with("other ")),
+        "{calls:?}"
+    );
+    for get in [
+        "get get(){return pick.bind(null,visit.bind(null,0))}",
+        "get get(){return pick.bind(null).bind(null,visit.bind(null,0))}",
+        "get:pick.bind(null,visit.bind(null,0))",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}} function pick(f){{return f}}
+function dispatch(f){{const token=7;guard(token);f(token)}}
+function run(i){{
+    const a={{length:2}}
+    Object.defineProperties(a,{{[i]:{{get get(){{return ()=>visit}}}},[i+1]:{{{get}}}}})
+    Array.from(a,dispatch)
+}}
+run(0)"#
+        );
+        check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+    }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){} function pick(f){return f}
+function dispatch(f){const token=7;guard(token);f(token)}
+function run(i){
+    const a={length:2}
+    Object.defineProperties(a,{[i]:{value:visit},[i+1]:{get get(){return pick.bind(null,other)}}})
+    Array.from(a,dispatch)
+}
+run(0)"#,
+        &[(
+            2,
+            &["other Covered", "other flow", "visit Covered", "visit flow"],
+        )],
+    );
+}
+
+#[test]
 fn named_iterator_mutations_use_the_iterated_receiver() {
     for install in [
         "a[key]=take",

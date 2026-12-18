@@ -113,7 +113,7 @@ returns = ["$result"]
 [[methods]]
 names = ["global:Promise.race", "global:Promise.any"]
 allocate = "promise"
-stores = [{ base = "$result", field = "$fulfilled", value = "$param0.$elements.$fulfilled" }, { base = "$result", field = "$fulfilled", value = "$param0.$elements" }]
+operation = "promise_race"
 returns = ["$result"]
 
 [[methods]]
@@ -176,7 +176,6 @@ returns = ["$result"]
 names = ["member:values"]
 allocate = "object"
 operation = "iterator_values"
-stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
 returns = ["$result"]
 
 [[methods]]
@@ -190,8 +189,7 @@ returns = ["$result"]
 [[methods]]
 names = ["symbol:iterator"]
 allocate = "object"
-operation = "iterator_entries"
-stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+operation = "iterator_values_or_entries"
 returns = ["$result"]
 
 [[methods]]

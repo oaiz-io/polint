@@ -466,7 +466,6 @@ impl Solve<'_> {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                descriptors.extend(maps.get(&token).into_iter().flatten());
                 // A getter supplies its return value, not the function
                 // object stored in the accessor slot.
                 let keyed_getter = self.accessors.get(&self.keyed);
@@ -480,13 +479,34 @@ impl Solve<'_> {
                 // A getter on an array-like object does not move its other
                 // numeric fields. A rewritten array can still be reordered.
                 let array = self.is_array(token);
+                // Generic array methods can move the numeric properties
+                // of an ordinary array-like object as well.
+                let moved = self.rewritten_objects[token as usize]
+                    && (array
+                        || self
+                            .array_mutations
+                            .iter()
+                            .any(|&node| self.sets[node].contains(token)));
+                if moved {
+                    self.indexed_getter_results(token, false, &mut sources);
+                    if let Some(inputs) = maps.get(&token) {
+                        for (owner, slot) in
+                            self.descriptor_values(inputs.clone(), None, &mut sources)
+                        {
+                            captures
+                                .insert(Capture::Field(self.tokens[owner as usize], "exact:value"));
+                            sources.push(slot);
+                        }
+                    }
+                } else {
+                    descriptors.extend(maps.get(&token).into_iter().flatten());
+                }
                 let indexed = position.and_then(|field| self.slots.get(&(token, field)));
                 if let Some(&slot) = indexed {
                     captures.insert(Capture::Field(self.tokens[token as usize], key));
                     sources.push(slot);
                 }
-                if (array || !has_getter)
-                    && (indexed.is_none() || (array && self.rewritten_objects[token as usize]))
+                if (moved || (indexed.is_none() && (array || !has_getter)))
                     && let Some(&slot) = self.slots.get(&(token, self.elements))
                 {
                     captures.insert(Capture::Field(self.tokens[token as usize], "$elements"));

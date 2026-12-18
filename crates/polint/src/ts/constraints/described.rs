@@ -2680,10 +2680,10 @@ impl<'a> Solve<'a> {
                         computed_arrays.extend(self.sets[base].iter().map(|token| (token, dst)));
                         continue;
                     }
-                    Intrinsic::ApplySource(list) | Intrinsic::ArrayFromSource(list) => {
+                    Intrinsic::ApplySource(list) | Intrinsic::IndexedSource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
-                        applied.push((list, dst, matches!(kind, Intrinsic::ArrayFromSource(_))));
+                        applied.push((list, dst, matches!(kind, Intrinsic::IndexedSource(_))));
                         continue;
                     }
                     Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
@@ -4053,8 +4053,26 @@ impl<'a> Solve<'a> {
                         }
                     }
                 }
-                let set = &self.sets[self.index[&(callee_file, call.callee)]];
+                let callee = self.index[&(callee_file, call.callee)];
+                let set = &self.sets[callee];
                 if call.model.is_some() {
+                    // The heap projection omits computed descriptor maps.
+                    // Keep the installed getter on its implicit call so
+                    // captured arguments can reach the returned callback.
+                    if call.site.0 == call.site.1 && self.descriptor_inputs.contains(&callee) {
+                        for id in set.iter() {
+                            if let Token::Function(origin, span) = self.tokens[id as usize] {
+                                let origin = origin as usize;
+                                let var = FlowVar::Function(span);
+                                self.descriptions[file]
+                                    .element_sources
+                                    .insert((call.callee, Capture::Variable(origin, var)));
+                                if origin != file {
+                                    self.descriptions[origin].capture_sources.insert(var);
+                                }
+                            }
+                        }
+                    }
                     self.descriptions[file]
                         .model_targets
                         .entry(index)

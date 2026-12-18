@@ -109,8 +109,8 @@ pub(crate) enum Intrinsic {
     GetPrototype,
     /// The indexed properties of an array-like argument to apply.
     ApplySource(FlowVar),
-    /// Array.from consumes all values as elements, even at unknown indices.
-    ArrayFromSource(FlowVar),
+    /// An indexed consumer can read computed keys and getter results.
+    IndexedSource(FlowVar),
     /// A dynamic key on a known array may read a named member as well.
     ComputedArray(FlowVar),
     /// Object.create and Object.defineProperties take an own descriptor

@@ -434,6 +434,8 @@ returned by replacement `next` methods. An iterator method can also return a
 built-in iterator such as `items.values()`. The ordinary elements remain
 possible. When a named iterator method mutates `this`, the mutation can
 invalidate later indexed reads on the object being iterated.
+This includes consumption by `Promise.race` or `Promise.any` and patterns
+such as `const [,] = items` that skip the yielded value.
 A copy of known named data such as `Object.assign(Array.prototype,{tag:1})`
 leaves spread positions intact. Symbol keys share a slot, so an unrelated
 symbol can introduce extra candidates. A local constant can name the symbol.
@@ -505,16 +507,22 @@ A computed property in the argument list passed through bound `apply` can
 supply the callback returned by `useCallback`. This includes a getter
 installed by `Object.defineProperties`. A separate computed lookup on
 an ordinary object, as in `useCallback(fns[k], [])`, can still be missed.
+Borrowed array methods such as `Array.prototype.shift.call(args)` can
+move a later argument to the first position even on a plain object. The
+model can retain both positions when it detects such a call.
 For `Array.from`, indexed getters and computed properties can supply
 callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An accessor on the descriptor
-can itself return the getter. A named descriptor such as `label` alone
+can itself return a getter with bound arguments. A named descriptor such as `label` alone
 does not supply an element. A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
 values include the original elements, computed writes and named properties.
 Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
 Only the first form passes `a` as the receiver.
+Computed writes can also reach the array through `Object.assign` and
+spread copies. Iteration and `values()` can expose the same writes as
+possible elements, including when another method returns the iterator.
 The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify

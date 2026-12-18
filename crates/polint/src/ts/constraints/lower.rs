@@ -496,7 +496,7 @@ impl Lowerer<'_> {
     /// An iterator can yield unknown values without changing the array's
     /// numeric contents. Only iterator consumers need the extra alternative.
     fn iteration_values(&mut self, base: FlowVar) -> FlowVar {
-        let elements = self.load(base, "$elements".into());
+        let elements = self.indexed_values(base);
         let marker = self.load(base, "$array".into());
         self.join(elements, marker)
     }
@@ -1522,6 +1522,10 @@ impl Lowerer<'_> {
                 }
             }
             BindingPattern::ArrayPattern(pattern) => {
+                if pattern.rest.is_none() && pattern.elements.iter().all(Option::is_none) {
+                    // Even an unused pattern acquires the iterator.
+                    self.load(value, "$array".into());
+                }
                 for (index, element) in pattern.elements.iter().enumerate() {
                     if let Some(element) = element {
                         let element_value = self.array_element(value, index);
@@ -1584,6 +1588,10 @@ impl Lowerer<'_> {
     fn assign_pattern(&mut self, pattern: &AssignmentTargetPattern<'_>, value: FlowVar) {
         match pattern {
             AssignmentTargetPattern::ArrayAssignmentTarget(pattern) => {
+                if pattern.rest.is_none() && pattern.elements.iter().all(Option::is_none) {
+                    // Even an unused pattern acquires the iterator.
+                    self.load(value, "$array".into());
+                }
                 for (index, element) in pattern.elements.iter().enumerate() {
                     if let Some(element) = element {
                         let element_value = self.array_element(value, index);

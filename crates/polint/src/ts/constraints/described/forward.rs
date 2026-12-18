@@ -130,7 +130,12 @@ impl Call {
 }
 
 impl Solve<'_> {
-    fn indexed_getter_results(&self, token: Tok, computed: bool, results: &mut Vec<usize>) {
+    pub(super) fn indexed_getter_results(
+        &self,
+        token: Tok,
+        computed: bool,
+        results: &mut Vec<usize>,
+    ) {
         if self.getter_slots.contains_key(&token) {
             let keyed = self.accessors.get(&self.keyed).filter(|_| computed);
             for &field in self.indexed_getters.iter().chain(keyed) {
@@ -233,12 +238,27 @@ impl Solve<'_> {
         maps: &HashMap<Tok, Vec<usize>>,
     ) {
         let mut results = Vec::new();
-        results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-        results.extend(self.array_members.get(&token).into_iter().flatten());
-        for &slot in self.getter_slots.get(&token).into_iter().flatten() {
-            results.extend(self.getter_results(slot));
+        let mut descriptors = Vec::new();
+        let mut pending = vec![token];
+        let mut seen = HashSet::new();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !seen.insert(token) {
+                continue;
+            }
+            results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+            results.extend(self.array_members.get(&token).into_iter().flatten());
+            descriptors.extend(maps.get(&token).into_iter().flatten());
+            for &slot in self.getter_slots.get(&token).into_iter().flatten() {
+                results.extend(self.getter_results(slot));
+            }
+            // Object.assign and spreads can copy an enumerable property
+            // whose key was unavailable during lowering.
+            for link in [self.copied, self.snapshot] {
+                if let Some(&slot) = self.slots.get(&(token, link)) {
+                    pending.extend(self.sets[slot].iter());
+                }
+            }
         }
-        let descriptors = maps.get(&token).cloned().unwrap_or_default();
         if !results.is_empty() || !descriptors.is_empty() {
             self.link_element_sources(dst, descriptors, results);
         }
@@ -252,7 +272,7 @@ impl Solve<'_> {
         dst: usize,
         maps: Option<&HashMap<Tok, Vec<usize>>>,
     ) {
-        // Array.from visits every element. For an apply spread, propagating
+        // Iteration visits every element. For an apply spread, propagating
         // a getter of unknown key to every parameter would also pass
         // unrelated named properties into every callee. Keep its effects.
         if self.indexed_getters.is_empty()

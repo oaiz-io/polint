@@ -785,7 +785,11 @@ impl Lowerer<'_> {
                     // This union includes named getters. Keep it for
                     // mutation effects, separate from indexed reads.
                     let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
-                    self.descriptor_fields(target, descriptor, entries, entries);
+                    let getter = self.descriptor_fields(target, descriptor, entries, entries);
+                    // An installed getter can itself be bound. Its arguments
+                    // feed later reads, but installing it does not call it.
+                    // Give this constraint no source invocation.
+                    self.model_invoke((site.0, site.0), model, getter, target, Vec::new(), None);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -793,17 +797,22 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            Some(Operation::IteratorValues) => {
+            Some(
+                Operation::IteratorValues
+                | Operation::IteratorValuesOrEntries
+                | Operation::IteratorEntries,
+            ) => {
                 self.store(result, "$iterator".into(), FlowVar::Prim);
-            }
-            Some(Operation::IteratorEntries) => {
-                self.store(result, "$iterator".into(), FlowVar::Prim);
-                // Array and map iterators yield [key, value] pairs. The
-                // element union also covers values inserted through aliases.
-                let keys = self.load(receiver, "$keys".into());
-                let values = self.load(receiver, "$elements".into());
-                let keys = self.join(keys, FlowVar::Prim);
-                self.entry_pair(site, result, keys, values);
+                let values = self.indexed_values(receiver);
+                if !matches!(method.operation, Some(Operation::IteratorEntries)) {
+                    self.store(result, "$elements".into(), values);
+                }
+                if !matches!(method.operation, Some(Operation::IteratorValues)) {
+                    // Map iterators and explicit entries yield pairs.
+                    let keys = self.load(receiver, "$keys".into());
+                    let keys = self.join(keys, FlowVar::Prim);
+                    self.entry_pair(site, result, keys, values);
+                }
             }
             Some(Operation::Values | Operation::Entries) => {
                 for (field, values) in self.known_fields(arg(0)) {
@@ -831,12 +840,7 @@ impl Lowerer<'_> {
             Some(Operation::ArrayFrom) => {
                 // Array.from also accepts array-like objects. Their indexed
                 // getters and computed fields can supply mutation receivers.
-                let elements = self.load(arg(0), "$elements".into());
-                self.flows
-                    .intrinsic_roots
-                    .push((elements, Intrinsic::ArrayFromSource(arg(0))));
-                let marker = self.load(arg(0), "$array".into());
-                let elements = self.join(elements, marker);
+                let elements = self.iteration_values(arg(0));
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,
@@ -867,6 +871,12 @@ impl Lowerer<'_> {
                         self.store(result, "$elements".into(), value);
                     }
                 }
+            }
+            Some(Operation::PromiseRace) => {
+                let elements = self.iteration_values(arg(0));
+                let fulfilled = self.load(elements, "$fulfilled".into());
+                let value = self.join(elements, fulfilled);
+                self.store(result, "$fulfilled".into(), value);
             }
             Some(Operation::PromiseAll | Operation::PromiseAllSettled) => {
                 let array = self.temp();
@@ -1245,6 +1255,14 @@ impl Lowerer<'_> {
         true
     }
 
+    pub(super) fn indexed_values(&mut self, receiver: FlowVar) -> FlowVar {
+        let values = self.load(receiver, "$elements".into());
+        self.flows
+            .intrinsic_roots
+            .push((values, Intrinsic::IndexedSource(receiver)));
+        values
+    }
+
     fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) {
         self.descriptor_fields(target, descriptor, slot, KEYED_MEMBER);
     }
@@ -1255,7 +1273,7 @@ impl Lowerer<'_> {
         descriptor: FlowVar,
         slot: &str,
         getter_key: &str,
-    ) {
+    ) -> FlowVar {
         let value = self.load(descriptor, "exact:value".into());
         // The extra link for a descriptor map carries mutation aliases.
         // It does not mean a computed store has replaced an array element.
@@ -1264,6 +1282,7 @@ impl Lowerer<'_> {
         self.store(target, accessor_field(true, getter_key), getter);
         let setter = self.load(descriptor, "exact:set".into());
         self.store(target, accessor_field(false, KEYED_MEMBER), setter);
+        getter
     }
 
     fn define_descriptor(
