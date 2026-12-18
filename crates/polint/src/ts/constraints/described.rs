@@ -3265,12 +3265,18 @@ impl<'a> Solve<'a> {
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
         let symbol = self.fields.get("$symbol").copied();
+        let next = self.fields.get("exact:next").copied();
         for node in prototypes {
             intercepts |= installers.contains(&node)
                 || writes.accessors.contains(&node)
                 || self.computed_stores.contains(&node);
             for store in &self.stores_by_base[node] {
+                // A shallow copy can install a symbol property. A write to
+                // the iterator prototype's next method also changes yields.
                 self.iterator_replaced |= Some(store.field) == symbol
+                    || Some(store.field) == next
+                    || store.field == self.copied
+                    || store.field == self.snapshot
                     || store.field == self.keyed
                     || store.field == self.descriptor_entries;
                 if self.getter[store.field] {

@@ -2279,15 +2279,15 @@ impl Lowerer<'_> {
     }
 
     /// Keep a positional alternative only for a dense literal or a
-    /// constant whose sole reference is this spread. An alias could
+    /// local constant whose sole reference is this spread. An alias could
     /// otherwise have changed the length or replaced an element.
     fn spread_literal(&self, expression: &Expression<'_>, value: FlowVar) -> Option<Vec<FlowVar>> {
         let array = match expression.get_inner_expression() {
             Expression::ArrayExpression(_) => value,
             Expression::Identifier(id) => {
                 let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, id)?;
-                let oxc_ast::AstKind::VariableDeclarator(decl) =
-                    self.nodes.kind(self.scoping.symbol_declaration(symbol))
+                let declaration = self.scoping.symbol_declaration(symbol);
+                let oxc_ast::AstKind::VariableDeclarator(decl) = self.nodes.kind(declaration)
                 else {
                     return None;
                 };
@@ -2299,6 +2299,12 @@ impl Lowerer<'_> {
                     )
                     || self.dynamic.reaches(symbol)
                     || self.scoping.get_resolved_reference_ids(symbol).len() != 1
+                    // An inline export adds no local reference, but an
+                    // importer can still mutate the array before the spread.
+                    || matches!(
+                        self.nodes.parent_kind(self.nodes.parent_id(declaration)),
+                        oxc_ast::AstKind::ExportNamedDeclaration(_)
+                    )
                 {
                     return None;
                 }

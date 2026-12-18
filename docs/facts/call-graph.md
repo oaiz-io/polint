@@ -425,7 +425,11 @@ instances the analysed code creates, as before.
 
 A spread or `.apply` can pass the elements of a fresh array literal by
 position. A spread can also preserve the positions of a dense array
-literal assigned to a `const` whose only reference is the spread.
+literal assigned to a non-exported `const` whose only reference is the spread.
+An importer can change an exported array without adding a reference in the
+declaring file. A possible replacement of the inherited iterator or its
+`next` method can also disable positional binding across files. The graph
+can miss values yielded by a custom iterator.
 With other stored arrays, an alias can change the slots before the call.
 The solver follows possible element values through the heap, so
 multiple candidates may reach a parameter. A hook called with a leading

@@ -5410,6 +5410,59 @@ proto[Symbol.iterator]=function*(){yield f.bind(null,0)}
 }
 
 #[test]
+fn exported_spread_inputs_can_change_in_an_importer() {
+    let source = r#"import {replace} from "./replace";
+function guard(x){} function visit(x){} function other(x){}
+export const args=[visit];
+function invoke(f,g){const token=5;guard(token);f(token);g(token)}
+export function App(){replace();invoke(...args,other)}"#;
+    let files = [(
+        "replace.ts",
+        r#"import {args} from "./main";
+export function replace(){args.unshift(args[0].bind(null,0))}"#,
+    )];
+    let calls = edges(source, &files);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|row| *row == "visit Heuristic PointsTo")
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    let findings = check_rule(source, &files, HOOK_ARGUMENT_RULE);
+    assert!(
+        !findings.iter().any(|row| row == "visit Covered"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn copied_iterators_and_replaced_next_methods_block_positional_guard_proofs() {
+    for replacement in [
+        "Object.assign(Array.prototype,{[Symbol.iterator]:function*(){yield f.bind(null,0)}})",
+        "Object.getPrototypeOf([][Symbol.iterator]()).next=()=>({done:true})",
+    ] {
+        let source = r#"import {replace} from "./replace";
+function guard(x){} function visit(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+export function App(){replace(visit);invoke(...[visit],visit.bind(null,0))}"#;
+        let module = format!("export function replace(f){{{replacement}}}");
+        let files = [("replace.ts", module.as_str())];
+        let calls = edges(source, &files);
+        assert!(
+            calls.iter().any(|row| row == "visit Heuristic PointsTo"),
+            "{replacement}: {calls:?}"
+        );
+        let findings = check_rule(source, &files, HOOK_ARGUMENT_RULE);
+        assert!(
+            !findings.iter().any(|row| row == "visit Covered"),
+            "{replacement}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn fixed_spread_positions_do_not_close_shifted_mutation_targets() {
     for (replacement, call) in [
         ("", "first(...[b],a)"),
