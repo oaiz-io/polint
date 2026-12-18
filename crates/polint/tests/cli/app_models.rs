@@ -5179,6 +5179,35 @@ export function App(k){
 }
 
 #[test]
+fn array_from_keeps_computed_values_alongside_indexed_getters() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function mixed(f){const token=5;guard(token);f(token)}
+function copied(f){const token=5;guard(token);f(token)}
+function inherited(_,f){const token=5;guard(token);f(token)}
+function direct(f){const token=5;guard(token);f(token)}
+export function App(k){
+    Array.from({get 0(){return visit},[k]:visit.bind(null,0),length:2},mixed)
+    const list={get 0(){return visit.bind(null,0)},length:2}
+    list[k]=visit
+    Array.from(list).forEach(copied)
+    Array.from(Object.create({get 0(){return visit},[k]:other,length:2}),inherited.bind(null,1))
+    Array.from({get 0(){return visit},named:visit.bind(null,0),length:1},direct)
+}
+App(1)"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (3, &["visit Unknown", "visit flow"]),
+            (
+                4,
+                &["other Covered", "other flow", "visit Covered", "visit flow"],
+            ),
+            (5, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
 fn successive_binds_displace_later_arguments_only_on_the_rebound_path() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){} function other(x){}

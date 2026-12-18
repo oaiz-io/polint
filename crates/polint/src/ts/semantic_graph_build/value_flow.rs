@@ -752,7 +752,7 @@ impl FileProjection<'_, '_> {
             let dst = self.var(FlowVar::This(span), true);
             self.capture(file, var, dst);
         }
-        for &(values, file, var) in &described.element_returns {
+        for &(values, file, var) in &described.element_sources {
             let dst = self.var(values, true);
             self.capture(file, var, dst);
         }

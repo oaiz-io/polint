@@ -491,8 +491,8 @@ For a package callback passed through bound forwarders, the model can
 skip two receivers and read up to two nested argument lists. Deeper
 wrappers can leave the callback unidentified. An indexed or computed getter on
 an argument list can supply a callback, including through a prototype.
-For `Array.from`, an indexed or computed getter can supply a callback
-or expose an object to mutation. The graph can include extra candidates
+For `Array.from`, indexed getters and computed properties can supply
+callbacks or expose objects to mutation. The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify
 the function that took its place. When an ordinary `apply` loses its argument

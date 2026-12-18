@@ -130,15 +130,17 @@ impl Call {
 }
 
 impl Solve<'_> {
-    /// Keep the actual return links so a getter returning a bound function
-    /// preserves both its target and its captured arguments. Mutation-only
-    /// aliases and unrelated named getters cannot supply argument values.
-    pub(super) fn link_list_getters(&mut self, list: usize, dst: usize, all_elements: bool) {
+    /// Link the source variables so bound callbacks keep their captured
+    /// arguments, whether read through a getter or a computed data property.
+    pub(super) fn link_list_values(&mut self, list: usize, dst: usize, all_elements: bool) {
         // Array.from visits every element. For an apply spread, propagating
         // a getter of unknown key to every parameter would also pass
         // unrelated named properties into every callee. Keep its effects.
         let computed = self.accessors.get(&self.keyed).filter(|_| all_elements);
-        if self.indexed_getters.is_empty() && computed.is_none() {
+        if self.indexed_getters.is_empty()
+            && computed.is_none()
+            && (!all_elements || self.keyed_sources.is_empty())
+        {
             return;
         }
         let mut pending = vec![list];
@@ -148,6 +150,9 @@ impl Solve<'_> {
             for token in self.sets[node].iter() {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
+                }
+                if all_elements && let Some(sources) = self.keyed_sources.get(&token) {
+                    results.extend_from_slice(sources);
                 }
                 if self.getter_slots.contains_key(&token) {
                     for &field in self.indexed_getters.iter().chain(computed) {
@@ -163,12 +168,12 @@ impl Solve<'_> {
         }
         let (file, values) = self.vars[dst].expect("element load");
         for src in results {
-            let (origin, var) = self.vars[src].expect("getter return");
+            let (origin, var) = self.vars[src].expect("element source");
             self.edge(src, dst);
             self.descriptions[file]
-                .element_returns
+                .element_sources
                 .insert((values, origin, var));
-            if file != origin {
+            if file != origin && origin != usize::MAX {
                 self.descriptions[origin].capture_sources.insert(var);
             }
         }

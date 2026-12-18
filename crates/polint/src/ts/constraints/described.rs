@@ -95,8 +95,8 @@ pub(crate) struct BoundInputs {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
-    /// Array-like consumers read the results of indexed accessors.
-    pub(crate) element_returns: BTreeSet<(FlowVar, usize, FlowVar)>,
+    /// Array-like consumers can read getter results and computed data values.
+    pub(crate) element_sources: BTreeSet<(FlowVar, usize, FlowVar)>,
     /// Receiver reads routed to the function that actually bound them.
     pub(crate) receiver_reads: BTreeSet<(FlowSpan, usize, FlowVar)>,
     pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
@@ -770,6 +770,9 @@ struct Solve<'a> {
     callee_elements: usize,
     dynamic_value: usize,
     keyed: usize,
+    /// Computed stores have no named field in the projected graph. Keep
+    /// their source variables for consumers that read every index.
+    keyed_sources: HashMap<Tok, Vec<usize>>,
     enumerated_value: usize,
     descriptor_entries: usize,
     descriptor_maps: Vec<(Tok, usize)>,
@@ -895,6 +898,7 @@ impl<'a> Solve<'a> {
             callee_elements: 0,
             dynamic_value: 0,
             keyed: 0,
+            keyed_sources: HashMap::new(),
             enumerated_value: 0,
             descriptor_entries: 0,
             descriptor_maps: Vec::new(),
@@ -1742,6 +1746,9 @@ impl<'a> Solve<'a> {
                 self.snapshot_objects[token as usize] = true;
             }
             let slot = self.slot(token, store.field);
+            if store.field == self.keyed {
+                self.keyed_sources.entry(token).or_default().push(store.src);
+            }
             if store.possible && self.open_fields.insert((token, store.field)) {
                 self.chains_changed = true;
             }
@@ -2684,7 +2691,7 @@ impl<'a> Solve<'a> {
         let effects_before = self.accessor_effects.len();
         let before_elements = self.edges.len();
         for (list, dst, all_elements) in applied {
-            self.link_list_getters(list, dst, all_elements);
+            self.link_list_values(list, dst, all_elements);
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
