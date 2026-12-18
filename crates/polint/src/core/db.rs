@@ -146,11 +146,13 @@ use super::{
     SEMANTIC_MIR_PROVIDER_ID, SYMBOL_GRAPH_PROVIDER_ID, TS_SYNTAX_PROVIDER_ID,
 };
 use crate::sdk::facts::{
-    CheckedDenseIdIndex, IndexedFactIter, ModuleEdgeAdjacencyIndex, StringRowIndex,
+    CheckedDenseIdIndex, IndexedFactIter, ModuleEdgeAdjacencyIndex, SourceFilePathIndex,
+    StringRowIndex,
 };
 
 #[derive(Debug, Clone, Default)]
 struct FactViewIndexes {
+    file_by_path: OnceLock<SourceFilePathIndex>,
     functions_by_file: OnceLock<DenseFileIndex>,
     package_by_id: OnceLock<CheckedDenseIdIndex>,
     imports_by_file: OnceLock<DenseFileIndex>,
@@ -3721,6 +3723,20 @@ impl AnalysisDb {
 
     pub fn files(&self) -> &[SourceFile] {
         &self.files
+    }
+
+    pub(crate) fn file_by_path(&self, path: &str) -> Option<&SourceFile> {
+        if self.files.is_empty() {
+            return None;
+        }
+        self.fact_view_indexes()
+            .file_by_path
+            .get_or_init(|| SourceFilePathIndex::build(&self.files))
+            .find(&self.files, path)
+    }
+
+    pub(crate) fn source_text_by_path(&self, path: &str) -> Option<&str> {
+        self.file_by_path(path).map(|file| file.source.as_ref())
     }
 
     /// Relative paths as in diagnostics (`SourceFile.relative_path`) → full source text.

@@ -844,6 +844,54 @@ impl AnalysisPlan {
         demands
     }
 
+    /// Whether every active planned rule requests exclusively `ChangedFiles`
+    /// (plus optional zero-view rules), with at least one active rule
+    /// requesting `ChangedFiles` via explicit macro-derived fact views.
+    ///
+    /// Returns `false` whenever any rule requests `SourceFiles`, syntax,
+    /// metrics, deep, or graph views, optional capabilities, unsupported
+    /// capabilities, coarse legacy capabilities without `fact_views`, unknown
+    /// view metadata, or per-point domain facts, or when no active rule
+    /// requests `ChangedFiles`.
+    pub(crate) fn is_exclusively_changed_files(&self) -> bool {
+        if self.per_point_domain_facts || self.rules.is_empty() {
+            return false;
+        }
+        let mut saw_changed_files = false;
+        for rule in &self.rules {
+            if !rule.has_supported_hard_requirements(&self.support_view) {
+                return false;
+            }
+            if !rule.optional_capabilities.is_empty() {
+                return false;
+            }
+            if rule.requested_capabilities.is_empty() && rule.fact_views.is_empty() {
+                continue;
+            }
+            // Coarse legacy capability declarations lack typed fact-view
+            // metadata and must never silently narrow discovery.
+            if rule.fact_views.is_empty() {
+                return false;
+            }
+            if rule
+                .requested_capabilities
+                .iter()
+                .any(|capability| capability != "changeset")
+            {
+                return false;
+            }
+            for view in &rule.fact_views {
+                match parse_fact_view_type(view) {
+                    Some(ParsedFactView::Supported(FactDemand::ChangedFiles)) => {
+                        saw_changed_files = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        saw_changed_files
+    }
+
     /// Derives the syntax restore projection mask for this plan and its
     /// scheduled provider closure, falling back conservatively to
     /// [`SyntaxRestoreMask::ALL`] whenever any active rule carries unknown or
@@ -4002,5 +4050,130 @@ mod tests {
         };
         assert!(rule_matches_any_file(&empty_scope_rule, &file_refs));
         assert!(!rule_matches_any_file(&empty_scope_rule, &[]));
+    }
+
+    #[test]
+    fn is_exclusively_changed_files_enforces_strict_narrow_demand_boundary() {
+        use crate::core::RuleKind;
+
+        let make_rule =
+            |id: &str,
+             capabilities: Capabilities,
+             views: &[(&'static str, &'static str, &'static str)]| {
+                let meta = RuleMeta {
+                    id: id.to_string(),
+                    description: id.to_string(),
+                    severity: Severity::Warn,
+                    kind: RuleKind::Review,
+                };
+                Rule::from_parts_with_fact_views(
+                    move || meta.clone(),
+                    move || capabilities,
+                    views
+                        .iter()
+                        .map(|(view_type, type_path, capability)| {
+                            FactViewRequirement::generated(view_type, type_path, capability, "view")
+                        })
+                        .collect(),
+                    |_db, _ctx| Ok(()),
+                )
+            };
+        let plan_of = |rules: &[Rule]| AnalysisPlan::from_rules(rules, None, &BTreeMap::new());
+
+        let changed_only = make_rule(
+            "review/changed-only",
+            Capabilities::new().changeset(),
+            &[(
+                "ChangedFiles",
+                "polint::sdk::facts::ChangedFiles<'_>",
+                "changeset",
+            )],
+        );
+        let zero_view = make_rule("review/zero-view", Capabilities::new(), &[]);
+        let source_and_changed = make_rule(
+            "review/source-and-changed",
+            Capabilities::new().changeset().syntax(),
+            &[
+                (
+                    "ChangedFiles",
+                    "polint::sdk::facts::ChangedFiles<'_>",
+                    "changeset",
+                ),
+                (
+                    "SourceFiles",
+                    "polint::sdk::facts::SourceFiles<'_>",
+                    "syntax",
+                ),
+            ],
+        );
+        let functions_and_changed = make_rule(
+            "review/functions-and-changed",
+            Capabilities::new().changeset().syntax(),
+            &[
+                (
+                    "ChangedFiles",
+                    "polint::sdk::facts::ChangedFiles<'_>",
+                    "changeset",
+                ),
+                ("Functions", "polint::sdk::facts::Functions<'_>", "syntax"),
+            ],
+        );
+        let legacy_changeset = make_rule(
+            "review/legacy-changeset",
+            Capabilities::new().changeset(),
+            &[],
+        );
+        let optional_call_graph = make_rule(
+            "review/optional-call-graph",
+            Capabilities::new().changeset().call_graph_optional(),
+            &[
+                (
+                    "ChangedFiles",
+                    "polint::sdk::facts::ChangedFiles<'_>",
+                    "changeset",
+                ),
+                (
+                    "CallGraph",
+                    "polint::sdk::facts::CallGraph<'_>",
+                    "call_graph",
+                ),
+            ],
+        );
+        let unknown_view = make_rule(
+            "review/unknown-view",
+            Capabilities::new().changeset(),
+            &[
+                (
+                    "ChangedFiles",
+                    "polint::sdk::facts::ChangedFiles<'_>",
+                    "changeset",
+                ),
+                (
+                    "FutureView",
+                    "polint::sdk::facts::FutureView<'_>",
+                    "changeset",
+                ),
+            ],
+        );
+        let unsupported_cfg = make_rule(
+            "review/unsupported-cfg",
+            Capabilities::new().cfg(),
+            &[("Cfg", "polint::sdk::facts::Cfg<'_>", "cfg")],
+        );
+
+        assert!(plan_of(std::slice::from_ref(&changed_only)).is_exclusively_changed_files());
+        assert!(plan_of(&[changed_only.clone(), zero_view.clone()]).is_exclusively_changed_files());
+        assert!(!plan_of(&[]).is_exclusively_changed_files());
+        assert!(!plan_of(&[zero_view]).is_exclusively_changed_files());
+        assert!(
+            !plan_of(&[changed_only.clone(), source_and_changed]).is_exclusively_changed_files()
+        );
+        assert!(
+            !plan_of(&[changed_only.clone(), functions_and_changed]).is_exclusively_changed_files()
+        );
+        assert!(!plan_of(&[legacy_changeset]).is_exclusively_changed_files());
+        assert!(!plan_of(&[optional_call_graph]).is_exclusively_changed_files());
+        assert!(!plan_of(&[unknown_view]).is_exclusively_changed_files());
+        assert!(!plan_of(&[changed_only, unsupported_cfg]).is_exclusively_changed_files());
     }
 }

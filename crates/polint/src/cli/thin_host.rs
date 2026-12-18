@@ -31,8 +31,8 @@ use crate::rule_manifest::{InspectRuleReport, RuleManifest, RuleManifestWire};
 use crate::snapshot_protocol::{
     ChildMessage, EngineQueryRequest, EngineQueryResponse, HOST_INFO_MAGIC, HostExecutionMode,
     HostInfo, HostInfoHeader, HostRuleEntry, SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection,
-    SnapshotHeader, WireRuleOptions, read_frame, timings_from_nanos, timings_to_nanos, write_frame,
-    write_snapshot_to_writer,
+    SnapshotHeader, SnapshotSourcePlan, WireRuleOptions, read_frame, timings_from_nanos,
+    timings_to_nanos, write_frame, write_snapshot_to_writer_with_plan,
 };
 
 use super::{
@@ -170,22 +170,46 @@ fn run_thin_sdk_rule_host_inner(
     let rule_digest = plan_inputs.rule_digest(&options);
     let plan = AnalysisPlan::from_inputs(&plan_inputs, &options);
 
-    let mut diagnostics = plan_inputs.diagnostics();
-    diagnostics.extend(plan.diagnostics());
+    let plan_input_diagnostics = plan_inputs.diagnostics();
+    let plan_diagnostics = plan.diagnostics();
+    let mut diagnostics = plan_input_diagnostics.clone();
+    diagnostics.extend(plan_diagnostics.iter().cloned());
+
+    // Resolve and validate the review changeset ahead of the source loader so
+    // eligible `ChangedFiles`-only review runs can skip repository discovery.
+    let changeset = match (run.changeset, run.changed_files) {
+        (Some(changeset), _) => Some(changeset.clone()),
+        (None, Some(path)) => Some(crate::runner::read_changeset(path)?),
+        (None, None) => None,
+    };
+    let allow_changed_only_load = wanted_kind == RuleKind::Review
+        && run.allow_changed_only_load
+        && run.reuse_request.is_none()
+        && plan_input_diagnostics.is_empty()
+        && plan_diagnostics.is_empty()
+        && loaded.config.path_contexts.pairs.is_empty()
+        && plan.is_exclusively_changed_files();
+    let changed_only_changeset = allow_changed_only_load
+        .then_some(changeset.as_ref())
+        .flatten();
 
     let kernel_scope = AnalysisKernel::rule_discovery_scope(&plan).map(|scope| scope.pattern_set());
-    let mut output = AnalysisKernel::run_for_rule_check(KernelInput {
+    let kernel_input = KernelInput {
         loaded: &loaded,
         cache: &cache,
         config_digest: &config_digest,
         rule_digest: &rule_digest,
         plan: &plan,
         parallel: true,
-    })?;
+    };
+    let mut output = if wanted_kind == RuleKind::Review {
+        AnalysisKernel::run_for_review(kernel_input, changed_only_changeset)?
+    } else {
+        AnalysisKernel::run_for_rule_check(kernel_input)?
+    };
     diagnostics.extend(std::mem::take(&mut output.diagnostics));
 
-    if let Some(path) = run.changed_files {
-        let changeset = crate::runner::read_changeset(path)?;
+    if let Some(changeset) = changeset {
         output.db.set_changeset(changeset);
     }
 
@@ -199,6 +223,7 @@ fn run_thin_sdk_rule_host_inner(
     }
 
     let selection = SnapshotFactSelection::from_host_rules(&entries, &exact_enabled, &blocked);
+    let source_plan = selection.source_plan(&output.db);
     let mut wire_options = BTreeMap::new();
     for (id, opt) in &options {
         wire_options.insert(id.clone(), WireRuleOptions::from_options(opt)?);
@@ -220,10 +245,15 @@ fn run_thin_sdk_rule_host_inner(
         } else {
             None
         },
-        has_source_text: selection.source_text,
+        has_source_text: source_plan.has_source_text,
     };
     let snap_t0 = Instant::now();
-    let snapshot_file = SnapshotTempFile::write_streaming(&snapshot_header, &output.db, selection)?;
+    let snapshot_file = SnapshotTempFile::write_streaming_with_plan(
+        &snapshot_header,
+        &output.db,
+        selection,
+        &source_plan,
+    )?;
     let snap_ms = snap_t0.elapsed().as_millis();
 
     let child_t0 = Instant::now();
@@ -237,13 +267,21 @@ fn run_thin_sdk_rule_host_inner(
         cargo_env,
     )?;
     let child_ms = child_t0.elapsed().as_millis();
+    if tracing::enabled!(target: "polint::thin_host", tracing::Level::DEBUG) {
+        let snapshot_bytes = fs::metadata(snapshot_file.path())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        tracing::debug!(
+            target: "polint::thin_host",
+            snapshot_write_ms = snap_ms,
+            child_exec_ms = child_ms,
+            snapshot_bytes,
+            source_files = source_plan.streamed_source_files,
+            source_bytes = source_plan.streamed_source_bytes,
+            "thin-SDK snapshot round-trip complete"
+        );
+    }
     drop(snapshot_file);
-    tracing::debug!(
-        target: "polint::thin_host",
-        snapshot_write_ms = snap_ms,
-        child_exec_ms = child_ms,
-        "thin-SDK snapshot round-trip complete"
-    );
 
     let recorded_timings = timings_from_nanos(&wire_response.timings_nanos);
     write_rule_timings(&cache, &config_digest, &rule_digest, &recorded_timings);
@@ -624,10 +662,21 @@ enum SnapshotTempFile {
 }
 
 impl SnapshotTempFile {
+    #[cfg(test)]
     fn write_streaming(
         header: &SnapshotHeader,
         db: &AnalysisDb,
         selection: SnapshotFactSelection,
+    ) -> Result<Self> {
+        let source_plan = selection.source_plan(db);
+        Self::write_streaming_with_plan(header, db, selection, &source_plan)
+    }
+
+    fn write_streaming_with_plan(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+        source_plan: &SnapshotSourcePlan<'_>,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if Path::new("/proc/self/fd").is_dir()
@@ -639,7 +688,7 @@ impl SnapshotTempFile {
             let file = fs::File::from(fd);
             let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            write_snapshot_to_writer(&mut writer, header, db, selection)
+            write_snapshot_to_writer_with_plan(&mut writer, header, db, selection, source_plan)
                 .with_context(|| format!("failed to write snapshot {}", fd_path.display()))?;
             writer
                 .flush()
@@ -656,15 +705,26 @@ impl SnapshotTempFile {
             });
         }
 
-        Self::write_temp_file(header, db, selection)
+        Self::write_temp_file_with_plan(header, db, selection, source_plan)
     }
 
     /// Writes the snapshot to a private file under `std::env::temp_dir()`,
     /// the path taken where no anonymous memory file is available.
+    #[cfg(test)]
     fn write_temp_file(
         header: &SnapshotHeader,
         db: &AnalysisDb,
         selection: SnapshotFactSelection,
+    ) -> Result<Self> {
+        let source_plan = selection.source_plan(db);
+        Self::write_temp_file_with_plan(header, db, selection, &source_plan)
+    }
+
+    fn write_temp_file_with_plan(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+        source_plan: &SnapshotSourcePlan<'_>,
     ) -> Result<Self> {
         let dir = std::env::temp_dir();
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -674,7 +734,7 @@ impl SnapshotTempFile {
             .with_context(|| format!("failed to create snapshot {}", path.display()))?;
         let guard = Self::TempFile { path };
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        write_snapshot_to_writer(&mut writer, header, db, selection)
+        write_snapshot_to_writer_with_plan(&mut writer, header, db, selection, source_plan)
             .with_context(|| format!("failed to write snapshot {}", guard.path().display()))?;
         writer
             .flush()

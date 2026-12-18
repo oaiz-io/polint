@@ -27,7 +27,7 @@ use super::{
 use crate::path_context::PathContextIndex;
 use crate::sdk::facts::{
     CheckedDenseIdIndex, FlowAnswer, FlowSpec, IndexedFactIter, ModuleEdgeAdjacencyIndex,
-    StringRowIndex,
+    SourceFilePathIndex, StringRowIndex,
 };
 use crate::sdk::policy::{
     EventPattern, FlowQuery, GuardQuery, LifecycleQuery, PolicyResult, PolicyViolation, ReachQuery,
@@ -39,6 +39,7 @@ use crate::snapshot_protocol::{
 
 #[derive(Debug, Default)]
 struct ThinIndexes {
+    file_by_path: OnceLock<SourceFilePathIndex>,
     functions_by_file: OnceLock<DenseFileIndex>,
     package_by_id: OnceLock<CheckedDenseIdIndex>,
     imports_by_file: OnceLock<DenseFileIndex>,
@@ -75,6 +76,7 @@ struct ThinIndexes {
 /// Read-only fact database backing SDK fact views inside a thin-SDK rule host.
 pub struct AnalysisDb {
     files: Vec<SourceFile>,
+    has_source_text: bool,
     path_contexts: Option<PathContextIndex>,
     changeset: Option<IndexedChangeset>,
     unavailable_capabilities: BTreeSet<String>,
@@ -132,6 +134,7 @@ impl AnalysisDb {
     pub fn new() -> Self {
         Self {
             files: Vec::new(),
+            has_source_text: true,
             path_contexts: None,
             changeset: None,
             unavailable_capabilities: BTreeSet::new(),
@@ -183,6 +186,7 @@ impl AnalysisDb {
         };
         Self {
             files: data.files,
+            has_source_text: data.has_source_text,
             path_contexts: data.path_contexts,
             changeset: data.changeset.map(IndexedChangeset::new),
             unavailable_capabilities: header.unavailable_capabilities.clone(),
@@ -235,8 +239,25 @@ impl AnalysisDb {
         &self.files
     }
 
+    pub(crate) fn file_by_path(&self, path: &str) -> Option<&SourceFile> {
+        if self.files.is_empty() {
+            return None;
+        }
+        self.indexes()
+            .file_by_path
+            .get_or_init(|| SourceFilePathIndex::build(&self.files))
+            .find(&self.files, path)
+    }
+
+    pub(crate) fn source_text_by_path(&self, path: &str) -> Option<&str> {
+        if !self.has_source_text {
+            return None;
+        }
+        self.file_by_path(path).map(|file| file.source.as_ref())
+    }
+
     pub(crate) fn file(&self, id: FileId) -> Option<&SourceFile> {
-        self.files.get(id.0 as usize)
+        self.files.get(id.0 as usize).filter(|file| file.id == id)
     }
 
     pub(crate) fn path_for(&self, file: FileId) -> String {
@@ -1223,5 +1244,60 @@ mod lazy_index_tests {
             0
         );
         assert!(db.indexes.get().is_none());
+    }
+
+    #[test]
+    fn file_lookup_verifies_matching_file_id_for_defense_in_depth() {
+        let mut db = AnalysisDb::new();
+        db.files = vec![SourceFile::new_thin(
+            FileId::from_raw(2),
+            Path::new("/repo/src/c.go").to_path_buf(),
+            "src/c.go".to_string(),
+            super::super::Language::Go,
+            Arc::from("package c\n"),
+            "h-c".to_string(),
+        )];
+        assert!(db.file(FileId::from_raw(0)).is_none());
+        assert!(db.file(FileId::from_raw(2)).is_none());
+        assert_eq!(db.path_for(FileId::from_raw(0)), "<unknown>");
+
+        db.files = vec![
+            SourceFile::new_thin(
+                FileId::from_raw(0),
+                Path::new("/repo/src/a.go").to_path_buf(),
+                "src/a.go".to_string(),
+                super::super::Language::Go,
+                Arc::from(""),
+                "h-a".to_string(),
+            ),
+            SourceFile::new_thin(
+                FileId::from_raw(1),
+                Path::new("/repo/src/b.go").to_path_buf(),
+                "src/b.go".to_string(),
+                super::super::Language::Go,
+                Arc::from(""),
+                "h-b".to_string(),
+            ),
+            SourceFile::new_thin(
+                FileId::from_raw(2),
+                Path::new("/repo/src/c.go").to_path_buf(),
+                "src/c.go".to_string(),
+                super::super::Language::Go,
+                Arc::from("package c\n"),
+                "h-c".to_string(),
+            ),
+        ];
+        assert_eq!(
+            db.file(FileId::from_raw(0))
+                .map(|file| file.relative_path.as_str()),
+            Some("src/a.go")
+        );
+        assert_eq!(
+            db.file(FileId::from_raw(2))
+                .map(|file| file.relative_path.as_str()),
+            Some("src/c.go")
+        );
+        assert_eq!(db.path_for(FileId::from_raw(0)), "src/a.go");
+        assert_eq!(db.path_for(FileId::from_raw(2)), "src/c.go");
     }
 }

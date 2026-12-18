@@ -16685,3 +16685,1208 @@ polint = {{ path = "{polint_path}"{dep_suffix} }}
         );
     }
 }
+
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn review_changed_source_sdk_matrix_and_parity_across_thin_and_embedded() {
+    if !review_git_available() {
+        eprintln!("skipping review changed-source test; `git` not on PATH");
+        return;
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn parse_kv_usize(stderr: &str, key: &str) -> Option<usize> {
+        let needle = format!("{key}=");
+        stderr.lines().find_map(|line| {
+            let (_, rest) = line.split_once(&needle)?;
+            let token = rest
+                .split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';')
+                .next()?;
+            token.parse::<usize>().ok()
+        })
+    }
+
+    fn run_traced_json(root: &Path, args: &[&str]) -> (serde_json::Value, String) {
+        let output = polint_cmd()
+            .current_dir(root)
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "polint::kernel=info,polint::thin_host=debug")
+            .args(args)
+            .output()
+            .expect("run polint");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "polint {args:?} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|err| panic!("invalid JSON for {args:?}: {err}\nstdout:\n{stdout}"));
+        (json, stderr)
+    }
+
+    fn marker_findings(report: &serde_json::Value, rule_id: &str) -> Vec<(String, u64, String)> {
+        diagnostics_for_rule(report, rule_id)
+            .into_iter()
+            .filter(|diag| {
+                diag["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with("marker:"))
+            })
+            .map(|diag| {
+                (
+                    diag["file"].as_str().unwrap_or_default().to_string(),
+                    diag["range"]["start_line"].as_u64().unwrap_or(0),
+                    diag["message"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let rule_source = r#"use std::process::ExitCode;
+
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/check-by-path",
+    description = "Verify SourceFiles::by_path and empty ChangedFiles under check",
+    severity = "warn"
+)]
+fn check_by_path(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    changes: ChangedFiles<'_>,
+) -> RuleResult {
+    let before_order: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    let hit_added = files.by_path("src/added.go").map(|f| f.relative_path.as_str());
+    let hit_empty = files.by_path("src/empty.ts").map(|f| f.source.as_ref());
+    let miss_unnorm = files.by_path("./src/added.go").is_none();
+    let miss_absent = files.by_path("src/missing.go").is_none();
+    let after_order: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    assert_eq!(before_order, after_order, "by_path must not alter iter() order");
+    assert!(changes.is_empty(), "ChangedFiles must be empty under check");
+    assert!(changes.source("src/added.go").is_none(), "ChangedFiles::source must be None under check");
+
+    ctx.report(Diagnostic::warning(
+        ctx.rule_id(),
+        "src/added.go",
+        DiagnosticRange::point(1, 1),
+        format!(
+            "hit_added={} empty_is_empty_str={} miss_unnorm={} miss_absent={} count={}",
+            hit_added.unwrap_or("none"),
+            hit_empty == Some(""),
+            miss_unnorm,
+            miss_absent,
+            before_order.len(),
+        ),
+    ));
+    Ok(())
+}
+
+#[polint::rule(
+    id = "review/narrow-source",
+    description = "Inspect changed files via ChangedFiles::source and ChangedFileRef::source",
+    severity = "warn",
+    kind = "review"
+)]
+fn review_narrow_source(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {
+    // Unchanged repo files must never be returned via ChangedFiles::source.
+    assert!(changes.source("src/unchanged_big.go").is_none());
+    assert!(changes.source("./src/added.go").is_none());
+
+    let mut summary_entries = Vec::new();
+    let mut anchor: Option<(String, u32)> = None;
+    for changed in changes.iter() {
+        // Prove ChangedFileRef stays Copy while carrying source lookup access.
+        let copied: polint::sdk::facts::ChangedFileRef<'_> = changed;
+        let via_ref = copied.source();
+        let via_view = changes.source(copied.path());
+        assert_eq!(
+            via_ref, via_view,
+            "ChangedFileRef::source and ChangedFiles::source must match for {}",
+            copied.path()
+        );
+        let tag = match via_ref {
+            Some(text) => format!("some:{}", text.len()),
+            None => "none".to_string(),
+        };
+        summary_entries.push(format!("{}={tag}", copied.path()));
+        if copied.path() == "src/added.go" {
+            let line = copied.lines().first().map(|&(lo, _)| lo).unwrap_or(1);
+            anchor = Some((copied.path().to_string(), line));
+        }
+
+        if let Some(source) = via_ref {
+            for (idx, line) in source.lines().enumerate() {
+                if line.contains("MARKER_REVIEW") {
+                    ctx.report(Diagnostic::warning(
+                        ctx.rule_id(),
+                        copied.path().to_string(),
+                        DiagnosticRange::point((idx + 1) as u32, 1),
+                        format!("marker:{}", line.trim()),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some((file, line)) = anchor {
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            file,
+            DiagnosticRange::point(line, 1),
+            format!("summary:{}", summary_entries.join(",")),
+        ));
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "review/full-source",
+    description = "Inspect changed files via SourceFiles::by_path for parity",
+    severity = "warn",
+    kind = "review"
+)]
+fn review_full_source(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    changes: ChangedFiles<'_>,
+) -> RuleResult {
+    for changed in changes.iter() {
+        if changed.is_deleted() {
+            continue;
+        }
+        let Some(file) = files.by_path(changed.path()) else {
+            continue;
+        };
+        assert_eq!(Some(file.source.as_ref()), changed.source());
+        for (idx, line) in file.source.lines().enumerate() {
+            if line.contains("MARKER_REVIEW") {
+                ctx.report(Diagnostic::warning(
+                    ctx.rule_id(),
+                    changed.path().to_string(),
+                    DiagnosticRange::point((idx + 1) as u32, 1),
+                    format!("marker:{}", line.trim()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/check-changed-only",
+    description = "Verify check-kind ChangedFiles rule sees empty changeset and zero source text",
+    severity = "warn"
+)]
+fn check_changed_only(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {
+    assert!(changes.is_empty());
+    assert!(changes.source("src/added.go").is_none());
+    ctx.report(Diagnostic::warning(
+        ctx.rule_id(),
+        "src/added.go",
+        DiagnosticRange::point(1, 1),
+        "check-changed-only:empty",
+    ));
+    Ok(())
+}
+
+#[polint::rule(
+    id = "review/changed-with-functions",
+    description = "Combine ChangedFiles and Functions without SourceFiles",
+    severity = "warn",
+    kind = "review"
+)]
+fn review_changed_with_functions(
+    ctx: &mut RuleCtx<'_>,
+    changes: ChangedFiles<'_>,
+    functions: Functions<'_>,
+) -> RuleResult {
+    let resolved_unchanged = functions
+        .iter()
+        .any(|f| f.name == "UnchangedBigSentinel" && ctx.file_path(f.file) == "src/unchanged_big.go");
+    let empty_is_some_empty = changes.source("src/empty.ts") == Some("");
+    let added_present = changes
+        .source("src/added.go")
+        .is_some_and(|text| text.contains("MARKER_REVIEW added"));
+    let unchanged_is_none = changes.source("src/unchanged_big.go").is_none();
+    assert!(
+        resolved_unchanged && empty_is_some_empty && added_present && unchanged_is_none,
+        "unexpected mixed ChangedFiles+Functions view state: resolved={resolved_unchanged} empty={empty_is_some_empty} added={added_present} unchanged_none={unchanged_is_none}"
+    );
+    if let Some(added) = changes.iter().find(|c| c.path() == "src/added.go") {
+        let line = added.lines().first().map(|&(lo, _)| lo).unwrap_or(1);
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            "src/added.go",
+            DiagnosticRange::point(line, 1),
+            format!(
+                "mixed-fn:resolved={resolved_unchanged},empty={empty_is_some_empty},added={added_present}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[polint::rule(
+    id = "review/changed-with-dataflow",
+    description = "Combine ChangedFiles and DataFlow without SourceFiles",
+    severity = "warn",
+    kind = "review"
+)]
+fn review_changed_with_dataflow(
+    ctx: &mut RuleCtx<'_>,
+    changes: ChangedFiles<'_>,
+    flow: DataFlow<'_>,
+) -> RuleResult {
+    let mut query = FlowQuery::new(
+        SourcePattern::secret_like(["token"]),
+        SinkPattern::logger(),
+    );
+    query.minimum_precision = PolicyPrecision::Heuristic;
+    query.max_paths = 4;
+    let flow_hits = flow.forbidden(query).len();
+
+    // Dense FileId table must remain intact on thin snapshots even when a
+    // policy RPC view (DataFlow) sets no extra section flag.
+    let mut resolved_paths = Vec::new();
+    for raw in 0u32..16u32 {
+        let path = ctx.file_path(FileId(raw));
+        if path == "<unknown>" {
+            break;
+        }
+        resolved_paths.push(path);
+    }
+    let has_unchanged_meta = resolved_paths
+        .iter()
+        .any(|path| path == "src/unchanged_big.go");
+    let empty_is_some_empty = changes.source("src/empty.ts") == Some("");
+    let added_present = changes
+        .source("src/added.go")
+        .is_some_and(|text| text.contains("MARKER_REVIEW added"));
+    let unchanged_is_none = changes.source("src/unchanged_big.go").is_none();
+    assert!(
+        has_unchanged_meta && empty_is_some_empty && added_present && unchanged_is_none,
+        "unexpected ChangedFiles+DataFlow state: paths={resolved_paths:?} empty={empty_is_some_empty} added={added_present} unchanged_none={unchanged_is_none}"
+    );
+    if let Some(added) = changes.iter().find(|c| c.path() == "src/added.go") {
+        let line = added.lines().first().map(|&(lo, _)| lo).unwrap_or(1);
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            "src/added.go",
+            DiagnosticRange::point(line, 1),
+            format!(
+                "mixed-df:files={},unchanged_meta={has_unchanged_meta},empty={empty_is_some_empty},flows={flow_hits}",
+                resolved_paths.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![
+        check_by_path(),
+        check_changed_only(),
+        review_narrow_source(),
+        review_full_source(),
+        review_changed_with_functions(),
+        review_changed_with_dataflow(),
+    ])
+}
+"#;
+
+    let mut thin_vs_embedded: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeMap<&str, serde_json::Value>,
+    > = std::collections::BTreeMap::new();
+
+    for (mode, dep_suffix) in [
+        ("thin", r#", default-features = false, features = ["sdk"]"#),
+        ("embedded", ""),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let external = tempfile::tempdir().expect("external dir");
+        write_file(
+            &external.path().join("secret.go"),
+            "package secret\n// MARKER_REVIEW external\n",
+        );
+
+        write_file(
+            &root.join(".polint.toml"),
+            r#"
+[workspace]
+include = ["src/**"]
+exclude = ["src/excluded/**"]
+
+[rules]
+paths = [".polint/rules"]
+
+[profiles.narrow]
+rules = ["review/narrow-source"]
+"#,
+        );
+        write_file(
+            &root.join(".polint/rules/Cargo.toml"),
+            &format!(
+                r#"[package]
+name = "polint-rules-review-changed-source-{mode}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}"{dep_suffix} }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(&root.join(".polint/rules/src/main.rs"), rule_source);
+
+        write_file(
+            &root.join("go.mod"),
+            "module example.com/reviewtest\n\ngo 1.24\n",
+        );
+        write_file(&root.join("src/nested/.gitignore"), "*.ts\n");
+        write_file(&root.join("src/nested/.ignore"), "!kept.ts\n");
+
+        // Large unchanged file (>64 KiB) proves changed-only mode and thin
+        // ChangedFiles snapshots do not stream unrelated repository source text.
+        let mut big = String::from("package big\nfunc UnchangedBigSentinel() {}\n");
+        for i in 0..2048 {
+            big.push_str(&format!(
+                "const BigLine{i} = \"padding-payload-for-size-check\"\n"
+            ));
+        }
+        write_file(&root.join("src/unchanged_big.go"), &big);
+        write_file(
+            &root.join("src/unchanged_unused_ignore.go"),
+            "package unchanged\n// polint-ignore-next-line review/narrow-source -- unused\nfunc Clean() {}\n",
+        );
+        write_file(
+            &root.join("src/edited.go"),
+            "package edited\n// MARKER_REVIEW off-diff\nfunc Keep() {}\nfunc Target() {}\n",
+        );
+        write_file(
+            &root.join("src/old_name.go"),
+            "package renamed\nfunc RenamedHelper() {}\n// MARKER_REVIEW renamed\n",
+        );
+        write_file(&root.join("src/deleted.go"), "package deleted\n");
+
+        review_git_init_identity(root);
+        let base = review_git_commit_all(root, "base");
+
+        // Apply rich set of changes: add, edit (with comment ignore + diff line),
+        // rename, delete, empty file, excluded, out-of-scope, unsupported ext,
+        // nested .gitignore ignored + .ignore override, and unix symlink escape.
+        write_file(
+            &root.join("src/added.go"),
+            "package added\n// MARKER_REVIEW added\n",
+        );
+        write_file(
+            &root.join("src/edited.go"),
+            concat!(
+                "package edited\n",
+                "// MARKER_REVIEW off-diff\n",
+                "func Keep() {}\n",
+                "// polint-ignore-next-line review/narrow-source -- accepted\n",
+                "// MARKER_REVIEW ignored-line\n",
+                "// MARKER_REVIEW changed-line\n",
+            ),
+        );
+        fs::rename(
+            root.join("src/old_name.go"),
+            root.join("src/renamed_new.go"),
+        )
+        .expect("rename file");
+        fs::remove_file(root.join("src/deleted.go")).expect("delete file");
+        write_file(&root.join("src/empty.ts"), "");
+        write_file(
+            &root.join("src/excluded/skip.go"),
+            "package skip\n// MARKER_REVIEW excluded\n",
+        );
+        write_file(
+            &root.join("outside/file.go"),
+            "package outside\n// MARKER_REVIEW outside\n",
+        );
+        write_file(
+            &root.join("db/migrations/001.sql"),
+            "-- MARKER_REVIEW migration\nCREATE TABLE items(id INT);\n",
+        );
+        write_file(
+            &root.join("src/nested/ignored.ts"),
+            "export const ignored = 'MARKER_REVIEW';\n",
+        );
+        write_file(
+            &root.join("src/nested/kept.ts"),
+            "export const kept = 'MARKER_REVIEW';\n",
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                external.path().join("secret.go"),
+                root.join("src/escape.go"),
+            )
+            .expect("symlink escape");
+        }
+        // Force-add gitignored files so both ignored and `.ignore`-whitelisted
+        // paths appear in the git diff too.
+        review_run_git(root, &["add", "-A"]);
+        review_run_git(
+            root,
+            &["add", "-f", "src/nested/ignored.ts", "src/nested/kept.ts"],
+        );
+        review_run_git(root, &["commit", "-m", "changes"]);
+
+        let mut mode_records = std::collections::BTreeMap::new();
+
+        // 1. `polint check --format json`, `--stat`, and `--baseline`
+        let (check_json, _) =
+            run_traced_json(root, &["check", "--format", "json", "--fail-on", "none"]);
+        let check_diags = diagnostics_for_rule(&check_json, "local/check-by-path");
+        assert_eq!(check_diags.len(), 1, "{mode}: {check_json:#?}");
+        let check_msg = check_diags[0]["message"].as_str().expect("check message");
+        assert!(
+            check_msg.contains("hit_added=src/added.go")
+                && check_msg.contains("empty_is_empty_str=true")
+                && check_msg.contains("miss_unnorm=true")
+                && check_msg.contains("miss_absent=true"),
+            "{mode}: unexpected check_by_path message: {check_msg}"
+        );
+        mode_records.insert("check", check_json["diagnostics"].clone());
+
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--stat", "--fail-on", "none"])
+            .assert()
+            .success();
+        polint_cmd()
+            .current_dir(root)
+            .args(["baseline", "create"])
+            .assert()
+            .success();
+        let (baseline_json, _) = run_traced_json(
+            root,
+            &[
+                "check",
+                "--baseline",
+                "--new-only",
+                "--format",
+                "json",
+                "--fail-on",
+                "warn",
+            ],
+        );
+        assert!(
+            baseline_json["diagnostics"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "{mode}: --baseline --new-only after baseline create must report 0 new diagnostics: {baseline_json:#?}"
+        );
+        let _ = fs::remove_file(root.join(".polint/baseline.yaml"));
+
+        // 1b. `polint check --only-rule local/check-changed-only` streams ZERO
+        //     source bytes over the thin snapshot wire.
+        let (check_changed_json, check_changed_stderr) = run_traced_json(
+            root,
+            &[
+                "check",
+                "--only-rule",
+                "local/check-changed-only",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert_eq!(
+            diagnostics_for_rule(&check_changed_json, "local/check-changed-only").len(),
+            1,
+            "{mode}: {check_changed_json:#?}"
+        );
+        if mode == "thin" {
+            assert_eq!(
+                parse_kv_usize(&check_changed_stderr, "source_files"),
+                Some(0),
+                "check with ChangedFiles-only rule must stream 0 source files, stderr:\n{check_changed_stderr}"
+            );
+            assert_eq!(
+                parse_kv_usize(&check_changed_stderr, "source_bytes"),
+                Some(0),
+                "check with ChangedFiles-only rule must stream 0 source bytes, stderr:\n{check_changed_stderr}"
+            );
+        }
+        mode_records.insert(
+            "check_changed_only",
+            check_changed_json["diagnostics"].clone(),
+        );
+
+        // 2. Narrowed ChangedFiles-only review run
+        let (narrow_json, narrow_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/narrow-source",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            narrow_stderr.contains("changed_only=true"),
+            "{mode}: expected changed_only=true on narrow review run, stderr:\n{narrow_stderr}"
+        );
+        if mode == "thin" {
+            let source_bytes = parse_kv_usize(&narrow_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{narrow_stderr}"));
+            let source_files = parse_kv_usize(&narrow_stderr, "source_files")
+                .unwrap_or_else(|| panic!("missing source_files in stderr:\n{narrow_stderr}"));
+            assert_eq!(
+                source_files, 5,
+                "expected exactly 5 eligible changed source files, stderr:\n{narrow_stderr}"
+            );
+            assert!(
+                source_bytes < 4096,
+                "changed-only snapshot source_bytes ({source_bytes}) must exclude 64 KiB unchanged file"
+            );
+        }
+
+        let summary_diag = diagnostics_for_rule(&narrow_json, "review/narrow-source")
+            .into_iter()
+            .find(|diag| {
+                diag["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with("summary:"))
+            })
+            .unwrap_or_else(|| panic!("{mode}: missing summary diagnostic: {narrow_json:#?}"));
+        let summary_msg = summary_diag["message"].as_str().expect("summary message");
+        for expected_fragment in [
+            "src/added.go=some:",
+            "src/edited.go=some:",
+            "src/renamed_new.go=some:",
+            "src/empty.ts=some:0",
+            "src/nested/kept.ts=some:",
+            "src/deleted.go=none",
+            "src/excluded/skip.go=none",
+            "outside/file.go=none",
+            "db/migrations/001.sql=none",
+            "src/nested/ignored.ts=none",
+        ] {
+            assert!(
+                summary_msg.contains(expected_fragment),
+                "{mode}: missing `{expected_fragment}` in `{summary_msg}`"
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            summary_msg.contains("src/escape.go=none"),
+            "{mode}: symlink escape must resolve to None in `{summary_msg}`"
+        );
+        mode_records.insert("narrow", narrow_json["diagnostics"].clone());
+
+        // 3. Full SourceFiles review run -> must fall back and match marker findings identically!
+        let (full_json, full_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/full-source",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            full_stderr.contains("changed_only=false"),
+            "{mode}: full SourceFiles rule must not use changed-only loader, stderr:\n{full_stderr}"
+        );
+        if mode == "thin" {
+            let full_bytes = parse_kv_usize(&full_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{full_stderr}"));
+            assert!(
+                full_bytes > 65_536,
+                "full discovery source_bytes ({full_bytes}) should include 64 KiB unchanged file"
+            );
+        }
+        // Notice: `src/edited.go` has comment-ignore on `review/narrow-source` (line 5),
+        // so compare all non-ignored markers (and verify line 5 is ignored for narrow).
+        let narrow_markers = marker_findings(&narrow_json, "review/narrow-source");
+        assert!(
+            !narrow_markers
+                .iter()
+                .any(|(_, _, msg)| msg.contains("ignored-line")),
+            "{mode}: comment ignore must suppress ignored-line: {narrow_markers:?}"
+        );
+        assert!(
+            !narrow_markers
+                .iter()
+                .any(|(_, _, msg)| msg.contains("off-diff")),
+            "{mode}: diff gate must suppress off-diff line: {narrow_markers:?}"
+        );
+        let full_markers_without_narrow_ignore: Vec<_> =
+            marker_findings(&full_json, "review/full-source")
+                .into_iter()
+                .filter(|(_, _, msg)| !msg.contains("ignored-line"))
+                .collect();
+        assert_eq!(
+            narrow_markers, full_markers_without_narrow_ignore,
+            "{mode}: narrowed ChangedFiles::source findings must match full SourceFiles findings"
+        );
+        mode_records.insert("full", full_json["diagnostics"].clone());
+
+        // 4. Mixed pack (both narrow + full rules active) MUST fall back to full discovery.
+        let (mixed_json, mixed_stderr) = run_traced_json(
+            root,
+            &["review", &base, "--format", "json", "--fail-on", "none"],
+        );
+        assert!(
+            mixed_stderr.contains("changed_only=false"),
+            "{mode}: mixed ChangedFiles+SourceFiles pack must fall back, stderr:\n{mixed_stderr}"
+        );
+        assert_eq!(
+            marker_findings(&mixed_json, "review/narrow-source"),
+            narrow_markers,
+            "{mode}: mixed run narrow markers must stay identical"
+        );
+
+        // 4b. Mixed `ChangedFiles` + `Functions` (no `SourceFiles`): resolves
+        //     `ctx.file_path(func.file)` for unchanged files while streaming ZERO
+        //     unchanged source bytes and returning `Some("")` for empty changed file.
+        let (mixed_fn_json, mixed_fn_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/changed-with-functions",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            mixed_fn_stderr.contains("changed_only=false"),
+            "{mode}: ChangedFiles+Functions must run full discovery, stderr:\n{mixed_fn_stderr}"
+        );
+        if mode == "thin" {
+            let source_files = parse_kv_usize(&mixed_fn_stderr, "source_files")
+                .unwrap_or_else(|| panic!("missing source_files in stderr:\n{mixed_fn_stderr}"));
+            let source_bytes = parse_kv_usize(&mixed_fn_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{mixed_fn_stderr}"));
+            assert_eq!(source_files, 5);
+            assert!(
+                source_bytes < 4096,
+                "ChangedFiles+Functions snapshot must omit 64 KiB unchanged file (got {source_bytes})"
+            );
+        }
+        assert_eq!(
+            diagnostics_for_rule(&mixed_fn_json, "review/changed-with-functions").len(),
+            1,
+            "{mode}: {mixed_fn_json:#?}"
+        );
+        mode_records.insert("mixed_functions", mixed_fn_json["diagnostics"].clone());
+
+        // 4c. Mixed `ChangedFiles` + `DataFlow` (RPC policy view that sets no
+        //     extra section flag): dense FileId metadata resolves every file
+        //     including unchanged files while streaming ZERO unchanged source bytes.
+        let (mixed_df_json, mixed_df_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/changed-with-dataflow",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            mixed_df_stderr.contains("changed_only=false"),
+            "{mode}: ChangedFiles+DataFlow must run full discovery, stderr:\n{mixed_df_stderr}"
+        );
+        if mode == "thin" {
+            let source_files = parse_kv_usize(&mixed_df_stderr, "source_files")
+                .unwrap_or_else(|| panic!("missing source_files in stderr:\n{mixed_df_stderr}"));
+            let source_bytes = parse_kv_usize(&mixed_df_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{mixed_df_stderr}"));
+            assert_eq!(source_files, 5);
+            assert!(
+                source_bytes < 4096,
+                "ChangedFiles+DataFlow snapshot must omit 64 KiB unchanged file (got {source_bytes})"
+            );
+        }
+        assert_eq!(
+            diagnostics_for_rule(&mixed_df_json, "review/changed-with-dataflow").len(),
+            1,
+            "{mode}: {mixed_df_json:#?}"
+        );
+        mode_records.insert("mixed_dataflow", mixed_df_json["diagnostics"].clone());
+
+        // 5. `--whole-file` keeps the off-diff marker on `src/edited.go`.
+        let (whole_json, whole_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/narrow-source",
+                "--whole-file",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            whole_stderr.contains("changed_only=true"),
+            "{mode}: --whole-file should still allow changed-only loading, stderr:\n{whole_stderr}"
+        );
+        let whole_markers = marker_findings(&whole_json, "review/narrow-source");
+        assert!(
+            whole_markers
+                .iter()
+                .any(|(file, _, msg)| file == "src/edited.go" && msg.contains("off-diff")),
+            "{mode}: --whole-file must keep off-diff finding on changed file: {whole_markers:?}"
+        );
+        mode_records.insert("whole_file", whole_json["diagnostics"].clone());
+
+        // 6. `--no-diff-gate` MUST fall back to full discovery and report unchanged ignore health.
+        let (nodiff_json, nodiff_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/narrow-source",
+                "--no-diff-gate",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            nodiff_stderr.contains("changed_only=false"),
+            "{mode}: --no-diff-gate must fall back to full discovery, stderr:\n{nodiff_stderr}"
+        );
+        if mode == "thin" {
+            let nodiff_files = parse_kv_usize(&nodiff_stderr, "source_files")
+                .unwrap_or_else(|| panic!("missing source_files in stderr:\n{nodiff_stderr}"));
+            let nodiff_bytes = parse_kv_usize(&nodiff_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{nodiff_stderr}"));
+            assert_eq!(nodiff_files, 5);
+            assert!(
+                nodiff_bytes < 4096,
+                "--no-diff-gate on ChangedFiles-only pack must still omit 64 KiB unchanged file (got {nodiff_bytes})"
+            );
+        }
+        assert!(
+            diagnostics_for_rule(&nodiff_json, "polint/unused-ignore")
+                .into_iter()
+                .any(|diag| diag["file"].as_str() == Some("src/unchanged_unused_ignore.go")),
+            "{mode}: --no-diff-gate must preserve unchanged-file ignore health: {nodiff_json:#?}"
+        );
+        mode_records.insert("no_diff_gate", nodiff_json["diagnostics"].clone());
+
+        // 7. Empty diff (`HEAD`): eligible narrow rule performs ZERO walk and ZERO source reads;
+        //    ineligible full rule STILL walks the repository!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePermissions(PathBuf);
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let restricted = root.join("src/unrelated_restricted");
+            write_file(&restricted.join("secret.go"), "package restricted\n");
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            let _restore = RestorePermissions(restricted.clone());
+
+            let (empty_narrow_json, empty_narrow_stderr) = run_traced_json(
+                root,
+                &[
+                    "review",
+                    "HEAD",
+                    "--only-rule",
+                    "review/narrow-source",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                ],
+            );
+            assert!(
+                empty_narrow_stderr.contains("changed_only=true"),
+                "{mode}: empty diff narrow rule must use changed-only path, stderr:\n{empty_narrow_stderr}"
+            );
+            assert!(
+                empty_narrow_json["diagnostics"]
+                    .as_array()
+                    .is_some_and(|arr| arr.is_empty()),
+                "{mode}: empty diff narrow rule should emit 0 diagnostics: {empty_narrow_json:#?}"
+            );
+            if mode == "thin" {
+                assert_eq!(
+                    parse_kv_usize(&empty_narrow_stderr, "source_files"),
+                    Some(0)
+                );
+                assert_eq!(
+                    parse_kv_usize(&empty_narrow_stderr, "source_bytes"),
+                    Some(0)
+                );
+            }
+
+            if fs::read_dir(&restricted).is_err() {
+                let full_empty_output = polint_cmd()
+                    .current_dir(root)
+                    .env("NO_COLOR", "1")
+                    .env("RUST_LOG", "polint::kernel=info")
+                    .args([
+                        "review",
+                        "HEAD",
+                        "--only-rule",
+                        "review/full-source",
+                        "--format",
+                        "json",
+                        "--fail-on",
+                        "none",
+                    ])
+                    .output()
+                    .expect("run full-source on empty diff");
+                let full_empty_stderr =
+                    strip_ansi(&String::from_utf8_lossy(&full_empty_output.stderr));
+                assert!(
+                    !full_empty_output.status.success(),
+                    "{mode}: SourceFiles rule on empty diff must still walk repo and hit restricted dir"
+                );
+                assert!(
+                    full_empty_stderr.contains("changed_only=false"),
+                    "{mode}: SourceFiles rule on empty diff must report changed_only=false, stderr:\n{full_empty_stderr}"
+                );
+            }
+            drop(_restore);
+            let _ = fs::remove_dir_all(&restricted);
+        }
+
+        // 8. Oversized changed file (>16 MiB) emits polint/capability load diagnostic and yields None.
+        let huge = root.join("src/huge.go");
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&huge).expect("create huge file");
+            file.write_all(b"package huge\n")
+                .expect("write huge header");
+            let chunk = [b'a'; 64 * 1024];
+            for _ in 0..256 {
+                file.write_all(&chunk).expect("write huge chunk");
+            }
+            file.write_all(b"\n").expect("write huge trailer");
+        }
+        write_file(
+            &root.join("src/added.go"),
+            "package added\n// MARKER_REVIEW added-v2\n",
+        );
+        review_run_git(root, &["add", "src/huge.go", "src/added.go"]);
+        review_run_git(root, &["commit", "-m", "oversized"]);
+        let (huge_json, huge_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                "HEAD~1",
+                "--profile",
+                "narrow",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            huge_stderr.contains("changed_only=true"),
+            "{mode}: oversized changed file run should stay on changed-only path, stderr:\n{huge_stderr}"
+        );
+        assert!(
+            diagnostics_for_rule(&huge_json, "polint/capability")
+                .into_iter()
+                .any(|diag| diag["file"].as_str() == Some("src/huge.go")),
+            "{mode}: oversized changed file must emit polint/capability diagnostic: {huge_json:#?}"
+        );
+        let huge_summary = diagnostics_for_rule(&huge_json, "review/narrow-source")
+            .into_iter()
+            .find(|diag| {
+                diag["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with("summary:"))
+            })
+            .expect("summary diag with huge file")["message"]
+            .as_str()
+            .expect("summary text");
+        assert!(
+            huge_summary.contains("src/huge.go=none")
+                && huge_summary.contains("src/added.go=some:"),
+            "{mode}: oversized file must yield None while sibling loads: {huge_summary}"
+        );
+        mode_records.insert("huge", huge_json["diagnostics"].clone());
+
+        thin_vs_embedded.insert(mode, mode_records);
+    }
+
+    assert_eq!(
+        thin_vs_embedded["thin"], thin_vs_embedded["embedded"],
+        "thin and embedded diagnostics must match identically across every scenario"
+    );
+}
+
+#[cfg(feature = "lang-go")]
+#[test]
+fn review_changed_source_multipack_and_path_contexts_fall_back_cleanly() {
+    if !review_git_available() {
+        eprintln!("skipping review multipack fallback test; `git` not on PATH");
+        return;
+    }
+
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules-a", ".polint/rules-b"]
+"#,
+    );
+
+    for (dir_name, pkg_name, rule_id, needle) in [
+        (
+            "rules-a",
+            "polint-rules-multipack-changed-a",
+            "review/pack-a",
+            "PACK_A_HIT",
+        ),
+        (
+            "rules-b",
+            "polint-rules-multipack-changed-b",
+            "review/pack-b",
+            "PACK_B_HIT",
+        ),
+    ] {
+        write_file(
+            &root.join(format!(".polint/{dir_name}/Cargo.toml")),
+            &format!(
+                r#"[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(
+            &root.join(format!(".polint/{dir_name}/src/main.rs")),
+            &format!(
+                r#"use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "{rule_id}",
+    description = "Inspect changed source in multipack",
+    severity = "warn",
+    kind = "review"
+)]
+fn check_changed(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {{
+    for changed in changes.iter() {{
+        assert_eq!(changed.source(), changes.source(changed.path()));
+        if let Some(source) = changed.source() {{
+            for (idx, line) in source.lines().enumerate() {{
+                if line.contains("{needle}") {{
+                    ctx.report(Diagnostic::warning(
+                        ctx.rule_id(),
+                        changed.path().to_string(),
+                        DiagnosticRange::point((idx + 1) as u32, 1),
+                        format!("hit:{{}}", line.trim()),
+                    ));
+                }}
+            }}
+        }}
+    }}
+    Ok(())
+}}
+
+fn main() -> ExitCode {{
+    polint::runner::run_cli(vec![check_changed()])
+}}
+"#
+            ),
+        );
+    }
+
+    write_file(&root.join("src/a.go"), "package a\nfunc Base() {}\n");
+    let mut big = String::from("package big\n");
+    for i in 0..2048 {
+        big.push_str(&format!(
+            "const BigLine{i} = \"padding-payload-for-size-check\"\n"
+        ));
+    }
+    write_file(&root.join("src/unchanged_big.go"), &big);
+    review_git_init_identity(root);
+    let base = review_git_commit_all(root, "base");
+
+    write_file(
+        &root.join("src/a.go"),
+        concat!(
+            "package a\n",
+            "// PACK_A_HIT active\n",
+            "// polint-ignore-next-line review/pack-b -- waived\n",
+            "// PACK_B_HIT suppressed\n",
+        ),
+    );
+    review_git_commit_all(root, "edit");
+
+    let parse_kv_usize = |stderr: &str, key: &str| -> Vec<usize> {
+        let needle = format!("{key}=");
+        stderr
+            .lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once(&needle)?;
+                let token = rest
+                    .split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';')
+                    .next()?;
+                token.parse::<usize>().ok()
+            })
+            .collect()
+    };
+
+    let output = polint_cmd()
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "polint::kernel=info,polint::thin_host=debug")
+        .args(["review", &base, "--format", "json", "--fail-on", "none"])
+        .output()
+        .expect("run multipack review");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "multipack review failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("changed_only=false") && !stderr.contains("changed_only=true"),
+        "multipack review must fall back to full discovery, stderr:\n{stderr}"
+    );
+    let mp_files = parse_kv_usize(&stderr, "source_files");
+    let mp_bytes = parse_kv_usize(&stderr, "source_bytes");
+    assert_eq!(
+        mp_files,
+        vec![1, 1],
+        "multipack thin snapshots must stream only the 1 changed file per pack, stderr:\n{stderr}"
+    );
+    assert!(
+        mp_bytes.iter().all(|&b| b > 0 && b < 1024),
+        "multipack thin snapshots must omit 64 KiB unchanged file ({mp_bytes:?}), stderr:\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("parse json");
+    assert_eq!(diagnostics_for_rule(&report, "review/pack-a").len(), 1);
+    assert!(
+        diagnostics_for_rule(&report, "review/pack-b").is_empty(),
+        "multipack comment ignore must suppress pack-b diagnostic: {report:#?}"
+    );
+
+    // Single pack with `[path_contexts]` must also fall back while still serving changed source
+    // without streaming unrelated source bytes over the snapshot wire.
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules-a"]
+
+[[path_contexts.pairs]]
+name = "src-pair"
+left_before_ctx = "src/"
+left_after_ctx = ".go"
+right_before_ctx = "src/"
+right_after_ctx = "_test.go"
+"#,
+    );
+    let pc_output = polint_cmd()
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "polint::kernel=info,polint::thin_host=debug")
+        .args(["review", &base, "--format", "json", "--fail-on", "none"])
+        .output()
+        .expect("run path_contexts review");
+    let pc_stdout = String::from_utf8_lossy(&pc_output.stdout).into_owned();
+    let pc_stderr = String::from_utf8_lossy(&pc_output.stderr).into_owned();
+    assert!(
+        pc_output.status.success(),
+        "path_contexts review failed:\nstdout:\n{pc_stdout}\nstderr:\n{pc_stderr}"
+    );
+    assert!(
+        pc_stderr.contains("changed_only=false"),
+        "path_contexts review must fall back to full discovery, stderr:\n{pc_stderr}"
+    );
+    assert_eq!(
+        parse_kv_usize(&pc_stderr, "source_files"),
+        vec![1],
+        "path_contexts fallback thin snapshot must stream only the 1 changed file, stderr:\n{pc_stderr}"
+    );
+    let pc_bytes = parse_kv_usize(&pc_stderr, "source_bytes");
+    assert!(
+        pc_bytes.len() == 1 && pc_bytes[0] > 0 && pc_bytes[0] < 1024,
+        "path_contexts fallback thin snapshot must omit 64 KiB unchanged file ({pc_bytes:?}), stderr:\n{pc_stderr}"
+    );
+    let pc_report: serde_json::Value = serde_json::from_str(&pc_stdout).expect("parse json");
+    assert_eq!(diagnostics_for_rule(&pc_report, "review/pack-a").len(), 1);
+}
