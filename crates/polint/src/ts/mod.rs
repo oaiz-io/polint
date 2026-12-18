@@ -28,7 +28,6 @@ pub mod object_model;
 #[cfg(feature = "lang-typescript")]
 pub mod parse;
 pub mod points_to;
-use crate::frontend_repo_fs as repo_fs;
 pub mod scope;
 #[cfg(feature = "lang-typescript")]
 mod sealed_bindings;
@@ -46,6 +45,7 @@ pub(crate) mod types;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::frontend_repo_fs as repo_fs;
 use crate::internal_core::{StableKeyId, StableKeyInterner};
 
 #[cfg(all(test, feature = "lang-typescript"))]
@@ -128,59 +128,3 @@ pub(crate) use adapter::{class_method_function_span, object_method_function_span
 
 pub use frontend::{FAMILY_TYPESCRIPT_JAVASCRIPT, TS_FRONTEND_PROFILE, TsJsFrontend};
 pub use syntax_store::{TS_SYNTAX_STORE_FAMILY, TsSyntaxStore};
-
-#[cfg(test)]
-mod repo_fs_alias_tests {
-    use super::repo_fs;
-
-    #[test]
-    fn ts_frontend_repo_fs_alias_reads_bounded_manifest_and_enforces_limits() {
-        let repo = tempfile::tempdir().expect("tempdir");
-        std::fs::write(repo.path().join("package.json"), r#"{"name":"app"}"#)
-            .expect("write package.json");
-
-        assert!(repo_fs::repo_file_exists(repo.path(), "package.json"));
-        let text = repo_fs::read_repo_file_to_string_with_limit(
-            repo.path(),
-            "package.json",
-            repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-        )
-        .expect("read package.json");
-        assert_eq!(text, r#"{"name":"app"}"#);
-
-        let oversized =
-            repo_fs::read_repo_file_to_string_with_limit(repo.path(), "package.json", 4)
-                .unwrap_err();
-        assert!(matches!(
-            oversized,
-            repo_fs::RepoFileReadError::TooLarge { max_bytes: 4 }
-        ));
-        assert_eq!(
-            oversized.stable_reason(),
-            "file exceeds topology input size limit"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ts_frontend_repo_fs_alias_rejects_symlink_escape() {
-        let repo = tempfile::tempdir().expect("repo");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::write(outside.path().join("package.json"), r#"{"name":"outside"}"#)
-            .expect("write outside package.json");
-        std::os::unix::fs::symlink(
-            outside.path().join("package.json"),
-            repo.path().join("package.json"),
-        )
-        .expect("symlink package.json");
-
-        let err = repo_fs::read_repo_file_to_string_with_limit(
-            repo.path(),
-            "package.json",
-            repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-        )
-        .unwrap_err();
-        assert!(matches!(err, repo_fs::RepoFileReadError::EscapesRepo));
-        assert!(!repo_fs::repo_file_exists(repo.path(), "package.json"));
-    }
-}

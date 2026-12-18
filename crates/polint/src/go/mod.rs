@@ -21,7 +21,6 @@ pub mod module_graph;
 mod process_runner;
 pub(crate) mod route_models;
 pub(crate) mod rta;
-use crate::frontend_repo_fs as repo_fs;
 #[cfg(feature = "lang-go")]
 #[doc(hidden)]
 pub use mir::{lower_go_mir, lower_go_mir_by_file};
@@ -36,6 +35,8 @@ mod test_cache;
 #[cfg(all(test, feature = "lang-go"))]
 mod tests;
 pub(crate) mod typed_calls;
+
+use crate::frontend_repo_fs as repo_fs;
 
 /// Re-export for `polint::_bench::go`; production callers use the plan-aware entrypoint.
 #[cfg(feature = "lang-go")]
@@ -55,55 +56,3 @@ pub use lifecycle::{
     workspace_env,
 };
 pub use syntax_store::{GO_SYNTAX_STORE_FAMILY, GoSyntaxStore};
-
-#[cfg(test)]
-mod repo_fs_alias_tests {
-    use super::repo_fs;
-
-    #[test]
-    fn go_frontend_repo_fs_alias_reads_bounded_manifest_and_enforces_limits() {
-        let repo = tempfile::tempdir().expect("tempdir");
-        std::fs::write(repo.path().join("go.mod"), "module example.com/app\n")
-            .expect("write go.mod");
-
-        assert!(repo_fs::repo_file_exists(repo.path(), "go.mod"));
-        let text = repo_fs::read_repo_file_to_string_with_limit(
-            repo.path(),
-            "go.mod",
-            repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-        )
-        .expect("read go.mod");
-        assert_eq!(text, "module example.com/app\n");
-
-        let oversized =
-            repo_fs::read_repo_file_to_string_with_limit(repo.path(), "go.mod", 4).unwrap_err();
-        assert!(matches!(
-            oversized,
-            repo_fs::RepoFileReadError::TooLarge { max_bytes: 4 }
-        ));
-        assert_eq!(
-            oversized.stable_reason(),
-            "file exceeds topology input size limit"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn go_frontend_repo_fs_alias_rejects_symlink_escape() {
-        let repo = tempfile::tempdir().expect("repo");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::write(outside.path().join("go.mod"), "module outside\n")
-            .expect("write outside go.mod");
-        std::os::unix::fs::symlink(outside.path().join("go.mod"), repo.path().join("go.mod"))
-            .expect("symlink go.mod");
-
-        let err = repo_fs::read_repo_file_to_string_with_limit(
-            repo.path(),
-            "go.mod",
-            repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-        )
-        .unwrap_err();
-        assert!(matches!(err, repo_fs::RepoFileReadError::EscapesRepo));
-        assert!(!repo_fs::repo_file_exists(repo.path(), "go.mod"));
-    }
-}

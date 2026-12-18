@@ -1,11 +1,14 @@
 //! Repository-bounded filesystem helpers shared by the Go and TypeScript language frontends.
 //!
-//! Keeps frontend manifest/lockfile reads, path normalization, symlink rejection, and
-//! atomic write helpers in a single crate-private module, separate from the root `repo_fs`
-//! contract used by the analysis kernel and cache layers.
+//! Provides frontend manifest/lockfile reads, path normalization, and symlink-escape
+//! checks in a single crate-private module, separate from the root `repo_fs` contract
+//! used by the analysis kernel and cache layers. Atomic write helpers in this module are
+//! compiled only for tests (`#[cfg(test)]`) to support frontend cache fixtures.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
@@ -35,10 +38,13 @@ pub(crate) enum RepoFileReadError {
     InvalidUtf8,
     #[error("read failed")]
     Read,
+    #[cfg(test)]
     #[error("create directory failed")]
     CreateDir,
+    #[cfg(test)]
     #[error("write failed")]
     Write,
+    #[cfg(test)]
     #[error("atomic persist failed")]
     Persist,
 }
@@ -59,8 +65,11 @@ impl RepoFileReadError {
             }
             Self::InvalidUtf8 => "invalid utf-8",
             Self::Read => "read failed",
+            #[cfg(test)]
             Self::CreateDir => "directory creation failed",
+            #[cfg(test)]
             Self::Write => "write failed",
+            #[cfg(test)]
             Self::Persist => "atomic persist failed",
         }
     }
@@ -200,15 +209,6 @@ pub(crate) fn read_file_with_limit(
     Ok(bytes)
 }
 
-#[allow(dead_code)]
-fn read_file_to_string_with_limit(
-    target: &Path,
-    max_bytes: u64,
-) -> Result<String, RepoFileReadError> {
-    let bytes = read_file_with_limit(target, max_bytes)?;
-    String::from_utf8(bytes).map_err(|_| RepoFileReadError::InvalidUtf8)
-}
-
 pub(crate) fn read_repo_file_to_string_with_limit(
     root: &Path,
     relative_path: impl AsRef<Path>,
@@ -225,69 +225,7 @@ pub(crate) fn repo_relative_existing_path(root: &Path, path: &Path) -> Option<St
     normalize_repo_relative(relative.to_string_lossy())
 }
 
-#[allow(dead_code)]
-fn ensure_repo_dir(
-    root: &Path,
-    relative_path: impl AsRef<Path>,
-) -> Result<PathBuf, RepoFileReadError> {
-    let relative_path =
-        normalize_repo_relative_input(relative_path).ok_or(RepoFileReadError::AbsolutePath)?;
-    let root = root
-        .canonicalize()
-        .map_err(|_| RepoFileReadError::RootUnavailable)?;
-    let mut current = root.clone();
-    for component in relative_path.components() {
-        let Component::Normal(segment) = component else {
-            return Err(RepoFileReadError::AbsolutePath);
-        };
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(RepoFileReadError::EscapesRepo);
-            }
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(RepoFileReadError::NotDirectory),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|_| RepoFileReadError::CreateDir)?;
-            }
-            Err(_) => return Err(RepoFileReadError::Metadata),
-        }
-        let canonical_current = current
-            .canonicalize()
-            .map_err(|_| RepoFileReadError::Metadata)?;
-        if !canonical_current.starts_with(&root) {
-            return Err(RepoFileReadError::EscapesRepo);
-        }
-    }
-    Ok(current)
-}
-
-#[allow(dead_code)]
-fn write_repo_file_atomic(
-    root: &Path,
-    relative_path: impl AsRef<Path>,
-    contents: impl AsRef<[u8]>,
-) -> Result<(), RepoFileReadError> {
-    let relative_path =
-        normalize_repo_relative_input(relative_path).ok_or(RepoFileReadError::AbsolutePath)?;
-    if relative_path.as_os_str().is_empty() {
-        return Err(RepoFileReadError::NotFile);
-    }
-    let parent_relative = relative_path.parent().unwrap_or_else(|| Path::new("."));
-    let parent = ensure_repo_dir(root, parent_relative)?;
-    let root = root
-        .canonicalize()
-        .map_err(|_| RepoFileReadError::RootUnavailable)?;
-    let target = root.join(&relative_path);
-    if let Ok(metadata) = fs::symlink_metadata(&target)
-        && metadata.is_dir()
-    {
-        return Err(RepoFileReadError::NotFile);
-    }
-    write_file_atomic_in_existing_dir(&parent, &target, contents)
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 fn create_dir_all_no_symlink(path: &Path) -> Result<(), RepoFileReadError> {
     ensure_no_symlink_ancestors(path)?;
     fs::create_dir_all(path).map_err(|_| RepoFileReadError::CreateDir)?;
@@ -302,7 +240,7 @@ fn create_dir_all_no_symlink(path: &Path) -> Result<(), RepoFileReadError> {
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn write_file_atomic_no_symlink(
     path: &Path,
     contents: impl AsRef<[u8]>,
@@ -317,72 +255,7 @@ pub(crate) fn write_file_atomic_no_symlink(
     write_file_atomic_in_existing_dir(parent, path, contents)
 }
 
-#[allow(dead_code)]
-fn managed_existing_file(root: &Path, managed_dir: &Path, path: &Path) -> Option<PathBuf> {
-    ensure_managed_path(root, managed_dir).ok()?;
-    ensure_managed_path(root, path).ok()?;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return None;
-    }
-    let canonical_root = root.canonicalize().ok()?;
-    let canonical_managed_dir = managed_dir.canonicalize().ok()?;
-    let canonical_path = path.canonicalize().ok()?;
-    if canonical_managed_dir.starts_with(&canonical_root)
-        && canonical_path.starts_with(&canonical_managed_dir)
-    {
-        Some(canonical_path)
-    } else {
-        None
-    }
-}
-
-#[allow(dead_code)]
-fn ensure_managed_path(root: &Path, path: &Path) -> Result<PathBuf, RepoFileReadError> {
-    let root = normalize_path(root).ok_or(RepoFileReadError::EscapesRepo)?;
-    let path = normalize_path(path).ok_or(RepoFileReadError::EscapesRepo)?;
-    let relative = path
-        .strip_prefix(&root)
-        .map_err(|_| RepoFileReadError::EscapesRepo)?;
-    create_dir_all_no_symlink(&root)?;
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|_| RepoFileReadError::RootUnavailable)?;
-    let mut current = root;
-    let component_count = relative.components().count();
-
-    for (index, component) in relative.components().enumerate() {
-        let Component::Normal(segment) = component else {
-            return Err(RepoFileReadError::EscapesRepo);
-        };
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(RepoFileReadError::EscapesRepo);
-            }
-            Ok(metadata) if index + 1 < component_count && !metadata.is_dir() => {
-                return Err(RepoFileReadError::NotDirectory);
-            }
-            Ok(_) => {
-                let canonical_current = current
-                    .canonicalize()
-                    .map_err(|_| RepoFileReadError::Metadata)?;
-                if !canonical_current.starts_with(&canonical_root) {
-                    return Err(RepoFileReadError::EscapesRepo);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
-                return Err(RepoFileReadError::NotDirectory);
-            }
-            Err(_) => return Err(RepoFileReadError::Metadata),
-        }
-    }
-
-    Ok(current)
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), RepoFileReadError> {
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
@@ -431,7 +304,7 @@ pub(crate) fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), RepoFileRea
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn write_file_atomic_in_existing_dir(
     parent: &Path,
     target: &Path,
@@ -521,21 +394,6 @@ mod tests {
         assert!(matches!(error, RepoFileReadError::EscapesRepo));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn write_repo_file_atomic_rejects_symlink_parent_escape() {
-        let repo = tempfile::tempdir().expect("repo");
-        let outside = tempfile::tempdir().expect("outside");
-        std::os::unix::fs::symlink(outside.path(), repo.path().join(".polint"))
-            .expect("symlink .polint");
-
-        let error = write_repo_file_atomic(repo.path(), ".polint/output/latest.json", "{}")
-            .expect_err("symlink parent should be rejected");
-
-        assert!(matches!(error, RepoFileReadError::EscapesRepo));
-        assert!(!outside.path().join("output/latest.json").exists());
-    }
-
     #[test]
     fn ensure_no_symlink_ancestors_rejects_missing_path_below_file() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -565,12 +423,10 @@ mod tests {
             read_repo_file_to_string_with_limit(temp.path(), "go.mod", u64::MAX).expect("max");
         assert_eq!(unbounded, manifest);
 
-        let direct_exact =
-            read_file_to_string_with_limit(&manifest_path, exact_len).expect("direct exact");
-        assert_eq!(direct_exact, manifest);
+        let direct_exact = read_file_with_limit(&manifest_path, exact_len).expect("direct exact");
+        assert_eq!(direct_exact, manifest.as_bytes());
 
-        let direct_over =
-            read_file_to_string_with_limit(&manifest_path, exact_len - 1).unwrap_err();
+        let direct_over = read_file_with_limit(&manifest_path, exact_len - 1).unwrap_err();
         assert!(matches!(
             direct_over,
             RepoFileReadError::TooLarge { max_bytes } if max_bytes == exact_len - 1
@@ -581,8 +437,6 @@ mod tests {
         let err_repo =
             read_repo_file_to_string_with_limit(temp.path(), "invalid.txt", 16).unwrap_err();
         assert!(matches!(err_repo, RepoFileReadError::InvalidUtf8));
-        let err_direct = read_file_to_string_with_limit(&bad_utf8_path, 16).unwrap_err();
-        assert!(matches!(err_direct, RepoFileReadError::InvalidUtf8));
     }
 
     #[test]
@@ -742,64 +596,20 @@ mod tests {
     }
 
     #[test]
-    fn write_repo_file_atomic_creates_nested_dirs_and_replaces_existing_file() {
-        let repo = tempfile::tempdir().expect("repo");
-
-        write_repo_file_atomic(repo.path(), "nested/dir/state.json", r#"{"v":1}"#)
-            .expect("initial atomic write");
-        assert_eq!(
-            read_repo_file_to_string_with_limit(
-                repo.path(),
-                "nested/dir/state.json",
-                TOPOLOGY_MANIFEST_MAX_BYTES,
-            )
-            .expect("read initial"),
-            r#"{"v":1}"#
-        );
-
-        write_repo_file_atomic(repo.path(), "nested/dir/state.json", r#"{"v":2}"#)
-            .expect("atomic replacement");
-        assert_eq!(
-            read_repo_file_to_string_with_limit(
-                repo.path(),
-                "nested/dir/state.json",
-                TOPOLOGY_MANIFEST_MAX_BYTES,
-            )
-            .expect("read replaced"),
-            r#"{"v":2}"#
-        );
-
-        assert!(matches!(
-            write_repo_file_atomic(repo.path(), ".", "bad").unwrap_err(),
-            RepoFileReadError::NotFile
-        ));
-        assert!(matches!(
-            write_repo_file_atomic(repo.path(), "nested/dir", "bad").unwrap_err(),
-            RepoFileReadError::NotFile
-        ));
-        assert!(matches!(
-            write_repo_file_atomic(repo.path(), "../escape.json", "bad").unwrap_err(),
-            RepoFileReadError::AbsolutePath
-        ));
-    }
-
-    #[test]
     fn write_file_atomic_no_symlink_writes_replaces_and_rejects_directories() {
         let temp = tempfile::tempdir().expect("tempdir");
         let target = temp.path().join("cache").join("layer").join("entry.json");
 
         write_file_atomic_no_symlink(&target, b"first").expect("first write");
         assert_eq!(
-            read_file_to_string_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES)
-                .expect("read first"),
-            "first"
+            read_file_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES).expect("read first"),
+            b"first"
         );
 
         write_file_atomic_no_symlink(&target, b"second").expect("overwrite");
         assert_eq!(
-            read_file_to_string_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES)
-                .expect("read second"),
-            "second"
+            read_file_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES).expect("read second"),
+            b"second"
         );
 
         let dir_target = temp.path().join("cache").join("layer");
@@ -825,39 +635,5 @@ mod tests {
 
         assert!(matches!(error, RepoFileReadError::EscapesRepo));
         assert!(!outside.path().join("nested").join("entry.json").exists());
-    }
-
-    #[test]
-    fn managed_existing_file_accepts_contained_file_and_rejects_escape() {
-        let root = tempfile::tempdir().expect("root");
-        let outside = tempfile::tempdir().expect("outside");
-        let managed_dir = root.path().join("managed");
-        let blob = managed_dir.join("blob.bin");
-        write_file_atomic_no_symlink(&blob, b"payload").expect("write blob");
-
-        let found = managed_existing_file(root.path(), &managed_dir, &blob);
-        assert_eq!(found, Some(blob.canonicalize().expect("canonical blob")));
-
-        assert_eq!(
-            managed_existing_file(root.path(), &managed_dir, &managed_dir),
-            None
-        );
-
-        let outside_file = outside.path().join("secret.bin");
-        std::fs::write(&outside_file, b"secret").expect("write outside");
-        assert_eq!(
-            managed_existing_file(root.path(), &managed_dir, &outside_file),
-            None
-        );
-
-        #[cfg(unix)]
-        {
-            let linked = managed_dir.join("link.bin");
-            std::os::unix::fs::symlink(&outside_file, &linked).expect("symlink outside");
-            assert_eq!(
-                managed_existing_file(root.path(), &managed_dir, &linked),
-                None
-            );
-        }
     }
 }
