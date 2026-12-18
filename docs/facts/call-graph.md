@@ -424,8 +424,10 @@ not answered this way. A class nothing outside reaches is answered from the
 instances the analysed code creates, as before.
 
 A spread or `.apply` can pass the elements of a fresh array literal by
-position. For a stored array, an alias can change its slots before the
-call. The solver follows possible element values through the heap, so
+position. A spread can also preserve the positions of a dense array
+literal assigned to a `const` whose only reference is the spread.
+With other stored arrays, an alias can change the slots before the call.
+The solver follows possible element values through the heap, so
 multiple candidates may reach a parameter. A hook called with a leading
 spread can register any possible first argument, including a later argument
 when the spread is empty. A call such as `reverse()`, `splice()` or `fill()`
@@ -492,7 +494,8 @@ the function that took its place.
 When a bound local function passes through a hook or a property, the
 solver can recover the arguments captured by each successive `bind`.
 It places written arguments after the full prefix, including literals.
-A stored spread leaves positions uncertain from the spread onward.
+A spread of unknown length leaves positions uncertain from the spread
+onward.
 If a chain of bindings branches or cycles, the solver keeps the values
 but can lose all positional precision. A captured callback can itself
 call another bound function. The solver repeats parameter binding until
@@ -664,9 +667,16 @@ solve settles without its heuristic inputs first, and a callee set they
 leave as it was keeps the precision it had without them.
 
 A spread argument reads the iterator, even for a fresh array literal.
-An inherited iterator can change how many arguments the spread supplies,
-so later arguments can shift position. By contrast, `apply` reads indexed
-properties and can use the positions of a fresh literal.
+For a dense literal, the built-in iterator gives positional candidates
+for a local function, including after `bind` or `call` with an explicit
+receiver. For example, in `f.bind(null, ...[a])(b)`, the second parameter
+can receive `b`. This remains conservative because a replacement iterator
+can change the values and the length. The analysis allows for shifted
+mutation targets but can miss a callback supplied by a custom iterator.
+A possible iterator replacement on an implicit prototype can keep
+spreads heuristic across modules. Holes, nested array spreads and
+unknown lengths can also leave the entire tail heuristic. An `apply`
+call reads indexed properties directly.
 
 A member under a symbol key (`Symbol.iterator`, `Symbol.hasInstance`, or a
 symbol from `Symbol(...)` / `Symbol.for(...)`) is no field a string key

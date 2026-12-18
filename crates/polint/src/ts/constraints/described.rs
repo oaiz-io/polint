@@ -87,6 +87,7 @@ pub(crate) struct ArgumentPaths {
 /// the arguments supplied before the wrapper reached its call site.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct BoundInputs {
+    open_from: Option<usize>,
     pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
     pub(crate) spread_from: Option<usize>,
 }
@@ -673,6 +674,9 @@ struct Solve<'a> {
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
     boundary: Vec<(usize, Boundary)>,
+    /// An implicit prototype can supply a replacement iterator even
+    /// for a fresh array literal in another module.
+    iterator_replaced: bool,
     bound_results: HashMap<usize, (usize, &'a super::BoundValue)>,
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
@@ -828,6 +832,7 @@ impl<'a> Solve<'a> {
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
+            iterator_replaced: false,
             bound_results: HashMap::new(),
             callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
@@ -3213,11 +3218,15 @@ impl<'a> Solve<'a> {
         self.open_builtin_overrides(open);
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
+        let symbol = self.fields.get("$symbol").copied();
         for node in prototypes {
             intercepts |= installers.contains(&node)
                 || writes.accessors.contains(&node)
                 || self.computed_stores.contains(&node);
             for store in &self.stores_by_base[node] {
+                self.iterator_replaced |= Some(store.field) == symbol
+                    || store.field == self.keyed
+                    || store.field == self.descriptor_entries;
                 if self.getter[store.field] {
                     intercepts = true;
                     inherited.insert((store.field, store.src));
@@ -3230,6 +3239,7 @@ impl<'a> Solve<'a> {
             }
         }
         if intercepts {
+            self.iterator_replaced = true;
             self.open_inherited_assignments(open);
         }
         self.link_implicit_properties(inherited);
@@ -3821,6 +3831,7 @@ impl<'a> Solve<'a> {
         for (origin, sources) in prefixes {
             self.collect_bound_inputs(origin, sources, &previous, direct.contains(&origin));
         }
+        self.spread_inputs();
         // Copies of a closure share one source site. A separate copy
         // can call the same target without going through a wrapper.
         for (file, description) in self.descriptions.iter_mut().enumerate() {

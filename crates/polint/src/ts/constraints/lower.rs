@@ -2278,9 +2278,44 @@ impl Lowerer<'_> {
         (function, Some(receiver))
     }
 
+    /// Keep a positional alternative only for a dense literal or a
+    /// constant whose sole reference is this spread. An alias could
+    /// otherwise have changed the length or replaced an element.
+    fn spread_literal(&self, expression: &Expression<'_>, value: FlowVar) -> Option<Vec<FlowVar>> {
+        let array = match expression.get_inner_expression() {
+            Expression::ArrayExpression(_) => value,
+            Expression::Identifier(id) => {
+                let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, id)?;
+                let oxc_ast::AstKind::VariableDeclarator(decl) =
+                    self.nodes.kind(self.scoping.symbol_declaration(symbol))
+                else {
+                    return None;
+                };
+                if decl.kind != VariableDeclarationKind::Const
+                    || !matches!(decl.id, BindingPattern::BindingIdentifier(_))
+                    || !matches!(
+                        decl.init.as_ref()?.get_inner_expression(),
+                        Expression::ArrayExpression(_)
+                    )
+                    || self.dynamic.reaches(symbol)
+                    || self.scoping.get_resolved_reference_ids(symbol).len() != 1
+                {
+                    return None;
+                }
+                let [source] = self.copy_sources.get(&value)?.as_slice() else {
+                    return None;
+                };
+                *source
+            }
+            _ => return None,
+        };
+        self.array_arguments(array)
+    }
+
     fn arguments_of(&mut self, arguments: &[Argument<'_>]) -> (Vec<FlowVar>, Option<usize>) {
         let mut values = Vec::with_capacity(arguments.len());
         let mut spread_from = None;
+        let mut positions = Some(Vec::new());
         for argument in arguments {
             let value = match argument {
                 Argument::SpreadElement(spread) => {
@@ -2290,13 +2325,31 @@ impl Lowerer<'_> {
                     // positions of every argument following the spread.
                     self.sink(value);
                     spread_from.get_or_insert(values.len());
-                    self.iteration_values(value)
+                    if let Some(tail) = positions.as_mut() {
+                        if let Some(elements) = self.spread_literal(&spread.argument, value) {
+                            tail.extend(elements);
+                        } else {
+                            positions = None;
+                        }
+                    }
+                    values.push(self.iteration_values(value));
+                    continue;
                 }
                 _ => argument
                     .as_expression()
                     .map_or(FlowVar::Open, |expression| self.expression(expression)),
             };
+            if spread_from.is_some()
+                && let Some(tail) = positions.as_mut()
+            {
+                tail.push(value);
+            }
             values.push(value);
+        }
+        if let (Some(start), Some(tail)) = (spread_from, positions) {
+            self.flows
+                .spread_positions
+                .insert(values[start], (values.len() - start, tail));
         }
         (values, spread_from)
     }

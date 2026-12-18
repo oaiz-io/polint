@@ -307,6 +307,10 @@ pub(crate) struct TsValueFlows {
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
     pub(super) rewritten: Vec<(FlowVar, Rewrite)>,
+    /// The normal iterator's positional values for a fixed spread tail,
+    /// keyed by its first temporary. The width counts lowered slots,
+    /// including any padding used by a platform operation.
+    spread_positions: BTreeMap<FlowVar, (usize, Vec<FlowVar>)>,
     /// Bound functions keyed by the temporary allocated for each bind.
     bound_values: BTreeMap<FlowVar, BoundValue>,
     /// Builtins whose possible writes follow value-flow links.

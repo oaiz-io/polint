@@ -413,6 +413,15 @@ impl Lowerer<'_> {
                 .fold(FlowVar::Open, |a, b| self.join(a, b));
             // The first three slots can be read independently by the
             // model even if all three are supplied by one iterable.
+            // After a fixed receiver, call and bind can retain the
+            // positional arguments even though effects use the union.
+            if start > 0
+                && let Some((_, values)) = self.flows.spread_positions.remove(&arguments[start])
+            {
+                self.flows
+                    .spread_positions
+                    .insert(tail, ((start + 1).max(3) - start, values));
+            }
             arguments.truncate(start);
             arguments.resize((start + 1).max(3), tail);
         }
@@ -470,10 +479,20 @@ impl Lowerer<'_> {
         // A possible platform call does not close a callback's signature:
         // outside code or an override can pass further values at this boundary.
         let receiver = self.join(receiver, FlowVar::Open);
-        let arguments = arguments
+        let positions = spread_from
+            .filter(|_| matches!(model, "member:call" | "member:bind"))
+            .and_then(|start| arguments.get(start))
+            .and_then(|arg| self.flows.spread_positions.get(arg))
+            .cloned();
+        let arguments: Vec<_> = arguments
             .into_iter()
             .map(|value| self.join(value, FlowVar::Open))
             .collect();
+        if let (Some(start), Some(positions)) = (spread_from, positions) {
+            self.flows
+                .spread_positions
+                .insert(arguments[start], positions);
+        }
         self.flows.calls.push(FlowCall {
             site,
             callee,
@@ -1456,6 +1475,26 @@ impl Lowerer<'_> {
             let mut args = binding.prefix;
             args.extend_from_slice(arguments);
             self.indirect_write(site, binding.target, binding.receiver, &args, result);
+            // The bound prefix and the later invocation can each
+            // contain a spread. Compose only two known tails.
+            if let (Some(first), Some(next)) = (binding.spread_from, spread)
+                && let Some(&key) = args.get(first)
+                && let Some((_, mut positions)) = self.flows.spread_positions.get(&key).cloned()
+            {
+                let combined = self.temp();
+                self.copy(combined, key);
+                args[first] = combined;
+                if let Some((_, tail)) = arguments
+                    .get(next)
+                    .and_then(|v| self.flows.spread_positions.get(v))
+                {
+                    positions.extend_from_slice(&arguments[..next]);
+                    positions.extend_from_slice(tail);
+                    self.flows
+                        .spread_positions
+                        .insert(combined, (args.len() - first, positions));
+                }
+            }
             let returned = self.model_invoke(
                 site,
                 "member:bind",

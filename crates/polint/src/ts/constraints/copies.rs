@@ -293,6 +293,16 @@ fn copy_function(
         .iter()
         .map(|&(var, kind)| (renaming.var(var), kind))
         .collect::<Vec<_>>();
+    let spread_positions = flows
+        .spread_positions
+        .range(FlowVar::Temp(extent.temps.start)..FlowVar::Temp(extent.temps.end))
+        .map(|(&key, (width, vars))| {
+            (
+                renaming.var(key),
+                (*width, vars.iter().map(|&v| renaming.var(v)).collect()),
+            )
+        })
+        .collect::<Vec<_>>();
     let bound_values = flows
         .bound_values
         .range(FlowVar::Temp(extent.temps.start)..FlowVar::Temp(extent.temps.end))
@@ -345,6 +355,7 @@ fn copy_function(
     flows.required.extend(required);
     flows.rewritten.extend(rewritten);
     flows.intrinsic_roots.extend(intrinsic_roots);
+    flows.spread_positions.extend(spread_positions);
     flows.bound_values.extend(bound_values);
     copy
 }

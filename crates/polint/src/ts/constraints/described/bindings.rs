@@ -15,11 +15,15 @@ impl BoundInputs {
     /// Each source and position comes from a finite chain of bind sites.
     /// Joining their alternatives also terminates for recursive dispatch.
     fn include(&mut self, other: Self) -> bool {
+        let old_open = self.open_from;
+        if let Some(start) = other.open_from {
+            self.open_from = Some(self.open_from.map_or(start, |old| old.min(start)));
+        }
         let old_spread = self.spread_from;
         if let Some(start) = other.spread_from {
             self.spread(start);
         }
-        let mut changed = self.spread_from != old_spread;
+        let mut changed = self.spread_from != old_spread || self.open_from != old_open;
         for (index, sources) in other.positions.into_iter().enumerate() {
             if index == self.positions.len() {
                 self.positions.push(sources);
@@ -32,6 +36,50 @@ impl BoundInputs {
             }
         }
         changed
+    }
+
+    /// Keep the ordinary iterator order as evidence for local parameter
+    /// binding. Effects and package calls still see the full spread union.
+    fn append(
+        &mut self,
+        start: usize,
+        file: usize,
+        solve: &Solve<'_>,
+        args: &[FlowVar],
+        spread: Option<usize>,
+    ) -> usize {
+        let Some(at) = spread else {
+            self.add(start, file, args, None);
+            return start + args.len();
+        };
+        let Some((width, values)) = args
+            .get(at)
+            .filter(|_| !solve.iterator_replaced)
+            .and_then(|v| solve.files[file].spread_positions.get(v))
+        else {
+            self.add(start, file, args, spread);
+            return start + args.len();
+        };
+        self.add(start, file, &args[..at], None);
+        let first = start + at;
+        self.open_from = Some(self.open_from.map_or(first, |old| old.min(first)));
+        self.add(first, file, values, None);
+        let rest = &args[(at + width).min(args.len())..];
+        self.add(first + values.len(), file, rest, None);
+        first + values.len() + rest.len()
+    }
+
+    fn finish(&mut self) {
+        if let Some(start) = self.open_from {
+            // A replacement iterator may change the values, shift later
+            // arguments, or supply additional arguments beyond the tail.
+            for sources in &mut self.positions[start..] {
+                sources.insert((usize::MAX, FlowVar::Open));
+            }
+            self.spread(self.positions.len());
+            self.positions
+                .push(BTreeSet::from([(usize::MAX, FlowVar::Open)]));
+        }
     }
 
     fn add(&mut self, start: usize, file: usize, args: &[FlowVar], spread: Option<usize>) {
@@ -48,6 +96,30 @@ impl BoundInputs {
 }
 
 impl Solve<'_> {
+    pub(super) fn spread_inputs(&mut self) {
+        if self.iterator_replaced {
+            return;
+        }
+        for (file, flows) in self.files.iter().enumerate() {
+            if flows.spread_positions.is_empty() {
+                continue;
+            }
+            for (index, call) in flows.calls.iter().enumerate() {
+                if call.spread_from.is_none()
+                    || self.descriptions[file].bound_inputs.contains_key(&index)
+                {
+                    continue;
+                }
+                let mut inputs = BoundInputs::default();
+                inputs.append(0, file, self, &call.arguments, call.spread_from);
+                if inputs.open_from.is_some() {
+                    inputs.finish();
+                    self.descriptions[file].bound_inputs.insert(index, inputs);
+                }
+            }
+        }
+    }
+
     pub(super) fn collect_bound_inputs(
         &mut self,
         (file, index): (usize, usize),
@@ -89,12 +161,11 @@ impl Solve<'_> {
             }
             let mut offset = 0;
             for (file, binding) in chain.into_iter().rev() {
-                inputs.add(offset, file, &binding.prefix, binding.spread_from);
-                offset += binding.prefix.len();
+                offset = inputs.append(offset, file, self, &binding.prefix, binding.spread_from);
             }
             lengths.insert(offset);
         }
-        if inputs.positions.is_empty() {
+        if inputs.positions.is_empty() && inputs.open_from.is_none() {
             return;
         }
         // A direct alternative may pass its written arguments unchanged.
@@ -106,8 +177,9 @@ impl Solve<'_> {
             lengths.insert(0);
         }
         for offset in lengths {
-            inputs.add(offset, file, &call.arguments, call.spread_from);
+            inputs.append(offset, file, self, &call.arguments, call.spread_from);
         }
+        inputs.finish();
         self.descriptions[file].bound_inputs.insert(index, inputs);
     }
 
@@ -140,10 +212,13 @@ impl Solve<'_> {
                     let callee = files[file].calls[index].callee;
                     let node = solve.index[&(Self::var_file(file, callee), callee)];
                     let mut arguments = Vec::new();
-                    for sources in &inputs.positions {
+                    let shifted = inputs.open_from.map(|_| solve.node(None));
+                    for (position, sources) in inputs.positions.iter().enumerate() {
                         let mut nodes = sources.iter().map(|source| solve.index[source]);
                         let first = nodes.next().expect("each argument has a source");
-                        if nodes.len() == 0 {
+                        let shift = shifted
+                            .filter(|_| inputs.open_from.is_some_and(|start| start <= position));
+                        if nodes.len() == 0 && shift.is_none() {
                             arguments.push(first);
                         } else {
                             let sources = nodes.collect::<Vec<_>>();
@@ -151,6 +226,14 @@ impl Solve<'_> {
                             solve.edge(first, joint);
                             for src in sources {
                                 solve.edge(src, joint);
+                            }
+                            if let Some(union) = shift {
+                                // A replacement iterator can shift a written
+                                // argument to any later parameter. Retain all
+                                // possible mutation aliases without calling
+                                // every function in the union at each slot.
+                                solve.accessor_effects.insert((joint, union));
+                                solve.accessor_effects.insert((union, joint));
                             }
                             arguments.push(joint);
                         }

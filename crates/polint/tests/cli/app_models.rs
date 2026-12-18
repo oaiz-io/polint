@@ -5153,6 +5153,137 @@ export function App(){
 }
 
 #[test]
+fn fixed_argument_spreads_keep_unguarded_calls_visible() {
+    for call in [
+        "invoke(...[visit],other)",
+        "invoke.bind(null,...[visit])(other)",
+        "const a=[visit];invoke(...a,other)",
+        "const a=[visit];invoke.call(null,...a,other)",
+        "const a=[visit];invoke.bind(null,...a)(other)",
+        "const a=[visit];useCallback(invoke.bind(null,...a),[])(other)",
+        "invoke(...[],visit,...[],other)",
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react";
+function visit(){{}} function other(){{}}
+function invoke(a,f){{const token=5; f(token)}}
+export function App(){{{call}}}"#
+        );
+        let calls = edges(&source, &[]);
+        let candidates: Vec<_> = calls
+            .iter()
+            .filter(|row| row.starts_with("visit ") || row.starts_with("other "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            candidates,
+            ["other Conservative PointsTo"],
+            "{call}: {calls:?}"
+        );
+        let findings = check_rule(&source, &[], HOOK_ARGUMENT_RULE);
+        assert!(
+            findings.iter().any(|row| row == "other Violation"),
+            "{call}: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|row| row.starts_with("visit ")),
+            "{call}: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn fixed_spreads_keep_positions_through_bound_targets_and_hooks() {
+    let report = check_report(
+        r#"import {useCallback} from "react";
+function visit(){} function fresh(){}
+function run(f,g){
+    f();
+    const cb=useCallback.bind(null,f)([]);
+    cb();
+    const viaList=Function.prototype.apply.bind(useCallback)(null,[f,[]]);
+    viaList();
+    g();
+}
+const args=[visit.bind(null,0),fresh];
+run(...args);
+run(...[visit.bind(null,0),fresh]);"#,
+        &[],
+        EDGE_RULE,
+    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    for line in [4, 6, 8, 9] {
+        let messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        let target = if line == 9 { "fresh" } else { "visit" };
+        assert_eq!(
+            messages,
+            [format!("{target} Conservative PointsTo")],
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn replacing_the_inherited_iterator_blocks_a_positional_guard_proof() {
+    let source = r#"import {replace} from "./replace";
+function guard(x){} function visit(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+export function App(){replace(visit);invoke(...[visit])}"#;
+    let files = [(
+        "replace.ts",
+        r#"export function replace(f){
+const proto=Array.prototype;
+proto[Symbol.iterator]=function*(){yield f.bind(null,0)}
+}"#,
+    )];
+    let calls = edges(source, &files);
+    assert!(
+        calls.iter().any(|row| row == "visit Heuristic PointsTo"),
+        "{calls:?}"
+    );
+    let findings = check_rule(source, &files, HOOK_ARGUMENT_RULE);
+    assert!(
+        !findings.iter().any(|row| row == "visit Covered"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn fixed_spread_positions_do_not_close_shifted_mutation_targets() {
+    for (replacement, call) in [
+        ("", "first(...[b],a)"),
+        ("yield b", "second(...[],a,b)"),
+        ("", "first.bind(null,...[b])(a)"),
+        ("yield b", "second.call(null,...[],a,b)"),
+    ] {
+        let source = format!(
+            r#"function old(){{}} function fresh(){{}}
+function first(x){{x.reverse()}} function second(x,y){{y.reverse()}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[old,fresh],b=[];
+    const saved=Array.prototype[Symbol.iterator];
+    Array.prototype[Symbol.iterator]=function*(){{{replacement}}};
+    try{{{call}}}finally{{Array.prototype[Symbol.iterator]=saved}}
+    a[0]();
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "old Conservative PointsTo"),
+            "{call} {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("old Exact")),
+            "{call} {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn stored_spread_in_a_bound_prefix_leaves_later_slots_heuristic() {
     let calls = edges(
         r#"import {useCallback} from "react";
@@ -5272,7 +5403,9 @@ function run(f,g){
     const imported=bindHook(f)([]);
     imported();
 }
-run(...[visit.bind(null,0),fresh]);"#,
+const args=[visit.bind(null,0),fresh];
+if (Math.random()) args.reverse();
+run(...args);"#,
         &[(
             "hook.ts",
             r#"import {useCallback} from "react";
@@ -5301,7 +5434,7 @@ fn bound_target_evidence_preserves_the_spread_tier() {
     let calls = edges(
         r#"function visit(){} function other(){}
 function run(f,g){ f(); g() }
-const args=[visit.bind(null,0),other];run(...args)"#,
+const args=[visit.bind(null,0),other];if(Math.random()) args.reverse();run(...args)"#,
         &[],
     );
     for target in ["visit", "other"] {
