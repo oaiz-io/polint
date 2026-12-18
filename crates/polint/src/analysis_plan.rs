@@ -1686,20 +1686,21 @@ fn count_files_in_scope(
     if rule_options.files.is_empty() && rule_options.allow_files.is_empty() {
         return file_paths.len();
     }
+    let scope = crate::sdk::scope::CompiledRuleScope::globs_from_options(rule_options);
     if parallelize_files {
         file_paths
             .par_chunks(PARALLEL_SCOPE_FILE_CHUNK_SIZE)
             .map(|chunk| {
                 chunk
                     .iter()
-                    .filter(|path| crate::sdk::scope::file_matches_globs(rule_options, path))
+                    .filter(|path| scope.matches_globs(path))
                     .count()
             })
             .sum()
     } else {
         file_paths
             .iter()
-            .filter(|path| crate::sdk::scope::file_matches_globs(rule_options, path))
+            .filter(|path| scope.matches_globs(path))
             .count()
     }
 }
@@ -1731,14 +1732,13 @@ fn rule_options_from_config(config: Option<&RuleConfig>) -> RuleOptions {
 }
 
 fn rule_matches_any_file(rule: &PlannedRule, files: &[&SourceFile]) -> bool {
-    let options = RuleOptions {
-        files: rule.files.clone(),
-        allow_files: rule.allow_files.clone(),
-        ..RuleOptions::default()
-    };
+    if rule.files.is_empty() && rule.allow_files.is_empty() {
+        return !files.is_empty();
+    }
+    let scope = crate::sdk::scope::CompiledRuleScope::compile_globs(&rule.files, &rule.allow_files);
     files
         .iter()
-        .any(|file| crate::sdk::scope::file_matches_globs(&options, &file.relative_path))
+        .any(|file| scope.matches_globs(&file.relative_path))
 }
 
 fn parse_severity(value: &str) -> Option<Severity> {
@@ -3912,5 +3912,95 @@ mod tests {
                 .syntax_restore_mask(&BTreeSet::from([FactDemand::Imports]), &shallow_both),
             SyntaxRestoreMask::ALL
         );
+    }
+
+    #[test]
+    fn compiled_scope_summary_filtering_matches_free_api_and_options_digests_stay_distinct() {
+        let make_rule = || {
+            Rule::from_parts(
+                || RuleMeta {
+                    id: "local/scoped".to_string(),
+                    description: "scoped rule".to_string(),
+                    severity: Severity::Warn,
+                    kind: RuleKind::Check,
+                },
+                || Capabilities::new().syntax(),
+                |_db, _ctx| Ok(()),
+            )
+        };
+
+        let base_opts = RuleOptions {
+            files: vec!["./src/**/*.ts".to_string(), "*[unclosed*".to_string()],
+            allow_files: vec!["**/generated/**".to_string()],
+            allow: vec!["src/exact.ts".to_string()],
+            settings: BTreeMap::from([("mode".to_string(), toml::Value::String("strict".into()))]),
+            ..RuleOptions::default()
+        };
+        let mut diff_files = base_opts.clone();
+        diff_files.files = vec!["src/**/*.go".to_string()];
+        let mut diff_allow_files = base_opts.clone();
+        diff_allow_files.allow_files = vec!["**/vendor/**".to_string()];
+        let mut diff_allow = base_opts.clone();
+        diff_allow.allow = vec!["src/other.ts".to_string()];
+        let mut diff_settings = base_opts.clone();
+        diff_settings
+            .settings
+            .insert("mode".to_string(), toml::Value::String("relaxed".into()));
+
+        let plan_for = |opts: RuleOptions| {
+            AnalysisPlan::from_rules(
+                &[make_rule()],
+                None,
+                &BTreeMap::from([("local/scoped".to_string(), opts)]),
+            )
+        };
+        let base_plan = plan_for(base_opts.clone());
+        let digests = [
+            base_plan.digest().to_string(),
+            plan_for(diff_files).digest().to_string(),
+            plan_for(diff_allow_files).digest().to_string(),
+            plan_for(diff_allow).digest().to_string(),
+            plan_for(diff_settings).digest().to_string(),
+        ];
+        let unique: BTreeSet<&str> = digests.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), digests.len());
+
+        let paths: Vec<String> = (0..1_200)
+            .map(|i| match i % 5 {
+                0 => format!("src/mod_{i}.ts"),
+                1 => format!("src/generated/mod_{i}.ts"),
+                2 => format!("other/x[unclosed_{i}"),
+                3 => "src/exact.ts".to_string(),
+                _ => format!("vendor/mod_{i}.go"),
+            })
+            .collect();
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let expected = path_refs
+            .iter()
+            .filter(|path| crate::sdk::scope::file_matches_globs(&base_opts, path))
+            .count();
+        assert_eq!(
+            count_files_in_scope(&base_opts, &path_refs, false),
+            expected
+        );
+        assert_eq!(count_files_in_scope(&base_opts, &path_refs, true), expected);
+
+        let mut db = crate::core::AnalysisDb::new();
+        for path in &paths[..16] {
+            db.add_file(
+                std::path::PathBuf::from(path),
+                path.clone(),
+                "export const x = 1;\n".to_string(),
+            );
+        }
+        let file_refs: Vec<&SourceFile> = db.files().iter().collect();
+        assert!(rule_matches_any_file(&base_plan.rules[0], &file_refs));
+        let empty_scope_rule = PlannedRule {
+            files: Vec::new(),
+            allow_files: Vec::new(),
+            ..base_plan.rules[0].clone()
+        };
+        assert!(rule_matches_any_file(&empty_scope_rule, &file_refs));
+        assert!(!rule_matches_any_file(&empty_scope_rule, &[]));
     }
 }

@@ -4829,14 +4829,14 @@ fn gate_to_changeset(
     changeset: &crate::core::ReviewChangeset,
     whole_file: bool,
 ) -> Vec<Diagnostic> {
+    if diagnostics.is_empty() || changeset.files.is_empty() {
+        return Vec::new();
+    }
+    let lookup = changeset.path_lookup();
     diagnostics
         .into_iter()
         .filter(|diagnostic| {
-            let Some(file) = changeset
-                .files
-                .iter()
-                .find(|file| file.path == diagnostic.file)
-            else {
+            let Some(file) = lookup.find(&diagnostic.file) else {
                 return false;
             };
             if whole_file {
@@ -6765,5 +6765,96 @@ mod tests {
             paths,
             vec!["src/existing.ts", "src/extra_a.ts", "src/extra_b.ts"]
         );
+    }
+
+    #[test]
+    fn gate_to_changeset_matches_linear_scan_for_sorted_unsorted_and_duplicate_changesets() {
+        use super::gate_to_changeset;
+        use crate::core::{ChangeStatus, ChangedFile, ReviewChangeset};
+        use crate::diagnostics::{Diagnostic, TextRange};
+
+        fn naive_gate(
+            diagnostics: &[Diagnostic],
+            changeset: &ReviewChangeset,
+            whole_file: bool,
+        ) -> Vec<Diagnostic> {
+            diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    let Some(file) = changeset
+                        .files
+                        .iter()
+                        .find(|file| file.path == diagnostic.file)
+                    else {
+                        return false;
+                    };
+                    if whole_file {
+                        return true;
+                    }
+                    let start = diagnostic.range.start_line;
+                    let end = diagnostic.range.end_line;
+                    file.new_line_ranges
+                        .iter()
+                        .any(|&(lo, hi)| start <= hi && lo <= end)
+                })
+                .cloned()
+                .collect()
+        }
+
+        let sorted = ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "a.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 5)],
+                },
+                ChangedFile {
+                    path: "b.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(10, 12), (20, 22)],
+                },
+                ChangedFile {
+                    path: "b.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(50, 60)],
+                },
+                ChangedFile {
+                    path: "deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: vec![],
+                },
+            ],
+        };
+        let mut unsorted = sorted.clone();
+        unsorted.files.swap(0, 1);
+        unsorted.files.swap(2, 3);
+
+        let diagnostics = vec![
+            Diagnostic::warning("review/r", "a.go", TextRange::new(3, 1, 3, 2), "in"),
+            Diagnostic::warning("review/r", "a.go", TextRange::new(8, 1, 8, 2), "out"),
+            Diagnostic::warning(
+                "review/r",
+                "b.go",
+                TextRange::new(11, 1, 13, 1),
+                "first-dup",
+            ),
+            Diagnostic::warning(
+                "review/r",
+                "b.go",
+                TextRange::new(55, 1, 55, 2),
+                "second-dup",
+            ),
+            Diagnostic::warning("review/r", "deleted.go", TextRange::point(1, 1), "deleted"),
+            Diagnostic::warning("review/r", "other.go", TextRange::point(1, 1), "unchanged"),
+        ];
+
+        for changeset in [sorted, unsorted, ReviewChangeset::default()] {
+            for whole_file in [false, true] {
+                assert_eq!(
+                    gate_to_changeset(diagnostics.clone(), &changeset, whole_file),
+                    naive_gate(&diagnostics, &changeset, whole_file)
+                );
+            }
+        }
     }
 }
