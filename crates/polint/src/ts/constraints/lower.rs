@@ -2749,15 +2749,12 @@ mod tests {
     #[test]
     fn reflect_apply_reads_only_the_argument_list() {
         let flows = lower("function run(fn, receiver, args) { Reflect.apply(fn,receiver,args); }");
-        let lists: Vec<_> = flows
+        let lists = flows
             .intrinsic_roots
             .iter()
-            .filter_map(|(_, kind)| match kind {
-                Intrinsic::ApplySource(list) => Some(*list),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(lists.len(), 1);
+            .filter(|(_, kind)| matches!(kind, Intrinsic::ApplySource(_)))
+            .count();
+        assert_eq!(lists, 1);
         assert!(
             flows
                 .calls
