@@ -4008,7 +4008,9 @@ impl<'a> Solve<'a> {
                     self.slots
                         .get(&(token, self.elements))
                         .is_some_and(|&slot| !self.sets[slot].contains(UNKNOWN))
-                        && !self.stored.contains(&(token, self.keyed))
+                        // A computed write can add a candidate without
+                        // replacing every existing element of the array.
+                        && (self.is_array(token) || !self.stored.contains(&(token, self.keyed)))
                 })
                 .collect();
         }

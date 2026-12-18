@@ -836,17 +836,16 @@ install(1, high);
 module.exports = { pick, install };
 "#;
 
-/// An array the package writes under an index the analysis cannot fold may
-/// hold anything: the read names no candidate.
-// Node: `install(2, (v) => 0)` makes `pick(2, 5)` return 0.
+/// A computed write can leave the original element intact. An exported
+/// installer can also supply more functions, so the call stays open.
+// Node: pick(0, 5) returns 4, pick(1, 5) returns 6 and an external
+// install(2, () => 0) makes pick(2, 5) return 0.
 #[test]
-fn an_array_written_under_an_unfolded_index_names_no_candidate() {
-    let answer = served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)");
-    assert!(
-        answer.exact.is_empty() && answer.conservative.is_empty(),
-        "{answer:?}"
+fn a_computed_array_write_keeps_original_and_installed_candidates() {
+    assert_eq!(
+        served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)"),
+        candidates(&["low", "high"])
     );
-    assert!(answer.open);
 }
 
 const INTEROP_DEFAULTS: &str = r#"

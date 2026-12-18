@@ -471,8 +471,9 @@ At `handlers[key]()`, reordering the array, defining a named property
 such as `tag` with `Object.defineProperties`, setting a symbol property or
 changing the iterator preserves known candidates from numeric slots.
 When the receiver may be several arrays, each can contribute candidates
-independently. An array with an unknown element or a value stored under
-an unknown key can still contribute none. The call remains open.
+independently. After an assignment such as `handlers[i] = high`, both
+`high` and the original elements can still be candidates. An array with
+an unknown element can contribute none. The call remains open.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
 destructuring. A consumer can mutate a yielded object even if the program
