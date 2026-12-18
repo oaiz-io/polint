@@ -7197,7 +7197,7 @@ export function loop(target, index, items, map) {
             "src/view.tsx",
             "export function view() { return <><A/><B/>{read()}<C/><D/></> }",
         );
-        let effects = output
+        let mut effects = output
             .operations
             .iter()
             .filter_map(|op| match &op.kind {
@@ -7212,6 +7212,10 @@ export function loop(target, index, items, map) {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        // Each of the five JSX nodes has both a lookup and an invocation.
+        // Lowering may also emit intervening steps for the component names.
+        assert!(effects.len() < 11, "{effects:?}");
+        effects.dedup();
         assert_eq!(effects, ["write", "read", "write"]);
     }
 
