@@ -2756,7 +2756,15 @@ impl<'a> Solve<'a> {
                     pending.push(target);
                     continue;
                 };
+                // A parameter or its local binding can dispatch the
+                // callback even when another helper ignores the value.
+                if !self.calls_by_callee[target].is_empty() {
+                    return true;
+                }
                 for &binding in &self.successors[target] {
+                    if !self.calls_by_callee[binding].is_empty() {
+                        return true;
+                    }
                     if self.vars[binding] == Some(returned) {
                         pending.push(binding);
                     }
@@ -2789,16 +2797,15 @@ impl<'a> Solve<'a> {
                 let kind = match kind {
                     Intrinsic::DescriptorMap(_)
                     | Intrinsic::DescriptorValue(_)
-                    | Intrinsic::ReadProperties
+                    | Intrinsic::ReadProperties { .. }
                     | Intrinsic::Collection
                     | Intrinsic::DescriptorGetter { .. } => continue,
                     Intrinsic::ComputedArray { base, arrays_only } => {
                         let base = self.var(file, base);
                         let dst = self.index[&(file, var)];
-                        if !arrays_only
-                            && self.sets[base]
-                                .iter()
-                                .any(|token| self.has_array_elements(token))
+                        if self.sets[base]
+                            .iter()
+                            .any(|token| self.has_array_elements(token))
                             && self.reaches_callee(dst)
                         {
                             array_reads.insert(dst);
@@ -2806,7 +2813,13 @@ impl<'a> Solve<'a> {
                         computed_arrays.extend(
                             self.sets[base]
                                 .iter()
-                                .filter(|&token| !arrays_only || self.has_array_elements(token))
+                                // A constructed instance can be an Array subclass
+                                // even when there is no literal element marker.
+                                .filter(|&token| {
+                                    !arrays_only
+                                        || self.has_array_elements(token)
+                                        || self.slots.contains_key(&(token, self.proto))
+                                })
                                 .map(|token| (token, dst)),
                         );
                         continue;
@@ -4252,6 +4265,7 @@ impl<'a> Solve<'a> {
         // indexed inputs from a descriptor map, including through aliases.
         let mut descriptors = Vec::new();
         let mut single = Vec::new();
+        let mut serializers = Vec::new();
         let mut getters = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
@@ -4259,9 +4273,10 @@ impl<'a> Solve<'a> {
                     descriptors.push((self.var(file, var), self.var(file, map)));
                 } else if let Intrinsic::DescriptorValue(descriptor) = kind {
                     single.push((self.var(file, var), self.var(file, descriptor)));
-                } else if let Intrinsic::ReadProperties = kind {
+                } else if let Intrinsic::ReadProperties { method } = kind {
                     let node = self.var(file, var);
                     self.serialized.push(node);
+                    serializers.push((node, self.var(file, method)));
                 } else if let Intrinsic::DescriptorGetter { target, getter } = kind {
                     let invoked = self.var(file, var);
                     self.descriptor_inputs.insert(invoked);
@@ -4285,6 +4300,9 @@ impl<'a> Solve<'a> {
             self.link_indexed_reads(&maps);
             self.link_getter_receivers();
             self.link_descriptor_getters(&getters);
+            for &(object, method) in &serializers {
+                self.link_serializer(object, method);
+            }
             let new_link = self.package_calls(&maps);
             let new_insertion = self.apply_intrinsic_writes(&mut projections, &maps);
             if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {

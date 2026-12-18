@@ -128,7 +128,9 @@ pub(crate) enum Intrinsic {
     /// A single property descriptor can supply either data or a getter.
     DescriptorValue(FlowVar),
     /// Serialization can invoke getters on nested values.
-    ReadProperties,
+    ReadProperties {
+        method: FlowVar,
+    },
     /// Activate a possible installed getter only when its holder is read.
     DescriptorGetter {
         target: FlowVar,

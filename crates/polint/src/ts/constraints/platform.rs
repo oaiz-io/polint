@@ -103,6 +103,7 @@ pub(crate) enum Operation {
     EventEmit,
     Executor,
     ArrayFrom,
+    ArrayCopy,
     ArrayMutation,
     Concat,
     Stringify,

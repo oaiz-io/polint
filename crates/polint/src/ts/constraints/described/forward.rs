@@ -324,6 +324,38 @@ impl Solve<'_> {
         }
     }
 
+    /// Only the toJSON lookup can activate an inherited method. A
+    /// general read of the prototype would activate unrelated getters.
+    pub(super) fn link_serializer(&mut self, object: usize, method: usize) {
+        let data = self.fields.get("exact:toJSON").copied();
+        let getter = self.fields.get("$get:exact:toJSON").copied();
+        let keyed = self.accessors.get(&self.keyed).copied();
+        let mut pending = vec![object];
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                if let Some(field) = data {
+                    sources.extend(self.slots.get(&(token, field)).copied());
+                }
+                for field in [getter, keyed].into_iter().flatten() {
+                    if let Some(&slot) = self.slots.get(&(token, field)) {
+                        sources.extend(self.getter_results(slot));
+                    }
+                }
+                for link in [self.proto, self.copied, self.snapshot] {
+                    pending.extend(self.slots.get(&(token, link)));
+                }
+            }
+        }
+        for source in sources {
+            self.edge(source, method);
+        }
+    }
+
     // JSON serialization looks up toJSON through the prototype chain
     // before visiting own enumerable properties. Only that getter is
     // eligible on an object reached exclusively as a prototype.

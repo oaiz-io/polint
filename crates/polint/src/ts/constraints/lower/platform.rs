@@ -862,9 +862,14 @@ impl Lowerer<'_> {
                 }
             }
             Some(Operation::Stringify) => {
+                // Get can invoke an inherited accessor. If its result
+                // is callable, JSON uses the original holder as this.
+                let method = self.temp();
+                self.copy(method, FlowVar::Prim);
+                self.model_invoke(site, model, method, arg(0), vec![FlowVar::Prim], None);
                 self.flows
                     .intrinsic_roots
-                    .push((arg(0), Intrinsic::ReadProperties));
+                    .push((arg(0), Intrinsic::ReadProperties { method }));
             }
             Some(Operation::Values | Operation::Entries) => {
                 for (field, values) in self.known_fields(arg(0)) {
@@ -889,16 +894,20 @@ impl Lowerer<'_> {
                 }
                 self.store(result, "$elements".into(), FlowVar::Open);
             }
-            Some(Operation::ArrayFrom) => {
-                // Array.from also accepts array-like objects. Their indexed
-                // getters and computed fields can supply mutation receivers.
-                let elements = self.load(arg(0), "$elements".into());
+            Some(Operation::ArrayCopy | Operation::ArrayFrom) => {
+                // Copies can read computed stores or invoke indexed getters.
+                // Only Array.from also consumes the iterator and a mapper.
+                let from = matches!(method.operation, Some(Operation::ArrayFrom));
+                let source = if from { arg(0) } else { receiver };
+                let mut elements = self.load(source, "$elements".into());
                 self.flows
                     .intrinsic_roots
-                    .push((elements, Intrinsic::IndexedSource(arg(0))));
-                let marker = self.load(arg(0), "$array".into());
-                let elements = self.join(elements, marker);
-                let elements = if arguments.len() > 1 {
+                    .push((elements, Intrinsic::IndexedSource(source)));
+                if from {
+                    let marker = self.load(source, "$array".into());
+                    elements = self.join(elements, marker);
+                }
+                let elements = if from && arguments.len() > 1 {
                     self.model_invoke(
                         site,
                         model,
@@ -1324,6 +1333,16 @@ impl Lowerer<'_> {
         let (value, getter) =
             self.descriptor_fields(target, descriptor, KEYED_MEMBER, KEYED_MEMBER);
         let returned = self.installed_getter(site, model, target, getter);
+        // An unknown key can also replace a known named property.
+        for key in self
+            .known_fields(target)
+            .into_keys()
+            .filter(|k| k.starts_with("exact:"))
+        {
+            for source in [value, returned] {
+                self.emit_store(target, key.clone(), source, StoreKind::Possible);
+            }
+        }
         // An unknown key can replace an index on a copied array. Keep
         // both possible values without assigning either a position.
         for source in [value, returned] {
@@ -1408,6 +1427,14 @@ impl Lowerer<'_> {
             let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
             let (_, getter) = self.descriptor_fields(target, descriptor, entries, entries);
             self.installed_getter(site, model, target, getter);
+            // The map can reach the installer through a parameter.
+            // Retain a possible serialization getter separately from
+            // the union of all getter registrations.
+            if !descriptors.contains_key("exact:toJSON") {
+                let entry = self.load(map, "exact:toJSON".into());
+                let getter = self.load(entry, "exact:get".into());
+                self.store(target, accessor_field(true, "exact:toJSON"), getter);
+            }
             // Only computed entries can also define an arbitrary
             // inherited property such as toJSON. Keep unrelated
             // named getters out of that lookup.

@@ -332,6 +332,9 @@ fn copy_function(
                 },
                 Intrinsic::IndexedSource(list) => Intrinsic::IndexedSource(renaming.var(list)),
                 Intrinsic::IterationSource(list) => Intrinsic::IterationSource(renaming.var(list)),
+                Intrinsic::ReadProperties { method } => Intrinsic::ReadProperties {
+                    method: renaming.var(method),
+                },
                 Intrinsic::DescriptorMap(map) => Intrinsic::DescriptorMap(renaming.var(map)),
                 Intrinsic::DescriptorValue(descriptor) => {
                     Intrinsic::DescriptorValue(renaming.var(descriptor))

@@ -5851,6 +5851,18 @@ fn mapped_arguments_can_replace_a_checked_array_parameter() {
         ("a,k,flag", "", "arguments[0]=obj", "visit Unknown"),
         (
             "a,k,flag",
+            "function put(m,v){m[0]=v}",
+            "put(arguments,obj)",
+            "visit Unknown",
+        ),
+        (
+            "a,k,flag",
+            "",
+            "[].splice.call(arguments,0,1,obj)",
+            "visit Unknown",
+        ),
+        (
+            "a,k,flag",
             "const args=arguments",
             "args[0]=obj",
             "visit Unknown",
@@ -5879,6 +5891,131 @@ run(null,0,false);run(null,"open",true)"#
         let rows = check_rule("", &[("main.cjs", &source)], HOOK_ARGUMENT_RULE);
         assert_eq!(rows, [outcome, "visit flow"], "{source}");
     }
+}
+
+#[test]
+fn repeated_arguments_reads_and_returned_serializers_preserve_mutable_receivers() {
+    for effect in [
+        "function change(x){'use strict';arguments[0]=a;Array.from(arguments)[0].reverse()} change([])",
+        "function change(...x){arguments[0]=a;Array.from(arguments)[0].reverse()} change([])",
+        "function change(x){arguments[0]=a;(()=>Array.from(arguments)[0].reverse())()} change([])",
+        "Object.defineProperty(p,'toJSON',{get(){return function(){this.items.reverse()}}});const x=Object.create(p);x.items=a;JSON.stringify(x)",
+    ] {
+        let source = format!(
+            r#"function first(){{}} function second(){{}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[first,second],p={{}}
+    {effect}
+    a[0]()
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        for name in ["first", "second"] {
+            assert!(
+                calls.contains(&format!("{name} Conservative PointsTo")),
+                "{effect}: {calls:?}"
+            );
+        }
+        assert!(!calls.iter().any(|row| row.starts_with("first Exact")));
+    }
+}
+
+#[test]
+fn strict_arguments_writes_reach_later_reads_without_reassigning_the_parameter() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+function run(r){"use strict";arguments[0]=visit.bind(null,0)
+    const a=Array.from(arguments),token=7;guard(token)
+    a[0](token)
+    r(token)
+}
+run(visit)"#,
+        &[
+            (4, &["visit Unknown", "visit flow"]),
+            (5, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
+fn normalized_array_reads_retain_constructed_instances() {
+    for construct in ["new Array()", "new Rows()"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+class Rows extends Array {{}}
+function run(a,k){{if(!Array.isArray(a))a=[visit]
+    const token=7;guard(token);const f=a[k];f(token)
+}}
+function go(k){{const a={construct};a[k]=visit.bind(null,0);run(a,k)}}
+run(null,0);go(0)"#
+        );
+        check_callback_arguments(&source, &[(4, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn array_copies_include_computed_callback_replacements() {
+    for copy in ["slice()", "toSorted()", "toReversed()"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(k){{
+    const m=[visit];m[k]=visit.bind(null,0)
+    const a=m.{copy},token=7;guard(token)
+    a[0](token)
+    a[k](token)
+}}
+run(0)"#
+        );
+        check_callback_arguments(
+            &source,
+            &[
+                (5, &["visit Unknown", "visit flow"]),
+                (6, &["visit Unknown", "visit flow"]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn aliased_descriptor_results_retain_computed_replacements() {
+    for (install, read) in [
+        ("put([visit],0,{[key]:bound})", "a[0]"),
+        ("put([visit],0,{[getter](){return bound}})", "a[0]"),
+        ("put({open:visit},name,{value:bound})", "a.open"),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(key,getter,name){{
+    const put=Object.defineProperty,bound=visit.bind(null,0),a={install}
+    const token=7;guard(token);{read}(token)
+}}
+run("value","get","open")"#
+        );
+        check_callback_arguments(&source, &[(4, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn shared_callback_parameters_keep_imported_and_distinct_alternatives() {
+    let source = r#"import {save} from "pkg"
+function guard(x){} function other(x){}
+function send(f){const token=7;guard(token);f(token)}
+function ignore(g){}
+function run(o,k){const x=o||[save];const f=x[k];ignore(f);send(f)}
+run({open:save.bind(null,0)},"open");run(null,0)"#;
+    check_callback_arguments(source, &[(3, &["pkg#save Unknown", "pkg#save flow"])]);
+    check_callback_arguments(
+        &source.replace("save.bind(null,0)", "other"),
+        &[(
+            3,
+            &[
+                "other Covered",
+                "other flow",
+                "pkg#save Covered",
+                "pkg#save flow",
+            ],
+        )],
+    );
 }
 
 #[test]

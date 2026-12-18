@@ -889,8 +889,6 @@ enum IdentityAnswer {
     Indeterminate(&'static str),
 }
 
-/// Relates one guard argument to one protected-call argument.
-///
 // A spread can contribute zero or many arguments. Subsequent
 // positions in the syntax need not match runtime positions.
 fn spread_before_or_at(db: &AnalysisDb, call: &ControlCallEvent, position: usize) -> bool {
@@ -903,6 +901,8 @@ fn spread_before_or_at(db: &AnalysisDb, call: &ControlCallEvent, position: usize
     })
 }
 
+/// Relates one guard argument to one protected-call argument.
+///
 /// Cheapest evidence first: the same place, then a projection of the same
 /// place, then a must-alias answer. A flow-sensitivity gate runs afterwards
 /// because alias answers are flow-insensitive and say nothing about *when* two

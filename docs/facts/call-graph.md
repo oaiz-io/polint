@@ -533,23 +533,24 @@ can retain a known property name. Passing the installer through
 `Reflect.apply` can still lose the key and its target. A computed field
 on the descriptor can supply either the value or the getter. An accessor
 on the descriptor can itself return a getter with bound arguments.
-An indexed read of a copied array can also pick up a replacement from
-a helper's descriptor, an inherited `value`, or an own property copied
-with `Object.getOwnPropertyDescriptors`. When the destination index is
-unknown, a read can include the replacement alongside the original value.
 Installing the getter alone does not pass those arguments to it.
-When a read is possible,
-the graph records a conservative callback at the descriptor installation.
+When a read is possible, the graph records a conservative callback at
+the descriptor installation.
 A bare property read has no call site of its own. This edge can expose
 the getter to a reachability query, but does not establish when it ran.
-Object spread, rest and
-`Object.assign` can read getters on the source even if the program
+An indexed read of a copied array can also pick up a replacement from
+a helper's descriptor, an inherited `value`, or an own property copied
+with `Object.getOwnPropertyDescriptors`. When the destination key is
+unknown, a read can include the replacement alongside the original value.
+
+Object spread, rest and `Object.assign` can read getters on the source even if the program
 discards the copy. `JSON.stringify` can also read nested objects and
 look up an inherited `toJSON` getter installed by a property descriptor
-before enumerating own properties. A computed descriptor key can
-represent `toJSON` even when the code uses another key at runtime.
-The graph can miss `toJSON` methods and getters declared directly
-in an object literal or class.
+before enumerating own properties. If that getter returns a function,
+the model can call it with the object passed to `JSON.stringify` as
+`this`. The graph can miss calls to methods on nested objects.
+A computed descriptor key can represent `toJSON` even when the code
+uses another key at runtime.
 An unresolved call or an export can expose getters to outside code.
 The graph can include extra callbacks when it cannot distinguish keys,
 enumerability or the properties that outside code reads.
@@ -569,7 +570,11 @@ branch has already ruled out an object. For a saved callback, a preceding
 `if (!Array.isArray(a))` can exclude nonarrays when the branch exits or
 replaces `a` with an array literal. This assumes the built-in check and
 requires a binding without redeclarations whose assignments all use array
-literals. In non-strict functions with simple parameters, a write to
+literals. An instance with a prototype can remain a candidate because
+its constructor may be an Array subclass.
+
+Repeated reads of `arguments` in a function and its nested arrows refer
+to the same object. In non-strict functions with simple parameters, a write to
 `arguments[0]` can replace the first parameter. This includes writes
 through helpers and borrowed array methods such as `reverse`. Assigning
 to the parameter can also change the result of reading `arguments[0]`.
@@ -584,7 +589,8 @@ and spread copies. A read can also find a property on the array's prototype.
 Iteration and `values()` can expose computed writes as possible elements
 of an array literal or a result of `map`, `Array.from` or `Array.of`.
 Fixed and computed reads of `toSorted`, `toReversed` and `slice` results
-can reach the source elements as conservative candidates. The graph
+can reach the source elements as conservative candidates, including
+callbacks written through computed keys before the copy. The graph
 can include elements outside a slice. Copying leaves the source array's
 positions intact.
 The graph can miss a write to an array created with `new Array()` or a

@@ -173,6 +173,8 @@ struct Frame {
     params: u8,
     /// Whether `arguments` was read in this function.
     arguments_opened: bool,
+    /// Repeated reads, including in arrows, expose one object per invocation.
+    arguments_object: Option<FlowVar>,
     maps_arguments: bool,
     /// Whether the function has a rest parameter.
     rest: bool,
@@ -623,9 +625,13 @@ impl Lowerer<'_> {
     /// that binds it. Only a simple parameter list in non-strict code
     /// allows indexed writes to change the parameter bindings.
     fn arguments(&mut self, at: Option<FlowSpan>) -> FlowVar {
-        let Some(frame) = self.frames.iter_mut().rev().find(|frame| !frame.arrow) else {
+        let Some(owner) = self.frames.iter().rposition(|frame| !frame.arrow) else {
             return FlowVar::Open;
         };
+        let frame = &mut self.frames[owner];
+        if let Some(array) = frame.arguments_object {
+            return array;
+        }
         let (span, params, rest) = (frame.span, frame.params, frame.rest);
         let mapped = frame.maps_arguments;
         if !std::mem::replace(&mut frame.arguments_opened, true) {
@@ -639,6 +645,7 @@ impl Lowerer<'_> {
             return FlowVar::Open;
         };
         let array = self.temp();
+        self.frames[owner].arguments_object = Some(array);
         if mapped {
             self.mapped_arguments.insert(array, (span, params));
         }
@@ -759,6 +766,7 @@ impl Lowerer<'_> {
             params,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            arguments_object: None,
             maps_arguments: function.scope_id.get().is_some_and(|scope| {
                 !self.scoping.scope_flags(scope).is_strict_mode()
                     && function.params.rest.is_none()
@@ -823,6 +831,7 @@ impl Lowerer<'_> {
             params,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            arguments_object: None,
             maps_arguments: false,
             rest: false,
             returned_field: arrow.r#async.then_some("$fulfilled"),
@@ -887,6 +896,7 @@ impl Lowerer<'_> {
             params: 0,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            arguments_object: None,
             maps_arguments: false,
             rest: false,
             returned_field: None,

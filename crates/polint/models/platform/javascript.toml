@@ -50,7 +50,7 @@ returns = ["$this"]
 names = ["member:toSorted"]
 allocate = "array"
 calls = [{ param = 0, args = ["$this.$elements", "$this.$elements"] }]
-stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+operation = "array_copy"
 returns = ["$result"]
 
 [[methods]]
@@ -172,7 +172,7 @@ returns = ["$result"]
 [[methods]]
 names = ["member:slice", "member:toReversed"]
 allocate = "array"
-stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+operation = "array_copy"
 returns = ["$result"]
 
 [[methods]]
