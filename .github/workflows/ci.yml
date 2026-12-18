@@ -179,8 +179,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
         with:
-          key: lib-tests
-          save-if: false
+          key: test-inventories
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: verify default and eval test inventories
         run: |
           python3 - <<'PY'

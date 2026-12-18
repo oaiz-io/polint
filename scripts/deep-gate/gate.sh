@@ -58,8 +58,11 @@ if [ -z "${POLINT_GATE_SKIP_SWEEP:-}" ]; then
     cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep --locked -- --list 2>&1
   )"
   sweep_list_rc=$?
-  sweep_expected_count="$(
-    python3 - "$sweep_list_out" <<'PY'
+  sweep_expected_count=0
+  sweep_check_rc=0
+  if [ "$sweep_list_rc" -eq 0 ]; then
+    sweep_expected_count="$(
+      python3 - "$sweep_list_out" <<'PY'
 import sys
 
 tests = [
@@ -75,15 +78,18 @@ if not tests or "dense_id_sweep_matches_baseline" not in tests:
     sys.exit(1)
 print(len(tests))
 PY
-  )"
-  sweep_check_rc=$?
+    )"
+    sweep_check_rc=$?
+  fi
   if [ "$sweep_list_rc" -ne 0 ] || [ "$sweep_check_rc" -ne 0 ]; then
     printf '%s\n' "$sweep_list_out" > "$out/dense_id_sweep.log"
-    note "dense-id sweep: FAIL (see $out/dense_id_sweep.log)"
+    note "dense-id sweep: FAIL while listing/selecting dense_id_sweep tests (see $out/dense_id_sweep.log)"
     tail -30 "$out/dense_id_sweep.log"
     note ""
-    note "A new dense id in persisted key text or a payload part is a scope-dependent"
-    note "fact row. Classify it against section 2.1 before measuring anything else."
+    note "Failed to list or select the dense_id_sweep tests (including"
+    note "dense_id_sweep_matches_baseline) in crates/polint/tests/internal_architecture.rs."
+    note "Fix the test build or filter before checking against"
+    note "crates/polint/tests/fixtures/dense_id_sweep.txt."
     exit 1
   elif (cd "$root" && cargo test -p polint --test internal_architecture dense_id_sweep --locked) \
       > "$out/dense_id_sweep.log" 2>&1 \
@@ -121,7 +127,8 @@ PY
     tail -30 "$out/dense_id_sweep.log"
     note ""
     note "A new dense id in persisted key text or a payload part is a scope-dependent"
-    note "fact row. Classify it against section 2.1 before measuring anything else."
+    note "fact row. Review the sweep failure against crates/polint/tests/internal_architecture.rs"
+    note "and crates/polint/tests/fixtures/dense_id_sweep.txt before measuring anything else."
     exit 1
   fi
   note ""
