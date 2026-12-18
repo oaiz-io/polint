@@ -109,6 +109,7 @@ pub(crate) enum Operation {
     Stringify,
     Values,
     Entries,
+    FromEntries,
     IteratorEntries,
     IteratorValues,
     IteratorValuesOrEntries,

@@ -287,6 +287,12 @@ operation = "values"
 returns = ["$result"]
 
 [[methods]]
+names = ["global:Object.fromEntries"]
+allocate = "object"
+operation = "from_entries"
+returns = ["$result"]
+
+[[methods]]
 names = ["global:Object.entries"]
 allocate = "array"
 operation = "entries"

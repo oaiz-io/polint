@@ -250,6 +250,11 @@ impl Lowerer<'_> {
                     .iter()
                     .find(|method| method.names.contains(&selector))
             })?;
+        let entry_keys = if matches!(selector.operation, Some(Operation::FromEntries)) {
+            Some(self.literal_entry_keys(call)?)
+        } else {
+            None
+        };
         let member_name = member.as_ref().map(|(_, name)| name.clone());
         let (receiver, length) = if let Some((object, name)) = member {
             let receiver = self.expression(object);
@@ -361,6 +366,19 @@ impl Lowerer<'_> {
             key.as_deref(),
             property.as_deref(),
         );
+        // Use the positional snapshot of each fresh pair. Re-evaluating
+        // its value expression could allocate a different receiver.
+        if let Some(keys) = entry_keys
+            && let Some(entries) = self.array_arguments(arguments[0])
+        {
+            for (key, entry) in keys.into_iter().zip(entries) {
+                if let Some(pair) = self.array_arguments(entry)
+                    && let Some(&member) = pair.get(1)
+                {
+                    self.store(value, format!("exact:{key}").into(), member);
+                }
+            }
+        }
         self.data_literals.clear();
         if let Some(returned) = applied_result {
             self.copy(value, returned);
@@ -397,7 +415,11 @@ impl Lowerer<'_> {
         }
         // The ordinary bind call records the bound prefix for the heap
         // solver even when the method is a global such as Reflect.set.
-        if (global.is_none() || matches!(selector.operation, Some(Operation::Bind)))
+        if (global.is_none()
+            || matches!(
+                selector.operation,
+                Some(Operation::Bind | Operation::FromEntries)
+            ))
             && let Some(name) = member_name
         {
             // A custom iterator can coexist with the built-in candidate.
@@ -411,6 +433,35 @@ impl Lowerer<'_> {
             return Some(self.join(value, ordinary));
         }
         Some(value)
+    }
+
+    // Dynamic lists retain ordinary call behavior. Even for a literal,
+    // keep the ordinary result open because iteration can be overridden.
+    fn literal_entry_keys(&self, call: &CallExpression<'_>) -> Option<Vec<String>> {
+        let Expression::ArrayExpression(entries) = call
+            .arguments
+            .first()?
+            .as_expression()?
+            .get_inner_expression()
+        else {
+            return None;
+        };
+        entries
+            .elements
+            .iter()
+            .map(|entry| {
+                let Expression::ArrayExpression(pair) =
+                    entry.as_expression()?.get_inner_expression()
+                else {
+                    return None;
+                };
+                let [key, value] = pair.elements.as_slice() else {
+                    return None;
+                };
+                value.as_expression()?;
+                self.constant_string(key.as_expression()?, 0)
+            })
+            .collect()
     }
 
     fn literal_method(&self, receiver: FlowVar, name: &str) -> bool {
@@ -1018,7 +1069,7 @@ impl Lowerer<'_> {
             Some(Operation::Executor) => {
                 self.executor_values(result, arg(0));
             }
-            Some(Operation::ArrayMutation) | None => {}
+            Some(Operation::ArrayMutation | Operation::FromEntries) | None => {}
         }
         for store in &method.stores {
             let base = self.model_value(&store.base, receiver, arguments, result, &called);

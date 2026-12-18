@@ -754,11 +754,16 @@ An array passed to unknown code can come back as the receiver of
 This includes receivers read through globals, caught exceptions, generator
 resumption values, `arguments` and computed properties of unknown objects.
 A write through an unknown key on a call result can also replace a named
-method of an input to that call. The analysis follows local copies,
-property reads and helper arguments back to the call, then checks identifiable receivers,
+method of an input to that call. The analysis follows local copies and
+property reads back to the call, then checks identifiable receivers,
 arguments and their named fields. It can miss aliases when several
 objects reach the same input or when one call saves an object and a
 different call returns it through hidden state.
+
+For `Object.fromEntries` with a literal list of pairs and known string keys,
+the result can carry the original values as properties. A helper writing
+through one of those properties can therefore invalidate a method on the
+original instance. The result remains open because the iterator can change.
 An unknown write can weaken indexed reads of any escaped array in the package,
 even when the receiver at runtime is a different array. Appending with
 `push` alone does not move existing elements. Reversing a fresh spread
