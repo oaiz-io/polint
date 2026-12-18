@@ -428,8 +428,13 @@ position. A spread can also preserve the positions of a dense array
 literal assigned to a non-exported `const` whose only reference is the spread.
 An importer can change an exported array without adding a reference in the
 declaring file. A possible replacement of the inherited iterator or its
-`next` method can also disable positional binding across files. The graph
-can miss values yielded by a custom iterator.
+`next` method can also disable positional binding across files. Destructuring,
+`for…of`, spreads and `Array.from` can pick up generator yields and values
+returned by replacement `next` methods. The ordinary elements remain possible.
+A copy of known named data such as `Object.assign(Array.prototype,{tag:1})`
+leaves spread positions intact. Symbol keys share a slot, so an unrelated
+symbol can introduce extra candidates. The graph can still miss values from
+custom iterators, especially when it cannot identify the iterator method.
 With other stored arrays, an alias can change the slots before the call.
 The solver follows possible element values through the heap, so
 multiple candidates may reach a parameter. A hook called with a leading
@@ -491,10 +496,15 @@ For a package callback passed through bound forwarders, the model can
 skip two receivers and read up to two nested argument lists. Deeper
 wrappers can leave the callback unidentified. An indexed or computed getter on
 an argument list can supply a callback, including through a prototype.
+A computed data property can also supply the argument returned by a forwarded
+identity hook such as `useCallback`.
 For `Array.from`, indexed getters and computed properties can supply
-callbacks or expose objects to mutation. This includes data values from
+callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
-`Object.defineProperties` or `Object.create`. The graph can include extra candidates
+`Object.defineProperties` or `Object.create`. A named descriptor such as
+`label` alone does not supply an element. A computed read of a local array
+can carry a callback or a receiver for a later write through the array.
+The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify
 the function that took its place. When an ordinary `apply` loses its argument
@@ -507,7 +517,10 @@ It keeps the first bound receiver even through a later `call`, `apply`
 or `bind`. A constructor call uses the new instance instead. Each function receives its
 own captured receiver. If both bound and unbound paths reach the same
 function, their receivers can be combined.
-Written arguments follow the full prefix, including literals.
+Written arguments follow the full prefix, including literals. At a call
+that can reach two different bound functions, each parameter can receive
+captured values from either alternative. This can add spurious callbacks
+and argument flows.
 A spread of unknown length leaves positions uncertain from the spread
 onward.
 If a chain of bindings branches or cycles, the solver keeps the values

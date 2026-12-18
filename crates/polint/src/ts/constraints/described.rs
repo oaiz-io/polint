@@ -15,6 +15,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 mod bindings;
 mod effects;
 mod forward;
+mod iteration;
 mod packages;
 use packages::{Binding, Boundary, Forwarder};
 
@@ -689,6 +690,7 @@ struct Solve<'a> {
     /// An implicit prototype can supply a replacement iterator even
     /// for a fresh array literal in another module.
     iterator_replaced: bool,
+    iteration_reads: Vec<(usize, usize)>,
     bound_results: HashMap<usize, (usize, &'a super::BoundValue)>,
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
@@ -849,6 +851,7 @@ impl<'a> Solve<'a> {
             calls_by_callee: Vec::new(),
             boundary: Vec::new(),
             iterator_replaced: false,
+            iteration_reads: Vec::new(),
             bound_results: HashMap::new(),
             callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
@@ -1366,6 +1369,7 @@ impl<'a> Solve<'a> {
                     FlowRow::Load { dst, base, field } => {
                         written.insert(*dst);
                         read.insert(*base);
+                        let iteration = field.as_ref() == "$array";
                         let outside =
                             matches!(base, FlowVar::Param(..)) || receivers.contains(base);
                         let require = required.get(base).copied().unwrap_or(NO_REQUIREMENT);
@@ -1374,7 +1378,9 @@ impl<'a> Solve<'a> {
                             self.var(file, *base),
                             self.field(field),
                         );
-                        if field == self.enumerated_value {
+                        if iteration {
+                            self.iteration_reads.push((base, dst));
+                        } else if field == self.enumerated_value {
                             self.enumerated.insert(dst);
                         } else if field == self.callee_elements {
                             // A direct a[k]() can select a mutator. Keep
@@ -2885,7 +2891,10 @@ impl<'a> Solve<'a> {
                     .or_default()
                     .push((method, apply, receiver));
             }
-            if kind == Intrinsic::ImplicitPrototype {
+            if matches!(
+                kind,
+                Intrinsic::ImplicitPrototype | Intrinsic::InstancePrototype
+            ) {
                 prototypes.insert(node);
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
@@ -3054,6 +3063,9 @@ impl<'a> Solve<'a> {
                         }
                     }
                 }
+                if kind == Intrinsic::Object && field.as_ref() == "exact:assign" {
+                    pending.push((load.dst, Intrinsic::Assign));
+                }
                 if let Some(member) = Intrinsic::member(field, |base| base == kind) {
                     pending.push((load.dst, member));
                 }
@@ -3158,7 +3170,7 @@ impl<'a> Solve<'a> {
                         }
                     }
                     Intrinsic::GetPrototype => {
-                        pending.push((call.result, Intrinsic::ImplicitPrototype));
+                        pending.push((call.result, Intrinsic::InstancePrototype));
                     }
                     Intrinsic::ReflectGet => {
                         for &src in call.candidates(0).iter().chain(call.candidates(2)) {
@@ -3280,21 +3292,15 @@ impl<'a> Solve<'a> {
         self.open_builtin_overrides(open);
         let mut intercepts = false;
         let mut inherited = BTreeSet::new();
-        let symbol = self.fields.get("$symbol").copied();
-        let next = self.fields.get("exact:next").copied();
+        self.iterator_replaced |= prototypes
+            .iter()
+            .any(|node| installers.contains(node) || writes.accessors.contains(node));
+        self.link_iteration(&prototypes, &seen, open);
         for node in prototypes {
             intercepts |= installers.contains(&node)
                 || writes.accessors.contains(&node)
                 || self.computed_stores.contains(&node);
             for store in &self.stores_by_base[node] {
-                // A shallow copy can install a symbol property. A write to
-                // the iterator prototype's next method also changes yields.
-                self.iterator_replaced |= Some(store.field) == symbol
-                    || Some(store.field) == next
-                    || store.field == self.copied
-                    || store.field == self.snapshot
-                    || store.field == self.keyed
-                    || store.field == self.descriptor_entries;
                 if self.getter[store.field] {
                     intercepts = true;
                     inherited.insert((store.field, store.src));
@@ -3307,7 +3313,6 @@ impl<'a> Solve<'a> {
             }
         }
         if intercepts {
-            self.iterator_replaced = true;
             self.open_inherited_assignments(open);
         }
         self.link_implicit_properties(inherited);
@@ -3420,10 +3425,13 @@ impl<'a> Solve<'a> {
                 // A named getter with no literal read can still be
                 // reached through a computed property.
                 keys.get(&field).copied().unwrap_or(field)
-            } else if field == self.descriptor_entries {
-                self.keyed
             } else {
                 field
+            };
+            let key = if key == self.descriptor_entries {
+                self.keyed
+            } else {
+                key
             };
             self.link_implicit_result(key, src, self.getter[field]);
             let getters = groups.entry(key).or_default();

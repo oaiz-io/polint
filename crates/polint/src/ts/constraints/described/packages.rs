@@ -490,13 +490,9 @@ impl Solve<'_> {
                     captures.insert(Capture::Field(self.tokens[token as usize], "$elements"));
                     sources.push(slot);
                 }
-                if let Some(&slot) = self.slots.get(&(token, self.keyed)) {
-                    captures.insert(Capture::Field(
-                        self.tokens[token as usize],
-                        super::super::KEYED_MEMBER,
-                    ));
-                    sources.push(slot);
-                }
+                // Computed stores are absent from the projected field
+                // graph. Capture their original variables instead.
+                sources.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 if position.is_none_or(|field| self.may_inherit(token, field)) {
                     for link in [self.proto, self.copied, self.snapshot] {
                         pending.extend(self.slots.get(&(token, link)));

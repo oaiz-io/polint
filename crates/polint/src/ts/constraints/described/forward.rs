@@ -177,6 +177,11 @@ impl Solve<'_> {
                 if let Some(&slot) = self.slots.get(&(token, value)) {
                     fields.push((token, slot));
                 }
+                if let Some(&get) = self.fields.get("exact:get")
+                    && let Some(&slot) = self.slots.get(&(token, get))
+                {
+                    results.extend(self.getter_results(slot));
+                }
                 // A computed key on the descriptor can be "value" too.
                 results.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 for field in [value, self.keyed] {
@@ -418,7 +423,7 @@ impl Solve<'_> {
                         }
                         Intrinsic::SetReceiver(position) => writes.properties.extend(arg(position)),
                         Intrinsic::GetPrototype => {
-                            bindings.push((call.result, Intrinsic::ImplicitPrototype));
+                            bindings.push((call.result, Intrinsic::InstancePrototype));
                         }
                         Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
                             for &src in arg(0).iter().chain(arg(2)) {

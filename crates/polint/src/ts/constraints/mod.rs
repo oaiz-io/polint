@@ -100,6 +100,9 @@ pub(crate) enum Intrinsic {
     Global,
     Object,
     ImplicitPrototype,
+    /// Unlike Array.prototype itself, a prototype reached through an
+    /// instance can be the object providing an array iterator's next.
+    InstancePrototype,
     /// A built-in constructor or an inherited constructor property can
     /// expose the prototype of a literal. This tracks effects only.
     ImplicitConstructor,
@@ -112,6 +115,8 @@ pub(crate) enum Intrinsic {
     /// map. Its numeric keys can supply values to array-like consumers.
     DescriptorMap(FlowVar),
     PropertyWrite,
+    /// Object.assign can install a symbol method from any source.
+    Assign,
     Reflect,
     Set,
     /// Position of the optional receiver after binding a prefix of Reflect.set.

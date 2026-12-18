@@ -3466,12 +3466,12 @@ fn assert_uncertain_handler_guards(source: &str, lines: std::ops::RangeInclusive
             .collect();
         assert!(
             row.contains(&"localGuard Conservative PointsTo"),
-            "{line} {row:?}"
+            "{line} {row:?} {source}"
         );
         assert!(
             !row.iter()
                 .any(|message| message.starts_with("localGuard Exact")),
-            "{line} {row:?}"
+            "{line} {row:?} {source}"
         );
     }
     assert_eq!(guard_results(source), expected);
@@ -5204,6 +5204,145 @@ App(1)"#,
             ),
             (5, &["visit Covered", "visit flow"]),
         ],
+    );
+}
+
+#[test]
+fn computed_array_reads_preserve_callback_and_receiver_alternatives() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+function read(f){const token=5;guard(token);f(token)}
+function reverse(f){const token=5;guard(token);f(token)}
+function write(f){const token=5;guard(token);f(token)}
+export function App(i){
+    const a=[visit.bind(null,0)], b=[visit];
+    Array.from({[i]:visit,get 1(){return a[i]},length:2},read)
+    Array.from({[i]:visit.bind(null,0),get 1(){return b[i]},length:2},reverse)
+    const list={[i]:visit,length:1}, rows=[list];
+    rows[i][0]=visit.bind(null,0)
+    Array.from(list,write)
+}
+App(0)"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (3, &["visit Unknown", "visit flow"]),
+            (4, &["visit Unknown", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
+fn array_from_uses_indexed_descriptor_getters_and_ignores_named_getters() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function mixed(f){const token=5;guard(token);f(token)}
+function direct(f){const token=5;guard(token);f(token)}
+export function App(i){
+    const a={[i]:visit,length:2}, b={[i]:visit,length:1}
+    Object.defineProperties(a,{[i+1]:{get(){return visit.bind(null,0)}}})
+    Object.defineProperties(b,{label:{get(){return other}}})
+    Array.from(a,mixed)
+    Array.from(b,direct)
+}
+App(0)"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (3, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
+fn forwarded_hook_results_keep_computed_argument_values() {
+    check_callback_arguments(
+        r#"import {useCallback} from "react"
+function visit(x){}
+export function App(i){
+    const apply=Function.prototype.apply.bind(useCallback)
+    const cb=apply(null,{[i]:visit,1:[],length:2})
+    const token=5
+    cb(token)
+}
+App(0)"#,
+        &[(7, &["visit Violation", "visit flow"])],
+    );
+}
+
+#[test]
+fn inherited_iterator_yields_reach_destructuring_and_loops_in_handlers() {
+    for replacement in [
+        "Object.assign(Array.prototype,{[Symbol.iterator]:function*(){yield skip}})",
+        "let done=false;Object.getPrototypeOf([].values()).next=()=>done?{done:true}:(done=true,{value:skip})",
+    ] {
+        for read in [
+            "const [check]=[guard];check(token);visit(token)",
+            "for(const check of [guard]){check(token);visit(token)}",
+        ] {
+            let source = format!(
+                r#"function guard(x){{}} function skip(x){{}} function visit(x){{}}
+{replacement}
+export function App(){{return <button onClick={{()=>{{const token=5;{read}}}}}/>}}"#
+            );
+            let calls = edges(&source, &[]);
+            assert!(
+                calls.iter().any(|row| row == "skip Conservative PointsTo"),
+                "{source} {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|row| row.starts_with("guard Exact")),
+                "{source} {calls:?}"
+            );
+            check_callback_arguments(&source, &[(3, &["visit Unknown", "visit flow"])]);
+        }
+    }
+}
+
+#[test]
+fn iterator_yields_retain_bound_arguments_even_at_heuristic_precision() {
+    let rule = HOOK_ARGUMENT_RULE.replace(
+        "query.max_paths = 32;",
+        "query.minimum_precision = PolicyPrecision::Heuristic;",
+    );
+    let source = r#"import {replace} from "./replace"
+function guard(x){} function visit(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+export function App(i){replace(visit);const a=[];a[i]=visit;CALL}"#;
+    for replacement in [
+        "Object.assign(Array.prototype,{[Symbol.iterator]:function*(){yield f.bind(null,0)}})",
+        "const copy=Object.assign;copy(Array.prototype,{[Symbol.iterator]:function*(){yield f.bind(null,0)}})",
+        "const key=Symbol.iterator;Object.assign(Array.prototype,{[key]:function*(){yield f.bind(null,0)}})",
+        "let done=false;Object.getPrototypeOf([].values()).next=()=>done?{done:true}:(done=true,{value:f.bind(null,0)})",
+    ] {
+        let module = format!("export function replace(f){{{replacement}}}");
+        let files = [("replace.ts", module.as_str())];
+        for call in ["Array.from(a,invoke)", "invoke(...[visit])"] {
+            let source = source.replace("CALL", call);
+            let findings = check_rule(&source, &files, &rule);
+            assert_eq!(
+                findings,
+                ["visit Unknown", "visit flow"],
+                "{source} {replacement}"
+            );
+        }
+    }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+export function App(i){Array.from({[i]:visit,length:1,*[Symbol.iterator](){yield visit.bind(null,0)}},invoke)}"#,
+        &[(2, &["visit Unknown", "visit flow"])],
+    );
+}
+
+#[test]
+fn named_prototype_copies_preserve_default_spread_violations() {
+    check_callback_arguments(
+        r#"function visit(x){}
+function invoke(f){const token=5;f(token)}
+Object.assign(Array.prototype,{tag:1})
+Object.assign(Object.prototype,{tag:1})
+Array.prototype.next=()=>5
+invoke(...[visit])"#,
+        &[(2, &["visit Violation", "visit flow"])],
     );
 }
 

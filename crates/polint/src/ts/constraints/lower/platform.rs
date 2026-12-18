@@ -70,7 +70,7 @@ impl Lowerer<'_> {
         }
         let kind = match Intrinsic::member(field, |kind| self.has_intrinsic(base, kind)) {
             Some(kind) => kind,
-            None if field == "exact:__proto__" => Intrinsic::ImplicitPrototype,
+            None if field == "exact:__proto__" => Intrinsic::InstancePrototype,
             None if field == "exact:constructor" => Intrinsic::ImplicitConstructor,
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
@@ -117,6 +117,7 @@ impl Lowerer<'_> {
         if matches!(
             kind,
             Intrinsic::ImplicitPrototype
+                | Intrinsic::InstancePrototype
                 | Intrinsic::ImplicitConstructor
                 | Intrinsic::Call
                 | Intrinsic::Apply
@@ -781,11 +782,10 @@ impl Lowerer<'_> {
                     // entries beyond the literal shape available here.
                     let descriptor =
                         self.load(arg(1), crate::ts::constraints::DESCRIPTOR_ENTRIES.into());
-                    self.keyed_descriptor(
-                        target,
-                        descriptor,
-                        crate::ts::constraints::DESCRIPTOR_ENTRIES,
-                    );
+                    // This union includes named getters. Keep it for
+                    // mutation effects, separate from indexed reads.
+                    let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
+                    self.descriptor_fields(target, descriptor, entries, entries);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -1242,12 +1242,22 @@ impl Lowerer<'_> {
     }
 
     fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) {
+        self.descriptor_fields(target, descriptor, slot, KEYED_MEMBER);
+    }
+
+    fn descriptor_fields(
+        &mut self,
+        target: FlowVar,
+        descriptor: FlowVar,
+        slot: &str,
+        getter_key: &str,
+    ) {
         let value = self.load(descriptor, "exact:value".into());
         // The extra link for a descriptor map carries mutation aliases.
         // It does not mean a computed store has replaced an array element.
         self.emit_store(target, slot.into(), value, StoreKind::Unindexed);
         let getter = self.load(descriptor, "exact:get".into());
-        self.store(target, accessor_field(true, KEYED_MEMBER), getter);
+        self.store(target, accessor_field(true, getter_key), getter);
         let setter = self.load(descriptor, "exact:set".into());
         self.store(target, accessor_field(false, KEYED_MEMBER), setter);
     }

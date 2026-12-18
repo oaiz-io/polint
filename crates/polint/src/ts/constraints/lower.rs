@@ -1539,7 +1539,7 @@ impl Lowerer<'_> {
             dst: copy,
             object: FlowObject::Site(flow_span(span)),
         });
-        let elements = self.load(value, "$elements".into());
+        let elements = self.iteration_values(value);
         self.store(copy, "$array".into(), FlowVar::Prim);
         self.store(copy, "$spread".into(), FlowVar::Prim);
         self.store(copy, "$elements".into(), elements);
@@ -1562,7 +1562,7 @@ impl Lowerer<'_> {
             let marker = self.load(value, "$array".into());
             return self.join(indexed, marker);
         }
-        let elements = self.load(value, "$elements".into());
+        let elements = self.iteration_values(value);
         let joined = self.join(indexed, elements);
         self.join(joined, FlowVar::Open)
     }
@@ -2167,6 +2167,17 @@ impl Lowerer<'_> {
 
     fn dynamic_value(&mut self, base: FlowVar) -> FlowVar {
         let value = self.load(base, DYNAMIC_VALUE.into());
+        // A computed read of a local array can return a callback or the
+        // receiver of a subsequent write. Keep the actual element links
+        // alongside the unknown key, without selecting a fixed position.
+        if self.sources(base).iter().any(|source| {
+            self.field_sources
+                .get(source)
+                .is_some_and(|fields| fields.contains_key("$array"))
+        }) {
+            let elements = self.load(base, "$elements".into());
+            self.copy(value, elements);
+        }
         self.join(value, FlowVar::Open)
     }
 

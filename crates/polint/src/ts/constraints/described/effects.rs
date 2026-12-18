@@ -642,6 +642,11 @@ impl Solve<'_> {
             let named = !self.internal[field] && field != self.proto;
             if field == self.keyed || named {
                 slots.extend(self.slots.get(&(receiver, self.descriptor_entries)));
+                if let Some(&getter) = self.accessors.get(&self.descriptor_entries)
+                    && let Some(&slot) = self.slots.get(&(receiver, getter))
+                {
+                    slots.extend(self.getter_results(slot));
+                }
             }
             if named {
                 slots.extend(self.slots.get(&(receiver, self.keyed)));
