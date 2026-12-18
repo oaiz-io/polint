@@ -237,6 +237,17 @@ impl Lowerer<'_> {
                 }
                 Some("apply") => {
                     applied_result = self.reflect_apply(site, &arguments);
+                    // Reflect.apply(fn, receiver, args) reads only args as a
+                    // list. The member model for fn.apply(receiver, args)
+                    // would also read the receiver's indexed getters.
+                    if global.as_deref() == Some("global:Reflect.apply") {
+                        let value = applied_result
+                            .map_or(FlowVar::Open, |result| self.join(result, FlowVar::Open));
+                        if spread.is_some() {
+                            self.rewrite(value);
+                        }
+                        return Some(value);
+                    }
                 }
                 _ => {}
             }
@@ -813,7 +824,10 @@ impl Lowerer<'_> {
             Some(Operation::ArrayFrom) => {
                 // Array.from also accepts array-like objects. Their indexed
                 // getters and computed fields can supply mutation receivers.
-                let elements = self.apply_elements(arg(0));
+                let elements = self.load(arg(0), "$elements".into());
+                self.flows
+                    .intrinsic_roots
+                    .push((elements, Intrinsic::ArrayFromSource(arg(0))));
                 let marker = self.load(arg(0), "$array".into());
                 let elements = self.join(elements, marker);
                 let elements = if arguments.len() > 1 {

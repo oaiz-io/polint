@@ -2747,6 +2747,32 @@ mod tests {
     }
 
     #[test]
+    fn reflect_apply_reads_only_the_argument_list() {
+        let flows = lower("function run(fn, receiver, args) { Reflect.apply(fn,receiver,args); }");
+        let lists: Vec<_> = flows
+            .intrinsic_roots
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                Intrinsic::ApplySource(list) => Some(*list),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists.len(), 1);
+        assert!(
+            flows
+                .calls
+                .iter()
+                .any(|call| call.model.as_deref() == Some("global:Reflect.apply"))
+        );
+        assert!(
+            flows
+                .calls
+                .iter()
+                .all(|call| call.model.as_deref() != Some("member:apply"))
+        );
+    }
+
+    #[test]
     fn popping_a_rest_argument_reads_elements_without_a_literal_reorder() {
         let flows = lower("function run(...args) { const cb = args.pop(); cb(); }");
         assert!(flows.lowered);

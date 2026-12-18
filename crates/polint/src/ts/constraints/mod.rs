@@ -106,6 +106,8 @@ pub(crate) enum Intrinsic {
     GetPrototype,
     /// The indexed properties of an array-like argument to apply.
     ApplySource(FlowVar),
+    /// Array.from consumes all values as elements, even at unknown indices.
+    ArrayFromSource(FlowVar),
     PropertyWrite,
     Reflect,
     Set,

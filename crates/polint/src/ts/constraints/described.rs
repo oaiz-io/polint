@@ -975,11 +975,10 @@ impl<'a> Solve<'a> {
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
         self.getter.push(field.starts_with(super::GETTER_PREFIX));
-        if let Some(key) = field.strip_prefix(super::GETTER_PREFIX)
-            && (key == super::KEYED_MEMBER
-                || key
-                    .strip_prefix("exact:")
-                    .is_some_and(|index| index.parse::<usize>().is_ok()))
+        if field
+            .strip_prefix(super::GETTER_PREFIX)
+            .and_then(|key| key.strip_prefix("exact:"))
+            .is_some_and(|index| index.parse::<usize>().is_ok())
         {
             self.indexed_getters.push(id);
         }
@@ -2620,10 +2619,10 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::ApplySource(list) => {
+                    Intrinsic::ApplySource(list) | Intrinsic::ArrayFromSource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
-                        applied.push((list, dst));
+                        applied.push((list, dst, matches!(kind, Intrinsic::ArrayFromSource(_))));
                         continue;
                     }
                     Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
@@ -2660,8 +2659,8 @@ impl<'a> Solve<'a> {
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
         let before_elements = self.edges.len();
-        for (list, dst) in applied {
-            self.link_list_getters(list, dst);
+        for (list, dst, all_elements) in applied {
+            self.link_list_getters(list, dst, all_elements);
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
