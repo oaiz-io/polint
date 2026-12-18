@@ -99,6 +99,9 @@ pub(crate) struct Described {
     /// Split property access through a mixed receiver. Collection
     /// entries and ordinary numeric properties use separate slots.
     pub(crate) numeric_targets: BTreeMap<FlowVar, Vec<(Token, bool)>>,
+    /// Borrowed array methods can write to a different object from
+    /// the one on which the method was looked up.
+    pub(crate) insertions: BTreeSet<(Token, &'static str, FlowVar)>,
     /// Array-like consumers can read getter results and computed data values.
     pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
     /// Receiver reads routed to the function that actually bound them.
@@ -712,6 +715,7 @@ struct Solve<'a> {
     /// Numeric stores on the allocating expression itself. A later
     /// assignment through a binding need not precede the read.
     initial_indices: HashSet<(Tok, usize)>,
+    inserted: HashSet<Tok>,
     /// Reads that may pick a writer from the receiver's element union.
     indexed_reads: Vec<(Tok, usize, usize)>,
     indirect_reads: BTreeSet<(Tok, usize)>,
@@ -877,6 +881,7 @@ impl<'a> Solve<'a> {
             dynamic_members: Vec::new(),
             accessors: HashMap::new(),
             initial_indices: HashSet::new(),
+            inserted: HashSet::new(),
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
             accessor_effects: BTreeSet::new(),
@@ -2720,9 +2725,7 @@ impl<'a> Solve<'a> {
             if !self.calls_by_callee[node].is_empty() {
                 return true;
             }
-            // A dispatcher can call its argument or pass it to another
-            // dispatcher. If one value fans out to unrelated parameters,
-            // a use in one callback does not describe the other calls.
+            // A data value may flow into several unrelated parameters.
             // Keep identity returns across those ambiguous handoffs.
             let successors = &self.successors[node];
             let parameter = |dst: usize| match self.vars[dst] {
@@ -2785,7 +2788,12 @@ impl<'a> Solve<'a> {
                         {
                             array_reads.insert(dst);
                         }
-                        computed_arrays.extend(self.sets[base].iter().map(|token| (token, dst)));
+                        computed_arrays.extend(
+                            self.sets[base]
+                                .iter()
+                                .filter(|&token| !arrays_only || self.has_array_elements(token))
+                                .map(|token| (token, dst)),
+                        );
                         continue;
                     }
                     Intrinsic::ApplySource(list)
@@ -3465,6 +3473,21 @@ impl<'a> Solve<'a> {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
             for token in tokens {
                 if token != UNKNOWN && token != PRIM {
+                    self.inserted.insert(token);
+                    if let Some((file, var)) = self.vars[src]
+                        && file != usize::MAX
+                    {
+                        let field = if self.collections.contains(&token) {
+                            super::NUMERIC_ELEMENTS
+                        } else {
+                            "$elements"
+                        };
+                        self.descriptions[file].insertions.insert((
+                            self.tokens[token as usize],
+                            field,
+                            var,
+                        ));
+                    }
                     self.store(
                         Store {
                             src,
@@ -3550,6 +3573,14 @@ impl<'a> Solve<'a> {
             }
         }
         changed
+    }
+
+    fn reordered_indices(&self, token: Tok) -> bool {
+        self.rewritten_objects[token as usize]
+            && self
+                .array_mutations
+                .iter()
+                .any(|&node| self.sets[node].contains(token))
     }
 
     fn is_array(&self, token: Tok) -> bool {
@@ -4011,15 +4042,36 @@ impl<'a> Solve<'a> {
             {
                 self.link_element_sources(dst, entries.clone(), Vec::new(), Some(field));
             }
-            if !self.collections.contains(&token)
-                && (self.rewritten_objects[token as usize]
-                    || computed_receivers.contains(&token)
-                    || !self.initial_indices.contains(&(token, field)))
-                && let Some(&elements) = self.slots.get(&(token, self.elements))
+            // An append preserves occupied array indices. An array-like
+            // object can already have an index at or beyond its length.
+            let array = self.has_array_elements(token);
+            let collection = self.collections.contains(&token);
+            let inserted = self.inserted.contains(&token);
+            let reordered = !array && self.numeric[field] && self.reordered_indices(token);
+            if (collection && !inserted && !reordered)
+                || (self.initial_indices.contains(&(token, field))
+                    && !self.rewritten_objects[token as usize]
+                    && !computed_receivers.contains(&token)
+                    && (!inserted || array))
             {
+                continue;
+            }
+            let (slot, key) = if collection {
+                (self.numeric_elements, super::NUMERIC_ELEMENTS)
+            } else {
+                (self.elements, "$elements")
+            };
+            if let Some(&elements) = self.slots.get(&(token, slot)) {
                 let open = self.var(0, FlowVar::Open);
                 self.edge(open, dst);
                 self.edge(elements, dst);
+                if (array || inserted || reordered)
+                    && let Some((file, value)) = self.vars[dst]
+                {
+                    self.descriptions[file]
+                        .element_sources
+                        .insert((value, Capture::Field(self.tokens[token as usize], key)));
+                }
             }
         }
     }

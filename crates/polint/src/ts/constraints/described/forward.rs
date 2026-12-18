@@ -347,11 +347,22 @@ impl Solve<'_> {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            if array || include_alternatives || self.collections.contains(&root) {
-                for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
-                    if !numeric || token != root || !array {
-                        results.push(source);
-                    }
+            for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
+                if numeric && token == root && array {
+                    continue;
+                }
+                // Even if several parameter paths obscure the eventual
+                // call, a member can supply another binding of a function
+                // already present in the array. Keep both argument paths.
+                if array
+                    || include_alternatives
+                    || self.collections.contains(&root)
+                    || self.sets[source].iter().any(|id| {
+                        self.sets[dst].contains(id)
+                            && matches!(self.tokens[id as usize], super::Token::Function(..))
+                    })
+                {
+                    results.push(source);
                 }
             }
             descriptors.extend(maps.get(&token).into_iter().flatten());

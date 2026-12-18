@@ -5754,6 +5754,156 @@ run(true,"open");run(false,0)"#
 }
 
 #[test]
+fn mapped_arguments_can_replace_a_checked_array_parameter() {
+    for (params, setup, write, outcome) in [
+        ("a,k,flag", "", "arguments[0]=obj", "visit Unknown"),
+        (
+            "a,k,flag",
+            "const args=arguments",
+            "args[0]=obj",
+            "visit Unknown",
+        ),
+        ("a,k,flag", "", "arguments[+false]=obj", "visit Unknown"),
+        (
+            "a,k,flag",
+            "'use strict'",
+            "arguments[0]=obj",
+            "visit Covered",
+        ),
+        ("a,k,flag=false", "", "arguments[0]=obj", "visit Covered"),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run({params}){{
+    {setup};
+    if(!Array.isArray(a))a=[visit]
+    const obj={{open:visit.bind(null,0)}}
+    if(flag){{{write}}}
+    const token=7;guard(token);const f=a[k]
+    f(token)
+}}
+run(null,0,false);run(null,"open",true)"#
+        );
+        let rows = check_rule("", &[("main.cjs", &source)], HOOK_ARGUMENT_RULE);
+        assert_eq!(rows, [outcome, "visit flow"], "{source}");
+    }
+}
+
+#[test]
+fn independent_helper_calls_keep_callbacks_from_a_parameter_and_an_array() {
+    for pass in [
+        "send(f)",
+        "ignore(f);send(f)",
+        "ignore(f);forward(f)",
+        "const g=o?send:ignore;g(f)",
+        "pair(f,f)",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function send(f){{const token=7;guard(token);f(token)}}
+function forward(g){{send(g)}} function ignore(g){{}} function pair(a,b){{send(b)}}
+function run(o,k){{const x=o||[visit];const f=x[k];{pass}}}
+run({{open:visit.bind(null,0)}},"open");run(null,0)"#
+        );
+        check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn copied_arrays_expose_unbound_callbacks_at_fixed_and_computed_indices() {
+    for copy in ["toSorted()", "toReversed()", "slice()"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}} function other(x){{}}
+function run(k){{
+    const token=7,b=[visit,other].{copy}
+    b[0](token)
+    b[k](token)
+    const f=b[k];f(token)
+}}
+run(0)"#
+        );
+        let both: &[&str] = &[
+            "other Violation",
+            "other flow",
+            "visit Violation",
+            "visit flow",
+        ];
+        check_callback_arguments(&source, &[(4, both), (5, both), (6, both)]);
+    }
+    let source = r#"function visit(x){}
+const a=[visit],b=a.toSorted(),token=7
+b[0](token)
+a[0](token)"#;
+    check_callback_arguments(source, &[(3, &["visit Violation", "visit flow"])]);
+    let calls = edges(source, &[]);
+    assert!(calls.iter().any(|row| row == "visit Conservative PointsTo"));
+    assert!(calls.iter().any(|row| row == "visit Exact PointsTo"));
+}
+
+#[test]
+fn borrowed_append_can_replace_an_index_beyond_the_receivers_length() {
+    for receiver in ["{0:visit}", "{0:visit,length:0}"] {
+        let source = format!(
+            r#"function visit(x){{}} function other(x){{}}
+const a={receiver},token=7
+Array.prototype.push.call(a,other)
+a[0](token)"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "other Conservative PointsTo"),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|row| row.starts_with("visit Exact")));
+        check_callback_arguments(
+            &source,
+            &[(
+                4,
+                &[
+                    "other Violation",
+                    "other flow",
+                    "visit Violation",
+                    "visit flow",
+                ],
+            )],
+        );
+    }
+    let calls = edges(
+        "function visit(){} function other(){} const a=[visit];Array.prototype.push.call(a,other);a[0]()",
+        &[],
+    );
+    assert!(calls.iter().any(|row| row == "visit Exact PointsTo"));
+    assert!(!calls.iter().any(|row| row.starts_with("other ")));
+}
+
+#[test]
+fn borrowed_reverse_moves_ordinary_numeric_properties() {
+    for receiver in ["{}", "new Map([[0,visit]])"] {
+        let source = format!(
+            r#"function visit(x){{}} function other(x){{}}
+const a={receiver},token=7
+a[1]=other;a.length=2
+Array.prototype.reverse.call(a)
+a[0](token)"#
+        );
+        check_callback_arguments(&source, &[(5, &["other Violation", "other flow"])]);
+    }
+}
+
+#[test]
+fn borrowed_insertions_reach_numeric_reads_without_collection_entries() {
+    for receiver in ["new Map([[0,visit]])", "new Set([visit])"] {
+        let source = format!(
+            r#"function visit(x){{}} function other(x){{}}
+const a={receiver},token=7
+Array.prototype.push.call(a,other)
+a[0](token)"#
+        );
+        check_callback_arguments(&source, &[(4, &["other Violation", "other flow"])]);
+    }
+}
+
+#[test]
 fn sorted_copy_can_move_a_bound_callback_without_mutating_the_source() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){}

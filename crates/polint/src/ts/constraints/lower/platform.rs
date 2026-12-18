@@ -605,7 +605,8 @@ impl Lowerer<'_> {
             match method.allocate.as_deref() {
                 Some("array") => {
                     // This is an array, but its positions need not be known.
-                    self.emit_store(result, "$array".into(), FlowVar::Prim, StoreKind::Unindexed);
+                    self.store(result, "$array".into(), FlowVar::Prim);
+                    self.store(result, "$spread".into(), FlowVar::Prim);
                 }
                 Some("collection") => self
                     .flows

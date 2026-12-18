@@ -513,6 +513,9 @@ move a later argument to the first position even on a plain object. The
 model can retain both positions, including a value supplied by an
 inherited getter.
 An append after a length change can replace the first argument.
+On a plain object with a missing or zero `length`, even the first
+borrowed `push` can overwrite an existing property at index zero.
+The graph can include the inserted value at other indices as well.
 Borrowed `push`, `unshift` and `splice` can also create numeric properties
 on a Map or Set. A shallow copy can carry these properties through an
 intermediate object without copying the collection's entries.
@@ -521,7 +524,9 @@ callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An indexed read or array
 destructuring can also see a descriptor installed by an alias of
-`Object.defineProperties`. An accessor on the descriptor
+`Object.defineProperties`. A named property read can miss a data
+descriptor when `Object.defineProperty` is aliased or passed through
+`Reflect.apply` and the graph loses its key. An accessor on the descriptor
 can itself return a getter with bound arguments. Installing the getter
 alone does not pass those arguments to it. When a read is possible,
 the graph records a conservative callback at the descriptor installation.
@@ -552,16 +557,20 @@ branch has already ruled out an object. For a saved callback, a preceding
 `if (!Array.isArray(a))` can exclude nonarrays when the branch exits or
 replaces `a` with an array literal. This assumes the built-in check and
 requires a binding without redeclarations whose assignments all use array
-literals.
-A function can invoke a saved callback passed as an argument. When a
-value reaches several parameters, the graph can miss alternatives whose
-properties were unavailable at the read.
+literals. In non-strict functions with simple parameters, a write to
+`arguments[0]` can replace the first parameter. A default parameter
+or a strict function disables this aliasing.
+A saved callback can pass through several helpers even if only one
+invokes it. When a single call can reach multiple functions, the graph
+can still miss members of an alternative receiver.
 Named and computed properties can reach the array through `Object.assign`
 and spread copies. A read can also find a property on the array's prototype.
 Iteration and `values()` can expose computed writes as possible elements
 of an array literal or a result of `map`, `Array.from` or `Array.of`.
-`toSorted` returns a new array with the original element candidates in
-unknown positions. It leaves the source array's positions intact.
+Fixed and computed reads of `toSorted`, `toReversed` and `slice` results
+can reach the source elements as conservative candidates. The graph
+can include elements outside a slice. Copying leaves the source array's
+positions intact.
 The graph can miss a write to an array created with `new Array()` or a
 computed write followed by a fixed-index read. On a Map or Set, assigning
 a numeric property does not add a collection entry. Computed reads

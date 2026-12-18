@@ -91,6 +91,7 @@ pub(crate) fn lower_ts_program_value_flows(
         constants: BTreeMap::new(),
         symbol_keys: BTreeSet::new(),
         copy_sources: BTreeMap::new(),
+        mapped_arguments: BTreeMap::new(),
         field_sources: BTreeMap::new(),
         literal_methods: BTreeMap::new(),
         spreads: BTreeMap::new(),
@@ -172,6 +173,7 @@ struct Frame {
     params: u8,
     /// Whether `arguments` was read in this function.
     arguments_opened: bool,
+    maps_arguments: bool,
     /// Whether the function has a rest parameter.
     rest: bool,
     returned_field: Option<&'static str>,
@@ -221,6 +223,8 @@ struct Lowerer<'s> {
     constants: BTreeMap<u32, String>,
     symbol_keys: BTreeSet<oxc_semantic::SymbolId>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
+    /// The simple parameters aliased by a non-strict arguments object.
+    mapped_arguments: BTreeMap<FlowVar, (FlowSpan, u8)>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
     /// Array method names supplied by a literal itself, before possible writes.
     literal_methods: BTreeMap<FlowVar, BTreeSet<Box<str>>>,
@@ -615,15 +619,15 @@ impl Lowerer<'_> {
             .map_or(FlowVar::Open, |frame| FlowVar::This(frame.span))
     }
 
-    /// `arguments` aliases every parameter of the nearest function that binds
-    /// it, and exposes them to whatever reads it: they are open from the
-    /// first read on. Read at `at`, it is an array allocated there whose
-    /// elements are the parameters and the rest place.
+    /// Reading `arguments` exposes the parameters of the nearest function
+    /// that binds it. Only a simple parameter list in non-strict code
+    /// allows indexed writes to change the parameter bindings.
     fn arguments(&mut self, at: Option<FlowSpan>) -> FlowVar {
         let Some(frame) = self.frames.iter_mut().rev().find(|frame| !frame.arrow) else {
             return FlowVar::Open;
         };
         let (span, params, rest) = (frame.span, frame.params, frame.rest);
+        let mapped = frame.maps_arguments;
         if !std::mem::replace(&mut frame.arguments_opened, true) {
             for position in 0..params {
                 let param = FlowVar::Param(span, position);
@@ -635,6 +639,9 @@ impl Lowerer<'_> {
             return FlowVar::Open;
         };
         let array = self.temp();
+        if mapped {
+            self.mapped_arguments.insert(array, (span, params));
+        }
         self.flows.rows.push(FlowRow::Alloc {
             dst: array,
             object: FlowObject::Site(at),
@@ -744,6 +751,13 @@ impl Lowerer<'_> {
             params,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            maps_arguments: function.scope_id.get().is_some_and(|scope| {
+                !self.scoping.scope_flags(scope).is_strict_mode()
+                    && function.params.rest.is_none()
+                    && function.params.items.iter().all(|param| {
+                        param.pattern.is_binding_identifier() && param.initializer.is_none()
+                    })
+            }),
             rest: false,
             returned_field: if function.generator {
                 Some("$elements")
@@ -787,6 +801,7 @@ impl Lowerer<'_> {
             params,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            maps_arguments: false,
             rest: false,
             returned_field: arrow.r#async.then_some("$fulfilled"),
         });
@@ -850,6 +865,7 @@ impl Lowerer<'_> {
             params: 0,
             normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
+            maps_arguments: false,
             rest: false,
             returned_field: None,
         });
@@ -1843,7 +1859,29 @@ impl Lowerer<'_> {
         }
     }
 
+    fn write_argument(&mut self, base: FlowVar, index: Option<u8>, value: FlowVar) {
+        if self.mapped_arguments.is_empty() {
+            return;
+        }
+        for source in self.sources(base) {
+            if let Some(&(span, count)) = self.mapped_arguments.get(&source) {
+                for position in 0..count {
+                    if index.is_none_or(|i| i == position) {
+                        self.copy(FlowVar::Param(span, position), value);
+                    }
+                }
+            }
+        }
+    }
+
     fn write_field(&mut self, base: FlowVar, field: Box<str>, value: FlowVar, kind: StoreKind) {
+        if !self.mapped_arguments.is_empty()
+            && let Some(index) = field.strip_prefix("exact:")
+            && let Ok(position) = index.parse::<u8>()
+            && index == position.to_string()
+        {
+            self.write_argument(base, Some(position), value);
+        }
         // Reflect.set can invoke the inherited __proto__ setter, just
         // like assignment syntax. The new prototype can supply an iterator.
         if &*field == "exact:__proto__" {
@@ -1890,6 +1928,7 @@ impl Lowerer<'_> {
             }
             Place::UnknownField { base, computed } => {
                 if *computed {
+                    self.write_argument(*base, None, value);
                     self.keyed_member(*base, value);
                 }
                 self.computed_write(*base);
@@ -2285,10 +2324,10 @@ impl Lowerer<'_> {
         }) {
             let elements = self.load(base, super::NUMERIC_ELEMENTS.into());
             self.copy(value, elements);
-            let arrays_only = self
-                .frames
-                .last()
-                .is_some_and(|frame| frame.normalized_arrays.contains(&base));
+            let arrays_only = self.frames.last().is_some_and(|frame| {
+                frame.normalized_arrays.contains(&base)
+                    && !(frame.maps_arguments && frame.arguments_opened)
+            });
             if !arrays_only {
                 // A local alternative can supply a bound callback even
                 // when the read is handed to several different helpers.

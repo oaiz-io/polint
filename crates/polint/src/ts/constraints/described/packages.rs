@@ -481,11 +481,7 @@ impl Solve<'_> {
                 let array = self.is_array(token);
                 // Generic array methods can move the numeric properties
                 // of an ordinary array-like object as well.
-                let reordered_here = self.rewritten_objects[token as usize]
-                    && self
-                        .array_mutations
-                        .iter()
-                        .any(|&node| self.sets[node].contains(token));
+                let reordered_here = self.reordered_indices(token);
                 // Shrinking a list allows an append to reuse an index.
                 // Unlike a reorder, that does not copy inherited indices.
                 let resized = self
@@ -494,6 +490,7 @@ impl Solve<'_> {
                     .any(|&node| self.sets[node].contains(token));
                 let moved = reordered
                     || resized
+                    || (self.inserted.contains(&token) && !self.has_array_elements(token))
                     || reordered_here
                     || (array && self.rewritten_objects[token as usize]);
                 if moved {

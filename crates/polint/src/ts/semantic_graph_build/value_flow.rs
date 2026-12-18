@@ -748,6 +748,15 @@ impl FileProjection<'_, '_> {
             self.push(kind);
         }
 
+        for &(token, field, var) in &described.insertions {
+            let base = self.token_value(token);
+            let src = self.var(var, false);
+            self.push(ConstraintKind::FieldStore {
+                base,
+                field: field.into(),
+                src,
+            });
+        }
         for &span in &described.prototypes {
             let Some(function) = nodes.value(span) else {
                 continue;
