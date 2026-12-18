@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::analysis_neutral::ids::{AccessPathId, CallSiteId, MirBodyId, PlaceId};
 use crate::internal_core::{FileId, FunctionId, Language, StableKeyId};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPathFact {
     pub id: AccessPathId,
     pub base: PlaceId,
@@ -17,7 +17,7 @@ pub struct AccessPathFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AccessPathProjection {
     Field(String),
     Property(String),
@@ -29,7 +29,7 @@ pub enum AccessPathProjection {
     Unknown { evidence: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum AccessPathStatus {
     Resolved,
     Partial,

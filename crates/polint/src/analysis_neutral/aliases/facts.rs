@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::analysis_neutral::ids::{AccessPathId, AliasAnswerId, PlaceId};
 use crate::internal_core::StableKeyId;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasAnswerFact {
     pub id: AliasAnswerId,
     pub left: AliasOperand,
@@ -15,13 +15,13 @@ pub struct AliasAnswerFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AliasOperand {
     Place(PlaceId),
     AccessPath(AccessPathId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum AliasStatus {
     NoAlias,
     MayAlias,
@@ -30,7 +30,7 @@ pub enum AliasStatus {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum AliasReason {
     SameStablePlace,
     DisjointLocals,
@@ -46,7 +46,7 @@ pub enum AliasReason {
     MissingPointsTo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum AliasPrecision {
     ExactLocal,
     FlowInsensitive,

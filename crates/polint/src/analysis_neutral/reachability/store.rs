@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use crate::analysis_neutral::error::AnalysisError;
 use crate::analysis_neutral::ids::EntrypointId;
 use crate::analysis_neutral::reachability::facts::{ReachabilityRootFact, RootKind};
-use crate::internal_core::{FunctionId, Language, StableKeyInterner};
+use crate::internal_core::{FunctionId, Language, StableKeyInterner, StableKeyReadView};
 
 pub const REACHABILITY_PROVIDER_ID: &str = "polint.reachability";
 
@@ -13,7 +12,7 @@ pub const REACHABILITY_PROVIDER_ID: &str = "polint.reachability";
 /// Extends the natural sort identity `(kind, language, target_function, file,
 /// span bytes)` with the remaining distinguishing fields (`originating_entrypoint`,
 /// `stable_key`) so two distinct roots can never tie — the byte-stable ordering
-/// contract the determinism gate (Plan 03) inherits.
+/// contract the determinism gate inherits.
 type RootSortKey<'a> = (
     RootKind,
     Language,
@@ -22,12 +21,12 @@ type RootSortKey<'a> = (
     u32, // span start_byte
     u32, // span end_byte
     Option<EntrypointId>,
-    Arc<str>, // stable_key text
+    &'a str, // stable_key text
 );
 
 fn root_sort_key<'a>(
-    root: &'a ReachabilityRootFact,
-    interner: &'a StableKeyInterner,
+    root: &ReachabilityRootFact,
+    keys: &'a StableKeyReadView<'_>,
 ) -> RootSortKey<'a> {
     (
         root.kind,
@@ -37,7 +36,7 @@ fn root_sort_key<'a>(
         root.span.start_byte,
         root.span.end_byte,
         root.originating_entrypoint,
-        interner.resolve(root.stable_key),
+        keys.text(root.stable_key),
     )
 }
 
@@ -54,8 +53,9 @@ impl ReachabilityProviderOutput {
 
     /// Sorts roots by their locked total-order sort keys.
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        self.roots.sort_by(|left, right| {
-            root_sort_key(left, interner).cmp(&root_sort_key(right, interner))
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut self.roots, |left, right| {
+            root_sort_key(left, &keys).cmp(&root_sort_key(right, &keys))
         });
         self
     }

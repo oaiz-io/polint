@@ -78,15 +78,15 @@ impl ExtensionFactCandidate {
         self
     }
 
-    pub fn output_sort_key<'a>(
+    pub(crate) fn output_sort_key<'a>(
         &'a self,
-        interner: &'a crate::internal_core::StableKeyInterner,
-    ) -> (&'a str, &'a str, &'a str, std::sync::Arc<str>) {
+        keys: &'a crate::internal_core::StableKeyReadView<'_>,
+    ) -> (&'a str, &'a str, &'a str, &'a str) {
         (
             &self.extension_id,
             &self.provider_id,
             &self.fact_family,
-            interner.resolve(self.stable_key),
+            keys.text(self.stable_key),
         )
     }
 }
@@ -347,14 +347,11 @@ mod tests {
         .normalized();
 
         assert_eq!(first, second);
+        let interner = crate::internal_core::test_stable_key_interner();
+        let keys = interner.read_view();
         assert_eq!(
-            first.output_sort_key(&crate::internal_core::test_stable_key_interner()),
-            (
-                "demo",
-                "routes",
-                "extension.routes",
-                std::sync::Arc::from("route:/a")
-            )
+            first.output_sort_key(&keys),
+            ("demo", "routes", "extension.routes", "route:/a")
         );
     }
 

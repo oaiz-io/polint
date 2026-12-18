@@ -1,7 +1,4 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExtensionRejectionReason {
     UndeclaredOutput,
     MissingBinding,
@@ -22,14 +19,14 @@ use super::sinks::{
 };
 use crate::internal_core::{StableKeyId, StableKeyInterner};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionOutput {
     pub activations: Vec<ExtensionActivationRow>,
     pub accepted: Vec<AcceptedExtensionFact>,
     pub rejected: Vec<RejectedExtensionFact>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionActivationRow {
     pub extension_id: String,
     pub provider_id: Option<String>,
@@ -39,7 +36,7 @@ pub struct ExtensionActivationRow {
     pub diagnostic_digest: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedExtensionFact {
     pub extension_id: String,
     pub provider_id: String,
@@ -54,7 +51,7 @@ pub struct AcceptedExtensionFact {
     pub payload_digest: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedExtensionFact {
     pub extension_id: String,
     pub provider_id: String,
@@ -70,7 +67,7 @@ impl ExtensionOutput {
             activation.output_digest_inputs.sort();
             activation.output_digest_inputs.dedup();
         }
-        self.activations.sort_by(|left, right| {
+        crate::internal_core::sort_by_dyn(&mut self.activations, |left, right| {
             (
                 left.extension_id.as_str(),
                 left.provider_id.as_deref().unwrap_or(""),
@@ -82,36 +79,39 @@ impl ExtensionOutput {
                     right.status,
                 ))
         });
-        self.accepted.sort_by(|left, right| {
-            (
-                left.extension_id.as_str(),
-                left.provider_id.as_str(),
-                left.fact_family.as_str(),
-                interner.resolve(left.stable_key),
-            )
-                .cmp(&(
-                    right.extension_id.as_str(),
-                    right.provider_id.as_str(),
-                    right.fact_family.as_str(),
-                    interner.resolve(right.stable_key),
-                ))
-        });
-        self.rejected.sort_by(|left, right| {
-            (
-                left.extension_id.as_str(),
-                left.provider_id.as_str(),
-                left.fact_family.as_str(),
-                interner.resolve(left.stable_key),
-                left.reason,
-            )
-                .cmp(&(
-                    right.extension_id.as_str(),
-                    right.provider_id.as_str(),
-                    right.fact_family.as_str(),
-                    interner.resolve(right.stable_key),
-                    right.reason,
-                ))
-        });
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_dyn(&mut self.accepted, |left, right| {
+                (
+                    left.extension_id.as_str(),
+                    left.provider_id.as_str(),
+                    left.fact_family.as_str(),
+                    keys.text(left.stable_key),
+                )
+                    .cmp(&(
+                        right.extension_id.as_str(),
+                        right.provider_id.as_str(),
+                        right.fact_family.as_str(),
+                        keys.text(right.stable_key),
+                    ))
+            });
+            crate::internal_core::sort_by_dyn(&mut self.rejected, |left, right| {
+                (
+                    left.extension_id.as_str(),
+                    left.provider_id.as_str(),
+                    left.fact_family.as_str(),
+                    keys.text(left.stable_key),
+                    left.reason,
+                )
+                    .cmp(&(
+                        right.extension_id.as_str(),
+                        right.provider_id.as_str(),
+                        right.fact_family.as_str(),
+                        keys.text(right.stable_key),
+                        right.reason,
+                    ))
+            });
+        }
         self
     }
 }
@@ -225,6 +225,62 @@ mod tests {
             output.rejected[0].reason,
             ExtensionRejectionReason::UndeclaredOutput
         );
+    }
+
+    #[test]
+    fn output_normalization_preserves_stable_order_for_equal_sort_keys() {
+        let interner = crate::internal_core::test_stable_key_interner();
+        let mut first_accepted = accepted("demo", "p", "family", "same");
+        first_accepted.payload_digest = "first".to_string();
+        let mut second_accepted = accepted("demo", "p", "family", "same");
+        second_accepted.payload_digest = "second".to_string();
+
+        let mut first_activation = ExtensionActivationRow {
+            extension_id: "demo".to_string(),
+            provider_id: Some("p".to_string()),
+            status: ExtensionActivationStatus::Active,
+            diagnostic_count: 1,
+            output_digest_inputs: vec!["b".to_string(), "a".to_string(), "a".to_string()],
+            diagnostic_digest: "d1".to_string(),
+        };
+        let second_activation = ExtensionActivationRow {
+            diagnostic_count: 2,
+            diagnostic_digest: "d2".to_string(),
+            ..first_activation.clone()
+        };
+        first_activation.output_digest_inputs = vec!["z".to_string(), "a".to_string()];
+
+        let output = ExtensionOutput {
+            activations: vec![first_activation, second_activation],
+            accepted: vec![first_accepted, second_accepted],
+            rejected: vec![
+                rejected(
+                    "demo",
+                    "p",
+                    "family",
+                    "same",
+                    ExtensionRejectionReason::MissingPrecision,
+                ),
+                rejected(
+                    "demo",
+                    "p",
+                    "family",
+                    "same",
+                    ExtensionRejectionReason::MissingPrecision,
+                ),
+            ],
+        }
+        .normalized(&interner);
+
+        assert_eq!(output.activations[0].diagnostic_digest, "d1");
+        assert_eq!(output.activations[1].diagnostic_digest, "d2");
+        assert_eq!(
+            output.activations[1].output_digest_inputs,
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(output.accepted[0].payload_digest, "first");
+        assert_eq!(output.accepted[1].payload_digest, "second");
+        assert_eq!(output.rejected.len(), 2);
     }
 
     fn accepted(

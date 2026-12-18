@@ -24,40 +24,42 @@ impl EntrypointOutput {
     }
 
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
+        let keys = interner.read_view();
         // Sort entrypoints by (stable_key, id)
-        interner.sort_by_key_text(&mut self.entrypoints, |row| row.stable_key, |row| row.id);
+        crate::internal_core::sort_by_stable_key_view_dyn(
+            &keys,
+            &mut self.entrypoints,
+            |row| row.stable_key,
+            |left, right| left.id.cmp(&right.id),
+        );
         // Reassign sequential IDs after sorting
         for (index, entrypoint) in self.entrypoints.iter_mut().enumerate() {
             entrypoint.id = EntrypointId(index as u64);
         }
 
         // Sort trust_boundaries by (entrypoint_stable_key, stable_key, id)
-        self.trust_boundaries.sort_by(|left, right| {
-            (
-                interner.resolve(left.entrypoint_stable_key),
-                interner.resolve(left.stable_key),
-                left.id,
-            )
-                .cmp(&(
-                    interner.resolve(right.entrypoint_stable_key),
-                    interner.resolve(right.stable_key),
-                    right.id,
-                ))
-        });
+        crate::internal_core::sort_by_stable_key_view_dyn(
+            &keys,
+            &mut self.trust_boundaries,
+            |row| row.entrypoint_stable_key,
+            |left, right| {
+                (keys.text(left.stable_key), left.id).cmp(&(keys.text(right.stable_key), right.id))
+            },
+        );
         for (index, boundary) in self.trust_boundaries.iter_mut().enumerate() {
             boundary.id = TrustBoundaryId(index as u64);
         }
 
         // Sort dispatch_edges by (from_source, stable_key, id)
-        self.dispatch_edges.sort_by(|left, right| {
+        crate::internal_core::sort_by_dyn(&mut self.dispatch_edges, |left, right| {
             (
                 left.from_source.as_str(),
-                interner.resolve(left.stable_key),
+                keys.text(left.stable_key),
                 left.id,
             )
                 .cmp(&(
                     right.from_source.as_str(),
-                    interner.resolve(right.stable_key),
+                    keys.text(right.stable_key),
                     right.id,
                 ))
         });
@@ -66,7 +68,12 @@ impl EntrypointOutput {
         }
 
         // Sort unresolved by (stable_key, id)
-        interner.sort_by_key_text(&mut self.unresolved, |row| row.stable_key, |row| row.id);
+        crate::internal_core::sort_by_stable_key_view_dyn(
+            &keys,
+            &mut self.unresolved,
+            |row| row.stable_key,
+            |left, right| left.id.cmp(&right.id),
+        );
         for (index, fact) in self.unresolved.iter_mut().enumerate() {
             fact.id = UnresolvedFrameworkId(index as u64);
         }

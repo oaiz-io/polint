@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
-
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::calls::facts::{CallSiteFact, CallTargetStatus};
 use crate::analysis_neutral::cfg::facts::{CfgEdgeFact, CfgFunctionFact, CfgNodeFact};
@@ -16,7 +14,7 @@ use crate::analysis_neutral::ids::{
 };
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFlowPath {
     pub id: DataFlowPathId,
     pub source: DataFlowNodeId,
@@ -27,7 +25,7 @@ pub struct DataFlowPath {
     pub budget_reason: Option<DataFlowBudgetReason>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataFlowSearchBudget {
     pub max_depth: usize,
     pub max_paths: usize,
@@ -42,7 +40,7 @@ impl Default for DataFlowSearchBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFlowPathStatus {
     Found,
     NotFound,

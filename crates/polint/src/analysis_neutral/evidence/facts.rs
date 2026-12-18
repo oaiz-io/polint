@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::analysis_neutral::cfg::ids::CfgNodeId;
@@ -168,7 +167,7 @@ pub struct ExtensionEvidenceMergeFact {
     pub effective_precision: EvidencePrecision,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExtensionEvidenceMergeVerdict {
     Accepted,
     AcceptedWithPrecisionDowngrade,
@@ -176,7 +175,7 @@ pub enum ExtensionEvidenceMergeVerdict {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExtensionEvidenceMergeReason {
     InvalidEndpoint,
     InvalidSpan,
@@ -185,7 +184,7 @@ pub enum ExtensionEvidenceMergeReason {
     CandidateCannotStrengthenDiagnostic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceNodeKind {
     Operation,
     Statement,
@@ -200,7 +199,7 @@ pub enum EvidenceNodeKind {
     Synthetic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceEdgeKind {
     DataValue,
     DataTaint,
@@ -217,7 +216,7 @@ pub enum EvidenceEdgeKind {
     ExplanationOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceQueryMode {
     ThinBackward,
     FullBackward,
@@ -227,7 +226,7 @@ pub enum EvidenceQueryMode {
     Expansion,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceStatus {
     Present,
     Partial,
@@ -238,7 +237,7 @@ pub enum EvidenceStatus {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidencePrecision {
     Exact,
     SetupAware,
@@ -248,7 +247,7 @@ pub enum EvidencePrecision {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceProvenance {
     Native,
     Summary,
@@ -258,7 +257,7 @@ pub enum EvidenceProvenance {
     Synthetic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceValidation {
     Native,
     ReferentiallyValidated,
@@ -268,14 +267,14 @@ pub enum EvidenceValidation {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceConfidence {
     High,
     Medium,
     Low,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceExpansion {
     None,
     Expandable { key: String },
@@ -283,9 +282,7 @@ pub enum EvidenceExpansion {
     ExternalModel { model: String },
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EvidenceRankScore {
     pub native_exact_edges: u32,
     pub unknown_edges: u32,
@@ -294,7 +291,7 @@ pub struct EvidenceRankScore {
     pub edge_count: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceUnknownReason {
     DynamicCall,
     UnsupportedEdge,
@@ -303,7 +300,7 @@ pub enum EvidenceUnknownReason {
     OpaqueSummary,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceOmittedReason {
     NodeLimit,
     EdgeLimit,
@@ -312,13 +309,13 @@ pub enum EvidenceOmittedReason {
     CompactRendering,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceRankingMode {
     DeterministicDisplay,
     StableKey,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceRendererMode {
     Json,
     Sarif,

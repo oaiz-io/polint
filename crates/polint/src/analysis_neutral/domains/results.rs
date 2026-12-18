@@ -197,7 +197,12 @@ impl DomainResults {
         interner: &crate::internal_core::StableKeyInterner,
     ) -> impl Iterator<Item = &FunctionResult> {
         let mut functions = self.functions.values().collect::<Vec<_>>();
-        interner.sort_by_key_text(&mut functions, |row| row.body_stable_key, |_| ());
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut functions,
+            |row| row.body_stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         functions.into_iter()
     }
 
@@ -210,7 +215,12 @@ impl DomainResults {
         interner: &crate::internal_core::StableKeyInterner,
     ) -> impl Iterator<Item = &TopEvent> {
         let mut events = self.top_events.values().collect::<Vec<_>>();
-        interner.sort_by_key_text(&mut events, |row| row.stable_key, |_| ());
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut events,
+            |row| row.stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         events.into_iter()
     }
 
@@ -219,7 +229,12 @@ impl DomainResults {
         interner: &crate::internal_core::StableKeyInterner,
     ) -> impl Iterator<Item = &BlockState> {
         let mut blocks = self.block_states.values().collect::<Vec<_>>();
-        interner.sort_by_key_text(&mut blocks, |row| row.stable_key, |_| ());
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut blocks,
+            |row| row.stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         blocks.into_iter()
     }
 
@@ -228,7 +243,12 @@ impl DomainResults {
         interner: &crate::internal_core::StableKeyInterner,
     ) -> impl Iterator<Item = &OperationState> {
         let mut operations = self.operation_states.values().collect::<Vec<_>>();
-        interner.sort_by_key_text(&mut operations, |row| row.stable_key, |_| ());
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut operations,
+            |row| row.stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         operations.into_iter()
     }
 
@@ -277,7 +297,12 @@ impl DomainResults {
                 &operation.after,
             );
         }
-        interner.sort_by_key_text(&mut rows, |row| row.stable_key, |_| ());
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut rows,
+            |row| row.stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         rows.into_iter()
     }
 

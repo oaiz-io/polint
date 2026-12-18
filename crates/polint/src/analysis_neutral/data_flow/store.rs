@@ -69,16 +69,21 @@ impl DataFlowOutput {
             .into_iter()
             .map(DataFlowModelFact::normalized)
             .collect();
-        interner.sort_by_key_text(
-            &mut self.models,
-            |row| row.stable_key,
-            |row| (row.kind, row.id),
-        );
-        interner.sort_by_key_text(
-            &mut self.budgets,
-            |row| row.stable_key,
-            |row| (row.reason, row.id),
-        );
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.models,
+                |row| row.stable_key,
+                |left, right| (left.kind, left.id).cmp(&(right.kind, right.id)),
+            );
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.budgets,
+                |row| row.stable_key,
+                |left, right| (left.reason, left.id).cmp(&(right.reason, right.id)),
+            );
+        }
 
         let node_remap = IdRemap::build(&self.nodes, |node| node.id.0, DataFlowNodeId);
         let model_remap = IdRemap::build(&self.models, |model| model.id.0, DataFlowModelId);

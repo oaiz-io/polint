@@ -96,10 +96,19 @@ impl EvidenceOutput {
                 edge
             })
             .collect();
-        interner.sort_by_key_text(
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
             &mut self.edges,
             |row| row.stable_key,
-            |row| (row.from, row.to, row.kind, row.query_mode, row.id),
+            |left, right| {
+                (left.from, left.to, left.kind, left.query_mode, left.id).cmp(&(
+                    right.from,
+                    right.to,
+                    right.kind,
+                    right.query_mode,
+                    right.id,
+                ))
+            },
         );
         let edge_remap = self
             .edges
@@ -122,10 +131,11 @@ impl EvidenceOutput {
                 path
             })
             .collect();
-        interner.sort_by_key_text(
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
             &mut self.paths,
             |row| row.stable_key,
-            |row| (row.rank, row.id),
+            |left, right| (left.rank, left.id).cmp(&(right.rank, right.id)),
         );
         let path_remap = self
             .paths
@@ -149,10 +159,11 @@ impl EvidenceOutput {
                 slice
             })
             .collect();
-        interner.sort_by_key_text(
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
             &mut self.slices,
             |row| row.stable_key,
-            |row| (row.query_mode, row.id),
+            |left, right| (left.query_mode, left.id).cmp(&(right.query_mode, right.id)),
         );
         let slice_remap = self
             .slices
@@ -182,12 +193,21 @@ impl EvidenceOutput {
             remap_required(&mut replay.bundle, &bundle_remap);
         }
 
-        interner.sort_by_key_text(&mut self.unknowns, |row| row.stable_key, |row| row.reason);
-        interner.sort_by_key_text(
-            &mut self.replay_keys,
-            |row| row.stable_key,
-            |row| row.query_mode,
-        );
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.unknowns,
+                |row| row.stable_key,
+                |left, right| left.reason.cmp(&right.reason),
+            );
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.replay_keys,
+                |row| row.stable_key,
+                |left, right| left.query_mode.cmp(&right.query_mode),
+            );
+        }
 
         self
     }
@@ -407,7 +427,12 @@ fn normalize_nodes(
         .into_iter()
         .map(EvidenceNodeFact::normalized)
         .collect();
-    interner.sort_by_key_text(&mut nodes, |row| row.stable_key, |row| (row.kind, row.id));
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
+        &mut nodes,
+        |row| row.stable_key,
+        |left, right| (left.kind, left.id).cmp(&(right.kind, right.id)),
+    );
     nodes
 }
 
@@ -415,10 +440,11 @@ fn normalize_omitted_regions(
     mut omitted_regions: Vec<EvidenceOmittedRegionFact>,
     interner: &StableKeyInterner,
 ) -> Vec<EvidenceOmittedRegionFact> {
-    interner.sort_by_key_text(
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
         &mut omitted_regions,
         |row| row.stable_key,
-        |row| (row.reason, row.id),
+        |left, right| (left.reason, left.id).cmp(&(right.reason, right.id)),
     );
     omitted_regions
 }
@@ -431,10 +457,11 @@ fn normalize_bundles(
         .into_iter()
         .map(EvidenceBundleFact::normalized)
         .collect::<Vec<_>>();
-    interner.sort_by_key_text(
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
         &mut bundles,
         |row| row.stable_key,
-        |row| (row.query_mode, row.id),
+        |left, right| (left.query_mode, left.id).cmp(&(right.query_mode, right.id)),
     );
     bundles
 }
