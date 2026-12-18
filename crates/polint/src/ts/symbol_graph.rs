@@ -158,6 +158,11 @@ pub fn derive_ts_symbols(
     // are then folded into the shared interner and builder in path order.
     let extracted = files
         .par_iter()
+        .with_min_len(if SourceFile::small_batch(&files) {
+            files.len().max(1)
+        } else {
+            1
+        })
         .map(|file| extract_ts_file_symbols(file, requests_references))
         .collect::<Vec<_>>();
     let mut summaries = Vec::with_capacity(extracted.len());

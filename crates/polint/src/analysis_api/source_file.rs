@@ -25,6 +25,13 @@ pub struct SourceFile {
     source_index: Arc<LazySourceIndex>,
 }
 impl SourceFile {
+    // Keep small batches together to avoid worker wakeups and allocating
+    // separate scratch buffers. A few large files still benefit from splitting.
+    #[cfg(feature = "engine")]
+    pub(crate) fn small_batch(files: &[&Self]) -> bool {
+        files.len() < 16 && files.iter().map(|file| file.byte_count()).sum::<usize>() <= 256 * 1024
+    }
+
     /// Constructs a discovered source file from its complete fields.
     pub fn new(
         id: FileId,

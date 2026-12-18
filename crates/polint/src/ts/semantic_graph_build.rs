@@ -25,7 +25,7 @@ use oxc_semantic::SemanticBuilder;
 use rayon::prelude::*;
 
 use crate::analysis_api::FactFamily;
-#[cfg(all(test, feature = "eval"))]
+#[cfg(any(feature = "lang-typescript", all(test, feature = "eval")))]
 use crate::analysis_api::SourceFile;
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::store::AdaptationModelStore;
@@ -311,6 +311,11 @@ fn collect_ts_file_analyses(db: &(impl AnalysisHost + Sync)) -> Vec<TsFileAnalys
     // are folded back into the shared interner in deterministic file order.
     let per_file = files
         .par_iter()
+        .with_min_len(if SourceFile::small_batch(&files) {
+            files.len().max(1)
+        } else {
+            1
+        })
         .map(|file| {
             let arena = Allocator::default();
             let parsed = parse_ts_file(&arena, file);

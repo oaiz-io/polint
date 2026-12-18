@@ -501,8 +501,6 @@ fn discover_files_scoped_with_jobs_and_stats(
         });
     }
 
-    let walker = walk_builder.build_parallel();
-
     let buckets = Mutex::new(Vec::<Vec<DiscoveredFile>>::new());
     let failure = Mutex::new(None::<String>);
 
@@ -514,7 +512,26 @@ fn discover_files_scoped_with_jobs_and_stats(
         buckets: &buckets,
         failure: &failure,
     };
-    walker.visit(&mut builder);
+    // Starting a directory walker per worker can cost more than walking
+    // a small tree. Keep the same filters and visitor on both paths. If
+    // the sample overflows, count and visit the parallel walk alone.
+    const WALK_SAMPLE: usize = 64;
+    let sample = walk_builder
+        .build()
+        .take(WALK_SAMPLE + 1)
+        .collect::<Vec<_>>();
+    if sample.len() <= WALK_SAMPLE {
+        let mut visitor = builder.build();
+        for entry in sample {
+            if visitor.visit(entry) == WalkState::Quit {
+                break;
+            }
+        }
+    } else {
+        visited_counter.store(0, AtomicOrdering::Relaxed);
+        pruned_counter.store(0, AtomicOrdering::Relaxed);
+        walk_builder.build_parallel().visit(&mut builder);
+    }
 
     let failure = failure
         .into_inner()
@@ -1356,10 +1373,17 @@ fn load_analysis_files_with_timings_scoped(
     timings.discover = t0.elapsed();
 
     let t1 = Instant::now();
-    let outcomes = discovered
-        .into_par_iter()
-        .map(read_discovered_source)
-        .collect::<Result<Vec<_>>>()?;
+    let outcomes = if discovered.len() < 16 {
+        discovered
+            .into_iter()
+            .map(read_discovered_source)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        discovered
+            .into_par_iter()
+            .map(read_discovered_source)
+            .collect::<Result<Vec<_>>>()?
+    };
     timings.read_parallel = t1.elapsed();
 
     let t2 = Instant::now();
@@ -2089,6 +2113,23 @@ exclude = ["./src/api/excluded.ts"]
         let parallel = discover_files_scoped_with_jobs(&config, None, 4).unwrap();
         assert_eq!(path_pairs(&parallel), path_pairs(&serial));
         assert_eq!(relative_paths(&serial), ["a.go", "b.ts"]);
+    }
+
+    #[test]
+    fn small_walk_and_parallel_fallback_match_unsampled_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = load_config(temp.path()).unwrap();
+        for index in 0..70 {
+            write_file(temp.path().join(format!("f{index}.ts")), "export {};");
+            if matches!(index, 0 | 62 | 63 | 69) {
+                let (files, stats) =
+                    discover_files_scoped_with_jobs_and_stats(&config, None, 4).unwrap();
+                let (expected, visited) =
+                    discover_files_unpruned_for_test(&config, None, 4).unwrap();
+                assert_eq!(path_pairs(&files), path_pairs(&expected));
+                assert_eq!(stats.visited_entries, visited);
+            }
+        }
     }
 
     fn discover_files_unpruned_for_test(
