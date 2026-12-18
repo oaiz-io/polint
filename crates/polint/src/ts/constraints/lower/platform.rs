@@ -80,7 +80,9 @@ impl Lowerer<'_> {
         let kind = match Intrinsic::member(field, |kind| self.has_intrinsic(base, kind)) {
             Some(kind) => kind,
             None if field == "exact:__proto__" => Intrinsic::InstancePrototype,
-            None if field == "exact:constructor" => Intrinsic::ImplicitConstructor,
+            None if field == "exact:constructor" => {
+                Intrinsic::ImplicitConstructor(super::super::PrototypeFamily::Any)
+            }
             None if field == "exact:apply" => Intrinsic::Apply,
             None if field == "exact:call" => Intrinsic::Call,
             None if field == "exact:bind" => Intrinsic::Bind,
@@ -125,9 +127,9 @@ impl Lowerer<'_> {
         };
         if matches!(
             kind,
-            Intrinsic::ImplicitPrototype
+            Intrinsic::ImplicitPrototype(_)
                 | Intrinsic::InstancePrototype
-                | Intrinsic::ImplicitConstructor
+                | Intrinsic::ImplicitConstructor(_)
                 | Intrinsic::Call
                 | Intrinsic::Apply
                 | Intrinsic::Bind

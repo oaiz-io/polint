@@ -19,6 +19,7 @@ mod iteration;
 mod packages;
 use packages::{Binding, Boundary, Forwarder};
 
+use super::PrototypeFamily;
 use super::copies::{Reaching, Substitutions};
 use super::{
     CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowObject, FlowRow, FlowSpan, FlowVar, Intrinsic, TsValueFlows,
@@ -731,7 +732,7 @@ struct Solve<'a> {
     /// Identical sets of callback targets share effect links across calls.
     setter_targets: HashMap<Vec<Tok>, effects::SetterTargets>,
     /// Shared receiver and result nodes for each key on implicit prototypes.
-    implicit_properties: BTreeMap<usize, (usize, usize)>,
+    implicit_properties: BTreeMap<(PrototypeFamily, usize), (usize, usize)>,
     enumerated: HashSet<usize>,
     /// Shallow copies read own values even if the result is discarded.
     copy_inputs: HashSet<usize>,
@@ -2979,6 +2980,7 @@ impl<'a> Solve<'a> {
         let mut accessor_reads = BTreeSet::new();
         let mut installers = BTreeSet::new();
         let mut prototypes = BTreeSet::new();
+        let mut families = BTreeMap::<_, BTreeSet<_>>::new();
         self.dynamic_sources(state);
         let dynamic = &state.dynamic;
         let computed_receivers = &state.aliases;
@@ -3248,10 +3250,10 @@ impl<'a> Solve<'a> {
                     .or_default()
                     .push((method, apply, receiver));
             }
-            if matches!(
-                kind,
-                Intrinsic::ImplicitPrototype | Intrinsic::InstancePrototype
-            ) {
+            if let Intrinsic::ImplicitPrototype(family) = kind {
+                families.entry(node).or_default().insert(family);
+                prototypes.insert(node);
+            } else if kind == Intrinsic::InstancePrototype {
                 prototypes.insert(node);
             }
             pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
@@ -3626,7 +3628,7 @@ impl<'a> Solve<'a> {
             .iter()
             .copied()
             .filter(|&node| {
-                seen.contains(&(node, Intrinsic::ImplicitPrototype))
+                families.contains_key(&node)
                     || installers.contains(&node)
                     || writes.accessors.contains(&node)
             })
@@ -3685,7 +3687,7 @@ impl<'a> Solve<'a> {
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
         self.open_builtin_overrides(open);
-        let mut inherited = BTreeSet::new();
+        let mut inherited = BTreeMap::<_, BTreeSet<_>>::new();
         self.iterator_replaced |= prototypes
             .iter()
             .any(|node| installers.contains(node) || writes.accessors.contains(node));
@@ -3700,22 +3702,33 @@ impl<'a> Solve<'a> {
             if !implicit.contains(&node) {
                 continue;
             }
+            let sources = families.entry(node).or_default();
+            if seen.contains(&(node, Intrinsic::InstancePrototype)) || sources.is_empty() {
+                sources.insert(PrototypeFamily::Any);
+            }
             for store in &self.stores_by_base[node] {
                 if self.getter[store.field] {
                     intercepts = true;
-                    inherited.insert((store.field, store.src));
-                } else if (!self.internal[store.field] && store.field != self.proto)
-                    || store.field == self.keyed
-                    || store.field == self.descriptor_entries
+                } else if (self.internal[store.field] || store.field == self.proto)
+                    && store.field != self.keyed
+                    && store.field != self.descriptor_entries
                 {
-                    inherited.insert((store.field, store.src));
+                    continue;
+                }
+                for &family in sources.iter() {
+                    inherited
+                        .entry(family)
+                        .or_default()
+                        .insert((store.field, store.src));
                 }
             }
         }
         if intercepts {
             self.open_inherited_assignments(open);
         }
-        self.link_implicit_properties(inherited);
+        for (family, properties) in inherited {
+            self.link_implicit_properties(family, properties);
+        }
         for slot in fields {
             self.edge(open, slot);
         }
@@ -3821,7 +3834,11 @@ impl<'a> Solve<'a> {
     /// key. Only mutation effects flow across these links. Adding every
     /// receiver to a computed getter's ordinary this binding would also
     /// connect unrelated calls inside its body.
-    fn link_implicit_properties(&mut self, properties: BTreeSet<(usize, usize)>) {
+    fn link_implicit_properties(
+        &mut self,
+        family: PrototypeFamily,
+        properties: BTreeSet<(usize, usize)>,
+    ) {
         if properties.is_empty() {
             return;
         }
@@ -3844,7 +3861,7 @@ impl<'a> Solve<'a> {
             } else {
                 key
             };
-            self.link_implicit_result(key, src, self.getter[field]);
+            self.link_implicit_result((family, key), src, self.getter[field]);
             let getters = groups.entry(key).or_default();
             if self.getter[field] {
                 getters.insert(src);
@@ -3852,6 +3869,9 @@ impl<'a> Solve<'a> {
         }
         for index in 0..self.lookups.len() {
             let Lookup { load, token, .. } = self.lookups[index];
+            if !self.inherits_builtin(token, family) {
+                continue;
+            }
             if self.getter[load.field] {
                 // Reflect.get can supply its own receiver.
                 for field in [Some(self.keyed), keys.get(&load.field).copied()]
@@ -3874,7 +3894,8 @@ impl<'a> Solve<'a> {
                     {
                         continue;
                     }
-                    if let Some(&(receivers, result)) = self.implicit_properties.get(&key) {
+                    if let Some(&(receivers, result)) = self.implicit_properties.get(&(family, key))
+                    {
                         self.add(receivers, token);
                         self.accessor_effects.insert((result, load.dst));
                     }
@@ -3885,10 +3906,12 @@ impl<'a> Solve<'a> {
             .indirect_reads
             .iter()
             .copied()
-            .filter(|(_, dst)| !self.enumerated.contains(dst))
+            .filter(|&(token, dst)| {
+                !self.enumerated.contains(&dst) && self.inherits_builtin(token, family)
+            })
             .collect::<Vec<_>>();
         for key in groups.keys() {
-            let (receivers, result) = self.implicit_properties[key];
+            let (receivers, result) = self.implicit_properties[&(family, *key)];
             for &(token, dst) in &reads {
                 self.add(receivers, token);
                 self.accessor_effects.insert((result, dst));
@@ -3896,7 +3919,23 @@ impl<'a> Solve<'a> {
         }
     }
 
-    fn link_implicit_result(&mut self, key: usize, src: usize, getter: bool) {
+    // An explicit prototype can connect a plain object to a built-in
+    // prototype. With no such link, arrays and functions have separate
+    // prototype chains below Object.prototype.
+    fn inherits_builtin(&self, token: Tok, family: PrototypeFamily) -> bool {
+        match family {
+            PrototypeFamily::Any => true,
+            PrototypeFamily::Array => {
+                self.is_array(token) || self.slots.contains_key(&(token, self.proto))
+            }
+            PrototypeFamily::Function => {
+                matches!(self.tokens[token as usize], Token::Function(..))
+                    || self.slots.contains_key(&(token, self.proto))
+            }
+        }
+    }
+
+    fn link_implicit_result(&mut self, key: (PrototypeFamily, usize), src: usize, getter: bool) {
         let (receivers, result) = match self.implicit_properties.get(&key) {
             Some(&nodes) => nodes,
             None => {

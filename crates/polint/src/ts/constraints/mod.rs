@@ -97,19 +97,27 @@ pub(crate) enum FlowVar {
     Prim,
 }
 
+/// The implicit prototype a literal can inherit a property from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PrototypeFamily {
+    Any,
+    Array,
+    Function,
+}
+
 /// Possible built-in effects survive binding copies and destructuring.
 /// These labels describe possible writes. They cannot establish a callee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Intrinsic {
     Global,
     Object,
-    ImplicitPrototype,
+    ImplicitPrototype(PrototypeFamily),
     /// Unlike Array.prototype itself, a prototype reached through an
     /// instance can be the object providing an array iterator's next.
     InstancePrototype,
     /// A built-in constructor or an inherited constructor property can
     /// expose the prototype of a literal. This tracks effects only.
-    ImplicitConstructor,
+    ImplicitConstructor(PrototypeFamily),
     GetPrototype,
     /// The indexed properties of an array-like argument to apply.
     ApplySource(FlowVar),
@@ -192,9 +200,26 @@ impl Intrinsic {
         Some(match field {
             "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
             "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
-            "exact:Array" | "exact:Function" if has(Self::Global) => Self::ImplicitConstructor,
-            "exact:prototype" if has(Self::Object) || has(Self::ImplicitConstructor) => {
-                Self::ImplicitPrototype
+            "exact:Array" if has(Self::Global) => Self::ImplicitConstructor(PrototypeFamily::Array),
+            "exact:Function" if has(Self::Global) => {
+                Self::ImplicitConstructor(PrototypeFamily::Function)
+            }
+            "exact:prototype" => {
+                let constructor = |family| has(Self::ImplicitConstructor(family));
+                let family = if has(Self::Object) || constructor(PrototypeFamily::Any) {
+                    PrototypeFamily::Any
+                } else {
+                    match (
+                        constructor(PrototypeFamily::Array),
+                        constructor(PrototypeFamily::Function),
+                    ) {
+                        (true, false) => PrototypeFamily::Array,
+                        (false, true) => PrototypeFamily::Function,
+                        (true, true) => PrototypeFamily::Any,
+                        (false, false) => return None,
+                    }
+                };
+                Self::ImplicitPrototype(family)
             }
             "exact:getPrototypeOf" if has(Self::Object) || has(Self::Reflect) => Self::GetPrototype,
             "exact:getOwnPropertyDescriptors" if has(Intrinsic::Object) => {

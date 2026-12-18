@@ -3730,6 +3730,33 @@ function run() { return api.first + api.second }"#;
 }
 
 #[test]
+fn computed_reads_only_follow_prototypes_the_receiver_can_inherit() {
+    for (prototype, holder, expected) in [
+        ("Array", "{data:{}}", "Exact"),
+        ("Function", "{data:{}}", "Exact"),
+        ("Array", "[]", "Conservative"),
+        ("Function", "()=>{}", "Conservative"),
+        ("Object", "{data:{}}", "Conservative"),
+    ] {
+        let source = format!(
+            r#"function stable() {{}} function other() {{}}
+export const api = {{}}; api.run = stable;
+export function run(key, name) {{
+    {prototype}.prototype[key] = api;
+    const holder = {holder};
+    holder[name][key] = other;
+    api.run();
+}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.contains(&format!("stable {expected} PointsTo")),
+            "{source} {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn copying_known_data_does_not_replace_unrelated_methods() {
     for statement in [
         "Object.assign(api,{tag:1})",
