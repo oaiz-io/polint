@@ -433,8 +433,9 @@ declaring file. A possible replacement of the inherited iterator or its
 returned by replacement `next` methods. The ordinary elements remain possible.
 A copy of known named data such as `Object.assign(Array.prototype,{tag:1})`
 leaves spread positions intact. Symbol keys share a slot, so an unrelated
-symbol can introduce extra candidates. The graph can still miss values from
-custom iterators, especially when it cannot identify the iterator method.
+symbol can introduce extra candidates. A local constant can name the symbol.
+A write through an unknown key can invalidate positions without identifying
+the iterator method. The graph can miss the values it yields.
 With other stored arrays, an alias can change the slots before the call.
 The solver follows possible element values through the heap, so
 multiple candidates may reach a parameter. A hook called with a leading

@@ -65,9 +65,6 @@ impl Solve<'_> {
                         || self.stored.contains(&(token, self.descriptor_entries)))
                 {
                     methods.changed = true;
-                    methods
-                        .iterators
-                        .extend(self.keyed_sources.get(&token).into_iter().flatten());
                 }
                 for link in [self.snapshot, self.copied] {
                     pending.extend(self.slots.get(&(token, link)));
@@ -85,12 +82,19 @@ impl Solve<'_> {
         for &method in &methods.iterators {
             for result in self.getter_results(method) {
                 for token in self.sets[result].iter() {
-                    // A generator stores its yields on the returned iterator.
-                    // An explicit iterator instead returns a next method.
-                    if let Some(&slot) = self.slots.get(&(token, self.elements)) {
+                    // Only a generator's result object stores yields in
+                    // its element union. Returning an ordinary array from
+                    // an iterator method does not iterate that array.
+                    if let Token::Object(file, Obj::Site(span)) = self.tokens[token as usize]
+                        && self.functions.contains_key(&(file, span))
+                        && self.stored.contains(&(token, self.elements))
+                        && let Some(&slot) = self.slots.get(&(token, self.elements))
+                    {
                         fields.insert((token, slot, "$elements"));
                     }
-                    if let Some(&field) = self.fields.get("exact:next") {
+                    if let Some(&field) = self.fields.get("exact:next")
+                        && self.stored.contains(&(token, field))
+                    {
                         next.extend(self.slots.get(&(token, field)));
                     }
                 }
@@ -100,7 +104,9 @@ impl Solve<'_> {
             for method in next {
                 for result in self.getter_results(method) {
                     for token in self.sets[result].iter() {
-                        if let Some(&slot) = self.slots.get(&(token, value)) {
+                        if self.stored.contains(&(token, value))
+                            && let Some(&slot) = self.slots.get(&(token, value))
+                        {
                             fields.insert((token, slot, "exact:value"));
                         }
                     }
@@ -147,8 +153,10 @@ impl Solve<'_> {
                     copied = true;
                     self.iterator_methods(store.src, instance, false, &mut shared);
                 } else if [self.keyed, self.descriptor_entries].contains(&store.field) {
+                    // An unknown key can invalidate order. It does not
+                    // identify a method whose return values should flow
+                    // into every iterator consumer in the program.
                     shared.changed = true;
-                    shared.iterators.insert(store.src);
                 } else {
                     self.iterator_property(store.field, store.src, instance, &mut shared);
                 }

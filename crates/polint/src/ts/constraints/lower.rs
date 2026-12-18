@@ -89,6 +89,7 @@ pub(crate) fn lower_ts_program_value_flows(
         bodied: BTreeSet::new(),
         bodiless: BTreeSet::new(),
         constants: BTreeMap::new(),
+        symbol_keys: BTreeSet::new(),
         copy_sources: BTreeMap::new(),
         field_sources: BTreeMap::new(),
         literal_methods: BTreeMap::new(),
@@ -217,6 +218,7 @@ struct Lowerer<'s> {
     flows: TsValueFlows,
     next_temp: u32,
     constants: BTreeMap<u32, String>,
+    symbol_keys: BTreeSet<oxc_semantic::SymbolId>,
     copy_sources: BTreeMap<FlowVar, Vec<FlowVar>>,
     field_sources: BTreeMap<FlowVar, BTreeMap<Box<str>, Vec<FlowVar>>>,
     /// Array method names supplied by a literal itself, before possible writes.
@@ -1257,9 +1259,12 @@ impl Lowerer<'_> {
                 && let Some(symbol) = id.symbol_id.get()
                 && !self.dynamic.reaches(symbol)
                 && let Some(init) = &declarator.init
-                && let Some(value) = self.constant_string(init, 0)
             {
-                self.constants.insert(symbol.index() as u32, value);
+                if let Some(value) = self.constant_string(init, 0) {
+                    self.constants.insert(symbol.index() as u32, value);
+                } else if self.is_symbol_key(init) {
+                    self.symbol_keys.insert(symbol);
+                }
             }
             let value = declarator
                 .init
@@ -1865,6 +1870,10 @@ impl Lowerer<'_> {
                 if reference.name == "Symbol" && lowerer.reference_local(reference).is_none())
         };
         match expression.get_inner_expression() {
+            Expression::Identifier(reference) => {
+                crate::ts::reference_symbol(self.scoping, self.nodes, reference)
+                    .is_some_and(|id| self.symbol_keys.contains(&id))
+            }
             Expression::StaticMemberExpression(member) => {
                 matches!(
                     member.property.name.as_str(),

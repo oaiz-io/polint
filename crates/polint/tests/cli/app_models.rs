@@ -5334,6 +5334,21 @@ export function App(i){Array.from({[i]:visit,length:1,*[Symbol.iterator](){yield
 }
 
 #[test]
+fn returning_an_array_from_a_prototype_method_does_not_yield_its_contents() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+export function App(k){
+    Object.assign(Array.prototype,{[k]:()=>[other]})
+    Object.assign(Array.prototype,{[Symbol.toStringTag]:()=>[other]})
+    Array.from([visit],invoke)
+}
+App("tag")"#,
+        &[(2, &["visit Covered", "visit flow"])],
+    );
+}
+
+#[test]
 fn named_prototype_copies_preserve_default_spread_violations() {
     check_callback_arguments(
         r#"function visit(x){}
