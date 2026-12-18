@@ -671,7 +671,12 @@ pub fn stable_key_from_parts<V: AsRef<str>>(
     }
     SCRATCH.with(|cell| {
         let mut text = cell.borrow_mut();
-        write_stable_key_text_from_parts(&mut text, family, parts);
+        write_stable_key_text_from_parts(
+            &mut text,
+            family.label(),
+            family.compacts_long_part_values(),
+            parts,
+        );
         interner.intern(text.as_str())
     })
 }
@@ -688,13 +693,28 @@ pub fn stable_key_text_from_parts<V: AsRef<str>>(
     parts: &[(&str, V)],
 ) -> String {
     let mut text = String::new();
-    write_stable_key_text_from_parts(&mut text, family, parts);
+    write_stable_key_text_from_parts(
+        &mut text,
+        family.label(),
+        family.compacts_long_part_values(),
+        parts,
+    );
+    text
+}
+
+/// Frontend identities use the same length prefixes and path normalization
+/// as fact keys, but always embed the complete value.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn frontend_key_text(prefix: &str, parts: &[(&str, String)]) -> String {
+    let mut text = String::new();
+    write_stable_key_text_from_parts(&mut text, prefix, false, parts);
     text
 }
 
 fn write_stable_key_text_from_parts<V: AsRef<str>>(
     buffer: &mut String,
-    family: FactFamily,
+    prefix: &str,
+    compact: bool,
     parts: &[(&str, V)],
 ) {
     const INLINE_CAP: usize = 8;
@@ -703,13 +723,13 @@ fn write_stable_key_text_from_parts<V: AsRef<str>>(
         for (slot, (label, value)) in stack.iter_mut().zip(parts.iter()) {
             *slot = (*label, value.as_ref());
         }
-        write_stable_key_text(buffer, family, &mut stack[..parts.len()]);
+        write_parts(buffer, prefix, compact, &mut stack[..parts.len()]);
     } else {
         let mut borrowed = Vec::with_capacity(parts.len());
         for (label, value) in parts {
             borrowed.push((*label, value.as_ref()));
         }
-        write_stable_key_text(buffer, family, &mut borrowed);
+        write_parts(buffer, prefix, compact, &mut borrowed);
     }
 }
 
@@ -724,6 +744,15 @@ fn write_stable_key_text_from_parts<V: AsRef<str>>(
 /// Callers reuse one buffer across many facts; the text is only copied when a
 /// key turns out to be new.
 pub fn write_stable_key_text(buffer: &mut String, family: FactFamily, parts: &mut [(&str, &str)]) {
+    write_parts(
+        buffer,
+        family.label(),
+        family.compacts_long_part_values(),
+        parts,
+    );
+}
+
+fn write_parts(buffer: &mut String, family_label: &str, compact: bool, parts: &mut [(&str, &str)]) {
     match parts.len() {
         0 | 1 => {}
         2 => {
@@ -743,8 +772,6 @@ pub fn write_stable_key_text(buffer: &mut String, family: FactFamily, parts: &mu
         _ => parts.sort_by(|left, right| left.0.cmp(right.0)),
     }
 
-    let family_label = family.label();
-    let compact = family.compacts_long_part_values();
     let mut needed = decimal_len(family_label.len()) + 1 + family_label.len();
     for (label, value) in parts.iter() {
         let val_len = if compact && value.len() > COMPACT_PART_VALUE_MAX_BYTES {
