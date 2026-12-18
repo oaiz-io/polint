@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod cli_allocator;
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

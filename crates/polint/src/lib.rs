@@ -6,6 +6,9 @@
 
 extern crate self as polint;
 
+#[cfg(all(test, feature = "engine", target_os = "linux"))]
+mod cli_allocator;
+
 pub mod runner;
 pub mod sdk;
 
