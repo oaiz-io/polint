@@ -823,12 +823,12 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             &["function right() {}"],
             "function wrong() {}",
         ),
-        // A rest parameter is open: the rows have no element rows for it, so
-        // the value it returns has no target, and never the module's.
+        // The rest array supplies its elements as possible targets. The
+        // module binding is still shadowed and the position stays open.
         (
             "const callback = function wrong() {};\nfunction identity(...callback) { return callback[0]; }\nconst result = identity(function right() {});\nresult();\n",
             "result()",
-            &[],
+            &["function right() {}"],
             "function wrong() {}",
         ),
         // Constructor and method parameters receive arguments through
@@ -851,7 +851,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
         (
             "function callback() {}\nclass C {\n  constructor(...callback) { callback[0](); }\n}\nnew C(function right() {});\n",
             "callback[0]();",
-            &[],
+            &["function right() {}"],
             "function callback() {}",
         ),
         // A destructured parameter on an ordinary method, not just the
@@ -878,6 +878,9 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
         ),
     ];
     for (source, call, expected, previously) in cases {
+        if source.contains("...callback") {
+            assert!(complete_targets_at(&[("main.js", source)], call).is_empty());
+        }
         assert_eq!(
             resolved_targets_at(&[("main.js", source)], call),
             expected

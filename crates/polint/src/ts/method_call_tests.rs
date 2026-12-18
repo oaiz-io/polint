@@ -809,17 +809,14 @@ function register(extra) {
 module.exports = { register };
 "#;
 
-/// An array that also holds a value from outside may hold anything: the read
-/// names no candidate, and the site stays open.
-// Node: `register((v) => v * 2)(1, 5)` returns 10.
+/// The first element is a known candidate. An outside caller can supply
+/// another function for the second element, so the call stays open.
 #[test]
-fn an_array_holding_an_unknown_element_names_no_candidate() {
-    let answer = served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)");
-    assert!(
-        answer.exact.is_empty() && answer.conservative.is_empty(),
-        "{answer:?}"
+fn an_array_holding_an_unknown_element_keeps_known_candidates() {
+    assert_eq!(
+        served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)"),
+        candidates(&["low"])
     );
-    assert!(answer.open);
 }
 
 const ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"

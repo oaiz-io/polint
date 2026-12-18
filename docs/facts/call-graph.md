@@ -475,8 +475,10 @@ changing the iterator preserves known candidates from numeric slots.
 When the receiver may be several arrays, each can contribute candidates
 independently. After an assignment such as `handlers[i] = high`, the call
 `handlers[key]()` can retain both `high` and the original elements.
-A fixed read such as `handlers[0]()` can still miss `high`. An array with
-an unknown element can contribute none. The call remains open.
+A fixed read such as `handlers[0]()` can still miss `high`. An array
+with an unknown element can still contribute its known callbacks.
+An indexed read of a rest parameter can also reach the supplied
+callbacks without proving which one occupies the index. The call remains open.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
 destructuring. A consumer can mutate a yielded object even if the program
