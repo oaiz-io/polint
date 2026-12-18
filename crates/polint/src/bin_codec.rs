@@ -73,6 +73,36 @@ impl de::Error for CodecError {
 
 pub(crate) type Result<T> = std::result::Result<T, CodecError>;
 
+#[cold]
+#[inline(never)]
+fn codec_err(message: &'static str) -> CodecError {
+    CodecError(message.to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn codec_err_tag(prefix: &'static str, tag: u8) -> CodecError {
+    CodecError(format!("{prefix} 0x{tag:02x}"))
+}
+
+#[cold]
+#[inline(never)]
+fn codec_err_u8(prefix: &'static str, value: u8) -> CodecError {
+    CodecError(format!("{prefix} {value}"))
+}
+
+#[cold]
+#[inline(never)]
+fn codec_err_u32(prefix: &'static str, value: u32) -> CodecError {
+    CodecError(format!("{prefix} {value}"))
+}
+
+#[cold]
+#[inline(never)]
+fn codec_err_utf8(error: std::str::Utf8Error) -> CodecError {
+    CodecError(format!("invalid UTF-8 in PLF1 stream: {error}"))
+}
+
 pub(crate) fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     to_vec_with_capacity(value, 256)
 }
@@ -837,7 +867,7 @@ impl<'de> BinaryDeserializer<'de> {
     #[inline]
     fn enter(&mut self) -> Result<()> {
         if self.depth >= MAX_DEPTH {
-            return Err(CodecError("PLB1 nesting depth exceeded".to_string()));
+            return Err(codec_err("PLB1 nesting depth exceeded"));
         }
         self.depth += 1;
         Ok(())
@@ -858,7 +888,7 @@ impl<'de> BinaryDeserializer<'de> {
         self.input
             .get(self.pos)
             .copied()
-            .ok_or_else(|| CodecError("unexpected EOF in PLB1 stream".to_string()))
+            .ok_or_else(|| codec_err("unexpected EOF in PLB1 stream"))
     }
 
     #[inline]
@@ -874,7 +904,7 @@ impl<'de> BinaryDeserializer<'de> {
             .pos
             .checked_add(len)
             .filter(|&end| end <= self.input.len())
-            .ok_or_else(|| CodecError("unexpected EOF reading PLB1 slice".to_string()))?;
+            .ok_or_else(|| codec_err("unexpected EOF reading PLB1 slice"))?;
         let slice = &self.input[self.pos..end];
         self.pos = end;
         Ok(slice)
@@ -898,7 +928,7 @@ impl<'de> BinaryDeserializer<'de> {
             let byte = self.read_byte()?;
             let low = u64::from(byte & 0x7F);
             if shift >= 64 || (shift == 63 && low > 1) {
-                return Err(CodecError("PLB1 varint overflow".to_string()));
+                return Err(codec_err("PLB1 varint overflow"));
             }
             value |= low << shift;
             if (byte & 0x80) == 0 {
@@ -911,15 +941,14 @@ impl<'de> BinaryDeserializer<'de> {
     #[inline]
     fn read_len(&mut self) -> Result<usize> {
         let raw = self.read_varint()?;
-        usize::try_from(raw).map_err(|_| CodecError("PLB1 length overflow".to_string()))
+        usize::try_from(raw).map_err(|_| codec_err("PLB1 length overflow"))
     }
 
     #[inline]
     fn read_str_body(&mut self) -> Result<&'de str> {
         let len = self.read_len()?;
         let bytes = self.read_exact(len)?;
-        std::str::from_utf8(bytes)
-            .map_err(|_| CodecError("invalid UTF-8 in PLB1 string".to_string()))
+        std::str::from_utf8(bytes).map_err(|_| codec_err("invalid UTF-8 in PLB1 string"))
     }
 
     #[inline]
@@ -930,12 +959,12 @@ impl<'de> BinaryDeserializer<'de> {
             self.syms.push(name);
             Ok(name)
         } else {
-            let index = usize::try_from(code - 1)
-                .map_err(|_| CodecError("PLB1 symbol id overflow".to_string()))?;
+            let index =
+                usize::try_from(code - 1).map_err(|_| codec_err("PLB1 symbol id overflow"))?;
             self.syms
                 .get(index)
                 .copied()
-                .ok_or_else(|| CodecError("PLB1 unknown symbol id".to_string()))
+                .ok_or_else(|| codec_err("PLB1 unknown symbol id"))
         }
     }
 
@@ -951,12 +980,12 @@ impl<'de> BinaryDeserializer<'de> {
             }
             other => {
                 let index = usize::try_from(other - 2)
-                    .map_err(|_| CodecError("PLB1 field symbol id overflow".to_string()))?;
+                    .map_err(|_| codec_err("PLB1 field symbol id overflow"))?;
                 let name = self
                     .syms
                     .get(index)
                     .copied()
-                    .ok_or_else(|| CodecError("PLB1 unknown field symbol id".to_string()))?;
+                    .ok_or_else(|| codec_err("PLB1 unknown field symbol id"))?;
                 Ok(Some(name))
             }
         }
@@ -969,12 +998,9 @@ impl<'de> BinaryDeserializer<'de> {
             self.read_varint()
         } else if tag == TAG_INT {
             let signed = zigzag_decode(self.read_varint()?);
-            u64::try_from(signed)
-                .map_err(|_| CodecError("negative integer for unsigned".to_string()))
+            u64::try_from(signed).map_err(|_| codec_err("negative integer for unsigned"))
         } else {
-            Err(CodecError(format!(
-                "expected unsigned integer, got tag 0x{tag:02x}"
-            )))
+            Err(codec_err_tag("expected unsigned integer, got tag", tag))
         }
     }
 
@@ -985,12 +1011,9 @@ impl<'de> BinaryDeserializer<'de> {
             Ok(i64::from(tag & 0x7F))
         } else if tag == TAG_UINT {
             let unsigned = self.read_varint()?;
-            i64::try_from(unsigned)
-                .map_err(|_| CodecError("unsigned integer overflow for i64".to_string()))
+            i64::try_from(unsigned).map_err(|_| codec_err("unsigned integer overflow for i64"))
         } else {
-            Err(CodecError(format!(
-                "expected signed integer, got tag 0x{tag:02x}"
-            )))
+            Err(codec_err_tag("expected signed integer, got tag", tag))
         }
     }
 }
@@ -1037,9 +1060,9 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                 }
                 TAG_CHAR => {
                     let raw = u32::try_from(self.read_varint()?)
-                        .map_err(|_| CodecError("PLB1 char overflow".to_string()))?;
-                    let ch = char::from_u32(raw)
-                        .ok_or_else(|| CodecError("PLB1 invalid char scalar".to_string()))?;
+                        .map_err(|_| codec_err("PLB1 char overflow"))?;
+                    let ch =
+                        char::from_u32(raw).ok_or_else(|| codec_err("PLB1 invalid char scalar"))?;
                     visitor.visit_char(ch)
                 }
                 TAG_STR => visitor.visit_borrowed_str(self.read_str_body()?),
@@ -1108,7 +1131,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                         },
                     })
                 }
-                other => Err(CodecError(format!("unknown PLB1 tag 0x{other:02x}"))),
+                other => Err(codec_err_tag("unknown PLB1 tag", other)),
             }
         })();
         self.leave();
@@ -1119,28 +1142,28 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         match self.read_byte()? {
             TAG_FALSE => visitor.visit_bool(false),
             TAG_TRUE => visitor.visit_bool(true),
-            other => Err(CodecError(format!("expected bool, got tag 0x{other:02x}"))),
+            other => Err(codec_err_tag("expected bool, got tag", other)),
         }
     }
 
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = i8::try_from(self.read_int_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 i8 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 i8 overflow"))?;
         visitor.visit_i8(v)
     }
 
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = i16::try_from(self.read_int_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 i16 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 i16 overflow"))?;
         visitor.visit_i16(v)
     }
 
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = i32::try_from(self.read_int_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 i32 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 i32 overflow"))?;
         visitor.visit_i32(v)
     }
 
@@ -1162,21 +1185,21 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = u8::try_from(self.read_uint_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 u8 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 u8 overflow"))?;
         visitor.visit_u8(v)
     }
 
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = u16::try_from(self.read_uint_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 u16 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 u16 overflow"))?;
         visitor.visit_u16(v)
     }
 
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         let v = u32::try_from(self.read_uint_after_tag(tag)?)
-            .map_err(|_| CodecError("PLB1 u32 overflow".to_string()))?;
+            .map_err(|_| codec_err("PLB1 u32 overflow"))?;
         visitor.visit_u32(v)
     }
 
@@ -1206,7 +1229,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                 let bytes: [u8; 8] = self.read_exact(8)?.try_into().expect("8 bytes");
                 visitor.visit_f32(f64::from_le_bytes(bytes) as f32)
             }
-            other => Err(CodecError(format!("expected f32, got tag 0x{other:02x}"))),
+            other => Err(codec_err_tag("expected f32, got tag", other)),
         }
     }
 
@@ -1221,27 +1244,26 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                 let bytes: [u8; 4] = self.read_exact(4)?.try_into().expect("4 bytes");
                 visitor.visit_f64(f64::from(f32::from_le_bytes(bytes)))
             }
-            other => Err(CodecError(format!("expected f64, got tag 0x{other:02x}"))),
+            other => Err(codec_err_tag("expected f64, got tag", other)),
         }
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let tag = self.read_byte()?;
         if tag == TAG_CHAR {
-            let raw = u32::try_from(self.read_varint()?)
-                .map_err(|_| CodecError("PLB1 char overflow".to_string()))?;
-            let ch = char::from_u32(raw)
-                .ok_or_else(|| CodecError("PLB1 invalid char scalar".to_string()))?;
+            let raw =
+                u32::try_from(self.read_varint()?).map_err(|_| codec_err("PLB1 char overflow"))?;
+            let ch = char::from_u32(raw).ok_or_else(|| codec_err("PLB1 invalid char scalar"))?;
             visitor.visit_char(ch)
         } else if tag == TAG_STR {
             let s = self.read_str_body()?;
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
                 (Some(ch), None) => visitor.visit_char(ch),
-                _ => Err(CodecError("expected single char string".to_string())),
+                _ => Err(codec_err("expected single char string")),
             }
         } else {
-            Err(CodecError(format!("expected char, got tag 0x{tag:02x}")))
+            Err(codec_err_tag("expected char, got tag", tag))
         }
     }
 
@@ -1250,7 +1272,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         if tag == TAG_STR {
             visitor.visit_borrowed_str(self.read_str_body()?)
         } else {
-            Err(CodecError(format!("expected str, got tag 0x{tag:02x}")))
+            Err(codec_err_tag("expected str, got tag", tag))
         }
     }
 
@@ -1270,7 +1292,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                 mode: SeqAccessMode::Bounded(len),
             })
         } else {
-            Err(CodecError(format!("expected bytes, got tag 0x{tag:02x}")))
+            Err(codec_err_tag("expected bytes, got tag", tag))
         }
     }
 
@@ -1307,7 +1329,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         if tag == TAG_UNIT || tag == TAG_NONE {
             visitor.visit_unit()
         } else {
-            Err(CodecError(format!("expected unit, got tag 0x{tag:02x}")))
+            Err(codec_err_tag("expected unit, got tag", tag))
         }
     }
 
@@ -1337,7 +1359,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
             TAG_SEQ_UNBOUNDED => SeqAccessMode::Unbounded,
             other => {
                 self.leave();
-                return Err(CodecError(format!("expected seq, got tag 0x{other:02x}")));
+                return Err(codec_err_tag("expected seq, got tag", other));
             }
         };
         let res = visitor.visit_seq(BinarySeqAccess { de: self, mode });
@@ -1366,7 +1388,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
             TAG_STRUCT => MapAccessMode::StructFields,
             other => {
                 self.leave();
-                return Err(CodecError(format!("expected map, got tag 0x{other:02x}")));
+                return Err(codec_err_tag("expected map, got tag", other));
             }
         };
         let res = visitor.visit_map(BinaryMapAccess { de: self, mode });
@@ -1434,7 +1456,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
                         kind: EnumKind::Unit,
                     })
                 }
-                other => Err(CodecError(format!("expected enum, got tag 0x{other:02x}"))),
+                other => Err(codec_err_tag("expected enum, got tag", other)),
             }
         })();
         self.leave();
@@ -2057,7 +2079,7 @@ impl<'de> FastDeserializer<'de> {
         let byte = *self
             .input
             .get(self.pos)
-            .ok_or_else(|| CodecError("unexpected EOF in PLF1 stream".to_string()))?;
+            .ok_or_else(|| codec_err("unexpected EOF in PLF1 stream"))?;
         self.pos += 1;
         Ok(byte)
     }
@@ -2067,11 +2089,11 @@ impl<'de> FastDeserializer<'de> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or_else(|| CodecError("PLF1 slice length overflow".to_string()))?;
+            .ok_or_else(|| codec_err("PLF1 slice length overflow"))?;
         let slice = self
             .input
             .get(self.pos..end)
-            .ok_or_else(|| CodecError("unexpected EOF in PLF1 slice".to_string()))?;
+            .ok_or_else(|| codec_err("unexpected EOF in PLF1 slice"))?;
         self.pos = end;
         Ok(slice)
     }
@@ -2093,7 +2115,7 @@ impl<'de> FastDeserializer<'de> {
         loop {
             let byte = self.read_byte()?;
             if shift >= 64 || (shift == 63 && byte > 1) {
-                return Err(CodecError("PLF1 varint overflow".to_string()));
+                return Err(codec_err("PLF1 varint overflow"));
             }
             value |= u64::from(byte & 0x7F) << shift;
             if byte < 0x80 {
@@ -2105,22 +2127,20 @@ impl<'de> FastDeserializer<'de> {
 
     #[inline]
     fn read_usize(&mut self) -> Result<usize> {
-        usize::try_from(self.read_varint()?)
-            .map_err(|_| CodecError("PLF1 length exceeds usize".to_string()))
+        usize::try_from(self.read_varint()?).map_err(|_| codec_err("PLF1 length exceeds usize"))
     }
 
     #[inline]
     fn read_str(&mut self) -> Result<&'de str> {
         let len = self.read_usize()?;
         let bytes = self.read_slice(len)?;
-        std::str::from_utf8(bytes)
-            .map_err(|error| CodecError(format!("invalid UTF-8 in PLF1 stream: {error}")))
+        std::str::from_utf8(bytes).map_err(codec_err_utf8)
     }
 
     #[inline]
     fn enter(&mut self) -> Result<()> {
         if self.depth >= MAX_DEPTH {
-            return Err(CodecError("PLF1 nesting depth exceeded".to_string()));
+            return Err(codec_err("PLF1 nesting depth exceeded"));
         }
         self.depth += 1;
         Ok(())
@@ -2136,9 +2156,7 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     type Error = CodecError;
 
     fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-        Err(CodecError(
-            "PLF1 does not support deserialize_any".to_string(),
-        ))
+        Err(codec_err("PLF1 does not support deserialize_any"))
     }
 
     #[inline]
@@ -2146,7 +2164,7 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
         match self.read_byte()? {
             0 => visitor.visit_bool(false),
             1 => visitor.visit_bool(true),
-            other => Err(CodecError(format!("invalid PLF1 bool tag {other}"))),
+            other => Err(codec_err_u8("invalid PLF1 bool tag", other)),
         }
     }
 
@@ -2158,16 +2176,14 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     #[inline]
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let raw = zigzag_decode(self.read_varint()?);
-        let val =
-            i16::try_from(raw).map_err(|_| CodecError("PLF1 i16 out of range".to_string()))?;
+        let val = i16::try_from(raw).map_err(|_| codec_err("PLF1 i16 out of range"))?;
         visitor.visit_i16(val)
     }
 
     #[inline]
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let raw = zigzag_decode(self.read_varint()?);
-        let val =
-            i32::try_from(raw).map_err(|_| CodecError("PLF1 i32 out of range".to_string()))?;
+        let val = i32::try_from(raw).map_err(|_| codec_err("PLF1 i32 out of range"))?;
         visitor.visit_i32(val)
     }
 
@@ -2179,9 +2195,7 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     #[inline]
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let slice = self.read_slice(16)?;
-        let bytes: [u8; 16] = slice
-            .try_into()
-            .map_err(|_| CodecError("i128 slice".into()))?;
+        let bytes: [u8; 16] = slice.try_into().map_err(|_| codec_err("i128 slice"))?;
         visitor.visit_i128(i128::from_le_bytes(bytes))
     }
 
@@ -2192,15 +2206,15 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
 
     #[inline]
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let val = u16::try_from(self.read_varint()?)
-            .map_err(|_| CodecError("PLF1 u16 out of range".to_string()))?;
+        let val =
+            u16::try_from(self.read_varint()?).map_err(|_| codec_err("PLF1 u16 out of range"))?;
         visitor.visit_u16(val)
     }
 
     #[inline]
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let val = u32::try_from(self.read_varint()?)
-            .map_err(|_| CodecError("PLF1 u32 out of range".to_string()))?;
+        let val =
+            u32::try_from(self.read_varint()?).map_err(|_| codec_err("PLF1 u32 out of range"))?;
         visitor.visit_u32(val)
     }
 
@@ -2212,36 +2226,30 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     #[inline]
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let slice = self.read_slice(16)?;
-        let bytes: [u8; 16] = slice
-            .try_into()
-            .map_err(|_| CodecError("u128 slice".into()))?;
+        let bytes: [u8; 16] = slice.try_into().map_err(|_| codec_err("u128 slice"))?;
         visitor.visit_u128(u128::from_le_bytes(bytes))
     }
 
     #[inline]
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let slice = self.read_slice(4)?;
-        let bytes: [u8; 4] = slice
-            .try_into()
-            .map_err(|_| CodecError("f32 slice".into()))?;
+        let bytes: [u8; 4] = slice.try_into().map_err(|_| codec_err("f32 slice"))?;
         visitor.visit_f32(f32::from_le_bytes(bytes))
     }
 
     #[inline]
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let slice = self.read_slice(8)?;
-        let bytes: [u8; 8] = slice
-            .try_into()
-            .map_err(|_| CodecError("f64 slice".into()))?;
+        let bytes: [u8; 8] = slice.try_into().map_err(|_| codec_err("f64 slice"))?;
         visitor.visit_f64(f64::from_le_bytes(bytes))
     }
 
     #[inline]
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let code = u32::try_from(self.read_varint()?)
-            .map_err(|_| CodecError("PLF1 char out of range".to_string()))?;
+        let code =
+            u32::try_from(self.read_varint()?).map_err(|_| codec_err("PLF1 char out of range"))?;
         let ch = char::from_u32(code)
-            .ok_or_else(|| CodecError(format!("invalid PLF1 unicode scalar {code}")))?;
+            .ok_or_else(|| codec_err_u32("invalid PLF1 unicode scalar", code))?;
         visitor.visit_char(ch)
     }
 
@@ -2277,7 +2285,7 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
                 self.leave();
                 value
             }
-            other => Err(CodecError(format!("invalid PLF1 option tag {other}"))),
+            other => Err(codec_err_u8("invalid PLF1 option tag", other)),
         }
     }
 
@@ -2379,15 +2387,11 @@ impl<'de> de::Deserializer<'de> for &mut FastDeserializer<'de> {
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-        Err(CodecError(
-            "PLF1 does not support deserialize_identifier".to_string(),
-        ))
+        Err(codec_err("PLF1 does not support deserialize_identifier"))
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-        Err(CodecError(
-            "PLF1 does not support deserialize_ignored_any".to_string(),
-        ))
+        Err(codec_err("PLF1 does not support deserialize_ignored_any"))
     }
 }
 
@@ -2455,7 +2459,7 @@ impl<'de> EnumAccess<'de> for FastEnumAccess<'_, 'de> {
     #[inline]
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant)> {
         let index = u32::try_from(self.de.read_varint()?)
-            .map_err(|_| CodecError("PLF1 enum variant index out of range".to_string()))?;
+            .map_err(|_| codec_err("PLF1 enum variant index out of range"))?;
         let val = seed.deserialize(de::value::U32Deserializer::<CodecError>::new(index))?;
         Ok((val, self))
     }

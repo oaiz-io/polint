@@ -193,13 +193,16 @@ pub struct ReferenceFact {
 }
 
 /// Scope identifier used by semantic import / export rows.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ScopeId(pub u64);
 
 /// Semantic import row identifier.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SemanticImportId(pub u64);
 
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SemanticStatus {
     Resolved,
@@ -213,6 +216,7 @@ pub enum SemanticStatus {
     Unsupported,
 }
 
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SemanticImportKind {
     StaticNamed,
@@ -237,6 +241,7 @@ pub enum SemanticImportKind {
 }
 
 /// Setup-aware semantic import binding used by call-target resolution and module linking.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticImportFact {
     pub id: SemanticImportId,

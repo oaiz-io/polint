@@ -1,17 +1,24 @@
 // A thin rule host reads only the fact-view requirements here; the manifest
 // and inspect report are built by the engine.
-#![cfg_attr(not(feature = "engine"), allow(dead_code))]
 
+#[cfg(any(feature = "engine", test))]
 use crate::core::{
     Capabilities, CapabilitySupportStatus, CapabilitySupportView, Language, RuleMeta, RuleOptions,
 };
+#[cfg(any(feature = "engine", test))]
 use crate::diagnostics::{PolintToolInfo, Severity};
-use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "engine", test))]
+use serde::Deserialize;
+use serde::Serialize;
+#[cfg(any(feature = "engine", test))]
 use std::collections::BTreeMap;
 
+#[cfg(any(feature = "engine", test))]
 pub(crate) const RULE_MANIFEST_INTERNAL_SCHEMA: &str = "polint-rule-manifest-internal-1";
+#[cfg(any(feature = "engine", test))]
 pub(crate) const POLINT_RULE_INSPECT_JSON_SCHEMA_V1_URL: &str = "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-rule-inspect-v1.json";
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuleManifest {
     pub(crate) schema_version: String,
@@ -24,7 +31,8 @@ pub(crate) struct RuleManifest {
     pub(crate) sdk_version: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
 pub(crate) struct FactViewRequirement {
     pub(crate) view_type: String,
     pub(crate) canonical_path: String,
@@ -48,6 +56,7 @@ impl FactViewRequirement {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CapabilityRequirement {
     pub(crate) name: String,
@@ -55,6 +64,7 @@ pub(crate) struct CapabilityRequirement {
     pub(crate) status: String,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuleOptionsManifest {
     pub(crate) common_fields: Vec<OptionFieldManifest>,
@@ -62,12 +72,14 @@ pub(crate) struct RuleOptionsManifest {
     pub(crate) typed_schema: Option<String>,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OptionFieldManifest {
     pub(crate) name: String,
     pub(crate) configured: bool,
 }
 
+#[cfg(any(feature = "engine", test))]
 impl RuleManifest {
     pub(crate) fn from_parts(
         meta: RuleMeta,
@@ -114,6 +126,7 @@ impl RuleManifest {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 impl RuleOptionsManifest {
     fn from_options(options: Option<&RuleOptions>) -> Self {
         let common_fields = vec![
@@ -158,6 +171,7 @@ impl RuleOptionsManifest {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn option_field(name: &str, configured: bool) -> OptionFieldManifest {
     OptionFieldManifest {
         name: name.to_string(),
@@ -165,6 +179,7 @@ fn option_field(name: &str, configured: bool) -> OptionFieldManifest {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InspectRuleReport {
     pub(crate) version: u32,
@@ -173,6 +188,7 @@ pub(crate) struct InspectRuleReport {
     pub(crate) rules: Vec<RuleManifestWire>,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuleManifestWire {
     pub(crate) rule_id: String,
@@ -187,6 +203,7 @@ pub(crate) struct RuleManifestWire {
     pub(crate) capability_support: Vec<CapabilitySupportWire>,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FactViewRequirementWire {
     pub(crate) view_type: String,
@@ -195,6 +212,7 @@ pub(crate) struct FactViewRequirementWire {
     pub(crate) parameter_name: String,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CapabilityRequirementWire {
     pub(crate) name: String,
@@ -202,6 +220,7 @@ pub(crate) struct CapabilityRequirementWire {
     pub(crate) status: String,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuleOptionsManifestWire {
     pub(crate) common_fields: Vec<OptionFieldManifest>,
@@ -209,6 +228,7 @@ pub(crate) struct RuleOptionsManifestWire {
     pub(crate) typed_schema: Option<String>,
 }
 
+#[cfg(any(feature = "engine", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CapabilitySupportWire {
     pub(crate) capability: String,
@@ -220,6 +240,7 @@ pub(crate) struct CapabilitySupportWire {
     pub(crate) docs_path: Option<String>,
 }
 
+#[cfg(any(feature = "engine", test))]
 impl InspectRuleReport {
     pub(crate) fn new(
         tool_name: impl Into<String>,
@@ -248,6 +269,7 @@ impl InspectRuleReport {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 impl RuleManifestWire {
     pub(crate) fn from_manifest(
         manifest: RuleManifest,
@@ -314,6 +336,7 @@ impl RuleManifestWire {
     }
 }
 
+#[cfg(any(feature = "engine", test))]
 fn support_status_json(status: &CapabilitySupportStatus) -> &'static str {
     match status {
         CapabilitySupportStatus::Supported => "supported",

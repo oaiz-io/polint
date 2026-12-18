@@ -3,9 +3,9 @@
 //! These types are SourceFile-adjacent and owned here so frontends (`polint-go`,
 //! `polint-ts`) can write them without depending on the facade.
 
-use crate::internal_core::{
-    BranchId, Diagnostic, FileId, FunctionId, ImportId, Language, PackageId, Span,
-};
+#[cfg(feature = "engine")]
+use crate::internal_core::Diagnostic;
+use crate::internal_core::{BranchId, FileId, FunctionId, ImportId, Language, PackageId, Span};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,7 @@ pub struct FunctionFact {
 }
 
 /// Name used for the synthetic per-module function row inserted for TS/JS files.
+#[cfg(feature = "engine")]
 pub const TS_JS_MODULE_FUNCTION_NAME: &str = "<polint:module>";
 
 /// Structural classification of a Go type declaration or anonymous struct occurrence.
@@ -117,6 +118,7 @@ impl GoTypeDeclFact {
     }
 }
 
+#[cfg(feature = "engine")]
 pub fn is_synthetic_ts_js_module_function(function: &FunctionFact) -> bool {
     function.language.is_ts_family() && function.name == TS_JS_MODULE_FUNCTION_NAME
 }
@@ -234,6 +236,7 @@ pub struct JsxAttributeFact {
     pub span: Span,
 }
 
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedFileAnalysis {
     pub schema: String,
@@ -241,6 +244,7 @@ pub struct CachedFileAnalysis {
     pub facts: CachedFileFacts,
 }
 
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachedFileFacts {
     pub packages: Vec<PackageFact>,
