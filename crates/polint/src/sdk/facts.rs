@@ -80,6 +80,15 @@ impl<'a> SourceFiles<'a> {
         self.db.file(file)
     }
 
+    /// Returns the loaded source file for an exact repo-relative, `/`-normalized path.
+    ///
+    /// Uses binary search over already-sorted file tables (or a lazily built
+    /// ordered index when the database files are unsorted) without changing
+    /// [`Self::iter`] order.
+    pub fn by_path(&self, path: &str) -> Option<&'a SourceFile> {
+        self.db.file_by_path(path)
+    }
+
     /// Returns the language for a stable file ID.
     pub fn language(self, file: FileId) -> Option<Language> {
         self.get(file).map(|source| source.language)
@@ -1106,11 +1115,12 @@ impl<'a> ChangedFiles<'a> {
     /// `polint review` populates the changeset path-sorted (the git module sorts
     /// before injection), so iteration is deterministic in practice.
     pub fn iter(self) -> impl Iterator<Item = ChangedFileRef<'a>> {
+        let db = self.db;
         self.facts()
             .map(|facts| facts.files.as_slice())
             .unwrap_or(&[])
             .iter()
-            .map(|file| ChangedFileRef { file })
+            .map(move |file| ChangedFileRef { file, db })
     }
 
     /// Returns true when no files changed (always true under `polint check`).
@@ -1138,6 +1148,26 @@ impl<'a> ChangedFiles<'a> {
             .map(|file| file.new_line_ranges.as_slice())
             .unwrap_or(&[])
     }
+
+    /// Borrows the eligible new-side worktree source text captured for the
+    /// exact normalized repo-relative changed `path`.
+    ///
+    /// Equivalent to calling [`ChangedFileRef::source`] on the first matching
+    /// entry (matching [`Self::lines_for`] when duplicate paths exist). Returns
+    /// `None` when `path` is not in the changeset, was deleted, is absent from
+    /// the worktree, is a symlink (including in-repo symlinks) or non-regular
+    /// file, lies outside the run's discovery scope (the union of active rules'
+    /// `files` scopes and CLI target paths), is excluded or gitignored, has an
+    /// unsupported extension, was skipped by the file-size limit (with a
+    /// `polint/capability` load diagnostic), or when source text was omitted on
+    /// the wire (for example, an older engine). Unreadable or invalid-UTF-8
+    /// eligible files fail the run with a read error rather than returning
+    /// `None`. An existing eligible empty file returns `Some("")`. Performs no
+    /// filesystem I/O.
+    pub fn source(&self, path: &str) -> Option<&'a str> {
+        let file = self.db.changed_file_by_path(path)?;
+        ChangedFileRef { file, db: self.db }.source()
+    }
 }
 
 /// A single changed file in a `polint review` diff.
@@ -1146,6 +1176,7 @@ impl<'a> ChangedFiles<'a> {
 #[derive(Clone, Copy)]
 pub struct ChangedFileRef<'a> {
     file: &'a ChangedFile,
+    db: &'a AnalysisDb,
 }
 
 impl<'a> ChangedFileRef<'a> {
@@ -1162,6 +1193,26 @@ impl<'a> ChangedFileRef<'a> {
     /// The new-side changed line ranges (inclusive, 1-based); empty if deleted.
     pub fn lines(self) -> &'a [(u32, u32)] {
         &self.file.new_line_ranges
+    }
+
+    /// Borrows the eligible new-side worktree source text captured for this
+    /// changed file in the current run.
+    ///
+    /// Returns `None` for deleted files, paths absent from the worktree,
+    /// symlinks (including in-repo symlinks) or non-regular files, paths
+    /// outside the run's discovery scope (the union of active rules' `files`
+    /// scopes and CLI target paths), excluded or gitignored paths, unsupported
+    /// extensions, oversized files skipped with a `polint/capability` load
+    /// diagnostic, or runs where source text was omitted on the wire (such as
+    /// an older engine). Unreadable or invalid-UTF-8 eligible files fail the
+    /// run with a read error rather than returning `None`. Returns `Some("")`
+    /// for an existing eligible empty file. For renamed files this borrows the
+    /// new-side path's text. Performs no filesystem I/O.
+    pub fn source(&self) -> Option<&'a str> {
+        if self.is_deleted() {
+            return None;
+        }
+        self.db.source_text_by_path(&self.file.path)
     }
 
     /// Returns true when this file's path matches the glob pattern.
@@ -1276,6 +1327,66 @@ impl_fact_view!(Calls);
 impl_fact_view!(ControlFlow);
 impl_fact_view!(DataFlow);
 impl_fact_view!(TestSuiteMetrics, _db);
+
+/// Exact repo-relative path index over [`SourceFile`] rows shared by full and
+/// thin databases.
+///
+/// When `files` is already in non-decreasing `relative_path` order, lookups use
+/// a lower-bound binary search directly with zero heap allocation. Otherwise
+/// stores sorted row indices preserving exact first-match semantics without
+/// reordering `files`.
+#[derive(Debug, Clone)]
+pub(crate) enum SourceFilePathIndex {
+    Sorted,
+    Order(Box<[usize]>),
+}
+
+impl SourceFilePathIndex {
+    pub(crate) fn build(files: &[SourceFile]) -> Self {
+        if files
+            .windows(2)
+            .all(|pair| pair[0].relative_path <= pair[1].relative_path)
+        {
+            return Self::Sorted;
+        }
+        let mut indices: Vec<usize> = (0..files.len()).collect();
+        #[cfg(feature = "engine")]
+        indices.sort_by(|&left, &right| {
+            files[left]
+                .relative_path
+                .cmp(&files[right].relative_path)
+                .then_with(|| left.cmp(&right))
+        });
+        #[cfg(not(feature = "engine"))]
+        crate::internal_core::sort_by_dyn(&mut indices, |&left, &right| {
+            files[left]
+                .relative_path
+                .cmp(&files[right].relative_path)
+                .then_with(|| left.cmp(&right))
+        });
+        Self::Order(indices.into_boxed_slice())
+    }
+
+    pub(crate) fn find<'a>(&self, files: &'a [SourceFile], path: &str) -> Option<&'a SourceFile> {
+        if files.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Sorted => {
+                let pos = files.partition_point(|file| file.relative_path.as_str() < path);
+                files.get(pos).filter(|file| file.relative_path == path)
+            }
+            Self::Order(order) => {
+                let pos =
+                    order.partition_point(|&index| files[index].relative_path.as_str() < path);
+                order
+                    .get(pos)
+                    .and_then(|&index| files.get(index))
+                    .filter(|file| file.relative_path == path)
+            }
+        }
+    }
+}
 
 /// Minimum dense-table capacity used by bounded dense ID and adjacency indexes
 /// so small sparse IDs stay in a compact flat table while extreme outliers route
@@ -4077,5 +4188,173 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(matching, expected_matching);
         assert!(matching.len() > in_scope.len());
+    }
+
+    #[test]
+    fn source_files_by_path_preserves_order_and_handles_sorted_unsorted_and_duplicates() {
+        let mut sorted_db = AnalysisDb::new();
+        sorted_db.add_file(
+            PathBuf::from("a.go"),
+            "a.go".to_string(),
+            "package a\n".to_string(),
+        );
+        sorted_db.add_file(
+            PathBuf::from("b.go"),
+            "b.go".to_string(),
+            "package b1\n".to_string(),
+        );
+        sorted_db.add_file(
+            PathBuf::from("b.go"),
+            "b.go".to_string(),
+            "package b2\n".to_string(),
+        );
+        sorted_db.add_file(PathBuf::from("c.go"), "c.go".to_string(), String::new());
+        let sorted = SourceFiles::build(&sorted_db);
+        assert_eq!(
+            sorted.by_path("a.go").map(|file| file.source.as_ref()),
+            Some("package a\n")
+        );
+        assert_eq!(
+            sorted.by_path("b.go").map(|file| file.source.as_ref()),
+            Some("package b1\n")
+        );
+        assert_eq!(
+            sorted.by_path("c.go").map(|file| file.source.as_ref()),
+            Some("")
+        );
+        assert!(sorted.by_path("missing.go").is_none());
+
+        let mut unsorted_db = AnalysisDb::new();
+        unsorted_db.add_file(
+            PathBuf::from("z.ts"),
+            "z.ts".to_string(),
+            "export const z1 = 1;\n".to_string(),
+        );
+        unsorted_db.add_file(
+            PathBuf::from("a.ts"),
+            "a.ts".to_string(),
+            "export const a = 1;\n".to_string(),
+        );
+        unsorted_db.add_file(
+            PathBuf::from("z.ts"),
+            "z.ts".to_string(),
+            "export const z2 = 2;\n".to_string(),
+        );
+        let unsorted = SourceFiles::build(&unsorted_db);
+        let iter_order = unsorted
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(iter_order, vec!["z.ts", "a.ts", "z.ts"]);
+        assert_eq!(
+            unsorted.by_path("z.ts").map(|file| file.source.as_ref()),
+            Some("export const z1 = 1;\n")
+        );
+        assert_eq!(
+            unsorted.by_path("a.ts").map(|file| file.source.as_ref()),
+            Some("export const a = 1;\n")
+        );
+        assert!(unsorted.by_path("other.ts").is_none());
+    }
+
+    #[test]
+    fn changed_file_ref_is_copy_and_source_lookup_enforces_exact_availability() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ChangedFileRef<'_>>();
+
+        let mut db = AnalysisDb::new();
+        db.add_file(
+            PathBuf::from("src/added.go"),
+            "src/added.go".to_string(),
+            "package added\n".to_string(),
+        );
+        db.add_file(
+            PathBuf::from("src/deleted.go"),
+            "src/deleted.go".to_string(),
+            "package stale\n".to_string(),
+        );
+        db.add_file(
+            PathBuf::from("src/empty.go"),
+            "src/empty.go".to_string(),
+            String::new(),
+        );
+        db.add_file(
+            PathBuf::from("src/renamed_new.go"),
+            "src/renamed_new.go".to_string(),
+            "package renamed\n".to_string(),
+        );
+        db.add_file(
+            PathBuf::from("src/unchanged.go"),
+            "src/unchanged.go".to_string(),
+            "package unchanged\n".to_string(),
+        );
+
+        // Without a changeset (`polint check`), ChangedFiles is empty and source() is None.
+        let check_changes = ChangedFiles::build(&db);
+        assert!(check_changes.is_empty());
+        assert_eq!(check_changes.source("src/added.go"), None);
+
+        db.set_changeset(ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "db/migrations/0001.sql".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "src/added.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "src/deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: vec![],
+                },
+                ChangedFile {
+                    path: "src/empty.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![],
+                },
+                ChangedFile {
+                    path: "src/excluded.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 2)],
+                },
+                ChangedFile {
+                    path: "src/renamed_new.go".to_string(),
+                    status: ChangeStatus::Renamed,
+                    new_line_ranges: vec![(1, 1)],
+                },
+            ],
+        });
+
+        let changes = ChangedFiles::build(&db);
+        let refs: Vec<ChangedFileRef<'_>> = changes.iter().collect();
+        assert_eq!(refs.len(), 6);
+        let copied = refs[1];
+        let also_copied = copied;
+        assert_eq!(copied.source(), Some("package added\n"));
+        assert_eq!(also_copied.source(), Some("package added\n"));
+
+        for entry in &refs {
+            assert_eq!(entry.source(), changes.source(entry.path()));
+        }
+        assert_eq!(changes.source("db/migrations/0001.sql"), None);
+        assert_eq!(changes.source("src/added.go"), Some("package added\n"));
+        assert_eq!(changes.source("src/deleted.go"), None);
+        assert_eq!(changes.source("src/empty.go"), Some(""));
+        assert_eq!(changes.source("src/excluded.go"), None);
+        assert_eq!(
+            changes.source("src/renamed_new.go"),
+            Some("package renamed\n")
+        );
+        // Unchanged file in SourceFiles must NOT be returned by ChangedFiles::source().
+        assert_eq!(changes.source("src/unchanged.go"), None);
+        assert!(
+            SourceFiles::build(&db)
+                .by_path("src/unchanged.go")
+                .is_some()
+        );
     }
 }

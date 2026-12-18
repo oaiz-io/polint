@@ -58,6 +58,9 @@ thread_local! {
     static SOURCE_SUMMARY_PROJECTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INPUT_SNAPSHOT_BUILD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIFECYCLE_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_DISCOVERY_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHANGED_ONLY_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHANGED_ONLY_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -867,7 +870,7 @@ impl AnalysisKernel {
     }
 
     pub(crate) fn run(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, false, ValidationMode::Default)
+        Self::run_with(input, false, ValidationMode::Default, None)
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run
@@ -878,27 +881,43 @@ impl AnalysisKernel {
     /// [`AnalysisDb::defer_syntax_fact_metadata`]), and the go.syntax identity
     /// is the adapter's native digest rather than the canonical projection.
     pub(crate) fn run_for_rule_check(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::Default)
+        Self::run_with(input, true, ValidationMode::Default, None)
+    }
+
+    /// Runs the kernel for a `polint review` invocation.
+    ///
+    /// When `changed_only_changeset` is `Some` and the active plan, enabled
+    /// provider closure, path contexts, and store settings all prove that
+    /// loading only eligible non-deleted changed files is sufficient, the
+    /// source stage validates and reads only those paths without walking the
+    /// repository. Any broader request or ambiguity falls back to ordinary full
+    /// discovery.
+    pub(crate) fn run_for_review(
+        input: KernelInput<'_>,
+        changed_only_changeset: Option<&crate::core::ReviewChangeset>,
+    ) -> anyhow::Result<KernelOutput> {
+        Self::run_with(input, true, ValidationMode::Default, changed_only_changeset)
     }
 
     #[cfg(test)]
     fn run_for_rule_check_with_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::ForceEnabled)
+        Self::run_with(input, true, ValidationMode::ForceEnabled, None)
     }
 
     #[cfg(test)]
     fn run_for_rule_check_without_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::ForceDisabled)
+        Self::run_with(input, true, ValidationMode::ForceDisabled, None)
     }
 
     fn run_with(
         input: KernelInput<'_>,
         rule_check: bool,
         validation_mode: ValidationMode,
+        changed_only_changeset: Option<&crate::core::ReviewChangeset>,
     ) -> anyhow::Result<KernelOutput> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
@@ -944,11 +963,21 @@ impl AnalysisKernel {
         } else {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
+        let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
+            rule_check
+                && !input.cache.semantic_store_enabled()
+                && input.loaded.config.path_contexts.pairs.is_empty()
+                && !input.plan.requests_per_point_domain_facts()
+                && input.plan.is_exclusively_changed_files()
+                && enabled_providers.len() == 1
+                && enabled_providers.contains("polint.source")
+        });
         tracing::info!(
             target: "polint::kernel",
             demand_count = active_demand.len(),
             enabled_provider_count = enabled_providers.len(),
             shallow = shallow_enabled,
+            changed_only = eligible_changed_only_changeset.is_some(),
             syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
             "analysis kernel pipeline gate"
@@ -958,7 +987,38 @@ impl AnalysisKernel {
             && enabled_providers
                 .iter()
                 .any(|id| crate::analysis_plan::is_syntax_provider(id));
-        let load = || {
+        let load = || -> anyhow::Result<(AnalysisDb, Vec<Diagnostic>)> {
+            if let Some(changeset) = eligible_changed_only_changeset {
+                match crate::fs::load_changed_analysis_files_scoped_with_deferred_metadata(
+                    input.loaded,
+                    changeset,
+                    rule_scope.as_ref(),
+                    syntax_level_rule_check,
+                )? {
+                    crate::fs::ChangedOnlyLoadResult::Loaded {
+                        db,
+                        diagnostics,
+                        #[cfg(test)]
+                        stats,
+                    } => {
+                        #[cfg(test)]
+                        {
+                            CHANGED_ONLY_LOAD_CALLS.with(|count| count.set(count.get() + 1));
+                            CHANGED_ONLY_SOURCE_READS
+                                .with(|count| count.set(count.get() + stats.source_reads));
+                        }
+                        return Ok((*db, diagnostics));
+                    }
+                    crate::fs::ChangedOnlyLoadResult::FallbackToFullDiscovery => {
+                        tracing::debug!(
+                            target: "polint::kernel",
+                            "changed-only loader fell back to full repository discovery"
+                        );
+                    }
+                }
+            }
+            #[cfg(test)]
+            FULL_DISCOVERY_LOAD_CALLS.with(|count| count.set(count.get() + 1));
             crate::fs::load_analysis_files_scoped_with_deferred_metadata(
                 input.loaded,
                 rule_scope.as_ref(),
@@ -7201,7 +7261,7 @@ function setup() {
                     unavailable_capabilities: output.db.unavailable_capabilities().clone(),
                     timings_nanos: None,
                     go_semantic_route_budget_steps: None,
-                    has_source_text: selection.source_text,
+                    has_source_text: selection.source_plan(&output.db).has_source_text,
                 };
                 let mut bytes = Vec::new();
                 write_snapshot_to_writer(&mut bytes, &header, &output.db, selection)
@@ -7862,5 +7922,181 @@ function setup() {
                 .for_rule("local/packages-only")
                 .is_complete()
         );
+    }
+
+    #[test]
+    fn review_kernel_uses_changed_only_loader_only_when_plan_and_guards_allow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("src")).expect("src dir");
+        std::fs::write(temp.path().join("src/a.go"), "package a\n").expect("write a");
+        std::fs::write(temp.path().join("src/b.go"), "package b\n").expect("write b");
+        std::fs::write(temp.path().join("src/c.go"), "package c\n").expect("write c");
+
+        let loaded = load_config(temp.path()).expect("load config");
+        let cache = Cache::default_for_repo(temp.path(), false);
+
+        let changed_rule = crate::core::Rule::from_parts_with_fact_views(
+            || crate::core::RuleMeta {
+                id: "review/changed".to_string(),
+                description: "ChangedFiles only".to_string(),
+                severity: crate::diagnostics::Severity::Warn,
+                kind: crate::core::RuleKind::Review,
+            },
+            || crate::core::Capabilities::new().changeset(),
+            vec![crate::rule_manifest::FactViewRequirement::generated(
+                "ChangedFiles",
+                "polint::sdk::facts::ChangedFiles<'_>",
+                "changeset",
+                "changes",
+            )],
+            |_db, _ctx| Ok(()),
+        );
+        let source_rule = crate::core::Rule::from_parts_with_fact_views(
+            || crate::core::RuleMeta {
+                id: "review/source".to_string(),
+                description: "SourceFiles".to_string(),
+                severity: crate::diagnostics::Severity::Warn,
+                kind: crate::core::RuleKind::Review,
+            },
+            || crate::core::Capabilities::new().syntax(),
+            vec![crate::rule_manifest::FactViewRequirement::generated(
+                "SourceFiles",
+                "polint::sdk::facts::SourceFiles<'_>",
+                "syntax",
+                "files",
+            )],
+            |_db, _ctx| Ok(()),
+        );
+        let changed_plan =
+            AnalysisPlan::from_rules(std::slice::from_ref(&changed_rule), None, &BTreeMap::new());
+        let mixed_plan =
+            AnalysisPlan::from_rules(&[changed_rule, source_rule.clone()], None, &BTreeMap::new());
+        let source_plan = AnalysisPlan::from_rules(&[source_rule], None, &BTreeMap::new());
+
+        let snapshot_counts = || {
+            (
+                CHANGED_ONLY_LOAD_CALLS.with(std::cell::Cell::get),
+                FULL_DISCOVERY_LOAD_CALLS.with(std::cell::Cell::get),
+                CHANGED_ONLY_SOURCE_READS.with(std::cell::Cell::get),
+            )
+        };
+
+        // 1. Eligible ChangedFiles-only plan with empty diff: zero walk, zero source reads.
+        let empty_cs = crate::core::ReviewChangeset::default();
+        let before = snapshot_counts();
+        let out = AnalysisKernel::run_for_review(
+            KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "cfg",
+                rule_digest: "r1",
+                plan: &changed_plan,
+                parallel: false,
+            },
+            Some(&empty_cs),
+        )
+        .expect("changed-only empty diff");
+        let after = snapshot_counts();
+        assert_eq!(after.0 - before.0, 1);
+        assert_eq!(after.1 - before.1, 0);
+        assert_eq!(after.2 - before.2, 0);
+        assert!(out.db.files().is_empty());
+
+        // 2. Ineligible SourceFiles plan with empty diff MUST still run full discovery.
+        let before = snapshot_counts();
+        let out = AnalysisKernel::run_for_review(
+            KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "cfg",
+                rule_digest: "r2",
+                plan: &source_plan,
+                parallel: false,
+            },
+            Some(&empty_cs),
+        )
+        .expect("source-files empty diff");
+        let after = snapshot_counts();
+        assert_eq!(after.0 - before.0, 0);
+        assert_eq!(after.1 - before.1, 1);
+        assert_eq!(out.db.files().len(), 3);
+
+        // 3. Eligible ChangedFiles-only plan with 1 changed file reads only that 1 file.
+        let one_cs = crate::core::ReviewChangeset {
+            files: vec![crate::core::ChangedFile {
+                path: "src/b.go".to_string(),
+                status: crate::core::ChangeStatus::Modified,
+                new_line_ranges: vec![(1, 1)],
+            }],
+        };
+        let before = snapshot_counts();
+        let out = AnalysisKernel::run_for_review(
+            KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "cfg",
+                rule_digest: "r3",
+                plan: &changed_plan,
+                parallel: false,
+            },
+            Some(&one_cs),
+        )
+        .expect("changed-only one file");
+        let after = snapshot_counts();
+        assert_eq!(after.0 - before.0, 1);
+        assert_eq!(after.1 - before.1, 0);
+        assert_eq!(after.2 - before.2, 1);
+        assert_eq!(out.db.files().len(), 1);
+        assert_eq!(out.db.files()[0].relative_path, "src/b.go");
+
+        // 4. Mixed plan (ChangedFiles + SourceFiles) MUST run full discovery.
+        let before = snapshot_counts();
+        let out = AnalysisKernel::run_for_review(
+            KernelInput {
+                loaded: &loaded,
+                cache: &cache,
+                config_digest: "cfg",
+                rule_digest: "r4",
+                plan: &mixed_plan,
+                parallel: false,
+            },
+            Some(&one_cs),
+        )
+        .expect("mixed plan");
+        let after = snapshot_counts();
+        assert_eq!(after.0 - before.0, 0);
+        assert_eq!(after.1 - before.1, 1);
+        assert_eq!(out.db.files().len(), 3);
+
+        // 5. Configured `[path_contexts]` MUST fall back to full discovery.
+        let mut with_path_contexts = loaded;
+        with_path_contexts
+            .config
+            .path_contexts
+            .pairs
+            .push(crate::config::PathContextPair {
+                name: "pair".to_string(),
+                left_before_ctx: "src/".to_string(),
+                left_after_ctx: ".go".to_string(),
+                right_before_ctx: "src/".to_string(),
+                right_after_ctx: ".go".to_string(),
+            });
+        let before = snapshot_counts();
+        let out = AnalysisKernel::run_for_review(
+            KernelInput {
+                loaded: &with_path_contexts,
+                cache: &cache,
+                config_digest: "cfg",
+                rule_digest: "r5",
+                plan: &changed_plan,
+                parallel: false,
+            },
+            Some(&one_cs),
+        )
+        .expect("path contexts fallback");
+        let after = snapshot_counts();
+        assert_eq!(after.0 - before.0, 0);
+        assert_eq!(after.1 - before.1, 1);
+        assert_eq!(out.db.files().len(), 3);
     }
 }

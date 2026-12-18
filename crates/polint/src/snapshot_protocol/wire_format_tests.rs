@@ -1093,6 +1093,7 @@ mod sections {
     fn every_section() -> SnapshotFactSelection {
         SnapshotFactSelection {
             source_text: true,
+            changed_source_text: true,
             packages: true,
             functions: true,
             file_metrics: true,

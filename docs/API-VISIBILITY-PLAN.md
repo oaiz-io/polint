@@ -258,3 +258,20 @@ propagators beyond the built-in ones are data (`[[go_flow_*]]` tables in
 
 The `ALLOWED_PRELUDE` count moved `143 -> 152` for these additions. Go is
 answered today; TypeScript programs get no flows from `flows` yet.
+
+## Additive source lookup methods on existing views (no prelude change)
+
+Review and source rules need borrowed path lookup without scanning every loaded
+file or pulling the whole repository into a `ChangedFiles`-only review run.
+Three additive methods are exposed on already-public fact-view types without
+adding prelude names or altering existing signatures or traits (`ChangedFileRef`
+remains `Copy`):
+
+| Surface | Disposition | Required gates and notes |
+|---|---|---|
+| `ChangedFileRef::source(&self) -> Option<&'a str>` | stable | Borrows captured new-side worktree source text for eligible non-deleted changed entries (`Some("")` for empty files, `None` when deleted/absent/excluded/unsupported/unreadable/unavailable); zero SDK I/O. |
+| `ChangedFiles::source(&self, path: &str) -> Option<&'a str>` | stable | Exact normalized repo-relative changed path lookup, equivalent to `ChangedFileRef::source()`. |
+| `SourceFiles::by_path(&self, path: &str) -> Option<&'a SourceFile>` | stable | Exact normalized repo-relative path lookup over loaded source files (`O(log N)` binary search or lazy index) without altering `SourceFiles::iter()` order. |
+
+`ALLOWED_PRELUDE` stays unchanged at 152 entries. Documented in
+`docs/facts/changed-files.md` and `docs/facts/README.md`.

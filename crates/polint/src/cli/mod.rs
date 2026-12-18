@@ -3849,6 +3849,8 @@ struct HostRunOptions<'a> {
     reuse_request: Option<HostReuseRequest<'a>>,
     kind: &'a str,
     changed_files: Option<&'a Path>,
+    changeset: Option<&'a crate::core::ReviewChangeset>,
+    allow_changed_only_load: bool,
 }
 
 impl<'a> HostRunOptions<'a> {
@@ -3865,6 +3867,8 @@ impl<'a> HostRunOptions<'a> {
             reuse_request,
             kind: "check",
             changed_files: None,
+            changeset: None,
+            allow_changed_only_load: false,
         }
     }
 }
@@ -4582,6 +4586,12 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     let enabled = selected_rule_patterns(&config, check_args.profile.as_deref())?;
     let child_applies_ignores = check_args.ignore_comments && manifests.len() == 1;
     let need_run_summary = need_run_summary_for_check(&check_args);
+    let allow_changed_only_load = !args.no_diff_gate
+        && manifests.len() == 1
+        && !check_args.stat
+        && !check_args.shortstat
+        && !check_args.baseline
+        && config.config.path_contexts.pairs.is_empty();
     let (mut diagnostics, run_summary) =
         run_review_manifests_with(&root, &manifests, &changeset, |manifest, changeset_path| {
             let output = run_local_rule_host_kind(
@@ -4594,6 +4604,8 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
                     reuse_request: None,
                     kind: "review",
                     changed_files: Some(changeset_path),
+                    changeset: Some(&changeset),
+                    allow_changed_only_load,
                 },
             )?;
             Ok((output.diagnostics, output.run_summary))
@@ -5085,6 +5097,7 @@ fn run_leased_local_rule_host(
         &cache_layout,
         &host_args,
         options.args.timings,
+        options.allow_changed_only_load,
     )?;
     Ok(LocalRuleHostOutput {
         diagnostics,
@@ -5136,6 +5149,7 @@ fn execute_compiled_rule_host(
         cache_layout,
         host_args,
         options.args.timings,
+        options.allow_changed_only_load,
     )
     .map(|result| {
         result.map(|(diagnostics, run_summary)| LocalRuleHostOutput {
@@ -5556,10 +5570,12 @@ fn run_local_rule_host_binary(
     cache_layout: &CacheLayout,
     host_args: &[OsString],
     timings_explicit: bool,
+    allow_changed_only_load: bool,
 ) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
     let mut command = ProcessCommand::new(binary);
     command.current_dir(root).args(host_args);
     apply_local_rule_host_env(&mut command, cache_layout);
+    apply_review_changed_only_env(&mut command, allow_changed_only_load);
     let output = command.output().ok()?;
     if !output.status.success() {
         if embedded_host_rejected_timings(host_args, &output.stderr) {
@@ -5568,6 +5584,7 @@ fn run_local_rule_host_binary(
                 let mut retry = ProcessCommand::new(binary);
                 retry.current_dir(root).args(&fallback_args);
                 apply_local_rule_host_env(&mut retry, cache_layout);
+                apply_review_changed_only_env(&mut retry, allow_changed_only_load);
                 let retry_output = retry.output().ok()?;
                 if retry_output.status.success() {
                     return Some(local_rule_host_report(manifest, &retry_output));
@@ -5597,6 +5614,7 @@ fn run_local_rule_host_through_cargo(
     cache_layout: &CacheLayout,
     host_args: &[OsString],
     timings_explicit: bool,
+    allow_changed_only_load: bool,
 ) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
     let run_once = |args: &[OsString]| -> Result<std::process::Output> {
         let mut command = ProcessCommand::new(cargo);
@@ -5609,6 +5627,7 @@ fn run_local_rule_host_through_cargo(
         command.args(["--manifest-path", manifest_path_argument(manifest)?, "--"]);
         command.args(args);
         apply_local_rule_host_env(&mut command, cache_layout);
+        apply_review_changed_only_env(&mut command, allow_changed_only_load);
 
         command.output().with_context(|| {
             format!(
@@ -5628,6 +5647,14 @@ fn run_local_rule_host_through_cargo(
         return Err(unsupported_timings_host_error(manifest));
     }
     local_rule_host_report(manifest, &output)
+}
+
+fn apply_review_changed_only_env(command: &mut ProcessCommand, allow_changed_only_load: bool) {
+    if allow_changed_only_load {
+        command.env(crate::runner::REVIEW_ALLOW_CHANGED_ONLY_ENV, "1");
+    } else {
+        command.env_remove(crate::runner::REVIEW_ALLOW_CHANGED_ONLY_ENV);
+    }
 }
 
 fn unsupported_timings_host_error(manifest: &Path) -> anyhow::Error {
