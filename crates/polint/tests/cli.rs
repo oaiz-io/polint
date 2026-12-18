@@ -15721,3 +15721,609 @@ fn polint_test_real_thin_sdk_pack_builds_once_across_multiple_fixtures() {
     );
     assert!(lines[0].starts_with("build "), "{lines:?}");
 }
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn thin_sdk_stat_shortstat_ignores_baseline_and_formats_stay_consistent() {
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn run_traced(root: &Path, args: &[&str]) -> (String, String) {
+        let output = polint_cmd()
+            .current_dir(root)
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "polint::thin_host=debug,polint::fs=debug")
+            .args(args)
+            .output()
+            .expect("run polint");
+        assert!(
+            output.status.success(),
+            "polint {args:?} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            strip_ansi(&String::from_utf8_lossy(&output.stderr)),
+        )
+    }
+
+    fn assert_reused_once(stderr: &str, label: &str) {
+        assert!(
+            stderr.contains("reused=true"),
+            "{label}: expected thin-SDK host reuse (`reused=true`), got stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("reused=false"),
+            "{label}: unexpected fallback (`reused=false`), got stderr:\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("source discovery and load complete").count(),
+            1,
+            "{label}: expected exactly one source load on reuse path, got stderr:\n{stderr}"
+        );
+    }
+
+    fn assert_fallback_used(stderr: &str, label: &str) {
+        assert!(
+            stderr.contains("reused=false"),
+            "{label}: expected thin-SDK host fallback (`reused=false`), got stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("reused=true"),
+            "{label}: unexpected reuse (`reused=true`), got stderr:\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("source discovery and load complete").count(),
+            2,
+            "{label}: expected two source loads on fallback path, got stderr:\n{stderr}"
+        );
+    }
+
+    fn parse_pruned_dirs(stderr: &str) -> usize {
+        stderr
+            .lines()
+            .filter(|line| line.contains("source discovery and load complete"))
+            .filter_map(|line| {
+                let tail = line.split("pruned_dirs=").nth(1)?;
+                let digits = tail.split_whitespace().next()?;
+                digits.parse::<usize>().ok()
+            })
+            .sum()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_no_todo_rule_repo(root, false);
+
+    let polint_toml_path = root.join(".polint.toml");
+    let clean_toml = fs::read_to_string(&polint_toml_path).unwrap();
+
+    write_file(
+        &root.join("src/a.ts"),
+        "// polint-ignore-next-line local/no-todo-literals -- suppressed\nexport const a = \"TODO\";\nexport const b = \"TODO\";\n",
+    );
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"TODO\";\n");
+    write_file(
+        &root.join("unrelated/ignored_by_include.ts"),
+        "export const u = \"TODO\";\n",
+    );
+
+    // 1. Narrowed CLI path prunes outside `src/sub` and reports JSON diagnostics cleanly.
+    let (sub_json_raw, sub_json_stderr) = run_traced(
+        root,
+        &["check", "--format", "json", "--fail-on", "none", "src/sub"],
+    );
+    let sub_json: serde_json::Value = serde_json::from_str(&sub_json_raw).unwrap();
+    assert_eq!(
+        diagnostic_files(&sub_json, "local/no-todo-literals"),
+        vec!["src/sub/c.ts"]
+    );
+    assert!(
+        sub_json["summary"]["rules"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "JSON output must preserve summary.rules: {sub_json:#?}"
+    );
+    assert!(
+        parse_pruned_dirs(&sub_json_stderr) >= 1,
+        "narrowed CLI path should prune unrelated dirs:\n{sub_json_stderr}"
+    );
+
+    // 2. Real reuse path: matching single-rule scope takes `reused=true` with a single source load
+    // across `--stat`, `--shortstat` (ignores ON/OFF), scoped path, `ignores`, and `baseline`.
+    let (reused_stat_on, stderr) = run_traced(root, &["check", "--stat", "--fail-on", "none"]);
+    assert_reused_once(&stderr, "check --stat (ignores on)");
+    assert!(
+        reused_stat_on
+            .contains("Scanned 2 files; 2 diagnostics; 1 suppressed by 1 ignore directives"),
+        "unexpected --stat output with ignores on:\n{reused_stat_on}"
+    );
+    assert!(
+        reused_stat_on.contains("By language\n  ts: 2\n"),
+        "{reused_stat_on}"
+    );
+
+    let (reused_shortstat_off, stderr) = run_traced(
+        root,
+        &[
+            "check",
+            "--shortstat",
+            "--ignore-comments=false",
+            "--fail-on",
+            "none",
+        ],
+    );
+    assert_reused_once(&stderr, "check --shortstat (ignores off)");
+    assert!(
+        reused_shortstat_off
+            .contains("Scanned 2 files; 3 diagnostics; 0 suppressed by 0 ignore directives"),
+        "unexpected --shortstat output with ignores off:\n{reused_shortstat_off}"
+    );
+
+    let (reused_scoped_stat, stderr) =
+        run_traced(root, &["check", "--stat", "--fail-on", "none", "src/sub"]);
+    assert_reused_once(&stderr, "check --stat src/sub");
+    assert!(
+        reused_scoped_stat
+            .contains("Scanned 1 file; 1 diagnostics; 0 suppressed by 0 ignore directives"),
+        "unexpected scoped --stat output:\n{reused_scoped_stat}"
+    );
+
+    let (reused_ignores_json_raw, stderr) = run_traced(root, &["ignores", "--format", "json"]);
+    assert_reused_once(&stderr, "ignores --format json");
+    let reused_ignores_json: serde_json::Value =
+        serde_json::from_str(&reused_ignores_json_raw).unwrap();
+    assert_eq!(
+        reused_ignores_json["summary"]["directives"], 1,
+        "{reused_ignores_json:#?}"
+    );
+    assert_eq!(reused_ignores_json["summary"]["active"], 1);
+    assert_eq!(reused_ignores_json["summary"]["suppressed_diagnostics"], 1);
+
+    let (reused_ignores_stat, stderr) = run_traced(root, &["ignores", "--stat"]);
+    assert_reused_once(&stderr, "ignores --stat");
+
+    let (_, stderr) = run_traced(root, &["baseline", "create"]);
+    assert_reused_once(&stderr, "baseline create");
+    let reused_baseline_create_yaml =
+        fs::read_to_string(root.join(".polint/baseline.yaml")).unwrap();
+
+    let (reused_baseline_json_raw, _) = run_traced(
+        root,
+        &[
+            "check",
+            "--baseline",
+            "--new-only",
+            "--format",
+            "json",
+            "--fail-on",
+            "warn",
+            "src/sub",
+        ],
+    );
+    let reused_baseline_json: serde_json::Value =
+        serde_json::from_str(&reused_baseline_json_raw).unwrap();
+    assert_eq!(
+        reused_baseline_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "{reused_baseline_json:#?}"
+    );
+
+    // Human + `--timings`, AI-friendly, Github, and SARIF format checks.
+    let human_baseline = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--baseline",
+                "--new-only",
+                "--timings",
+                "--fail-on",
+                "warn",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        human_baseline.contains("  existing: 1\n"),
+        "scoped human baseline must retain RunSummary for out_of_scope/existing:\n{human_baseline}"
+    );
+    assert!(
+        human_baseline.contains("  out_of_scope: 1\n"),
+        "scoped human baseline must count out-of-scope entries:\n{human_baseline}"
+    );
+    assert!(
+        human_baseline.contains("local/no-todo-literals"),
+        "--timings in human mode must retain rule execution rows:\n{human_baseline}"
+    );
+
+    let ai_stdout = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--baseline",
+                "--new-only",
+                "--format",
+                "ai-friendly",
+                "--fail-on",
+                "warn",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(!ai_stdout.is_empty());
+    let latest_ai: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".polint/output/latest.json")).unwrap())
+            .unwrap();
+    assert!(
+        latest_ai["summary"]["rules"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "ai-friendly report must retain summary.rules: {latest_ai:#?}"
+    );
+
+    let github_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args([
+                "check",
+                "--format",
+                "github",
+                "--fail-on",
+                "none",
+                "src/sub",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(github_out.contains("file=src/sub/c.ts"), "{github_out}");
+
+    let sarif_out = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "sarif", "--fail-on", "none", "src/sub"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(sarif_out["runs"][0]["results"].as_array().unwrap().len(), 1);
+
+    // `baseline update` also reuses the thin-SDK host DB when scopes match.
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"DONE\";\n");
+    let (_, stderr) = run_traced(root, &["baseline", "update"]);
+    assert_reused_once(&stderr, "baseline update");
+    let reused_baseline_update_yaml =
+        fs::read_to_string(root.join(".polint/baseline.yaml")).unwrap();
+    assert_ne!(reused_baseline_update_yaml, reused_baseline_create_yaml);
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"TODO\";\n");
+
+    // 3. Reuse-vs-fallback parity: add an unregistered rule scoped to a non-existent
+    // directory so `kernel_scope != expected_scope` forces fallback over the exact
+    // same on-disk file population, and verify identical output across every command.
+    let mut noop_mismatch_toml = clean_toml.clone();
+    noop_mismatch_toml.push_str(
+        r#"
+[[rules.config]]
+id = "local/other-unregistered-noop"
+severity = "warn"
+files = ["nonexistent_scope/**/*.ts"]
+"#,
+    );
+    fs::write(&polint_toml_path, &noop_mismatch_toml).unwrap();
+
+    let (fallback_stat_on, stderr) = run_traced(root, &["check", "--stat", "--fail-on", "none"]);
+    assert_fallback_used(&stderr, "fallback check --stat");
+    assert_eq!(fallback_stat_on, reused_stat_on);
+
+    let (fallback_shortstat_off, stderr) = run_traced(
+        root,
+        &[
+            "check",
+            "--shortstat",
+            "--ignore-comments=false",
+            "--fail-on",
+            "none",
+        ],
+    );
+    assert_fallback_used(&stderr, "fallback check --shortstat (ignores off)");
+    assert_eq!(fallback_shortstat_off, reused_shortstat_off);
+
+    let (fallback_scoped_stat, stderr) =
+        run_traced(root, &["check", "--stat", "--fail-on", "none", "src/sub"]);
+    assert_fallback_used(&stderr, "fallback check --stat src/sub");
+    assert_eq!(fallback_scoped_stat, reused_scoped_stat);
+
+    let (fallback_ignores_json_raw, stderr) = run_traced(root, &["ignores", "--format", "json"]);
+    assert_fallback_used(&stderr, "fallback ignores --format json");
+    let fallback_ignores_json: serde_json::Value =
+        serde_json::from_str(&fallback_ignores_json_raw).unwrap();
+    assert_eq!(fallback_ignores_json, reused_ignores_json);
+
+    let (fallback_ignores_stat, stderr) = run_traced(root, &["ignores", "--stat"]);
+    assert_fallback_used(&stderr, "fallback ignores --stat");
+    assert_eq!(fallback_ignores_stat, reused_ignores_stat);
+
+    let (_, stderr) = run_traced(root, &["baseline", "create", "--force"]);
+    assert_fallback_used(&stderr, "fallback baseline create");
+    let fallback_baseline_create_yaml =
+        fs::read_to_string(root.join(".polint/baseline.yaml")).unwrap();
+    assert_eq!(fallback_baseline_create_yaml, reused_baseline_create_yaml);
+
+    let (fallback_baseline_json_raw, _) = run_traced(
+        root,
+        &[
+            "check",
+            "--baseline",
+            "--new-only",
+            "--format",
+            "json",
+            "--fail-on",
+            "warn",
+            "src/sub",
+        ],
+    );
+    let fallback_baseline_json: serde_json::Value =
+        serde_json::from_str(&fallback_baseline_json_raw).unwrap();
+    assert_eq!(
+        fallback_baseline_json["diagnostics"],
+        reused_baseline_json["diagnostics"]
+    );
+    assert_eq!(
+        fallback_baseline_json["baseline"],
+        reused_baseline_json["baseline"]
+    );
+
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"DONE\";\n");
+    let (_, stderr) = run_traced(root, &["baseline", "update"]);
+    assert_fallback_used(&stderr, "fallback baseline update");
+    let fallback_baseline_update_yaml =
+        fs::read_to_string(root.join(".polint/baseline.yaml")).unwrap();
+    assert_eq!(fallback_baseline_update_yaml, reused_baseline_update_yaml);
+    write_file(&root.join("src/sub/c.ts"), "export const c = \"TODO\";\n");
+
+    // 4. Genuine scope-mismatch fallback preserves extra configured files on `--only-rule`.
+    let mut extra_scope_toml = clean_toml.replace(
+        "include = [\"src/**\"]",
+        "include = [\"src/**\", \"extra/**\"]",
+    );
+    extra_scope_toml.push_str(
+        r#"
+[[rules.config]]
+id = "local/other-unregistered-rule"
+severity = "warn"
+files = ["extra/**/*.ts"]
+"#,
+    );
+    fs::write(&polint_toml_path, extra_scope_toml).unwrap();
+    write_file(&root.join("extra/d.ts"), "export const d = \"DONE\";\n");
+
+    let (only_rule_stat, stderr) = run_traced(
+        root,
+        &[
+            "check",
+            "--stat",
+            "--only-rule",
+            "local/no-todo-literals",
+            "--fail-on",
+            "none",
+        ],
+    );
+    assert_fallback_used(&stderr, "check --stat --only-rule genuine mismatch");
+    assert!(
+        only_rule_stat
+            .contains("Scanned 3 files; 2 diagnostics; 1 suppressed by 1 ignore directives"),
+        "scope-mismatch fallback must preserve full configured counts:\n{only_rule_stat}"
+    );
+
+    // 5. Rule-scope pruning runs identically with cache ON (`rayon::join`) and `--no-cache`,
+    // and skips unreadable entries inside pruned unrelated subtrees.
+    let wide_include_toml = clean_toml.replace("include = [\"src/**\"]", "include = [\"**/*\"]");
+    fs::write(&polint_toml_path, wide_include_toml).unwrap();
+    write_file(
+        &root.join("unrelated/dir_a/x.ts"),
+        "export const x = \"TODO\";\n",
+    );
+    write_file(
+        &root.join("unrelated/dir_b/y.ts"),
+        "export const y = \"TODO\";\n",
+    );
+
+    #[cfg(unix)]
+    struct RestorePermissions(PathBuf);
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    #[cfg(unix)]
+    let _restricted_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        let restricted = root.join("unrelated/restricted");
+        write_file(
+            &restricted.join("secret.ts"),
+            "export const s = \"TODO\";\n",
+        );
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+        RestorePermissions(restricted)
+    };
+
+    let (cached_json_raw, cached_stderr) =
+        run_traced(root, &["check", "--format", "json", "--fail-on", "none"]);
+    let (nocache_json_raw, nocache_stderr) = run_traced(
+        root,
+        &[
+            "check",
+            "--no-cache",
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ],
+    );
+    assert!(
+        parse_pruned_dirs(&cached_stderr) >= 1,
+        "cache-enabled rule-scoped check must prune unrelated dirs:\n{cached_stderr}"
+    );
+    assert!(
+        parse_pruned_dirs(&nocache_stderr) >= 1,
+        "--no-cache rule-scoped check must prune unrelated dirs:\n{nocache_stderr}"
+    );
+    let cached_json: serde_json::Value = serde_json::from_str(&cached_json_raw).unwrap();
+    let nocache_json: serde_json::Value = serde_json::from_str(&nocache_json_raw).unwrap();
+    assert_eq!(cached_json["diagnostics"], nocache_json["diagnostics"]);
+    assert_eq!(
+        diagnostic_files(&cached_json, "local/no-todo-literals"),
+        vec!["src/a.ts", "src/sub/c.ts"]
+    );
+}
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn multi_host_stat_and_ignores_apply_across_combined_host_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules-a", ".polint/rules-b"]
+
+[[rules.config]]
+id = "local/rule-a"
+severity = "warn"
+files = ["src/**/*.ts"]
+
+[[rules.config]]
+id = "local/rule-b"
+severity = "warn"
+files = ["src/**/*.ts"]
+"#,
+    );
+
+    for (dir, pkg_name, rule_id, needle) in [
+        (".polint/rules-a", "polint-rules-a", "local/rule-a", "ALPHA"),
+        (".polint/rules-b", "polint-rules-b", "local/rule-b", "BETA"),
+    ] {
+        write_file(
+            &root.join(format!("{dir}/Cargo.toml")),
+            &format!(
+                r#"[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}", default-features = false, features = ["sdk"] }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(
+            &root.join(format!("{dir}/src/main.rs")),
+            &format!(
+                r#"use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "{rule_id}",
+    description = "Disallow marker {needle}.",
+    severity = "warn"
+)]
+fn check_marker(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {{
+    let rule_id = ctx.rule_id().to_string();
+    for literal in literals.iter() {{
+        let file = ctx.file_path(literal.file);
+        if file_in_scope(ctx.options(), &file) && literal.value.contains("{needle}") {{
+            ctx.report(Diagnostic::warning(
+                rule_id.clone(),
+                file,
+                literal.span.diagnostic_range(),
+                "Found {needle} marker.",
+            ));
+        }}
+    }}
+    Ok(())
+}}
+
+fn main() -> ExitCode {{
+    polint::runner::run_cli(vec![check_marker()])
+}}
+"#
+            ),
+        );
+    }
+
+    write_file(
+        &root.join("src/app.ts"),
+        "// polint-ignore-next-line local/rule-b -- suppressed across second host\nexport const b = \"BETA\";\nexport const a = \"ALPHA\";\n",
+    );
+
+    let json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "local/rule-a").len(),
+        1,
+        "{json:#?}"
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "local/rule-b").len(),
+        0,
+        "{json:#?}"
+    );
+    assert_eq!(
+        diagnostics_for_rule(&json, "polint/unused-ignore").len(),
+        0,
+        "multi-host ignore must see second host diagnostics: {json:#?}"
+    );
+
+    let stat_out = stdout_string(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--stat", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        stat_out.contains("Scanned 1 file; 1 diagnostics; 1 suppressed by 1 ignore directives"),
+        "multi-host --stat mismatch:\n{stat_out}"
+    );
+}

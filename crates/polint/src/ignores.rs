@@ -1,8 +1,13 @@
 use crate::config::IgnoreConfig;
 use crate::core::{AnalysisDb, SourceFile, rule_id_matches};
 use crate::diagnostics::{Diagnostic, TextRange};
+use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const PARALLEL_IGNORE_MIN_FILES: usize = 16;
+const SELECTOR_BUCKET_INDEX_THRESHOLD: usize = 8;
+const RANGE_LEAF_SIZE: usize = 8;
 
 pub(crate) const POLINT_IGNORES_JSON_SCHEMA_V1_URL: &str =
     "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-ignores-v1.json";
@@ -142,6 +147,7 @@ struct IgnoreDirective {
 }
 
 impl IgnoreDirective {
+    #[cfg(test)]
     fn suppresses(&self, diagnostic: &Diagnostic) -> bool {
         if self.problem.is_some() || !self.kind.is_suppressing() {
             return false;
@@ -149,11 +155,7 @@ impl IgnoreDirective {
         if diagnostic.file != self.file || !is_policy_diagnostic(&diagnostic.rule_id) {
             return false;
         }
-        if !self
-            .selectors
-            .iter()
-            .any(|selector| rule_id_matches(selector, &diagnostic.rule_id))
-        {
+        if !self.matches_rule(&diagnostic.rule_id) {
             return false;
         }
         match self.target {
@@ -166,6 +168,12 @@ impl IgnoreDirective {
             }
             None => false,
         }
+    }
+
+    fn matches_rule(&self, rule_id: &str) -> bool {
+        self.selectors
+            .iter()
+            .any(|selector| selector_matches_rule(selector, rule_id))
     }
 
     fn status(&self) -> Option<&'static str> {
@@ -185,20 +193,336 @@ impl IgnoreDirective {
     }
 }
 
-struct RawDirective {
-    file: String,
-    line: u32,
-    column: u32,
-    kind: IgnoreKind,
-    selectors: Vec<String>,
-    reason: Option<String>,
-    problem: Option<String>,
+fn selector_matches_rule(selector: &str, rule_id: &str) -> bool {
+    if selector == "*" {
+        return true;
+    }
+    if let Some(prefix) = selector.strip_suffix("/*") {
+        return rule_id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    }
+    selector == rule_id
 }
 
-struct CommentSpan {
+struct CommentSpan<'a> {
     line: u32,
     column: u32,
-    text: String,
+    text: &'a str,
+}
+
+enum SelectorBucket<'a> {
+    Small(Vec<usize>),
+    Indexed {
+        exact: HashMap<&'a str, usize>,
+        wildcards: Vec<usize>,
+        first_match_all: Option<usize>,
+    },
+}
+
+impl<'a> Default for SelectorBucket<'a> {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<'a> SelectorBucket<'a> {
+    fn push(&mut self, directive_idx: usize, directives: &'a [IgnoreDirective]) {
+        match self {
+            Self::Small(indices) => {
+                indices.push(directive_idx);
+                if indices.len() > SELECTOR_BUCKET_INDEX_THRESHOLD {
+                    let existing = std::mem::take(indices);
+                    let mut promoted = Self::Indexed {
+                        exact: HashMap::with_capacity(existing.len()),
+                        wildcards: Vec::new(),
+                        first_match_all: None,
+                    };
+                    for idx in existing {
+                        promoted.push(idx, directives);
+                    }
+                    *self = promoted;
+                }
+            }
+            Self::Indexed {
+                exact,
+                wildcards,
+                first_match_all,
+            } => {
+                if first_match_all.is_some() {
+                    return;
+                }
+                let mut pushed_wildcard = false;
+                for selector in &directives[directive_idx].selectors {
+                    if selector == "*" {
+                        *first_match_all = Some(directive_idx);
+                        return;
+                    }
+                    if selector.ends_with("/*") {
+                        if !pushed_wildcard {
+                            wildcards.push(directive_idx);
+                            pushed_wildcard = true;
+                        }
+                    } else {
+                        exact.entry(selector.as_str()).or_insert(directive_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn first_match(
+        &self,
+        directives: &[IgnoreDirective],
+        rule_id: &str,
+        limit: Option<usize>,
+    ) -> Option<usize> {
+        match self {
+            Self::Small(indices) => {
+                for &idx in indices {
+                    if limit.is_some_and(|lim| idx >= lim) {
+                        break;
+                    }
+                    if directives[idx].matches_rule(rule_id) {
+                        return Some(idx);
+                    }
+                }
+                None
+            }
+            Self::Indexed {
+                exact,
+                wildcards,
+                first_match_all,
+            } => {
+                let mut best = (*first_match_all).filter(|&idx| limit.is_none_or(|lim| idx < lim));
+                if let Some(&exact_idx) = exact.get(rule_id)
+                    && limit.is_none_or(|lim| exact_idx < lim)
+                    && best.is_none_or(|b| exact_idx < b)
+                {
+                    best = Some(exact_idx);
+                }
+                let cutoff = match (best, limit) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                for &idx in wildcards {
+                    if cutoff.is_some_and(|lim| idx >= lim) {
+                        break;
+                    }
+                    if directives[idx].matches_rule(rule_id) {
+                        return Some(idx);
+                    }
+                }
+                best
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RangeEntry {
+    start: u32,
+    end: u32,
+    directive_idx: usize,
+}
+
+#[derive(Default)]
+struct RangeIndex {
+    entries: Vec<RangeEntry>,
+    tree_max_end: Vec<u32>,
+}
+
+impl RangeIndex {
+    fn build(&mut self) {
+        if self.entries.len() <= RANGE_LEAF_SIZE {
+            return;
+        }
+        debug_assert!(
+            self.entries
+                .windows(2)
+                .all(|pair| pair[0].start <= pair[1].start
+                    && pair[0].directive_idx < pair[1].directive_idx)
+        );
+        self.tree_max_end.resize(self.entries.len() * 4, 0);
+        build_range_tree(
+            &self.entries,
+            &mut self.tree_max_end,
+            0,
+            0,
+            self.entries.len(),
+        );
+    }
+
+    fn first_match(
+        &self,
+        directives: &[IgnoreDirective],
+        line: u32,
+        rule_id: &str,
+        limit: Option<usize>,
+    ) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.entries.len() <= RANGE_LEAF_SIZE {
+            for entry in &self.entries {
+                if entry.start > line || limit.is_some_and(|lim| entry.directive_idx >= lim) {
+                    break;
+                }
+                if line <= entry.end && directives[entry.directive_idx].matches_rule(rule_id) {
+                    return Some(entry.directive_idx);
+                }
+            }
+            return None;
+        }
+
+        let mut stack = [(0usize, 0usize, 0usize); 64];
+        let mut top = 1usize;
+        stack[0] = (0, 0, self.entries.len());
+        while top > 0 {
+            top -= 1;
+            let (node, lo, hi) = stack[top];
+            if self.entries[lo].start > line
+                || self.tree_max_end[node] < line
+                || limit.is_some_and(|lim| self.entries[lo].directive_idx >= lim)
+            {
+                continue;
+            }
+            if hi - lo <= RANGE_LEAF_SIZE {
+                for entry in &self.entries[lo..hi] {
+                    if entry.start > line || limit.is_some_and(|lim| entry.directive_idx >= lim) {
+                        break;
+                    }
+                    if line <= entry.end && directives[entry.directive_idx].matches_rule(rule_id) {
+                        // Left-to-right DFS visits leaves in strictly ascending
+                        // `directive_idx` order, so the first match is minimal.
+                        return Some(entry.directive_idx);
+                    }
+                }
+                continue;
+            }
+            let mid = lo + (hi - lo) / 2;
+            stack[top] = (node * 2 + 2, mid, hi);
+            top += 1;
+            stack[top] = (node * 2 + 1, lo, mid);
+            top += 1;
+        }
+        None
+    }
+}
+
+fn build_range_tree(
+    entries: &[RangeEntry],
+    tree_max_end: &mut [u32],
+    node: usize,
+    lo: usize,
+    hi: usize,
+) -> u32 {
+    let max_end = if hi - lo <= RANGE_LEAF_SIZE {
+        entries[lo..hi]
+            .iter()
+            .map(|entry| entry.end)
+            .max()
+            .unwrap_or(0)
+    } else {
+        let mid = lo + (hi - lo) / 2;
+        let left_max = build_range_tree(entries, tree_max_end, node * 2 + 1, lo, mid);
+        let right_max = build_range_tree(entries, tree_max_end, node * 2 + 2, mid, hi);
+        left_max.max(right_max)
+    };
+    tree_max_end[node] = max_end;
+    max_end
+}
+
+#[derive(Default)]
+struct FileDirectiveIndex<'a> {
+    file_scope: SelectorBucket<'a>,
+    by_line: HashMap<u32, SelectorBucket<'a>>,
+    ranges: RangeIndex,
+}
+
+impl<'a> FileDirectiveIndex<'a> {
+    fn first_match(
+        &self,
+        directives: &[IgnoreDirective],
+        line: u32,
+        rule_id: &str,
+    ) -> Option<usize> {
+        let mut best = self.file_scope.first_match(directives, rule_id, None);
+        if let Some(line_bucket) = self.by_line.get(&line)
+            && let Some(idx) = line_bucket.first_match(directives, rule_id, best)
+        {
+            best = Some(idx);
+        }
+        if let Some(idx) = self.ranges.first_match(directives, line, rule_id, best) {
+            best = Some(idx);
+        }
+        best
+    }
+}
+
+struct DirectiveIndex<'a> {
+    by_file: HashMap<&'a str, FileDirectiveIndex<'a>>,
+}
+
+impl<'a> DirectiveIndex<'a> {
+    fn build(directives: &'a [IgnoreDirective]) -> Self {
+        let mut by_file: HashMap<&'a str, FileDirectiveIndex<'a>> = HashMap::new();
+        for (idx, directive) in directives.iter().enumerate() {
+            if directive.problem.is_some() || !directive.kind.is_suppressing() {
+                continue;
+            }
+            let Some(target) = &directive.target else {
+                continue;
+            };
+            match *target {
+                IgnoreTarget::File => {
+                    by_file
+                        .entry(directive.file.as_str())
+                        .or_default()
+                        .file_scope
+                        .push(idx, directives);
+                }
+                IgnoreTarget::Line(line) => {
+                    by_file
+                        .entry(directive.file.as_str())
+                        .or_default()
+                        .by_line
+                        .entry(line)
+                        .or_default()
+                        .push(idx, directives);
+                }
+                IgnoreTarget::Range { start, end } if start <= end => {
+                    by_file
+                        .entry(directive.file.as_str())
+                        .or_default()
+                        .ranges
+                        .entries
+                        .push(RangeEntry {
+                            start,
+                            end,
+                            directive_idx: idx,
+                        });
+                }
+                IgnoreTarget::Range { .. } => {}
+            }
+        }
+        for file_index in by_file.values_mut() {
+            file_index.ranges.build();
+        }
+        Self { by_file }
+    }
+
+    fn first_suppressing_directive(
+        &self,
+        directives: &[IgnoreDirective],
+        diagnostic: &Diagnostic,
+    ) -> Option<usize> {
+        if !is_policy_diagnostic(&diagnostic.rule_id) {
+            return None;
+        }
+        let file_index = self.by_file.get(diagnostic.file.as_str())?;
+        file_index.first_match(directives, diagnostic.range.start_line, &diagnostic.rule_id)
+    }
 }
 
 pub(crate) fn apply_ignores(
@@ -206,31 +530,81 @@ pub(crate) fn apply_ignores(
     diagnostics: Vec<Diagnostic>,
     config: &IgnoreConfig,
 ) -> IgnoreApplication {
-    let mut directives = collect_directives(db, config);
-    let diagnostics = crate::diagnostics::dedupe_diagnostics(diagnostics);
-    let mut kept = Vec::new();
+    apply_ignores_with_jobs(db, diagnostics, config, crate::jobs::resolved_job_count())
+}
 
-    'diagnostics: for diagnostic in diagnostics {
-        for directive in &mut directives {
-            if directive.suppresses(&diagnostic) {
-                directive.suppressed.push(IgnoredDiagnostic {
-                    rule_id: diagnostic.rule_id.clone(),
-                    fingerprint: diagnostic.stable_fingerprint.clone(),
-                    file: diagnostic.file.clone(),
-                    range: diagnostic.range,
-                });
-                continue 'diagnostics;
+/// Applies ignore directives and emits ignore health diagnostics without
+/// materializing the full [`IgnoreReport`] when the caller discards it.
+pub(crate) fn apply_ignores_diagnostics(
+    db: &AnalysisDb,
+    diagnostics: Vec<Diagnostic>,
+    config: &IgnoreConfig,
+) -> Vec<Diagnostic> {
+    let (kept, _) = apply_ignores_core(
+        db,
+        diagnostics,
+        config,
+        crate::jobs::resolved_job_count(),
+        false,
+    );
+    kept
+}
+
+fn apply_ignores_with_jobs(
+    db: &AnalysisDb,
+    diagnostics: Vec<Diagnostic>,
+    config: &IgnoreConfig,
+    jobs: usize,
+) -> IgnoreApplication {
+    let (diagnostics, report) = apply_ignores_core(db, diagnostics, config, jobs, true);
+    IgnoreApplication {
+        diagnostics,
+        report: report.unwrap_or_else(|| build_report(&[])),
+    }
+}
+
+fn apply_ignores_core(
+    db: &AnalysisDb,
+    diagnostics: Vec<Diagnostic>,
+    config: &IgnoreConfig,
+    jobs: usize,
+    include_report: bool,
+) -> (Vec<Diagnostic>, Option<IgnoreReport>) {
+    let mut directives = collect_directives_with_jobs(db, config, jobs);
+    let diagnostics = crate::diagnostics::dedupe_diagnostics(diagnostics);
+    if directives.is_empty() {
+        let report = include_report.then(|| build_report(&directives));
+        return (diagnostics, report);
+    }
+
+    let mut suppressed_matches: Vec<(usize, IgnoredDiagnostic)> = Vec::new();
+    let mut kept = Vec::with_capacity(diagnostics.len());
+    {
+        let index = DirectiveIndex::build(&directives);
+        for diagnostic in diagnostics {
+            if let Some(directive_idx) = index.first_suppressing_directive(&directives, &diagnostic)
+            {
+                suppressed_matches.push((
+                    directive_idx,
+                    IgnoredDiagnostic {
+                        rule_id: diagnostic.rule_id,
+                        fingerprint: diagnostic.stable_fingerprint,
+                        file: diagnostic.file,
+                        range: diagnostic.range,
+                    },
+                ));
+            } else {
+                kept.push(diagnostic);
             }
         }
-        kept.push(diagnostic);
+    }
+    for (directive_idx, suppressed) in suppressed_matches {
+        directives[directive_idx].suppressed.push(suppressed);
     }
 
     kept.extend(ignore_health_diagnostics(&directives));
-    let report = build_report(&directives);
-    IgnoreApplication {
-        diagnostics: kept,
-        report,
-    }
+    let report = include_report.then(|| build_report(&directives));
+    (kept, report)
 }
 
 pub(crate) fn filter_report(report: &IgnoreReport, filters: &[String]) -> IgnoreReport {
@@ -359,11 +733,37 @@ fn format_stat_tables(report: &IgnoreReport) -> String {
     out
 }
 
+#[cfg(test)]
 fn collect_directives(db: &AnalysisDb, config: &IgnoreConfig) -> Vec<IgnoreDirective> {
-    let mut directives = Vec::new();
-    for file in db.files() {
-        directives.extend(collect_file_directives(file, config));
-    }
+    collect_directives_with_jobs(db, config, crate::jobs::resolved_job_count())
+}
+
+fn collect_directives_with_jobs(
+    db: &AnalysisDb,
+    config: &IgnoreConfig,
+    jobs: usize,
+) -> Vec<IgnoreDirective> {
+    let files = db.files();
+    let mut directives = if jobs <= 1 || files.len() < PARALLEL_IGNORE_MIN_FILES {
+        let mut out = Vec::new();
+        for file in files {
+            out.extend(collect_file_directives(file, config));
+        }
+        out
+    } else {
+        // Indexed parallel collection preserves each file's slot in `db.files()`
+        // so merging and stable-sorting match serial order deterministically.
+        let per_file: Vec<Vec<IgnoreDirective>> = files
+            .par_iter()
+            .map(|file| collect_file_directives(file, config))
+            .collect();
+        let total: usize = per_file.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for bucket in per_file {
+            out.extend(bucket);
+        }
+        out
+    };
     directives.sort_by(|a, b| {
         (a.file.as_str(), a.line, a.column).cmp(&(b.file.as_str(), b.line, b.column))
     });
@@ -377,49 +777,15 @@ fn collect_file_directives(file: &SourceFile, config: &IgnoreConfig) -> Vec<Igno
     }
     let mut cached_first_code_line: Option<Option<u32>> = None;
     let mut directives = Vec::new();
-    for comment in scan_comments(&file.source) {
-        for raw in parse_comment_directives(file, &comment) {
-            let mut directive = IgnoreDirective {
-                file: raw.file,
-                line: raw.line,
-                column: raw.column,
-                kind: raw.kind,
-                selectors: raw.selectors,
-                reason: raw.reason,
-                target: None,
-                problem: raw.problem,
-                missing_reason: false,
-                suppressed: Vec::new(),
-            };
-            if directive.problem.is_none()
-                && config.require_reason
-                && directive.kind.is_suppressing()
-                && directive.reason.is_none()
-            {
-                directive.missing_reason = true;
-            }
-            if directive.problem.is_none() {
-                directive.target = match directive.kind {
-                    IgnoreKind::Line => Some(IgnoreTarget::Line(directive.line)),
-                    IgnoreKind::NextLine => Some(IgnoreTarget::Line(directive.line + 1)),
-                    IgnoreKind::File => {
-                        let first_code = *cached_first_code_line
-                            .get_or_insert_with(|| first_code_line(&file.source));
-                        if first_code.map(|line| directive.line < line).unwrap_or(true) {
-                            Some(IgnoreTarget::File)
-                        } else {
-                            directive.problem = Some(
-                                "file ignores must appear before the first code line".to_string(),
-                            );
-                            None
-                        }
-                    }
-                    IgnoreKind::Start | IgnoreKind::End => None,
-                };
-            }
-            directives.push(directive);
-        }
-    }
+    for_each_comment(&file.source, |comment| {
+        parse_comment_directives(
+            file,
+            comment,
+            config,
+            &mut cached_first_code_line,
+            &mut directives,
+        );
+    });
     directives
 }
 
@@ -429,13 +795,19 @@ fn pair_block_directives(directives: &mut [IgnoreDirective]) {
         if directives[idx].problem.is_some() {
             continue;
         }
-        let key = (
-            directives[idx].file.clone(),
-            directives[idx].selectors.clone(),
-        );
         match directives[idx].kind {
-            IgnoreKind::Start => stack.entry(key).or_default().push(idx),
+            IgnoreKind::Start => {
+                let key = (
+                    directives[idx].file.clone(),
+                    directives[idx].selectors.clone(),
+                );
+                stack.entry(key).or_default().push(idx);
+            }
             IgnoreKind::End => {
+                let key = (
+                    directives[idx].file.clone(),
+                    directives[idx].selectors.clone(),
+                );
                 if let Some(start_idx) = stack.get_mut(&key).and_then(Vec::pop) {
                     let start_line = directives[start_idx].line + 1;
                     let end_line = directives[idx].line.saturating_sub(1);
@@ -462,8 +834,13 @@ fn pair_block_directives(directives: &mut [IgnoreDirective]) {
     }
 }
 
-fn parse_comment_directives(file: &SourceFile, comment: &CommentSpan) -> Vec<RawDirective> {
-    let mut directives = Vec::new();
+fn parse_comment_directives(
+    file: &SourceFile,
+    comment: CommentSpan<'_>,
+    config: &IgnoreConfig,
+    cached_first_code_line: &mut Option<Option<u32>>,
+    directives: &mut Vec<IgnoreDirective>,
+) {
     for (line_offset, line_text) in comment.text.lines().enumerate() {
         let mut search_start = 0usize;
         while let Some(relative_pos) = line_text[search_start..].find(DIRECTIVE_PREFIX) {
@@ -499,17 +876,43 @@ fn parse_comment_directives(file: &SourceFile, comment: &CommentSpan) -> Vec<Raw
             } else {
                 prefix_start as u32 + 1
             };
-            directives.push(parse_directive_tail(
+            let mut directive = parse_directive_tail(
                 file.relative_path.clone(),
                 directive_line,
                 directive_col,
                 kind,
                 after_kind,
-            ));
+            );
+            if directive.problem.is_none()
+                && config.require_reason
+                && directive.kind.is_suppressing()
+                && directive.reason.is_none()
+            {
+                directive.missing_reason = true;
+            }
+            if directive.problem.is_none() {
+                directive.target = match directive.kind {
+                    IgnoreKind::Line => Some(IgnoreTarget::Line(directive.line)),
+                    IgnoreKind::NextLine => Some(IgnoreTarget::Line(directive.line + 1)),
+                    IgnoreKind::File => {
+                        let first_code = *cached_first_code_line
+                            .get_or_insert_with(|| first_code_line(&file.source));
+                        if first_code.map(|line| directive.line < line).unwrap_or(true) {
+                            Some(IgnoreTarget::File)
+                        } else {
+                            directive.problem = Some(
+                                "file ignores must appear before the first code line".to_string(),
+                            );
+                            None
+                        }
+                    }
+                    IgnoreKind::Start | IgnoreKind::End => None,
+                };
+            }
+            directives.push(directive);
             search_start = suffix_start;
         }
     }
-    directives
 }
 
 fn parse_kind_prefix(suffix: &str) -> Option<(IgnoreKind, usize)> {
@@ -529,7 +932,7 @@ fn parse_directive_tail(
     column: u32,
     kind: IgnoreKind,
     tail: &str,
-) -> RawDirective {
+) -> IgnoreDirective {
     let tail = tail.trim();
     let (selector_part, reason) = match tail.split_once("--") {
         Some((selectors, reason)) => {
@@ -541,33 +944,34 @@ fn parse_directive_tail(
         }
         None => (tail, None),
     };
-    let selectors = selector_part
+    let mut selectors = selector_part
         .split(',')
         .map(str::trim)
         .filter(|selector| !selector.is_empty())
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-    let mut selectors = selectors;
     selectors.sort();
     selectors.dedup();
     let problem = selectors.is_empty().then(|| {
         "ignore directives must name at least one rule selector, for example local/no-todo"
             .to_string()
     });
-    RawDirective {
+    IgnoreDirective {
         file,
         line,
         column,
         kind,
         selectors,
         reason,
+        target: None,
         problem,
+        missing_reason: false,
+        suppressed: Vec::new(),
     }
 }
 
-fn scan_comments(source: &str) -> Vec<CommentSpan> {
+fn for_each_comment<'a>(source: &'a str, mut on_comment: impl FnMut(CommentSpan<'a>)) {
     let bytes = source.as_bytes();
-    let mut comments = Vec::new();
     let mut i = 0usize;
     let mut line = 1u32;
     let mut col = 1u32;
@@ -582,11 +986,14 @@ fn scan_comments(source: &str) -> Vec<CommentSpan> {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     advance_char(source, &mut i, &mut line, &mut col);
                 }
-                comments.push(CommentSpan {
-                    line: start_line,
-                    column: start_col,
-                    text: source[text_start..i].to_string(),
-                });
+                let text = &source[text_start..i];
+                if text.contains(DIRECTIVE_PREFIX) {
+                    on_comment(CommentSpan {
+                        line: start_line,
+                        column: start_col,
+                        text,
+                    });
+                }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 let start_line = line;
@@ -602,11 +1009,14 @@ fn scan_comments(source: &str) -> Vec<CommentSpan> {
                     i += 2;
                     col += 2;
                 }
-                comments.push(CommentSpan {
-                    line: start_line,
-                    column: start_col,
-                    text: source[text_start..text_end].to_string(),
-                });
+                let text = &source[text_start..text_end];
+                if text.contains(DIRECTIVE_PREFIX) {
+                    on_comment(CommentSpan {
+                        line: start_line,
+                        column: start_col,
+                        text,
+                    });
+                }
             }
             b'"' | b'\'' => {
                 let quote = bytes[i];
@@ -616,7 +1026,6 @@ fn scan_comments(source: &str) -> Vec<CommentSpan> {
             _ => advance_char(source, &mut i, &mut line, &mut col),
         }
     }
-    comments
 }
 
 fn first_code_line(source: &str) -> Option<u32> {
@@ -681,14 +1090,20 @@ fn skip_backtick_string(source: &str, i: &mut usize, line: &mut u32, col: &mut u
 }
 
 fn advance_char(source: &str, i: &mut usize, line: &mut u32, col: &mut u32) {
+    let byte = source.as_bytes()[*i];
+    if byte < 0x80 {
+        *i += 1;
+        if byte == b'\n' {
+            *line += 1;
+            *col = 1;
+        } else {
+            *col += 1;
+        }
+        return;
+    }
     let ch = source[*i..].chars().next().unwrap_or('\0');
     *i += ch.len_utf8();
-    if ch == '\n' {
-        *line += 1;
-        *col = 1;
-    } else {
-        *col += 1;
-    }
+    *col += 1;
 }
 
 fn ignore_health_diagnostics(directives: &[IgnoreDirective]) -> Vec<Diagnostic> {
@@ -1191,5 +1606,194 @@ const x = "TODO";
             value["$id"].as_str().unwrap(),
             POLINT_IGNORES_JSON_SCHEMA_V1_URL
         );
+    }
+
+    fn apply_ignores_reference(
+        db: &AnalysisDb,
+        diagnostics: Vec<Diagnostic>,
+        config: &IgnoreConfig,
+    ) -> IgnoreApplication {
+        let mut directives = collect_directives_with_jobs(db, config, 1);
+        let diagnostics = crate::diagnostics::dedupe_diagnostics(diagnostics);
+        let mut kept = Vec::new();
+        'diagnostics: for diagnostic in diagnostics {
+            for directive in &mut directives {
+                if directive.suppresses(&diagnostic) {
+                    directive.suppressed.push(IgnoredDiagnostic {
+                        rule_id: diagnostic.rule_id.clone(),
+                        fingerprint: diagnostic.stable_fingerprint.clone(),
+                        file: diagnostic.file.clone(),
+                        range: diagnostic.range,
+                    });
+                    continue 'diagnostics;
+                }
+            }
+            kept.push(diagnostic);
+        }
+        kept.extend(ignore_health_diagnostics(&directives));
+        let report = build_report(&directives);
+        IgnoreApplication {
+            diagnostics: kept,
+            report,
+        }
+    }
+
+    fn assert_ignore_applications_identical(
+        actual: &IgnoreApplication,
+        expected: &IgnoreApplication,
+    ) {
+        assert_eq!(
+            serde_json::to_string(&actual.diagnostics).unwrap(),
+            serde_json::to_string(&expected.diagnostics).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&actual.report).unwrap(),
+            serde_json::to_string(&expected.report).unwrap()
+        );
+    }
+
+    #[test]
+    fn dense_single_file_and_overlapping_ranges_match_reference_matcher() {
+        let mut source = String::new();
+        let mut diagnostics = Vec::new();
+        let mut line = 1u32;
+
+        // Top-of-file directives: > 8 to exercise `SelectorBucket::Indexed`,
+        // mixing exact selectors and wildcards.
+        for idx in 0..12 {
+            source.push_str(&format!(
+                "// polint-ignore-file local/file-rule-{idx:02} -- file level\n"
+            ));
+            line += 1;
+        }
+        source.push_str("// polint-ignore-file team/* -- team wildcard\n");
+        line += 1;
+
+        // Outer long-lived range wrapping many small inner ranges + nested/overlapping blocks.
+        source.push_str("// polint-ignore-start local/outer-only -- outer range\n");
+        line += 1;
+        source.push_str("// polint-ignore-start local/shared -- first shared block\n");
+        line += 1;
+
+        for block in 0..120u32 {
+            let rule = format!("local/r-{}", block % 17);
+            source.push_str(&format!("// polint-ignore-start {rule} -- block {block}\n"));
+            line += 1;
+            // Line directive inside the block that competes with the block for first-match wins.
+            source.push_str(&format!(
+                "// polint-ignore-next-line {rule}, local/shared -- line override test\n"
+            ));
+            line += 1;
+            source.push_str("const item = 'TODO';\n");
+            diagnostics.push(diagnostic(&rule, "src/dense.ts", line));
+            diagnostics.push(diagnostic("local/shared", "src/dense.ts", line));
+            diagnostics.push(diagnostic("local/outer-only", "src/dense.ts", line));
+            diagnostics.push(diagnostic("team/alpha", "src/dense.ts", line));
+            diagnostics.push(diagnostic("local/unmatched", "src/dense.ts", line));
+            diagnostics.push(diagnostic("parser/ts", "src/dense.ts", line));
+            line += 1;
+
+            // Inline ignore on same line.
+            source.push_str(&format!(
+                "const inlineVal = 1; // polint-ignore-line local/inline-{block} -- inline\n"
+            ));
+            diagnostics.push(diagnostic(
+                &format!("local/inline-{block}"),
+                "src/dense.ts",
+                line,
+            ));
+            line += 1;
+
+            source.push_str(&format!("// polint-ignore-end {rule}\n"));
+            line += 1;
+
+            // Unpaired/malformed and unused directives mixed in.
+            if block % 30 == 0 {
+                source.push_str("// polint-ignore-next-line local/unused-rule -- unused\n");
+                line += 1;
+                source.push_str("const clean = 0;\n");
+                line += 1;
+            }
+            if block == 50 {
+                source.push_str("// polint-ignore-end local/shared\n");
+                line += 1;
+            }
+        }
+        source.push_str("// polint-ignore-end local/outer-only\n");
+        let _ = line;
+
+        let db = db_with_source("src/dense.ts", &source);
+        let config = IgnoreConfig {
+            require_reason: true,
+        };
+        let reference = apply_ignores_reference(&db, diagnostics.clone(), &config);
+        let indexed_1 = apply_ignores_with_jobs(&db, diagnostics.clone(), &config, 1);
+        let indexed_4 = apply_ignores_with_jobs(&db, diagnostics, &config, 4);
+
+        assert_ignore_applications_identical(&indexed_1, &reference);
+        assert_ignore_applications_identical(&indexed_4, &reference);
+        assert!(indexed_1.report.summary.suppressed_diagnostics > 400);
+        assert!(indexed_1.report.summary.unused > 0);
+    }
+
+    #[test]
+    fn unicode_comments_and_block_directives_preserve_exact_columns_and_matching() {
+        let source = "\
+/* héllo 🌍\n  polint-ignore-file local/file-u -- utf8 block header */\n\
+const greeting = \"café // polint-ignore-next-line local/fake\";\n\
+const 日本語 = 1; // café polint-ignore-line local/unicode-inline -- non-ascii prefix\n\
+// 日本語\n\
+/* 🦀 polint-ignore-next-line local/unicode-next -- rustacean */\n\
+const target = 2;\n";
+
+        let db = db_with_source("src/café/unicode.ts", source);
+        let diagnostics = vec![
+            diagnostic("local/file-u", "src/café/unicode.ts", 4),
+            diagnostic("local/unicode-inline", "src/café/unicode.ts", 4),
+            diagnostic("local/unicode-next", "src/café/unicode.ts", 7),
+            diagnostic("local/fake", "src/café/unicode.ts", 4),
+        ];
+
+        let config = IgnoreConfig::default();
+        let reference = apply_ignores_reference(&db, diagnostics.clone(), &config);
+        let indexed = apply_ignores_with_jobs(&db, diagnostics, &config, 4);
+
+        assert_ignore_applications_identical(&indexed, &reference);
+        assert_eq!(indexed.report.summary.suppressed_diagnostics, 3);
+        assert_eq!(indexed.diagnostics.len(), 1);
+        assert_eq!(indexed.diagnostics[0].rule_id, "local/fake");
+    }
+
+    #[test]
+    fn parallel_ignore_collection_matches_serial_across_many_files() {
+        let mut db = AnalysisDb::new();
+        let mut diagnostics = Vec::new();
+        for idx in 0..48usize {
+            let path = format!("src/mod_{:02}/file_{:02}.ts", idx % 6, idx);
+            let source = if idx % 3 == 0 {
+                format!(
+                    "// polint-ignore-next-line local/rule-{}\nconst a = 1;\n// polint-ignore-start local/block\nconst b = 2;\n// polint-ignore-end local/block\n/* regular comment without directive */\n",
+                    idx % 5
+                )
+            } else if idx % 3 == 1 {
+                "// regular comment only\nconst ok = true;\n".to_string()
+            } else {
+                "// polint-ignore-next-line\n// polint-ignore-start local/unclosed -- missing end\nconst c = 3;\n".to_string()
+            };
+            db.add_file(path.clone().into(), path.clone(), source);
+            diagnostics.push(diagnostic(&format!("local/rule-{}", idx % 5), &path, 2));
+            diagnostics.push(diagnostic("local/block", &path, 4));
+            diagnostics.push(diagnostic("polint/capability", &path, 2));
+        }
+
+        let config = IgnoreConfig {
+            require_reason: true,
+        };
+        let reference = apply_ignores_reference(&db, diagnostics.clone(), &config);
+        let serial = apply_ignores_with_jobs(&db, diagnostics.clone(), &config, 1);
+        let parallel = apply_ignores_with_jobs(&db, diagnostics, &config, 4);
+
+        assert_ignore_applications_identical(&serial, &reference);
+        assert_ignore_applications_identical(&parallel, &reference);
     }
 }

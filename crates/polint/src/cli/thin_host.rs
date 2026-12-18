@@ -25,8 +25,8 @@ use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
 use crate::cache::CacheLayout;
 use crate::cache::rule_timings::{read_rule_timings, write_rule_timings};
 use crate::core::{AnalysisDb, RuleKind};
-use crate::diagnostics::{Diagnostic, RunSummary, apply_report_filters};
-use crate::ignores::apply_ignores;
+use crate::diagnostics::{RunSummary, apply_report_filters};
+use crate::ignores::{apply_ignores, apply_ignores_diagnostics};
 use crate::rule_manifest::{InspectRuleReport, RuleManifest, RuleManifestWire};
 use crate::snapshot_protocol::{
     ChildMessage, EngineQueryRequest, EngineQueryResponse, HOST_INFO_MAGIC, HostExecutionMode,
@@ -35,7 +35,10 @@ use crate::snapshot_protocol::{
     write_snapshot_to_writer,
 };
 
-use super::{CheckArgs, apply_local_rule_host_env, forward_rule_host_stderr, rules_host_error};
+use super::{
+    HostReuseData, HostReuseMode, HostRunOptions, LocalRuleHostOutput, apply_local_rule_host_env,
+    backfill_diagnostic_files, file_counts_from_db, forward_rule_host_stderr, rules_host_error,
+};
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -102,19 +105,15 @@ pub(super) fn probe_thin_sdk_host(
 
 /// Runs analysis in-process inside the prebuilt `polint` engine and executes
 /// the compiled thin-SDK rule host against the resulting snapshot.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_thin_sdk_rule_host(
     root: &Path,
     manifest: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
     host_info: &HostInfo,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    kind: &str,
-    changed_files: Option<&Path>,
+    run: HostRunOptions<'_>,
     cargo_env: Option<&[(OsString, OsString)]>,
-) -> Result<(Vec<Diagnostic>, RunSummary)> {
+) -> Result<LocalRuleHostOutput> {
     crate::golden_cost::run_with_optional_cost(|| {
         run_thin_sdk_rule_host_inner(
             root,
@@ -122,33 +121,31 @@ pub(super) fn run_thin_sdk_rule_host(
             binary,
             cache_layout,
             host_info,
-            args,
-            apply_ignore_comments,
-            kind,
-            changed_files,
+            run,
             cargo_env,
         )
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_thin_sdk_rule_host_inner(
     root: &Path,
     manifest: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
     host_info: &HostInfo,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    kind: &str,
-    changed_files: Option<&Path>,
+    run: HostRunOptions<'_>,
     cargo_env: Option<&[(OsString, OsString)]>,
-) -> Result<(Vec<Diagnostic>, RunSummary)> {
+) -> Result<LocalRuleHostOutput> {
+    debug_assert!(
+        !(run.apply_ignore_comments && run.reuse_request.is_some()),
+        "thin-SDK host callers must not request both child ignore application and host reuse"
+    );
+    let args = run.args;
     let loaded = crate::runner::load_config_for_check(root, &args.paths)?;
     let cache = crate::cache::Cache::default_for_repo(root, !args.no_cache);
     let config_digest = crate::cache::keys::config_hash(&loaded);
     let enabled = crate::runner::selected_rule_patterns(&loaded, args.profile.as_deref())?;
-    let wanted_kind = match kind {
+    let wanted_kind = match run.kind {
         "check" => RuleKind::Check,
         "review" => RuleKind::Review,
         other => bail!("unsupported rule host kind `{other}`"),
@@ -176,6 +173,7 @@ fn run_thin_sdk_rule_host_inner(
     let mut diagnostics = plan_inputs.diagnostics();
     diagnostics.extend(plan.diagnostics());
 
+    let kernel_scope = AnalysisKernel::rule_discovery_scope(&plan).map(|scope| scope.pattern_set());
     let mut output = AnalysisKernel::run_for_rule_check(KernelInput {
         loaded: &loaded,
         cache: &cache,
@@ -186,7 +184,7 @@ fn run_thin_sdk_rule_host_inner(
     })?;
     diagnostics.extend(std::mem::take(&mut output.diagnostics));
 
-    if let Some(path) = changed_files {
+    if let Some(path) = run.changed_files {
         let changeset = crate::runner::read_changeset(path)?;
         output.db.set_changeset(changeset);
     }
@@ -251,32 +249,87 @@ fn run_thin_sdk_rule_host_inner(
     write_rule_timings(&cache, &config_digest, &rule_digest, &recorded_timings);
 
     diagnostics.extend(wire_response.diagnostics);
-    let file_paths = output
-        .db
-        .files()
-        .iter()
-        .map(|file| file.relative_path.as_str())
-        .collect::<Vec<_>>();
-    let run_summary = RunSummary {
-        rules: plan.rule_execution_rows(
-            &options,
-            &file_paths,
-            &diagnostics,
-            &wire_response.observed_events,
-            &recorded_timings,
-        ),
-        providers: crate::analysis_kernel::provider_outcome_rows(
-            &output.run_report.provider_outcomes,
-            &output.run_report.provider_telemetry,
-        ),
-        budgets: RunSummary::budget_rows(&diagnostics),
+    let run_summary = if run.need_run_summary {
+        let file_paths = output
+            .db
+            .files()
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        RunSummary {
+            rules: plan.rule_execution_rows(
+                &options,
+                &file_paths,
+                &diagnostics,
+                &wire_response.observed_events,
+                &recorded_timings,
+            ),
+            providers: crate::analysis_kernel::provider_outcome_rows(
+                &output.run_report.provider_outcomes,
+                &output.run_report.provider_telemetry,
+            ),
+            budgets: RunSummary::budget_rows(&diagnostics),
+        }
+    } else {
+        RunSummary::default()
     };
-    if apply_ignore_comments {
-        diagnostics = apply_ignores(&output.db, diagnostics, &loaded.config.ignores).diagnostics;
-    }
-    diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
 
-    Ok((diagnostics, run_summary))
+    let reuse = if let Some(request) = run.reuse_request
+        && kernel_scope.as_ref() == request.expected_scope
+    {
+        // Match the outer CLI sequence identically: filter host diagnostics,
+        // backfill any diagnostic files missing from the analyzed DB, compute
+        // language counts and/or apply ignore comments on the exact same
+        // population, then apply report filters.
+        diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
+        backfill_diagnostic_files(&mut output.db, &diagnostics, root);
+        let data = match request.mode {
+            HostReuseMode::FileCountsOnly => {
+                HostReuseData::FileCountsOnly(file_counts_from_db(&output.db))
+            }
+            HostReuseMode::ApplyIgnoresOnly => {
+                diagnostics =
+                    apply_ignores_diagnostics(&output.db, diagnostics, &loaded.config.ignores);
+                HostReuseData::IgnoresApplied
+            }
+            HostReuseMode::IgnoreReportOnly => {
+                let applied = apply_ignores(&output.db, diagnostics, &loaded.config.ignores);
+                diagnostics = applied.diagnostics;
+                HostReuseData::IgnoreReport(applied.report)
+            }
+            HostReuseMode::FileCountsAndIgnoreReport => {
+                let file_counts = file_counts_from_db(&output.db);
+                let applied = apply_ignores(&output.db, diagnostics, &loaded.config.ignores);
+                diagnostics = applied.diagnostics;
+                HostReuseData::FileCountsAndIgnoreReport {
+                    file_counts,
+                    ignore_report: applied.report,
+                }
+            }
+        };
+        diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
+        Some(data)
+    } else {
+        if run.apply_ignore_comments {
+            diagnostics =
+                apply_ignores_diagnostics(&output.db, diagnostics, &loaded.config.ignores);
+        }
+        diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
+        None
+    };
+    if run.reuse_request.is_some() {
+        tracing::debug!(
+            target: "polint::thin_host",
+            reused = reuse.is_some(),
+            "thin-SDK host reuse decision"
+        );
+    }
+
+    Ok(LocalRuleHostOutput {
+        diagnostics,
+        run_summary,
+        reuse,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

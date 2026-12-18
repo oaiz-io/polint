@@ -886,11 +886,8 @@ impl AnalysisKernel {
     ) -> anyhow::Result<KernelOutput> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
-        let rule_scope = if run_cross_file_analysis {
-            None
-        } else {
-            Self::rule_scope_globset(input.plan)
-        };
+        let rule_scope =
+            Self::rule_discovery_scope_with_cross_file(input.plan, run_cross_file_analysis);
         let mut enabled_providers = providers_enabled_by_demand(&active_demand);
         if !rule_check {
             enabled_providers.extend(providers_enabled_for_empty_plan());
@@ -1142,11 +1139,27 @@ impl AnalysisKernel {
         meta
     }
 
-    /// Union of every enabled rule's `files` scope, as a glob set, or `None` when the
-    /// set cannot safely narrow discovery — i.e. there are no rules, or some rule has
-    /// an empty `files` scope (which matches every file). Returning `None` falls back
-    /// to full workspace discovery.
-    fn rule_scope_globset(plan: &AnalysisPlan) -> Option<globset::GlobSet> {
+    /// Union of every enabled rule's `files` scope as a [`crate::config::DiscoveryScope`],
+    /// or `None` when the set cannot safely narrow discovery — i.e. cross-file analysis
+    /// is active, there are no rules, or some rule has an empty `files` scope (which
+    /// matches every file). Returning `None` falls back to full workspace discovery.
+    pub(crate) fn rule_discovery_scope(
+        plan: &AnalysisPlan,
+    ) -> Option<crate::config::DiscoveryScope> {
+        let run_cross_file_analysis = plan
+            .active_demand()
+            .iter()
+            .any(|demand| demand.is_cross_file());
+        Self::rule_discovery_scope_with_cross_file(plan, run_cross_file_analysis)
+    }
+
+    fn rule_discovery_scope_with_cross_file(
+        plan: &AnalysisPlan,
+        run_cross_file_analysis: bool,
+    ) -> Option<crate::config::DiscoveryScope> {
+        if run_cross_file_analysis {
+            return None;
+        }
         let rules = plan.rules();
         if rules.is_empty() {
             return None;
@@ -1158,7 +1171,7 @@ impl AnalysisKernel {
             }
             patterns.extend(rule.files.iter().cloned());
         }
-        crate::config::build_glob_set(&patterns).ok()
+        crate::config::DiscoveryScope::from_patterns(patterns).ok()
     }
 
     fn provider_manifest(provider_id: &str) -> &'static ProviderManifest {
