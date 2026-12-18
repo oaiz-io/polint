@@ -5313,6 +5313,18 @@ run("open")"#
 }
 
 #[test]
+fn computed_array_reads_omit_members_of_an_unrelated_object() {
+    let source = r#"function guard(x){} function visit(x){} function other(x){}
+function run(a,k){
+    if(!Array.isArray(a))a=[visit]
+    const token=7;guard(token);const f=a[k]
+    f(token)
+}
+run({unrelated:other},0);run([visit],0)"#;
+    check_callback_arguments(source, &[(5, &["visit Covered", "visit flow"])]);
+}
+
+#[test]
 fn descriptor_getter_arguments_require_a_possible_read() {
     for key in ["[k]", "0"] {
         for (read, expected) in [

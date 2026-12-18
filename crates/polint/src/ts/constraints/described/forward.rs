@@ -270,6 +270,11 @@ impl Solve<'_> {
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
         let root = token;
+        // A variable can hold both an array and a plain object. Only
+        // follow ordinary members from the array and its own copy and
+        // prototype chains. A separate object is not a source of fields
+        // for the array merely because it reached the same variable.
+        let array = self.has_array_elements(root);
         let mut pending = vec![(token, true)];
         let mut seen = HashSet::new();
         while let Some((token, inherited)) = pending.pop() {
@@ -277,9 +282,11 @@ impl Solve<'_> {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
-                if !numeric || token != root {
-                    results.push(source);
+            if array {
+                for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
+                    if !numeric || token != root {
+                        results.push(source);
+                    }
                 }
             }
             descriptors.extend(maps.get(&token).into_iter().flatten());
