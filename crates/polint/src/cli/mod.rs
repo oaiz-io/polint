@@ -4836,7 +4836,7 @@ fn gate_to_changeset(
     diagnostics
         .into_iter()
         .filter(|diagnostic| {
-            let Some(file) = lookup.find(changeset, &diagnostic.file) else {
+            let Some(file) = lookup.find(&diagnostic.file) else {
                 return false;
             };
             if whole_file {

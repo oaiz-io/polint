@@ -16360,19 +16360,20 @@ fn indexed_graph_and_scope(
         .map(|file| file.relative_path.as_str())
         .collect();
 
-    for file in files.iter() {
-        let path = file.relative_path.as_str();
-        assert_eq!(ctx.path_in_scope(path), file_in_scope(ctx.options(), path));
-        assert_eq!(ctx.file_in_scope(file.id), file_in_scope(ctx.options(), path));
-        assert_eq!(
-            ctx.path_matches_globs(path),
-            file_matches_globs(ctx.options(), path)
-        );
-        assert_eq!(
-            ctx.file_matches_globs(file.id),
-            file_matches_globs(ctx.options(), path)
-        );
-    }
+    let expected_in_scope: Vec<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .filter(|path| file_in_scope(ctx.options(), path))
+        .collect();
+    let expected_globs: Vec<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .filter(|path| file_matches_globs(ctx.options(), path))
+        .collect();
+    assert_eq!(in_scope_paths, expected_in_scope);
+    assert_eq!(glob_paths, expected_globs);
+    assert!(glob_matches("./src/**/*.ts", "src/entry.ts"));
+    assert!(glob_matches("**/generated/**", "src/generated/out.ts"));
 
     let entry = files
         .iter()

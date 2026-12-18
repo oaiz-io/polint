@@ -48,44 +48,36 @@ pub(crate) struct ReviewChangeset {
 }
 
 impl ReviewChangeset {
-    /// Validates path ordering once and returns a reusable lookup handle
-    /// without reordering [`Self::files`].
-    pub(crate) fn path_lookup(&self) -> ChangesetLookup {
-        ChangesetLookup::new(self)
+    /// Validates path ordering once and returns a reusable lookup handle bound
+    /// to this changeset without reordering [`Self::files`].
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn path_lookup(&self) -> ChangesetLookup<'_> {
+        ChangesetLookup {
+            changeset: self,
+            index: PathLookupIndex::new(&self.files),
+        }
     }
 }
 
-/// Validated path lookup over a [`ReviewChangeset`] that preserves stored slice
-/// order for iteration while avoiding repeated linear scans.
-///
-/// When `files` is already in non-decreasing path order, lookups use a
-/// lower-bound binary search directly with zero heap allocation. If an unsorted
-/// changeset arrives, a fallback index table is built lazily on first lookup
-/// and preserves exact first-match semantics without reordering `files`.
+/// Private path-lookup index state. Always paired with its matching
+/// [`ReviewChangeset`] inside [`ChangesetLookup`] (borrowed) or
+/// [`IndexedChangeset`] (owned) so callers cannot query a mismatched changeset.
 #[derive(Debug, Clone)]
-pub(crate) struct ChangesetLookup {
+struct PathLookupIndex {
     is_sorted: bool,
     unsorted_order: OnceLock<Box<[usize]>>,
 }
 
-impl ChangesetLookup {
-    pub(crate) fn new(changeset: &ReviewChangeset) -> Self {
-        let is_sorted = changeset
-            .files
-            .windows(2)
-            .all(|pair| pair[0].path <= pair[1].path);
+impl PathLookupIndex {
+    fn new(files: &[ChangedFile]) -> Self {
+        let is_sorted = files.windows(2).all(|pair| pair[0].path <= pair[1].path);
         Self {
             is_sorted,
             unsorted_order: OnceLock::new(),
         }
     }
 
-    pub(crate) fn find<'a>(
-        &self,
-        changeset: &'a ReviewChangeset,
-        path: &str,
-    ) -> Option<&'a ChangedFile> {
-        let files = changeset.files.as_slice();
+    fn find<'a>(&self, files: &'a [ChangedFile], path: &str) -> Option<&'a ChangedFile> {
         if files.is_empty() {
             return None;
         }
@@ -119,20 +111,44 @@ impl ChangesetLookup {
     }
 }
 
-/// A [`ReviewChangeset`] paired with its validated [`ChangesetLookup`].
+/// Validated path lookup borrowed from a [`ReviewChangeset`] that preserves
+/// stored slice order for iteration while avoiding repeated linear scans.
+///
+/// The handle borrows the changeset it was built from, so callers cannot pass a
+/// mismatched changeset to [`Self::find`].
+///
+/// When `files` is already in non-decreasing path order, lookups use a
+/// lower-bound binary search directly with zero heap allocation. If an unsorted
+/// changeset arrives, a fallback index table is built lazily on first lookup
+/// and preserves exact first-match semantics without reordering `files`.
+#[cfg(any(feature = "engine", test))]
+#[derive(Debug)]
+pub(crate) struct ChangesetLookup<'a> {
+    changeset: &'a ReviewChangeset,
+    index: PathLookupIndex,
+}
+
+#[cfg(any(feature = "engine", test))]
+impl<'a> ChangesetLookup<'a> {
+    pub(crate) fn find(&self, path: &str) -> Option<&'a ChangedFile> {
+        self.index.find(&self.changeset.files, path)
+    }
+}
+
+/// A [`ReviewChangeset`] paired with its validated path lookup state.
 ///
 /// Constructed once at injection or snapshot hydration so lookup state is
 /// atomically replaced whenever the changeset changes.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedChangeset {
     changeset: ReviewChangeset,
-    lookup: ChangesetLookup,
+    index: PathLookupIndex,
 }
 
 impl IndexedChangeset {
     pub(crate) fn new(changeset: ReviewChangeset) -> Self {
-        let lookup = changeset.path_lookup();
-        Self { changeset, lookup }
+        let index = PathLookupIndex::new(&changeset.files);
+        Self { changeset, index }
     }
 
     pub(crate) fn changeset(&self) -> &ReviewChangeset {
@@ -140,7 +156,7 @@ impl IndexedChangeset {
     }
 
     pub(crate) fn find(&self, path: &str) -> Option<&ChangedFile> {
-        self.lookup.find(&self.changeset, path)
+        self.index.find(&self.changeset.files, path)
     }
 }
 
@@ -167,25 +183,25 @@ mod tests {
             ],
         };
         let lookup = changeset.path_lookup();
-        assert!(lookup.is_sorted);
-        assert!(lookup.unsorted_order.get().is_none());
+        assert!(lookup.index.is_sorted);
+        assert!(lookup.index.unsorted_order.get().is_none());
 
         assert_eq!(
             lookup
-                .find(&changeset, "b.go")
+                .find("b.go")
                 .map(|file| file.new_line_ranges.as_slice()),
             Some(&[(10, 12)][..])
         );
         assert_eq!(
-            lookup.find(&changeset, "a.go").map(|file| file.status),
+            lookup.find("a.go").map(|file| file.status),
             Some(ChangeStatus::Added)
         );
         assert_eq!(
-            lookup.find(&changeset, "c.go").map(|file| file.status),
+            lookup.find("c.go").map(|file| file.status),
             Some(ChangeStatus::Renamed)
         );
-        assert!(lookup.find(&changeset, "missing.go").is_none());
-        assert!(lookup.unsorted_order.get().is_none());
+        assert!(lookup.find("missing.go").is_none());
+        assert!(lookup.index.unsorted_order.get().is_none());
     }
 
     #[test]
@@ -199,8 +215,8 @@ mod tests {
             ],
         };
         let indexed = IndexedChangeset::new(changeset);
-        assert!(!indexed.lookup.is_sorted);
-        assert!(indexed.lookup.unsorted_order.get().is_none());
+        assert!(!indexed.index.is_sorted);
+        assert!(indexed.index.unsorted_order.get().is_none());
 
         // Iteration order is never reordered.
         let stored_paths = indexed
@@ -221,7 +237,7 @@ mod tests {
                 .map(|file| file.new_line_ranges.as_slice()),
             Some(&[(5, 9)][..])
         );
-        assert!(indexed.lookup.unsorted_order.get().is_some());
+        assert!(indexed.index.unsorted_order.get().is_some());
         assert_eq!(
             indexed
                 .find("src/a.ts")
@@ -240,8 +256,8 @@ mod tests {
     fn empty_changeset_lookup_returns_none_without_allocating() {
         let changeset = ReviewChangeset::default();
         let lookup = changeset.path_lookup();
-        assert!(lookup.is_sorted);
-        assert!(lookup.find(&changeset, "any.go").is_none());
-        assert!(lookup.unsorted_order.get().is_none());
+        assert!(lookup.index.is_sorted);
+        assert!(lookup.find("any.go").is_none());
+        assert!(lookup.index.unsorted_order.get().is_none());
     }
 }

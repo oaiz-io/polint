@@ -208,15 +208,18 @@ use per analysis database (unused indexes are never allocated):
   database order.
 - `ModuleGraphFacts::outgoing(node)`, `edges_from_file(file)`,
   `imports_between(from, to)`, and `incoming(node)` build lazy ordered adjacency
-  indexes separately for outgoing and incoming edges (`O(E)` on first use over
-  `E` edges), preserving exact database edge order. `imports_between` filters
-  the source file node's outgoing adjacency instead of scanning all graph edges.
-- `ModuleGraphFacts::reachable_from(node)` reuses the lazy outgoing adjacency
-  index to run deterministic breadth-first search over `Resolved` and `External`
-  edges in `O(V_r + E_r)` time over visited nodes and their outgoing edges. It
-  never includes `node` itself even when self-edges or cycles exist, uses a
-  compact visited bitmap when all edge endpoints lie in a validated bounded
-  dense ID domain, and falls back to a hash set for sparse IDs.
+  indexes separately for outgoing and incoming edges (`O(V + E)` on first use
+  across `V` dense node IDs and `E` edges), preserving exact database edge
+  order. `imports_between` filters the source file node's outgoing adjacency
+  instead of scanning all graph edges.
+- `ModuleGraphFacts::reachable_from(node)` lazily builds the outgoing adjacency
+  index on first use (`O(V + E)` once per database), then runs deterministic
+  breadth-first search over `Resolved` and `External` edges. Each call allocates
+  and zeroes a visited bitmap proportional to the validated bounded dense node
+  ID domain (`O(domain_len / 64)` 64-bit words, or falls back to a hash set for
+  sparse IDs) plus `O(V_r + E_r)` traversal over reachable nodes and their
+  outgoing edges. It never includes `node` itself even when self-edges or cycles
+  exist.
 
 ## Status, Precision, And Reasons
 
