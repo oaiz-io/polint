@@ -3825,6 +3825,40 @@ export function run(key) {
 }
 
 #[test]
+fn writes_through_helper_parameters_keep_returned_instance_aliases_open() {
+    for (target, call, tier) in [
+        ("DEFAULT", "patch(registry.primary, 'send')", "Conservative"),
+        ("0", "patch(registry.primary, 'send')", "Conservative"),
+        ("DEFAULT", "forward(registry.primary)", "Conservative"),
+        ("DEFAULT", "patch({}, 'send')", "Exact"),
+    ] {
+        let rows = edges(
+            &format!(
+                r#"class Service {{ send() {{}} }}
+function replacement() {{}}
+const DEFAULT = 0, services = [new Service()];
+const registry = Object.fromEntries([['primary', services[0]]]);
+function patch(service, name) {{ service[name] = replacement }}
+function forward(service) {{ patch(service, 'send') }}
+{call};
+services[{target}].send();"#
+            ),
+            &[],
+        );
+        assert!(
+            rows.contains(&format!("Service.send {tier} PointsTo")),
+            "{call}: {rows:?}"
+        );
+        if tier == "Conservative" {
+            assert!(
+                !rows.iter().any(|row| row == "Service.send Exact PointsTo"),
+                "{call}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn computed_stores_through_outside_values_can_change_escaped_methods() {
     for (receiver, tier) in [
         ("mystery(a)", "Conservative"),

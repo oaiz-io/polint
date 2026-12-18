@@ -2691,9 +2691,9 @@ impl<'a> Solve<'a> {
         if self.computed_stores.is_empty() {
             return HashSet::new();
         }
-        // A copy or a field read can carry the returned alias. Do not
-        // cross another call or a shared heap slot in reverse: those
-        // edges merge independent invocations of the same function.
+        // A copy, field read or helper argument can carry the returned
+        // alias. Avoid tracing results back through shared return nodes
+        // or heap slots that merge unrelated invocations.
         let mut sources = HashMap::<usize, Vec<usize>>::new();
         let mut pending = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
@@ -2713,6 +2713,22 @@ impl<'a> Solve<'a> {
                     && dst != self.export
                     && self.sets[src].contains(UNKNOWN)
                 {
+                    sources.entry(dst).or_default().push(src);
+                }
+            }
+        }
+        // Use the solved argument edges to respect bound receivers,
+        // spread positions and copies of local functions. A helper may
+        // forward the alias to another helper before the write.
+        for (src, targets) in self.successors.iter().enumerate() {
+            if !self.sets[src].contains(UNKNOWN) {
+                continue;
+            }
+            for &dst in targets {
+                if matches!(
+                    self.vars[dst],
+                    Some((_, FlowVar::Param(..) | FlowVar::This(_)))
+                ) {
                     sources.entry(dst).or_default().push(src);
                 }
             }
