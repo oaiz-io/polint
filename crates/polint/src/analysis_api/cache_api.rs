@@ -794,6 +794,43 @@ fn parse_syntax_files<D: SyntaxShardDriver>(
     }
 }
 
+fn parse_syntax_files_for_uncached_restore<D: SyntaxShardDriver>(
+    driver: &D,
+    files: &[&SourceFile],
+    batch: &dyn FileCacheBatch,
+    parallel: bool,
+    restore_mask: crate::analysis_plan::SyntaxRestoreMask,
+) -> Vec<SyntaxFileAnalysis> {
+    let analyze = |file: &&SourceFile| {
+        let mut parsed = driver.analyze_file(file, batch, None);
+        if !restore_mask.is_all()
+            && let Some(facts) = parsed.facts.as_mut()
+        {
+            restore_mask.project_cached_file_facts(facts);
+        }
+        parsed
+    };
+    if parallel && files.len() > 1 {
+        files.par_iter().map(analyze).collect()
+    } else {
+        files.iter().map(analyze).collect()
+    }
+}
+
+fn project_syntax_layer_files(
+    files: &mut [SyntaxLayerFile],
+    mask: crate::analysis_plan::SyntaxRestoreMask,
+) {
+    if mask.is_all() {
+        return;
+    }
+    for file in files {
+        if let Some(facts) = file.facts.as_mut() {
+            mask.project_cached_file_facts(facts);
+        }
+    }
+}
+
 pub(crate) fn write_syntax_layer_payload_to_batch<D: SyntaxShardDriver>(
     driver: &D,
     layer_batch: &dyn LayerCacheBatch,
@@ -898,16 +935,24 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
         .filter_map(|(bucket, entries)| (!entries.is_empty()).then_some((bucket as u8, entries)))
         .collect();
 
+    let restore_mask = db
+        .as_any()
+        .downcast_ref::<crate::core::AnalysisDb>()
+        .map_or(
+            crate::analysis_plan::SyntaxRestoreMask::ALL,
+            crate::core::AnalysisDb::syntax_restore_mask,
+        );
+
     if !cache.is_enabled() {
         cache_stats.record_disabled_bypass();
         cache_stats.record_recompute();
         let file_batch = cache.open_file_cache_batch();
-        let results = parse_syntax_files(
+        let results = parse_syntax_files_for_uncached_restore(
             driver,
             &canonical_files,
             file_batch.as_ref(),
-            None,
             parallel,
+            restore_mask,
         );
         let mut slot_digests = Vec::with_capacity(results.len());
         let mut slots = Vec::with_capacity(results.len());
@@ -947,7 +992,7 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
         });
         return ProviderRunResult {
             counts: Default::default(),
-            diagnostics: restore_syntax_slots(db, &canonical_files, slots),
+            diagnostics: restore_syntax_slots(db, &canonical_files, slots, restore_mask),
             cache_stats,
             output_digest,
             execution: Default::default(),
@@ -1023,20 +1068,31 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
             };
             layer_batch.read_layer_json(&layer_key, &mut validate)
         };
-        if read.status == LayerCacheReadStatus::Hit
-            && let Some(payload) = validated_payload.take()
+        let LayerCacheReadOutcome {
+            status,
+            output_digest,
+            payload_digest: _,
+            value,
+        } = read;
+        drop(value);
+        if status == LayerCacheReadStatus::Hit
+            && let Some(mut payload) = validated_payload.take()
         {
+            // Complete payload decoding, digest verification, membership checks,
+            // and portability checks have already succeeded; drop unreachable
+            // syntax rows before keeping this shard in memory.
+            project_syntax_layer_files(&mut payload.files, restore_mask);
             ShardRead::Hit {
                 bucket,
                 entries,
                 payload,
-                output_digest: read.output_digest,
+                output_digest,
             }
         } else {
             ShardRead::Miss {
                 bucket,
                 entries,
-                status: read.status,
+                status,
                 layer_key: Some(layer_key),
             }
         }
@@ -1128,7 +1184,7 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
                         key.shared_source_digests(shares_syntax, bucket_files.len())
                     });
                     let shard = LayerShard::syntax(bucket);
-                    let payload = parse_syntax_shard_payload_with_batch(
+                    let mut payload = parse_syntax_shard_payload_with_batch(
                         driver,
                         &bucket_files,
                         shard,
@@ -1164,6 +1220,9 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
                             payload.output_digest.clone()
                         }
                     };
+                    // Full parsing, digesting, and cache persistence finished
+                    // above; drop unreachable rows before holding this shard.
+                    project_syntax_layer_files(&mut payload.files, restore_mask);
                     let files = entries
                         .into_iter()
                         .zip(payload.files)
@@ -1223,8 +1282,13 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
             Some(file) => file,
             None => {
                 recovered_slot = true;
-                let parsed =
+                let mut parsed =
                     driver.analyze_file(canonical_files[slot], &DisabledFileCacheBatch, None);
+                if !restore_mask.is_all()
+                    && let Some(facts) = parsed.facts.as_mut()
+                {
+                    restore_mask.project_cached_file_facts(facts);
+                }
                 SyntaxLayerFile {
                     relative_path: parsed.relative_path,
                     content_hash: parsed.content_hash,
@@ -1245,7 +1309,7 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
             &digests,
         )
     });
-    let mut diagnostics = restore_syntax_slots(db, &canonical_files, resolved_slots);
+    let mut diagnostics = restore_syntax_slots(db, &canonical_files, resolved_slots, restore_mask);
     diagnostics.extend(write_diagnostics);
     ProviderRunResult {
         counts: Default::default(),
@@ -1260,9 +1324,11 @@ fn restore_syntax_slots(
     db: &mut dyn FactDatabase,
     canonical_files: &[&SourceFile],
     slots: Vec<SyntaxLayerFile>,
+    restore_mask: crate::analysis_plan::SyntaxRestoreMask,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let mut path_to_id: Option<HashMap<String, FileId>> = None;
+    let mut batch = Vec::with_capacity(slots.len());
     for (slot, layer_file) in slots.into_iter().enumerate() {
         let target = canonical_files[slot];
         let file_id = if db
@@ -1283,9 +1349,16 @@ fn restore_syntax_slots(
             continue;
         };
         if let Some(facts) = layer_file.facts {
-            db.restore_file_facts(file_id, facts);
+            batch.push((file_id, facts));
         }
         diagnostics.extend(layer_file.diagnostics);
+    }
+    if let Some(analysis_db) = db.as_any_mut().downcast_mut::<crate::core::AnalysisDb>() {
+        analysis_db.restore_syntax_facts_batch(batch, restore_mask);
+    } else {
+        for (file_id, facts) in batch {
+            db.restore_file_facts(file_id, facts);
+        }
     }
     diagnostics
 }

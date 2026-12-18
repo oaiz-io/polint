@@ -74,6 +74,7 @@ use crate::analysis_kernel::{
 use crate::analysis_neutral::domains::facts::{DomainEventFact, DomainObservationFact};
 use crate::analysis_neutral::domains::store::DomainOutput;
 use crate::analysis_neutral::domains::store::DomainStore;
+use crate::analysis_plan::SyntaxRestoreMask;
 use crate::core::StableKeyInterner;
 use crate::diagnostics::fingerprint;
 use crate::go::semantic::facts::{
@@ -218,6 +219,9 @@ pub struct AnalysisDb {
     /// Capabilities the rules requested that the run could not provide; a view
     /// requested optionally is absent for them.
     unavailable_capabilities: BTreeSet<String>,
+    /// Projection mask controlling which syntax fact families are materialized
+    /// into this database when syntax providers restore cached or parsed rows.
+    syntax_restore_mask: SyntaxRestoreMask,
 }
 
 impl Clone for AnalysisDb {
@@ -237,6 +241,7 @@ impl Clone for AnalysisDb {
             skip_in_memory_digests: self.skip_in_memory_digests,
             call_facts_without_mir: self.call_facts_without_mir,
             unavailable_capabilities: self.unavailable_capabilities.clone(),
+            syntax_restore_mask: self.syntax_restore_mask,
         }
     }
 }
@@ -375,6 +380,7 @@ impl Default for AnalysisDb {
             skip_in_memory_digests: false,
             call_facts_without_mir: false,
             unavailable_capabilities: BTreeSet::new(),
+            syntax_restore_mask: SyntaxRestoreMask::ALL,
         }
     }
 }
@@ -4380,7 +4386,40 @@ impl AnalysisDb {
         }
     }
 
+    pub(crate) fn syntax_restore_mask(&self) -> SyntaxRestoreMask {
+        self.syntax_restore_mask
+    }
+
+    pub(crate) fn set_syntax_restore_mask(&mut self, mask: SyntaxRestoreMask) {
+        self.syntax_restore_mask = mask.with_required_joins();
+    }
+
+    /// Restores all syntax facts from `facts` into this database.
+    ///
+    /// Direct calls always restore the complete payload regardless of any
+    /// stored syntax restore mask; masked batch projection enters explicitly
+    /// through the crate-internal batch restore path.
     pub fn restore_file_facts(&mut self, file: FileId, facts: CachedFileFacts) {
+        self.restore_syntax_facts_batch_inner(vec![(file, facts)], SyntaxRestoreMask::ALL, false);
+    }
+
+    /// Restores a canonical-order batch of syntax facts into this database,
+    /// hoisting store borrows and reserving exact capacities once for the
+    /// entire batch while honoring `mask` and all required join invariants.
+    pub(crate) fn restore_syntax_facts_batch(
+        &mut self,
+        batch: Vec<(FileId, CachedFileFacts)>,
+        mask: SyntaxRestoreMask,
+    ) {
+        self.restore_syntax_facts_batch_inner(batch, mask, true);
+    }
+
+    fn restore_syntax_facts_batch_inner(
+        &mut self,
+        batch: Vec<(FileId, CachedFileFacts)>,
+        mask: SyntaxRestoreMask,
+        exact_reserve: bool,
+    ) {
         enum FunctionIdRemap {
             Unused,
             Contiguous { base: u64, len: u64 },
@@ -4426,155 +4465,539 @@ impl AnalysisDb {
             }
         }
 
-        let needs_function_ids = !facts.branches.is_empty()
-            || !facts.tests.is_empty()
-            || !facts.ts_components.is_empty();
-        let mut function_ids = if needs_function_ids {
-            FunctionIdRemap::Contiguous { base: 0, len: 0 }
-        } else {
-            FunctionIdRemap::Unused
-        };
-        let mut branch_ids = (!facts.coverage.is_empty()).then(BTreeMap::new);
-        let defer = self.defer_syntax_metadata;
-        debug_assert!(
-            !self.deferred_metric_metadata,
-            "syntax facts restored after the metric facts, whose metadata is recorded after theirs"
-        );
-
-        for mut package in facts.packages {
-            package.file = file;
-            package.span.file = file;
-            if defer {
-                let id = self.go_syntax_store_mut().push_package(package);
-                self.defer_fact_metadata(FactFamily::Package, id.0);
-            } else {
-                self.push_package(package);
-            }
+        trait SyntaxRestoreWriter {
+            fn begin_file(&mut self, _file: FileId) {}
+            fn push_package(&mut self, fact: PackageFact);
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId;
+            fn push_import(&mut self, fact: ImportFact);
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId;
+            fn push_test(&mut self, fact: TestFact);
+            fn push_coverage(&mut self, fact: CoverageFact);
+            fn push_ts_component(&mut self, fact: TsComponentFact);
+            fn push_ts_class(&mut self, fact: TsClassFact);
+            fn push_string_literal(&mut self, fact: StringLiteralFact);
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact);
+            fn push_go_type(&mut self, fact: GoTypeDeclFact);
         }
 
-        for mut function in facts.functions {
-            let cached_id = function.id;
-            function.file = file;
-            function.span.file = file;
-            let restored_id = if defer {
-                let id = self.go_syntax_store_mut().push_function(function);
-                self.defer_fact_metadata(FactFamily::Function, id.0);
+        struct DeferredSyntaxRestoreWriter<'a> {
+            go_store: &'a mut GoSyntaxStore,
+            ts_store: &'a mut TsSyntaxStore,
+            metrics_store: &'a mut MetricsStore,
+            deferred: &'a mut Vec<FactRef>,
+        }
+
+        impl SyntaxRestoreWriter for DeferredSyntaxRestoreWriter<'_> {
+            fn push_package(&mut self, fact: PackageFact) {
+                let id = self.go_store.push_package(fact);
+                self.deferred.push(FactRef::new(FactFamily::Package, id.0));
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                let id = self.go_store.push_function(fact);
+                self.deferred.push(FactRef::new(FactFamily::Function, id.0));
                 id
-            } else {
-                self.push_function(function)
-            };
-            function_ids.insert(cached_id, restored_id);
-        }
-
-        for mut import in facts.imports {
-            import.file = file;
-            import.span.file = file;
-            if defer {
-                let id = self.go_syntax_store_mut().push_import(import);
-                self.defer_fact_metadata(FactFamily::Import, id.0);
-            } else {
-                self.push_import(import);
             }
-        }
 
-        for mut branch in facts.branches {
-            let cached_id = branch.id;
-            branch.file = file;
-            branch.function = branch
-                .function
-                .and_then(|function| function_ids.get(function));
-            branch.decision_span.file = file;
-            let restored_id = if defer {
-                let id = self.go_syntax_store_mut().push_branch(branch);
-                self.defer_fact_metadata(FactFamily::BranchObligation, id.0);
+            fn push_import(&mut self, fact: ImportFact) {
+                let id = self.go_store.push_import(fact);
+                self.deferred.push(FactRef::new(FactFamily::Import, id.0));
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                let id = self.go_store.push_branch(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::BranchObligation, id.0));
                 id
-            } else {
-                self.push_branch(branch)
-            };
-            if let Some(table) = branch_ids.as_mut() {
-                table.insert(cached_id, restored_id);
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                let run_id = self.go_store.push_test(fact);
+                self.deferred.push(FactRef::new(FactFamily::Test, run_id));
+            }
+
+            fn push_coverage(&mut self, fact: CoverageFact) {
+                let run_id = self.metrics_store.push_coverage(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::Coverage, run_id));
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                let run_id = self.ts_store.push_ts_component(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::TsComponent, run_id));
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                let run_id = self.ts_store.push_ts_class(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::TsClass, run_id));
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                let run_id = self.ts_store.push_string_literal(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::StringLiteral, run_id));
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                let run_id = self.ts_store.push_jsx_attribute(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::JsxAttribute, run_id));
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.go_store.push_go_type(fact);
             }
         }
 
-        for mut test in facts.tests {
-            test.file = file;
-            test.function = test
-                .function
-                .and_then(|function| function_ids.get(function));
-            test.span.file = file;
-            if defer {
-                let run_id = self.go_syntax_store_mut().push_test(test);
-                self.defer_fact_metadata(FactFamily::Test, run_id);
-            } else {
-                self.push_test(test);
+        struct EagerHoistedSyntaxRestoreWriter<'a> {
+            go_store: &'a mut GoSyntaxStore,
+            ts_store: &'a mut TsSyntaxStore,
+            interner: &'a StableKeyInterner,
+            files: &'a [SourceFile],
+            fact_meta: &'a mut FactMetaStore,
+            current_path: &'a str,
+        }
+
+        impl EagerHoistedSyntaxRestoreWriter<'_> {
+            fn record_meta(&mut self, family: FactFamily, run_id: u64, metadata: FactMeta) {
+                let reference = FactRef::new(family, run_id);
+                let _insert = self.fact_meta.insert(reference, metadata);
+                debug_assert!(self.fact_meta.get(reference).is_some());
             }
         }
 
-        if let Some(branch_ids) = branch_ids {
-            for mut coverage in facts.coverage {
-                if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
-                    coverage.branch = branch;
-                    if defer {
-                        let run_id = self.metrics_store_mut().push_coverage(coverage);
-                        self.defer_fact_metadata(FactFamily::Coverage, run_id);
-                    } else {
-                        self.push_coverage(coverage);
+        impl SyntaxRestoreWriter for EagerHoistedSyntaxRestoreWriter<'_> {
+            fn begin_file(&mut self, file: FileId) {
+                self.current_path = self
+                    .files
+                    .get(file.0 as usize)
+                    .map(|source| source.relative_path.as_str())
+                    .unwrap_or("<unknown>");
+            }
+
+            fn push_package(&mut self, fact: PackageFact) {
+                let metadata = package_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_package(fact);
+                self.record_meta(FactFamily::Package, id.0, metadata);
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                let metadata = function_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_function(fact);
+                self.record_meta(FactFamily::Function, id.0, metadata);
+                id
+            }
+
+            fn push_import(&mut self, fact: ImportFact) {
+                let metadata = import_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_import(fact);
+                self.record_meta(FactFamily::Import, id.0, metadata);
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                let metadata = branch_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_branch(fact);
+                self.record_meta(FactFamily::BranchObligation, id.0, metadata);
+                id
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                let metadata = test_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.go_store.push_test(fact);
+                self.record_meta(FactFamily::Test, run_id, metadata);
+            }
+
+            fn push_coverage(&mut self, _fact: CoverageFact) {
+                unreachable!("hoisted eager writer is only used when coverage rows are absent");
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                let metadata =
+                    ts_component_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_ts_component(fact);
+                self.record_meta(FactFamily::TsComponent, run_id, metadata);
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                let metadata = ts_class_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_ts_class(fact);
+                self.record_meta(FactFamily::TsClass, run_id, metadata);
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                let metadata =
+                    string_literal_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_string_literal(fact);
+                self.record_meta(FactFamily::StringLiteral, run_id, metadata);
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                let metadata =
+                    jsx_attribute_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_jsx_attribute(fact);
+                self.record_meta(FactFamily::JsxAttribute, run_id, metadata);
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.go_store.push_go_type(fact);
+            }
+        }
+
+        struct EagerDbSyntaxRestoreWriter<'a> {
+            db: &'a mut AnalysisDb,
+        }
+
+        impl SyntaxRestoreWriter for EagerDbSyntaxRestoreWriter<'_> {
+            fn push_package(&mut self, fact: PackageFact) {
+                self.db.push_package(fact);
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                self.db.push_function(fact)
+            }
+
+            fn push_import(&mut self, fact: ImportFact) {
+                self.db.push_import(fact);
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                self.db.push_branch(fact)
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                self.db.push_test(fact);
+            }
+
+            fn push_coverage(&mut self, fact: CoverageFact) {
+                self.db.push_coverage(fact);
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                self.db.push_ts_component(fact);
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                self.db.push_ts_class(fact);
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                self.db.push_string_literal(fact);
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                self.db.push_jsx_attribute(fact);
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.db.push_go_type(fact);
+            }
+        }
+
+        fn restore_batch_with_writer<W: SyntaxRestoreWriter>(
+            writer: &mut W,
+            batch: Vec<(FileId, CachedFileFacts)>,
+            mask: SyntaxRestoreMask,
+        ) {
+            for (file, facts) in batch {
+                let CachedFileFacts {
+                    packages,
+                    functions,
+                    imports,
+                    branches,
+                    tests,
+                    coverage,
+                    ts_components,
+                    ts_classes,
+                    string_literals,
+                    jsx_attributes,
+                    go_types,
+                } = facts;
+                writer.begin_file(file);
+
+                let needs_function_ids = mask.functions()
+                    && ((mask.branches() && !branches.is_empty())
+                        || (mask.tests() && !tests.is_empty())
+                        || (mask.ts_components() && !ts_components.is_empty()));
+                let mut function_ids = if needs_function_ids {
+                    FunctionIdRemap::Contiguous { base: 0, len: 0 }
+                } else {
+                    FunctionIdRemap::Unused
+                };
+                let mut branch_ids = (mask.coverage() && !coverage.is_empty()).then(BTreeMap::new);
+
+                if mask.packages() {
+                    for mut package in packages {
+                        package.file = file;
+                        package.span.file = file;
+                        writer.push_package(package);
+                    }
+                }
+
+                if mask.functions() {
+                    for mut function in functions {
+                        let cached_id = function.id;
+                        function.file = file;
+                        function.span.file = file;
+                        let restored_id = writer.push_function(function);
+                        function_ids.insert(cached_id, restored_id);
+                    }
+                }
+
+                if mask.imports() {
+                    for mut import in imports {
+                        import.file = file;
+                        import.span.file = file;
+                        writer.push_import(import);
+                    }
+                }
+
+                if mask.branches() {
+                    for mut branch in branches {
+                        let cached_id = branch.id;
+                        branch.file = file;
+                        branch.function = branch
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        branch.decision_span.file = file;
+                        let restored_id = writer.push_branch(branch);
+                        if let Some(table) = branch_ids.as_mut() {
+                            table.insert(cached_id, restored_id);
+                        }
+                    }
+                }
+
+                if mask.tests() {
+                    for mut test in tests {
+                        test.file = file;
+                        test.function = test
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        test.span.file = file;
+                        writer.push_test(test);
+                    }
+                }
+
+                if mask.coverage()
+                    && let Some(branch_ids) = branch_ids
+                {
+                    for mut item in coverage {
+                        if let Some(branch) = branch_ids.get(&item.branch).copied() {
+                            item.branch = branch;
+                            writer.push_coverage(item);
+                        }
+                    }
+                }
+
+                if mask.ts_components() {
+                    for mut component in ts_components {
+                        component.file = file;
+                        component.function = component
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        component.span.file = file;
+                        writer.push_ts_component(component);
+                    }
+                }
+
+                if mask.ts_classes() {
+                    for mut class in ts_classes {
+                        class.file = file;
+                        class.span.file = file;
+                        writer.push_ts_class(class);
+                    }
+                }
+
+                if mask.string_literals() {
+                    for mut literal in string_literals {
+                        literal.file = file;
+                        literal.span.file = file;
+                        writer.push_string_literal(literal);
+                    }
+                }
+
+                if mask.jsx_attributes() {
+                    for mut attribute in jsx_attributes {
+                        attribute.file = file;
+                        attribute.span.file = file;
+                        writer.push_jsx_attribute(attribute);
+                    }
+                }
+
+                if mask.go_types() {
+                    for mut go_type in go_types {
+                        go_type.file = file;
+                        go_type.span.file = file;
+                        writer.push_go_type(go_type);
                     }
                 }
             }
         }
 
-        for mut component in facts.ts_components {
-            component.file = file;
-            component.function = component
-                .function
-                .and_then(|function| function_ids.get(function));
-            component.span.file = file;
-            if defer {
-                let run_id = self.ts_syntax_store_mut().push_ts_component(component);
-                self.defer_fact_metadata(FactFamily::TsComponent, run_id);
-            } else {
-                self.push_ts_component(component);
+        let mask = mask.with_required_joins();
+        if batch.is_empty() || mask.is_empty() {
+            return;
+        }
+        debug_assert!(
+            !self.deferred_metric_metadata,
+            "syntax facts restored after the metric facts, whose metadata is recorded after theirs"
+        );
+
+        let mut packages_total = 0usize;
+        let mut functions_total = 0usize;
+        let mut imports_total = 0usize;
+        let mut branches_total = 0usize;
+        let mut tests_total = 0usize;
+        let mut coverage_total = 0usize;
+        let mut ts_components_total = 0usize;
+        let mut ts_classes_total = 0usize;
+        let mut string_literals_total = 0usize;
+        let mut jsx_attributes_total = 0usize;
+        let mut go_types_total = 0usize;
+
+        for (_, facts) in &batch {
+            let CachedFileFacts {
+                packages,
+                functions,
+                imports,
+                branches,
+                tests,
+                coverage,
+                ts_components,
+                ts_classes,
+                string_literals,
+                jsx_attributes,
+                go_types,
+            } = facts;
+            if mask.packages() {
+                packages_total += packages.len();
+            }
+            if mask.functions() {
+                functions_total += functions.len();
+            }
+            if mask.imports() {
+                imports_total += imports.len();
+            }
+            if mask.branches() {
+                branches_total += branches.len();
+            }
+            if mask.tests() {
+                tests_total += tests.len();
+            }
+            if mask.coverage() {
+                coverage_total += coverage.len();
+            }
+            if mask.ts_components() {
+                ts_components_total += ts_components.len();
+            }
+            if mask.ts_classes() {
+                ts_classes_total += ts_classes.len();
+            }
+            if mask.string_literals() {
+                string_literals_total += string_literals.len();
+            }
+            if mask.jsx_attributes() {
+                jsx_attributes_total += jsx_attributes.len();
+            }
+            if mask.go_types() {
+                go_types_total += go_types.len();
             }
         }
 
-        for mut class in facts.ts_classes {
-            class.file = file;
-            class.span.file = file;
-            if defer {
-                let run_id = self.ts_syntax_store_mut().push_ts_class(class);
-                self.defer_fact_metadata(FactFamily::TsClass, run_id);
+        let metadata_rows_total = packages_total
+            + functions_total
+            + imports_total
+            + branches_total
+            + tests_total
+            + coverage_total
+            + ts_components_total
+            + ts_classes_total
+            + string_literals_total
+            + jsx_attributes_total;
+        if metadata_rows_total == 0 && go_types_total == 0 {
+            return;
+        }
+
+        self.invalidate_fact_view_indexes();
+        let defer = self.defer_syntax_metadata;
+        if defer && metadata_rows_total > 0 {
+            if exact_reserve {
+                self.deferred_syntax_metadata
+                    .reserve_exact(metadata_rows_total);
             } else {
-                self.push_ts_class(class);
+                self.deferred_syntax_metadata.reserve(metadata_rows_total);
             }
         }
 
-        for mut literal in facts.string_literals {
-            literal.file = file;
-            literal.span.file = file;
-            if defer {
-                let run_id = self.ts_syntax_store_mut().push_string_literal(literal);
-                self.defer_fact_metadata(FactFamily::StringLiteral, run_id);
+        {
+            let (go_store, ts_store, metrics_store) = syntax_stores_mut(&mut self.fact_stores);
+            if exact_reserve {
+                go_store.reserve_additional_exact(
+                    packages_total,
+                    functions_total,
+                    imports_total,
+                    branches_total,
+                    tests_total,
+                    go_types_total,
+                );
+                ts_store.reserve_additional_exact(
+                    ts_components_total,
+                    ts_classes_total,
+                    string_literals_total,
+                    jsx_attributes_total,
+                );
             } else {
-                self.push_string_literal(literal);
+                go_store.reserve_additional(
+                    packages_total,
+                    functions_total,
+                    imports_total,
+                    branches_total,
+                    tests_total,
+                    go_types_total,
+                );
+                ts_store.reserve_additional(
+                    ts_components_total,
+                    ts_classes_total,
+                    string_literals_total,
+                    jsx_attributes_total,
+                );
+            }
+            if coverage_total > 0 {
+                if exact_reserve {
+                    metrics_store.coverage.reserve_exact(coverage_total);
+                } else {
+                    metrics_store.coverage.reserve(coverage_total);
+                }
             }
         }
 
-        for mut attribute in facts.jsx_attributes {
-            attribute.file = file;
-            attribute.span.file = file;
-            if defer {
-                let run_id = self.ts_syntax_store_mut().push_jsx_attribute(attribute);
-                self.defer_fact_metadata(FactFamily::JsxAttribute, run_id);
-            } else {
-                self.push_jsx_attribute(attribute);
-            }
-        }
-
-        for mut go_type in facts.go_types {
-            go_type.file = file;
-            go_type.span.file = file;
-            self.push_go_type(go_type);
+        if defer {
+            let (go_store, ts_store, metrics_store) = syntax_stores_mut(&mut self.fact_stores);
+            let mut writer = DeferredSyntaxRestoreWriter {
+                go_store,
+                ts_store,
+                metrics_store,
+                deferred: &mut self.deferred_syntax_metadata,
+            };
+            restore_batch_with_writer(&mut writer, batch, mask);
+        } else if coverage_total == 0 {
+            let interner = self.stable_keys.clone();
+            let files = &self.files;
+            let fact_meta = &mut self.fact_meta;
+            let (go_store, ts_store, _metrics_store) = syntax_stores_mut(&mut self.fact_stores);
+            let mut writer = EagerHoistedSyntaxRestoreWriter {
+                go_store,
+                ts_store,
+                interner: &interner,
+                files,
+                fact_meta,
+                current_path: "<unknown>",
+            };
+            restore_batch_with_writer(&mut writer, batch, mask);
+        } else {
+            let mut writer = EagerDbSyntaxRestoreWriter { db: self };
+            restore_batch_with_writer(&mut writer, batch, mask);
         }
     }
 
@@ -4800,21 +5223,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &PackageFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::Package,
-            syntax_provider_for_language(fact.language),
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("language", language_label(fact.language)),
-                ("name", fact.name.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([]),
-        )
+        package_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn function_metadata(
@@ -4822,28 +5231,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &FunctionFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        let cyclomatic_complexity = fact.cyclomatic_complexity.to_string();
-        let calls = fact.calls.join("\n");
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::Function,
-            syntax_provider_for_language(fact.language),
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("language", language_label(fact.language)),
-                ("name", fact.name.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([
-                ("is_test", bool_label(fact.is_test)),
-                ("is_exported", bool_label(fact.is_exported)),
-                ("cyclomatic_complexity", cyclomatic_complexity.as_str()),
-                ("calls", calls.as_str()),
-            ]),
-        )
+        function_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn import_metadata(
@@ -4851,21 +5239,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &ImportFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::Import,
-            syntax_provider_for_language(fact.language),
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("language", language_label(fact.language)),
-                ("import_path", fact.path.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([("package", fact.package.as_deref().unwrap_or("none"))]),
-        )
+        import_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn branch_metadata(
@@ -4873,26 +5247,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &BranchObligation,
     ) -> FactMeta {
-        let function = option_function_id(fact.function);
-        let span = span_metadata_value(&fact.decision_span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::BranchObligation,
-            GO_SYNTAX_PROVIDER_ID,
-            FactPrecision::Heuristic,
-            FactConfidence::Medium,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("stable_fingerprint", fact.stable_fingerprint.as_str()),
-            ]),
-            stable_parts([
-                ("function", function.as_str()),
-                ("span", span.as_str()),
-                ("condition_text", fact.condition_text.as_str()),
-                ("edge_label", fact.edge_label.as_str()),
-                ("is_error_path", bool_label(fact.is_error_path)),
-            ]),
-        )
+        branch_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn test_metadata(
@@ -4900,33 +5255,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &TestFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        let function = option_function_id(fact.function);
-        let evidence_terms = fact.evidence_terms.join("\n");
-        let assertion_count = fact.assertion_count.to_string();
-        let subtest_count = fact.subtest_count.to_string();
-        let subtest_names = fact.subtest_names.join("\n");
-        let table_rows = fact.table_rows.to_string();
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::Test,
-            GO_SYNTAX_PROVIDER_ID,
-            FactPrecision::Heuristic,
-            FactConfidence::Medium,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("name", fact.name.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([
-                ("function", function.as_str()),
-                ("evidence_terms", evidence_terms.as_str()),
-                ("assertion_count", assertion_count.as_str()),
-                ("subtest_count", subtest_count.as_str()),
-                ("subtest_names", subtest_names.as_str()),
-                ("table_rows", table_rows.as_str()),
-            ]),
-        )
+        test_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn coverage_metadata(
@@ -6513,21 +6842,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &TsComponentFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        let function = option_function_id(fact.function);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::TsComponent,
-            TS_SYNTAX_PROVIDER_ID,
-            FactPrecision::Heuristic,
-            FactConfidence::Medium,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("name", fact.name.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([("function", function.as_str())]),
-        )
+        ts_component_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn ts_class_metadata(
@@ -6535,23 +6850,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &TsClassFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::TsClass,
-            TS_SYNTAX_PROVIDER_ID,
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("name", fact.name.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([
-                ("is_exported", bool_label(fact.is_exported)),
-                ("is_component_like", bool_label(fact.is_component_like)),
-            ]),
-        )
+        ts_class_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn string_literal_metadata(
@@ -6559,21 +6858,7 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &StringLiteralFact,
     ) -> FactMeta {
-        let span = span_metadata_value(&fact.span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::StringLiteral,
-            syntax_provider_for_language(fact.language),
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("language", language_label(fact.language)),
-                ("value", fact.value.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([]),
-        )
+        string_literal_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
 
     fn jsx_attribute_metadata(
@@ -6581,23 +6866,269 @@ impl AnalysisDb {
         interner: &crate::core::StableKeyInterner,
         fact: &JsxAttributeFact,
     ) -> FactMeta {
-        let value = option_string(fact.value.as_deref());
-        let span = span_metadata_value(&fact.span);
-        fact_meta_from_borrowed_parts(
-            interner,
-            FactFamily::JsxAttribute,
-            TS_SYNTAX_PROVIDER_ID,
-            FactPrecision::Syntax,
-            FactConfidence::High,
-            stable_parts([
-                ("path", self.path_str_for(fact.file)),
-                ("name", fact.name.as_str()),
-                ("value", value.as_str()),
-                ("span", span.as_str()),
-            ]),
-            stable_parts([]),
-        )
+        jsx_attribute_metadata_for_path(interner, self.path_str_for(fact.file), fact)
     }
+}
+
+fn syntax_stores_mut(
+    fact_stores: &mut BTreeMap<FactFamily, FactStoreEntry>,
+) -> (&mut GoSyntaxStore, &mut TsSyntaxStore, &mut MetricsStore) {
+    let mut go_store: Option<&mut GoSyntaxStore> = None;
+    let mut ts_store: Option<&mut TsSyntaxStore> = None;
+    let mut metrics_store: Option<&mut MetricsStore> = None;
+    for (&family, entry) in fact_stores.iter_mut() {
+        match family {
+            GO_SYNTAX_STORE_FAMILY => {
+                go_store = entry
+                    .as_store_mut()
+                    .as_any_mut()
+                    .downcast_mut::<GoSyntaxStore>();
+            }
+            TS_SYNTAX_STORE_FAMILY => {
+                ts_store = entry
+                    .as_store_mut()
+                    .as_any_mut()
+                    .downcast_mut::<TsSyntaxStore>();
+            }
+            METRICS_STORE_FAMILY => {
+                metrics_store = entry
+                    .as_store_mut()
+                    .as_any_mut()
+                    .downcast_mut::<MetricsStore>();
+            }
+            _ => {}
+        }
+    }
+    (
+        go_store.expect("GoSyntaxStore is installed when AnalysisDb is constructed"),
+        ts_store.expect("TsSyntaxStore is installed when AnalysisDb is constructed"),
+        metrics_store.expect("MetricsStore is installed when AnalysisDb is constructed"),
+    )
+}
+
+fn package_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &PackageFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::Package,
+        syntax_provider_for_language(fact.language),
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("language", language_label(fact.language)),
+            ("name", fact.name.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([]),
+    )
+}
+
+fn function_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &FunctionFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    let cyclomatic_complexity = fact.cyclomatic_complexity.to_string();
+    let calls = fact.calls.join("\n");
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::Function,
+        syntax_provider_for_language(fact.language),
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("language", language_label(fact.language)),
+            ("name", fact.name.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([
+            ("is_test", bool_label(fact.is_test)),
+            ("is_exported", bool_label(fact.is_exported)),
+            ("cyclomatic_complexity", cyclomatic_complexity.as_str()),
+            ("calls", calls.as_str()),
+        ]),
+    )
+}
+
+fn import_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &ImportFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::Import,
+        syntax_provider_for_language(fact.language),
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("language", language_label(fact.language)),
+            ("import_path", fact.path.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([("package", fact.package.as_deref().unwrap_or("none"))]),
+    )
+}
+
+fn branch_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &BranchObligation,
+) -> FactMeta {
+    let function = option_function_id(fact.function);
+    let span = span_metadata_value(&fact.decision_span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::BranchObligation,
+        GO_SYNTAX_PROVIDER_ID,
+        FactPrecision::Heuristic,
+        FactConfidence::Medium,
+        stable_parts([
+            ("path", path),
+            ("stable_fingerprint", fact.stable_fingerprint.as_str()),
+        ]),
+        stable_parts([
+            ("function", function.as_str()),
+            ("span", span.as_str()),
+            ("condition_text", fact.condition_text.as_str()),
+            ("edge_label", fact.edge_label.as_str()),
+            ("is_error_path", bool_label(fact.is_error_path)),
+        ]),
+    )
+}
+
+fn test_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &TestFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    let function = option_function_id(fact.function);
+    let evidence_terms = fact.evidence_terms.join("\n");
+    let assertion_count = fact.assertion_count.to_string();
+    let subtest_count = fact.subtest_count.to_string();
+    let subtest_names = fact.subtest_names.join("\n");
+    let table_rows = fact.table_rows.to_string();
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::Test,
+        GO_SYNTAX_PROVIDER_ID,
+        FactPrecision::Heuristic,
+        FactConfidence::Medium,
+        stable_parts([
+            ("path", path),
+            ("name", fact.name.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([
+            ("function", function.as_str()),
+            ("evidence_terms", evidence_terms.as_str()),
+            ("assertion_count", assertion_count.as_str()),
+            ("subtest_count", subtest_count.as_str()),
+            ("subtest_names", subtest_names.as_str()),
+            ("table_rows", table_rows.as_str()),
+        ]),
+    )
+}
+
+fn ts_component_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &TsComponentFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    let function = option_function_id(fact.function);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::TsComponent,
+        TS_SYNTAX_PROVIDER_ID,
+        FactPrecision::Heuristic,
+        FactConfidence::Medium,
+        stable_parts([
+            ("path", path),
+            ("name", fact.name.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([("function", function.as_str())]),
+    )
+}
+
+fn ts_class_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &TsClassFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::TsClass,
+        TS_SYNTAX_PROVIDER_ID,
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("name", fact.name.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([
+            ("is_exported", bool_label(fact.is_exported)),
+            ("is_component_like", bool_label(fact.is_component_like)),
+        ]),
+    )
+}
+
+fn string_literal_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &StringLiteralFact,
+) -> FactMeta {
+    let span = span_metadata_value(&fact.span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::StringLiteral,
+        syntax_provider_for_language(fact.language),
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("language", language_label(fact.language)),
+            ("value", fact.value.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([]),
+    )
+}
+
+fn jsx_attribute_metadata_for_path(
+    interner: &crate::core::StableKeyInterner,
+    path: &str,
+    fact: &JsxAttributeFact,
+) -> FactMeta {
+    let value = option_string(fact.value.as_deref());
+    let span = span_metadata_value(&fact.span);
+    fact_meta_from_borrowed_parts(
+        interner,
+        FactFamily::JsxAttribute,
+        TS_SYNTAX_PROVIDER_ID,
+        FactPrecision::Syntax,
+        FactConfidence::High,
+        stable_parts([
+            ("path", path),
+            ("name", fact.name.as_str()),
+            ("value", value.as_str()),
+            ("span", span.as_str()),
+        ]),
+        stable_parts([]),
+    )
 }
 
 /// The fact families [`AnalysisDb::replace_metric_facts`] replaces.
@@ -7590,5 +8121,294 @@ mod lazy_index_tests {
                 .collect()
         };
         assert_eq!(materialize_rows(&deferred), materialize_rows(&eager));
+    }
+
+    #[test]
+    fn batch_masked_restore_preserves_ids_joins_metadata_and_skips_unreachable_stores() {
+        let make_db_with_files = |defer: bool| -> (AnalysisDb, FileId, FileId) {
+            let mut db = AnalysisDb::new();
+            if defer {
+                db.defer_syntax_fact_metadata();
+            }
+            let go_file = db.add_file(
+                PathBuf::from("src/service.go"),
+                "src/service.go".to_string(),
+                "package svc\nfunc Run() {}\n".to_string(),
+            );
+            let ts_file = db.add_file(
+                PathBuf::from("src/app.tsx"),
+                "src/app.tsx".to_string(),
+                "export function Card() { return <div id=\"x\" />; }\n".to_string(),
+            );
+            (db, go_file, ts_file)
+        };
+
+        let build_batch = |go_file: FileId, ts_file: FileId| -> Vec<(FileId, CachedFileFacts)> {
+            let go_span = Span::new(go_file, 0, 10, 1, 1, 1, 11);
+            let ts_span = Span::new(ts_file, 0, 10, 1, 1, 1, 11);
+            let go_facts = CachedFileFacts {
+                packages: vec![PackageFact::new(
+                    PackageId::from_raw(0),
+                    go_file,
+                    "svc".to_string(),
+                    go_span.clone(),
+                    Language::Go,
+                )],
+                functions: vec![
+                    FunctionFact::new(
+                        FunctionId::from_raw(0),
+                        go_file,
+                        "Run".to_string(),
+                        go_span.clone(),
+                        Language::Go,
+                        false,
+                        true,
+                        2,
+                        vec!["fmt.Println".to_string()],
+                    ),
+                    FunctionFact::new(
+                        FunctionId::from_raw(1),
+                        go_file,
+                        "TestRun".to_string(),
+                        go_span.clone(),
+                        Language::Go,
+                        true,
+                        true,
+                        1,
+                        Vec::new(),
+                    ),
+                ],
+                imports: vec![ImportFact::new(
+                    ImportId::from_raw(0),
+                    go_file,
+                    None,
+                    "fmt".to_string(),
+                    go_span.clone(),
+                    Language::Go,
+                )],
+                branches: vec![BranchObligation::new(
+                    BranchId::from_raw(0),
+                    Some(FunctionId::from_raw(0)),
+                    go_file,
+                    go_span.clone(),
+                    "err != nil".to_string(),
+                    "true".to_string(),
+                    true,
+                    "go-branch-0".to_string(),
+                )],
+                tests: vec![TestFact::new(
+                    go_file,
+                    Some(FunctionId::from_raw(1)),
+                    "TestRun".to_string(),
+                    go_span.clone(),
+                    vec!["Run".to_string()],
+                    1,
+                    0,
+                    Vec::new(),
+                    0,
+                )],
+                coverage: vec![CoverageFact::new(
+                    BranchId::from_raw(0),
+                    Some(true),
+                    "go-cover".to_string(),
+                )],
+                ts_components: Vec::new(),
+                ts_classes: Vec::new(),
+                string_literals: vec![StringLiteralFact::new(
+                    go_file,
+                    "hello".to_string(),
+                    go_span.clone(),
+                    Language::Go,
+                )],
+                jsx_attributes: Vec::new(),
+                go_types: vec![GoTypeDeclFact::new(
+                    go_file,
+                    go_span,
+                    Some("Svc".to_string()),
+                    crate::core::GoTypeDeclKind::Struct,
+                    false,
+                    false,
+                    true,
+                    false,
+                    None,
+                    None,
+                    0,
+                )],
+            };
+            let ts_facts = CachedFileFacts {
+                packages: Vec::new(),
+                functions: vec![FunctionFact::new(
+                    FunctionId::from_raw(0),
+                    ts_file,
+                    "Card".to_string(),
+                    ts_span.clone(),
+                    Language::Tsx,
+                    false,
+                    true,
+                    1,
+                    Vec::new(),
+                )],
+                imports: vec![ImportFact::new(
+                    ImportId::from_raw(0),
+                    ts_file,
+                    None,
+                    "react".to_string(),
+                    ts_span.clone(),
+                    Language::Tsx,
+                )],
+                branches: Vec::new(),
+                tests: Vec::new(),
+                coverage: Vec::new(),
+                ts_components: vec![TsComponentFact::new(
+                    ts_file,
+                    Some(FunctionId::from_raw(0)),
+                    "Card".to_string(),
+                    ts_span.clone(),
+                )],
+                ts_classes: vec![TsClassFact::new(
+                    ts_file,
+                    "Box".to_string(),
+                    ts_span.clone(),
+                    true,
+                    false,
+                )],
+                string_literals: vec![StringLiteralFact::new(
+                    ts_file,
+                    "x".to_string(),
+                    ts_span.clone(),
+                    Language::Tsx,
+                )],
+                jsx_attributes: vec![JsxAttributeFact::new(
+                    ts_file,
+                    "id".to_string(),
+                    Some("x".to_string()),
+                    ts_span,
+                )],
+                go_types: Vec::new(),
+            };
+            vec![(go_file, go_facts), (ts_file, ts_facts)]
+        };
+
+        let (mut full_eager, go_id, ts_id) = make_db_with_files(false);
+        full_eager.restore_syntax_facts_batch(build_batch(go_id, ts_id), SyntaxRestoreMask::ALL);
+
+        let (mut full_deferred, go_id, ts_id) = make_db_with_files(true);
+        full_deferred.restore_syntax_facts_batch(build_batch(go_id, ts_id), SyntaxRestoreMask::ALL);
+        full_deferred.record_deferred_syntax_metadata();
+        assert_eq!(
+            full_deferred.fact_meta().row_count(),
+            full_eager.fact_meta().row_count()
+        );
+
+        // Imports-only mask restores only imports with identical ImportIds and zero unused allocations.
+        for defer in [false, true] {
+            let (mut imports_db, go_id, ts_id) = make_db_with_files(defer);
+            imports_db
+                .restore_syntax_facts_batch(build_batch(go_id, ts_id), SyntaxRestoreMask::IMPORTS);
+            assert_eq!(imports_db.imports().len(), full_eager.imports().len());
+            assert_eq!(
+                imports_db
+                    .imports()
+                    .iter()
+                    .map(|i| i.id)
+                    .collect::<Vec<_>>(),
+                full_eager
+                    .imports()
+                    .iter()
+                    .map(|i| i.id)
+                    .collect::<Vec<_>>()
+            );
+            assert!(imports_db.packages().is_empty());
+            assert!(imports_db.functions().is_empty());
+            assert!(imports_db.branches().is_empty());
+            assert!(imports_db.tests().is_empty());
+            assert!(imports_db.coverage().is_empty());
+            assert!(imports_db.ts_components().is_empty());
+            assert!(imports_db.ts_classes().is_empty());
+            assert!(imports_db.string_literals().is_empty());
+            assert!(imports_db.jsx_attributes().is_empty());
+            assert!(imports_db.go_types().is_empty());
+            assert_eq!(imports_db.go_syntax_store().functions.capacity(), 0);
+            assert_eq!(imports_db.ts_syntax_store().string_literals.capacity(), 0);
+            if defer {
+                imports_db.record_deferred_syntax_metadata();
+            }
+            assert!(imports_db.missing_fact_metadata().is_empty());
+        }
+
+        // Branch mask preserves functions + branch + coverage foreign keys identically to full restore.
+        for defer in [false, true] {
+            let (mut branch_db, go_id, ts_id) = make_db_with_files(defer);
+            branch_db
+                .restore_syntax_facts_batch(build_batch(go_id, ts_id), SyntaxRestoreMask::BRANCHES);
+            assert_eq!(branch_db.branches().len(), 1);
+            assert_eq!(branch_db.branches()[0].id, full_eager.branches()[0].id);
+            assert_eq!(
+                branch_db.branches()[0].function,
+                full_eager.branches()[0].function
+            );
+            assert_eq!(branch_db.coverage().len(), 1);
+            assert_eq!(
+                branch_db.coverage()[0].branch,
+                full_eager.coverage()[0].branch
+            );
+            assert!(branch_db.imports().is_empty());
+            assert!(branch_db.packages().is_empty());
+            assert!(branch_db.tests().is_empty());
+            if defer {
+                branch_db.record_deferred_syntax_metadata();
+            }
+            assert!(branch_db.missing_fact_metadata().is_empty());
+        }
+
+        // GoTests and TsComponents preserve FunctionId joins identically to full restore.
+        for defer in [false, true] {
+            let (mut join_db, go_id, ts_id) = make_db_with_files(defer);
+            join_db.restore_syntax_facts_batch(
+                build_batch(go_id, ts_id),
+                SyntaxRestoreMask::TESTS.union(SyntaxRestoreMask::TS_COMPONENTS),
+            );
+            assert_eq!(join_db.tests()[0].function, full_eager.tests()[0].function);
+            assert_eq!(
+                join_db.ts_components()[0].function,
+                full_eager.ts_components()[0].function
+            );
+            assert!(join_db.imports().is_empty());
+            assert!(join_db.string_literals().is_empty());
+            assert!(join_db.jsx_attributes().is_empty());
+            assert!(join_db.go_types().is_empty());
+            if defer {
+                join_db.record_deferred_syntax_metadata();
+            }
+            assert!(join_db.missing_fact_metadata().is_empty());
+        }
+
+        // Direct single-file restore_file_facts stays unconditionally unmasked
+        // even when a narrow SyntaxRestoreMask is installed on the DB.
+        let (mut direct_db, go_id, ts_id) = make_db_with_files(false);
+        direct_db.set_syntax_restore_mask(SyntaxRestoreMask::IMPORTS);
+        for (file_id, facts) in build_batch(go_id, ts_id) {
+            direct_db.restore_file_facts(file_id, facts);
+        }
+        assert_eq!(direct_db.packages().len(), full_eager.packages().len());
+        assert_eq!(direct_db.functions().len(), full_eager.functions().len());
+        assert_eq!(direct_db.imports().len(), full_eager.imports().len());
+        assert_eq!(direct_db.branches().len(), full_eager.branches().len());
+        assert_eq!(direct_db.tests().len(), full_eager.tests().len());
+        assert_eq!(direct_db.coverage().len(), full_eager.coverage().len());
+        assert_eq!(
+            direct_db.ts_components().len(),
+            full_eager.ts_components().len()
+        );
+        assert_eq!(direct_db.ts_classes().len(), full_eager.ts_classes().len());
+        assert_eq!(
+            direct_db.string_literals().len(),
+            full_eager.string_literals().len()
+        );
+        assert_eq!(
+            direct_db.jsx_attributes().len(),
+            full_eager.jsx_attributes().len()
+        );
+        assert_eq!(direct_db.go_types().len(), full_eager.go_types().len());
     }
 }

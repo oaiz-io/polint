@@ -2767,3 +2767,470 @@ paths = [".polint/rules"]
         mismatches.join("\n\n")
     );
 }
+
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+const SYNTAX_RESTORE_PACK_RULES_RS: &str = r#"use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+fn emit(ctx: &mut RuleCtx<'_>, summary: &str, details: Vec<(&str, String)>) {
+    let mut diag = Diagnostic::info(
+        ctx.rule_id(),
+        "<workspace>",
+        DiagnosticRange::point(1, 1),
+        summary,
+    );
+    for (label, value) in details {
+        diag = diag.with_evidence(label, value);
+    }
+    ctx.report(diag);
+}
+
+#[polint::rule(id = "restore/imports", description = "Check imports and IDs", severity = "info")]
+fn restore_imports(ctx: &mut RuleCtx<'_>, imports: Imports<'_>) -> RuleResult {
+    let first_pass: Vec<String> = imports
+        .iter()
+        .map(|imp| format!("{}:{}", imp.id.raw(), imp.path))
+        .collect();
+    let second_pass: Vec<String> = imports
+        .iter()
+        .map(|imp| format!("{}:{}", imp.id.raw(), imp.path))
+        .collect();
+    assert_eq!(first_pass, second_pass);
+    emit(
+        ctx,
+        "imports",
+        vec![
+            ("count", first_pass.len().to_string()),
+            ("first", first_pass.first().cloned().unwrap_or_default()),
+            ("last", first_pass.last().cloned().unwrap_or_default()),
+        ],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/metrics", description = "Check metrics and function IDs", severity = "info")]
+fn restore_metrics(
+    ctx: &mut RuleCtx<'_>,
+    file_metrics: FileMetrics<'_>,
+    fn_metrics: FunctionMetrics<'_>,
+    complexity: ComplexityMetrics<'_>,
+) -> RuleResult {
+    let fn_ids: Vec<u64> = fn_metrics.iter().map(|m| m.function.raw()).collect();
+    let cx_ids: Vec<u64> = complexity.iter().map(|m| m.function.raw()).collect();
+    assert_eq!(fn_ids, cx_ids);
+    let lookup_hits = fn_metrics
+        .iter()
+        .filter(|m| fn_metrics.get(m.function).is_some() && complexity.get(m.function).is_some())
+        .count();
+    emit(
+        ctx,
+        "metrics",
+        vec![
+            ("files", file_metrics.iter().count().to_string()),
+            ("functions", fn_ids.len().to_string()),
+            ("lookup_hits", lookup_hits.to_string()),
+            ("first_fn", fn_ids.first().copied().unwrap_or(u64::MAX).to_string()),
+            ("last_fn", fn_ids.last().copied().unwrap_or(u64::MAX).to_string()),
+        ],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/go-tests", description = "Check Go tests and function joins", severity = "info")]
+fn restore_go_tests(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    tests: GoTests<'_>,
+) -> RuleResult {
+    let linked: Vec<String> = tests
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}",
+                t.name,
+                t.function.map(|id| id.raw().to_string()).unwrap_or_else(|| "none".to_string())
+            )
+        })
+        .collect();
+    let related_hits = files
+        .iter()
+        .filter(|f| !tests.related_for_file(f.id).is_empty())
+        .count();
+    emit(
+        ctx,
+        "go-tests",
+        vec![
+            ("count", linked.len().to_string()),
+            ("linked", linked.join(",")),
+            ("related_hits", related_hits.to_string()),
+        ],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/branches", description = "Check branch obligations and function joins", severity = "info")]
+fn restore_branches(ctx: &mut RuleCtx<'_>, branches: BranchObligations<'_>) -> RuleResult {
+    let with_fn = branches.iter().filter(|b| b.function.is_some()).count();
+    let first = branches
+        .iter()
+        .next()
+        .map(|b| {
+            format!(
+                "{}:{}",
+                b.id.raw(),
+                b.function.map(|id| id.raw().to_string()).unwrap_or_else(|| "none".to_string())
+            )
+        })
+        .unwrap_or_default();
+    emit(
+        ctx,
+        "branches",
+        vec![
+            ("count", branches.iter().count().to_string()),
+            ("with_fn", with_fn.to_string()),
+            ("first", first),
+        ],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/go-types", description = "Check Go structural types", severity = "info")]
+fn restore_go_types(ctx: &mut RuleCtx<'_>, decls: GoTypeDecls<'_>) -> RuleResult {
+    emit(
+        ctx,
+        "go-types",
+        vec![("count", decls.iter().count().to_string())],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/ts-components", description = "Check TS components and function joins", severity = "info")]
+fn restore_ts_components(ctx: &mut RuleCtx<'_>, components: TsComponents<'_>) -> RuleResult {
+    let with_fn = components.iter().filter(|c| c.function.is_some()).count();
+    let first = components
+        .iter()
+        .next()
+        .map(|c| {
+            format!(
+                "{}:{}",
+                c.name,
+                c.function.map(|id| id.raw().to_string()).unwrap_or_else(|| "none".to_string())
+            )
+        })
+        .unwrap_or_default();
+    emit(
+        ctx,
+        "ts-components",
+        vec![
+            ("count", components.iter().count().to_string()),
+            ("with_fn", with_fn.to_string()),
+            ("first", first),
+        ],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/literals", description = "Check string literals", severity = "info")]
+fn restore_literals(ctx: &mut RuleCtx<'_>, literals: StringLiterals<'_>) -> RuleResult {
+    emit(
+        ctx,
+        "literals",
+        vec![("count", literals.iter().count().to_string())],
+    );
+    Ok(())
+}
+
+#[polint::rule(id = "restore/broad", description = "Inspect every syntax and metric view", severity = "info")]
+#[expect(clippy::too_many_arguments, reason = "broad probe intentionally exercises every syntax view")]
+fn restore_broad(
+    ctx: &mut RuleCtx<'_>,
+    packages: Packages<'_>,
+    functions: Functions<'_>,
+    imports: Imports<'_>,
+    branches: BranchObligations<'_>,
+    tests: GoTests<'_>,
+    go_decls: GoTypeDecls<'_>,
+    ts_components: TsComponents<'_>,
+    ts_classes: TsClasses<'_>,
+    literals: StringLiterals<'_>,
+    jsx: JsxAttributes<'_>,
+    file_metrics: FileMetrics<'_>,
+    fn_metrics: FunctionMetrics<'_>,
+    complexity: ComplexityMetrics<'_>,
+) -> RuleResult {
+    emit(
+        ctx,
+        "broad",
+        vec![
+            ("packages", packages.iter().count().to_string()),
+            ("functions", functions.iter().count().to_string()),
+            ("imports", imports.iter().count().to_string()),
+            ("branches", branches.iter().count().to_string()),
+            ("tests", tests.iter().count().to_string()),
+            ("go_decls", go_decls.iter().count().to_string()),
+            ("ts_components", ts_components.iter().count().to_string()),
+            ("ts_classes", ts_classes.iter().count().to_string()),
+            ("literals", literals.iter().count().to_string()),
+            ("jsx", jsx.iter().count().to_string()),
+            ("file_metrics", file_metrics.iter().count().to_string()),
+            ("fn_metrics", fn_metrics.iter().count().to_string()),
+            ("complexity", complexity.iter().count().to_string()),
+        ],
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![
+        restore_imports(),
+        restore_metrics(),
+        restore_go_tests(),
+        restore_branches(),
+        restore_go_types(),
+        restore_ts_components(),
+        restore_literals(),
+        restore_broad(),
+    ])
+}
+"#;
+
+/// Verifies narrow->broad and broad->narrow cache transitions across both thin
+/// and embedded external `.polint/rules` packs on a 32-shard Go+TS repository
+/// (exercising both local layer caches and, on Unix, the shared syntax cache).
+///
+/// Note: Debug test binaries enable fact-metadata validation (`cfg!(debug_assertions)`),
+/// which conservatively forces `SyntaxRestoreMask::ALL`. Non-validation masked
+/// execution (proving excluded stores hold 0 rows alongside embedded rule execution
+/// and byte-identical thin-SDK PLSN snapshot output) is covered directly by
+/// `analysis_kernel::tests::masked_syntax_restore_embedded_thin_snapshot_and_shared_cache_parity`
+/// and `analysis_kernel::tests::syntax_restore_mask_cache_transitions_across_bucket_counts_and_fallbacks`.
+#[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+#[test]
+fn syntax_restore_projection_narrow_broad_cache_and_host_parity() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("repo");
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["**/*.go", "**/*.ts", "**/*.tsx"]
+exclude = []
+
+[rules]
+paths = [".polint/rules"]
+"#,
+    );
+    write_file(&root.join(".gitignore"), ".polint/rules/\n");
+
+    // Create enough Go and TS files to populate all 32 syntax shards, plus malformed
+    // files to pin parser diagnostics across masked and full restores.
+    for idx in 0..96 {
+        write_file(
+            &root.join(format!("go_pkg/file_{idx:03}.go")),
+            &format!(
+                "package gopkg\n\nimport \"fmt\"\n\ntype Widget{idx} struct {{ Name string }}\n\nfunc Run{idx}(n int) error {{\n\tif n > 0 {{ fmt.Println(\"go-{idx}\") }}\n\treturn nil\n}}\n"
+            ),
+        );
+        write_file(
+            &root.join(format!("web/comp_{idx:03}.tsx")),
+            &format!(
+                "import {{ dep }} from './dep-{idx}';\nexport class Box{idx} {{}}\nexport function Card{idx}() {{ return <div data-id=\"ts-{idx}\">{{dep}}</div>; }}\nexport function helper{idx}(n: number) {{ return n > 0 ? \"hi-{idx}\" : \"lo-{idx}\"; }}\n"
+            ),
+        );
+    }
+    write_file(
+        &root.join("go_pkg/file_000_test.go"),
+        "package gopkg\n\nimport \"testing\"\n\nfunc TestRun000(t *testing.T) {\n\tt.Run(\"case\", func(t *testing.T) { if Run000(1) != nil { t.Fatal(\"err\") } })\n}\n",
+    );
+    write_file(
+        &root.join("go_pkg/broken.go"),
+        "package gopkg\nfunc broken( {\n",
+    );
+    write_file(&root.join("web/broken.ts"), "export function broken( {\n");
+    write_file(
+        &root.join(".polint/rules/src/main.rs"),
+        SYNTAX_RESTORE_PACK_RULES_RS,
+    );
+
+    let narrow_rules = [
+        "restore/imports",
+        "restore/metrics",
+        "restore/go-tests",
+        "restore/branches",
+        "restore/go-types",
+        "restore/ts-components",
+        "restore/literals",
+    ];
+
+    let mut outputs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    for (mode, features) in PARITY_MODES {
+        write_parity_manifest(&root, mode, features);
+        let runs = outputs.entry(mode).or_default();
+
+        let run_rule = |cache_dir: &Path, rule: &str, validate_facts: bool| -> String {
+            let mut cmd = polint_cmd();
+            cmd.current_dir(&root)
+                .env("POLINT_CACHE_DIR", cache_dir)
+                .args([
+                    "check",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "none",
+                    "--only-rule",
+                    rule,
+                ]);
+            if validate_facts {
+                cmd.env("POLINT_VALIDATE_FACTS", "1");
+            }
+            stdout_text(cmd.assert().success())
+        };
+
+        // Sequence A: Narrow cold -> Narrow warm -> Broad warm (same cache).
+        let cache_narrow_first = temp.path().join(format!("cache-narrow-first-{mode}"));
+        let narrow_cold = run_rule(&cache_narrow_first, "restore/imports", false);
+        let narrow_warm = run_rule(&cache_narrow_first, "restore/imports", false);
+        assert_eq!(
+            narrow_warm, narrow_cold,
+            "{mode}: narrow warm must match narrow cold"
+        );
+        let broad_after_narrow = run_rule(&cache_narrow_first, "restore/broad", false);
+
+        // Fresh uncached broad reference (using isolated cache dir + validation).
+        let cache_broad_validated = temp.path().join(format!("cache-broad-validated-{mode}"));
+        let broad_validated = run_rule(&cache_broad_validated, "restore/broad", true);
+        assert_eq!(
+            broad_after_narrow, broad_validated,
+            "{mode}: broad warm after narrow cold must match validated full broad output"
+        );
+        let broad_json: serde_json::Value = serde_json::from_str(&broad_after_narrow).unwrap();
+        assert_eq!(diagnostics_for_rule(&broad_json, "restore/broad").len(), 1);
+        assert!(!diagnostics_for_rule(&broad_json, "parser/go").is_empty());
+        assert!(!diagnostics_for_rule(&broad_json, "parser/ts").is_empty());
+        runs.insert("broad-after-narrow".to_string(), broad_after_narrow);
+
+        // Sequence B: Broad cold -> Narrow warm for every narrow view, compared against
+        // validated runs (full restore).
+        let cache_broad_first = temp.path().join(format!("cache-broad-first-{mode}"));
+        let broad_cold = run_rule(&cache_broad_first, "restore/broad", false);
+        assert_eq!(broad_cold, broad_validated);
+
+        for rule in narrow_rules {
+            let warm_out = run_rule(&cache_broad_first, rule, false);
+            let validated_cache = temp
+                .path()
+                .join(format!("cache-validated-{mode}-{}", rule.replace('/', "_")));
+            let validated_out = run_rule(&validated_cache, rule, true);
+            assert_eq!(
+                warm_out, validated_out,
+                "{mode}: warm narrow {rule} after broad cold must match validated full output"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&warm_out).unwrap();
+            assert_eq!(
+                diagnostics_for_rule(&parsed, rule).len(),
+                1,
+                "{mode}: expected 1 finding for {rule}"
+            );
+            runs.insert(rule.to_string(), warm_out);
+        }
+
+        // Sequence C (Unix): real on-disk SharedSyntax cache (git repo, POLINT_CACHE_DIR
+        // unset, isolated HOME/XDG_CACHE_HOME) across narrow-cold -> broad-warm -> narrow-warm.
+        #[cfg(unix)]
+        {
+            if !root.join(".git").exists() {
+                let init = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .arg("init")
+                    .output()
+                    .expect("git init for shared syntax parity");
+                assert!(
+                    init.status.success(),
+                    "git init failed: {}",
+                    String::from_utf8_lossy(&init.stderr)
+                );
+            }
+            let shared_home = temp.path().join(format!("shared-home-{mode}"));
+            let shared_xdg = shared_home.join("cache");
+            let shared_macos_caches = shared_home.join("Library/Caches");
+            std::fs::create_dir_all(&shared_xdg).expect("create isolated XDG cache home");
+            std::fs::create_dir_all(&shared_macos_caches)
+                .expect("create isolated macOS cache home");
+            let shared_cache_root = if cfg!(target_os = "macos") {
+                shared_macos_caches.join("polint/facts/v1")
+            } else {
+                shared_xdg.join("polint/facts/v1")
+            };
+            let parent_home = std::env::var_os("HOME").map(PathBuf::from);
+            let cargo_home = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| parent_home.as_ref().map(|home| home.join(".cargo")));
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(PathBuf::from)
+                .or_else(|| parent_home.as_ref().map(|home| home.join(".rustup")));
+
+            let run_shared = |rule: &str| -> String {
+                let mut cmd = polint_cmd();
+                if let Some(ref cargo_home) = cargo_home {
+                    cmd.env("CARGO_HOME", cargo_home);
+                }
+                if let Some(ref rustup_home) = rustup_home {
+                    cmd.env("RUSTUP_HOME", rustup_home);
+                }
+                cmd.current_dir(&root)
+                    .env("HOME", &shared_home)
+                    .env("XDG_CACHE_HOME", &shared_xdg)
+                    .env_remove("POLINT_CACHE_DIR")
+                    .env_remove("CI")
+                    .env_remove("GITHUB_ACTIONS")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_COMMON_DIR")
+                    .env_remove("GIT_INDEX_FILE")
+                    .env_remove("POLINT_FACT_CACHE")
+                    .args([
+                        "check",
+                        "--format",
+                        "json",
+                        "--fail-on",
+                        "none",
+                        "--only-rule",
+                        rule,
+                    ]);
+                stdout_text(cmd.assert().success())
+            };
+
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_narrow = run_shared("restore/imports");
+            assert_eq!(
+                shared_narrow, narrow_cold,
+                "{mode}: shared-cache narrow cold must match local narrow cold"
+            );
+            assert!(
+                shared_cache_root.exists(),
+                "{mode}: expected shared syntax cache root {} to be populated",
+                shared_cache_root.display()
+            );
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_broad = run_shared("restore/broad");
+            assert_eq!(
+                shared_broad, broad_validated,
+                "{mode}: shared-cache broad warm after narrow cold must match validated broad output"
+            );
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_disjoint = run_shared("restore/ts-components");
+            assert_eq!(
+                shared_disjoint, runs["restore/ts-components"],
+                "{mode}: shared-cache disjoint narrow warm must match validated output"
+            );
+        }
+    }
+
+    let mismatches = parity_mismatches(&outputs["thin"], &outputs["embedded"]);
+    assert!(
+        mismatches.is_empty(),
+        "thin and embedded syntax-restore outputs diverged:\n{}",
+        mismatches.join("\n\n")
+    );
+}
