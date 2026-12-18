@@ -3707,6 +3707,39 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
 }
 
 #[test]
+fn copying_known_data_does_not_replace_unrelated_methods() {
+    for statement in [
+        "Object.assign(api,{tag:1})",
+        "Object.assign(api,{})",
+        "Array.prototype[key]=42",
+        "Function.prototype[key]=42",
+    ] {
+        let calls = edges(
+            &format!(
+                "function stable(){{}} export const api={{}}; api.run=stable; export function main(key){{{statement};api.run()}}"
+            ),
+            &[],
+        );
+        assert!(
+            calls.iter().any(|e| e == "stable Exact PointsTo"),
+            "{statement} {calls:?}"
+        );
+    }
+    let calls = edges(
+        "function old(){} function fresh(){} const api={run:old}; Object.assign(api,{run:fresh});api.run()",
+        &[],
+    );
+    assert!(
+        calls.iter().any(|e| e == "fresh Conservative PointsTo"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|e| e == "old Exact PointsTo"),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn unrelated_outside_writes_preserve_instance_and_factory_methods() {
     let rows = edges(
         r#"import {send, read} from "pkg";

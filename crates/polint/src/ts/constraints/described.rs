@@ -3682,7 +3682,8 @@ impl<'a> Solve<'a> {
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
         self.open_builtin_overrides(open);
-        let mut intercepts = false;
+        // A forwarded property writer can be a descriptor installer.
+        let mut intercepts = implicit.iter().any(|node| targets.contains(node));
         let mut inherited = BTreeSet::new();
         self.iterator_replaced |= prototypes
             .iter()
@@ -3690,8 +3691,9 @@ impl<'a> Solve<'a> {
         self.link_iteration(&prototypes, &seen, open);
         for node in prototypes {
             let installed = installers.contains(&node) || writes.accessors.contains(&node);
-            intercepts |=
-                installed || (implicit.contains(&node) && self.computed_stores.contains(&node));
+            // Assigning an ordinary data property, even with an unknown
+            // key, cannot install an accessor on unrelated objects.
+            intercepts |= installed;
             // A prototype obtained from an arbitrary instance is not
             // necessarily a prototype shared by all object literals.
             if !implicit.contains(&node) {

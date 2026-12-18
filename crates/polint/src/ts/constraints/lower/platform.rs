@@ -342,6 +342,20 @@ impl Lowerer<'_> {
                 }?;
                 Some(format!("exact:{key}"))
             });
+        if matches!(selector.operation, Some(Operation::Assign)) && spread.is_none() {
+            for (syntax, &source) in call.arguments.iter().zip(&arguments).skip(1) {
+                if let Some(Expression::ObjectExpression(object)) =
+                    syntax.as_expression().map(Expression::get_inner_expression)
+                    && object.properties.iter().all(|property| {
+                        matches!(property, ObjectPropertyKind::ObjectProperty(p)
+                            if !p.computed && p.kind == PropertyKind::Init
+                                && p.key.static_name().is_some_and(|name| name != "__proto__"))
+                    })
+                {
+                    self.data_literals.insert(source);
+                }
+            }
+        }
         let value = self.instantiate(
             selector,
             site,
@@ -352,6 +366,7 @@ impl Lowerer<'_> {
             key.as_deref(),
             property.as_deref(),
         );
+        self.data_literals.clear();
         if let Some(returned) = applied_result {
             self.copy(value, returned);
         }
@@ -833,7 +848,6 @@ impl Lowerer<'_> {
                 } else {
                     self.computed_write(arg(0));
                     self.keyed_descriptor(site, model, arg(0), arg(2));
-                    self.sink(arg(2));
                 }
             }
             Some(Operation::DefineProperties | Operation::Create) => {
@@ -1225,7 +1239,10 @@ impl Lowerer<'_> {
     }
 
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
-        if !self.copy_known_fields(target, source, false) && source != FlowVar::Prim {
+        if !self.copy_known_fields(target, source, false)
+            && source != FlowVar::Prim
+            && !self.data_literals.contains(&source)
+        {
             // The rows do not know which fields the source has, so both
             // objects escape. Every field of the source may be one of the
             // target from here on: a read of a field of the target is also
@@ -1291,9 +1308,9 @@ impl Lowerer<'_> {
         // Keep the source link so a later mutation of a copied value can
         // reach that field after the solver has resolved the alias.
         self.store(target, SNAPSHOT_SOURCE.into(), source);
-        if !snapshot {
-            // Object.assign can overwrite existing properties, including
-            // keys that only become visible when aliases are resolved.
+        if !snapshot && !self.data_literals.contains(&source) {
+            // An aliased source can have more properties than lowering
+            // sees. For a fresh data literal the writes below cover them all.
             self.rewrite(target);
         }
         if fields.contains_key("$elements") {
