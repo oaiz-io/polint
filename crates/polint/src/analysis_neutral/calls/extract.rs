@@ -474,6 +474,7 @@ fn place_callee(
             format!("unknown:{}", evidence.trim()),
         ),
         PlaceRoot::Local { .. }
+        | PlaceRoot::ScopedLocal { .. }
         | PlaceRoot::Parameter { .. }
         | PlaceRoot::Temporary { .. }
         | PlaceRoot::CallReturn { .. } => (

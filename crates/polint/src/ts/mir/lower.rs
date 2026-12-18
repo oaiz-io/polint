@@ -4650,9 +4650,10 @@ impl<'source> FunctionLowering<'source> {
             || self.parameters.contains_key(name)
             || self.retired.contains(name)
         {
-            PlaceRoot::Temporary {
-                body: self.body,
-                ordinal: span.start,
+            PlaceRoot::ScopedLocal {
+                function: self.function,
+                name: name.to_string(),
+                declaration_start: span.start,
             }
         } else {
             PlaceRoot::Local {

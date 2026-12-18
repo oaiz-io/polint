@@ -152,6 +152,18 @@ fn stable_key_for(
         PlaceRoot::Local { name, .. } => {
             parts.extend([("root_kind", "local"), ("root_name", name.as_str())])
         }
+        PlaceRoot::ScopedLocal {
+            name,
+            declaration_start,
+            ..
+        } => {
+            number = declaration_start.to_string();
+            parts.extend([
+                ("root_kind", "scoped_local"),
+                ("root_name", name.as_str()),
+                ("declaration_start", &number),
+            ]);
+        }
         PlaceRoot::Parameter { index, name, .. } => {
             number = index.to_string();
             parts.extend([
@@ -234,6 +246,16 @@ mod tests {
     #[test]
     fn place_stable_keys_distinguish_supported_root_kinds() {
         let roots = [
+            PlaceRoot::ScopedLocal {
+                function: FunctionId::from_raw(10),
+                name: "value".to_string(),
+                declaration_start: 10,
+            },
+            PlaceRoot::ScopedLocal {
+                function: FunctionId::from_raw(10),
+                name: "value".to_string(),
+                declaration_start: 20,
+            },
             PlaceRoot::Local {
                 function: FunctionId::from_raw(10),
                 name: "value".to_string(),
@@ -266,7 +288,7 @@ mod tests {
         keys.sort();
         keys.dedup();
 
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 8);
     }
 
     #[test]

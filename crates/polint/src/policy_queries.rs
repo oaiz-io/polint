@@ -1807,6 +1807,7 @@ impl<'a> GuardOutcomeIndex<'a> {
         };
         match root {
             PlaceRoot::Local { name, .. }
+            | PlaceRoot::ScopedLocal { name, .. }
             | PlaceRoot::Parameter {
                 name: Some(name), ..
             } => writes.get(name.as_str()).is_some_and(|offsets| {
@@ -1817,8 +1818,7 @@ impl<'a> GuardOutcomeIndex<'a> {
             PlaceRoot::Global { name, .. } | PlaceRoot::Unknown { evidence: name } => {
                 writes.contains_key(name.as_str())
             }
-            // Shadowing bindings have distinct temporary roots. Without
-            // a name to compare, a nested free write may refer to them.
+            // For an unnamed temporary, conservatively retain nested writes.
             PlaceRoot::Temporary { .. } => writes
                 .values()
                 .flatten()
@@ -2932,7 +2932,9 @@ fn place_label(place: &PlaceFact) -> String {
 fn place_name_values(place: &PlaceFact) -> Vec<String> {
     let mut values = Vec::new();
     match &place.root {
-        PlaceRoot::Local { name, .. } | PlaceRoot::Global { name, .. } => {
+        PlaceRoot::Local { name, .. }
+        | PlaceRoot::ScopedLocal { name, .. }
+        | PlaceRoot::Global { name, .. } => {
             values.push(name.clone());
         }
         PlaceRoot::Parameter { name, index, .. } => {

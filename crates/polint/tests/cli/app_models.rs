@@ -5286,6 +5286,41 @@ run("open")"#
 }
 
 #[test]
+fn same_named_bindings_keep_independent_flow_sources_and_guard_identity() {
+    let covered = &["visit Covered", "visit flow"][..];
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+export function run(){
+    {const token=1;guard(token);visit(token)}
+    {const token=2;guard(token);visit(token)}
+    for(const f of [visit]){const token=3;guard(token);f(token)}
+    for(const f of [visit]){const token=4;guard(token);f(token)}
+    {const clean=5;guard(clean);visit(clean)}
+}"#,
+        &[
+            (3, covered),
+            (4, covered),
+            (5, covered),
+            (6, covered),
+            (7, &["visit Covered"]),
+        ],
+    );
+
+    let unknown = &["visit Unknown", "visit flow"][..];
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+export function run(token){
+    guard(token)
+    {const token=1;visit(token)}
+    {const token=2;const alias=token;visit(alias)}
+    try{throw 3}catch(token){visit(token)}
+    visit(token)
+}"#,
+        &[(4, unknown), (5, unknown), (6, unknown), (7, covered)],
+    );
+}
+
+#[test]
 fn iteration_keeps_callbacks_written_under_computed_indices() {
     for iterable in [
         "a",

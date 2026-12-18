@@ -390,6 +390,7 @@ fn remap_place_call_sites(
     match &mut place.root {
         PlaceRoot::CallReturn { call } => remap(call),
         PlaceRoot::Local { .. }
+        | PlaceRoot::ScopedLocal { .. }
         | PlaceRoot::Parameter { .. }
         | PlaceRoot::Global { .. }
         | PlaceRoot::Temporary { .. }

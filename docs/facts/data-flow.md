@@ -112,9 +112,11 @@ located step by step; other languages keep the value-flow graph search below.
   route params, query strings, request bodies, request headers, and cookies. The
   private provider introduces these source models into matching handler
   parameter places before bounded path search.
-- `SourcePattern::secret_like([...])` matches explicit source names supplied by
-  the rule author against source labels and MIR place names/projections. This is
-  heuristic name matching, not exact secret detection.
+- `SourcePattern::secret_like([...])` matches names supplied by the rule author
+  against source labels and MIR place names and projections. In TypeScript and
+  JavaScript, two blocks that each declare `token` have distinct bindings.
+  Both can match `secret_like(["token"])` and produce separate findings.
+  Name matching is heuristic.
 - `SinkPattern::call("target")` matches exact call target candidates from
   existing call/refined-call facts and checks whether a source reaches an
   argument or receiver place for that call.

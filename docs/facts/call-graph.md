@@ -473,8 +473,9 @@ At `handlers[key]()`, reordering the array, defining a named property
 such as `tag` with `Object.defineProperties`, setting a symbol property or
 changing the iterator preserves known candidates from numeric slots.
 When the receiver may be several arrays, each can contribute candidates
-independently. After an assignment such as `handlers[i] = high`, both
-`high` and the original elements can still be candidates. An array with
+independently. After an assignment such as `handlers[i] = high`, the call
+`handlers[key]()` can retain both `high` and the original elements.
+A fixed read such as `handlers[0]()` can still miss `high`. An array with
 an unknown element can contribute none. The call remains open.
 Arbitrary wrappers can hide the mutation or replacement value. A custom
 iterator can yield values outside the known elements, including during
@@ -521,8 +522,10 @@ values include the original elements, computed writes and named properties.
 Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
 Only the first form passes `a` as the receiver.
 Computed writes can also reach the array through `Object.assign` and
-spread copies. Iteration and `values()` can expose the same writes as
-possible elements, including when another method returns the iterator.
+spread copies. For a local array literal, iteration and `values()` can expose
+the same writes as possible elements, including when another method returns
+the iterator. The graph can miss later computed writes when `map`,
+`Array.from` or `new Array()` created the array.
 The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify

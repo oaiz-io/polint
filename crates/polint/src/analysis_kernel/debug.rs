@@ -2543,6 +2543,9 @@ fn operation_kind_label(kind: &MirOperationKind) -> &'static str {
 fn place_root_label(root: &PlaceRoot) -> String {
     match root {
         PlaceRoot::Local { name, .. } => format!("local:{name}"),
+        PlaceRoot::ScopedLocal { name, declaration_start, .. } => {
+            format!("scoped_local:{declaration_start}:{name}")
+        }
         PlaceRoot::Parameter { index, name, .. } => {
             format!(
                 "parameter:{index}:{}",

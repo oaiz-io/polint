@@ -47,6 +47,13 @@ pub enum PlaceRoot {
     Unknown {
         evidence: String,
     },
+    /// A local that reuses a name in the same function. The declaration
+    /// distinguishes bindings while the spelling remains available to rules.
+    ScopedLocal {
+        function: FunctionId,
+        name: String,
+        declaration_start: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
