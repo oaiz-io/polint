@@ -3676,14 +3676,15 @@ impl<'a> Solve<'a> {
         // would also propagate them to unrelated calls and heap slots.
         self.computed_stores.extend(&targets);
         self.array_mutations.extend(&array_targets);
+        // Forwarding a property writer can install a descriptor. An
+        // array method only moves indices and cannot install an accessor.
+        let mut intercepts = implicit.iter().any(|node| targets.contains(node));
         targets.extend(array_targets);
         let (aliases, fields) = self.computed_mutations(dynamic, &targets);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
         self.open_builtin_overrides(open);
-        // A forwarded property writer can be a descriptor installer.
-        let mut intercepts = implicit.iter().any(|node| targets.contains(node));
         let mut inherited = BTreeSet::new();
         self.iterator_replaced |= prototypes
             .iter()
@@ -3865,6 +3866,14 @@ impl<'a> Solve<'a> {
                 }
             } else if !self.internal[load.field] && load.field != self.proto {
                 for key in [self.keyed, load.field] {
+                    // A data property on a built-in prototype cannot
+                    // replace an existing own method. Only an accessor
+                    // can intercept the assignment itself.
+                    if groups.get(&key).is_some_and(BTreeSet::is_empty)
+                        && self.stored.contains(&(token, load.field))
+                    {
+                        continue;
+                    }
                     if let Some(&(receivers, result)) = self.implicit_properties.get(&key) {
                         self.add(receivers, token);
                         self.accessor_effects.insert((result, load.dst));

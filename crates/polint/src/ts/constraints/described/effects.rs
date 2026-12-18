@@ -513,11 +513,10 @@ impl Solve<'_> {
                 if !active.contains(&store.src) {
                     continue;
                 }
-                // An unknown descriptor on an unknown receiver supplies
-                // no evidence that one projected function handles every
-                // assignment. Keep explicit prototype installations.
+                // A computed setter on an unresolved receiver cannot
+                // identify which assignments to other objects it handles.
+                // Keep explicit prototype installations and local receivers.
                 if key == Some(self.keyed)
-                    && self.sets[store.src].contains(super::UNKNOWN)
                     && self.sets[base].contains(super::UNKNOWN)
                     && !prototypes.contains(&base)
                 {

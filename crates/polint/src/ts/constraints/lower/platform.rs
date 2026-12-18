@@ -344,14 +344,7 @@ impl Lowerer<'_> {
             });
         if matches!(selector.operation, Some(Operation::Assign)) && spread.is_none() {
             for (syntax, &source) in call.arguments.iter().zip(&arguments).skip(1) {
-                if let Some(Expression::ObjectExpression(object)) =
-                    syntax.as_expression().map(Expression::get_inner_expression)
-                    && object.properties.iter().all(|property| {
-                        matches!(property, ObjectPropertyKind::ObjectProperty(p)
-                            if !p.computed && p.kind == PropertyKind::Init
-                                && p.key.static_name().is_some_and(|name| name != "__proto__"))
-                    })
-                {
+                if syntax.as_expression().is_some_and(literal_data_object) {
                     self.data_literals.insert(source);
                 }
             }

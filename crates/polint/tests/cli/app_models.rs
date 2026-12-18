@@ -3736,10 +3736,12 @@ fn copying_known_data_does_not_replace_unrelated_methods() {
         "Object.assign(api,{})",
         "Array.prototype[key]=42",
         "Function.prototype[key]=42",
+        "const p=Array.prototype; p.pop()",
+        "const p=Array.prototype; p[key]=input[key]",
     ] {
         let calls = edges(
             &format!(
-                "function stable(){{}} export const api={{}}; api.run=stable; export function main(key){{{statement};api.run()}}"
+                "function stable(){{}} export const api={{}}; api.run=stable; export function main(key,input){{{statement};api.run()}}"
             ),
             &[],
         );
