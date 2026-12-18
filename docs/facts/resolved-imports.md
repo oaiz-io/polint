@@ -185,6 +185,39 @@ fn no_ui_to_domain(
 }
 ```
 
+## Lookup And Traversal Behavior
+
+Query helpers on `ResolvedImports<'_>` and `ModuleGraphFacts<'_>` preserve exact
+database storage order and build supporting read-only indexes lazily on first
+use per analysis database (unused indexes are never allocated):
+
+- `ResolvedImports::for_import(import)` uses a lazy checked ID index: `O(R)`
+  initial validation over `R` resolved imports, then `O(1)` lookup (direct
+  bounds-checked slice access with no extra allocation when IDs are dense
+  `0..R`, or a bounded dense table with hash overflow preserving first-match
+  semantics for sparse/out-of-order IDs; missing IDs return `None`).
+- `ResolvedImports::by_specifier(specifier)` builds a lazy specifier index once
+  on first call (`O(I + R)` across `I` syntactic imports and `R` resolved
+  imports, skipping resolved rows whose syntactic import ID is absent) and
+  serves repeated calls in `O(1 + k)` expected time for `k` matching rows in
+  exact database order.
+- `ModuleGraphFacts::nodes_for_package(package_name)` builds a lazy package and
+  label index once on first call (`O(P + N)` across `P` packages and `N` graph
+  nodes, deduplicating nodes whose label matches their package name) and serves
+  repeated calls in `O(1 + k)` expected time for `k` matching nodes in exact
+  database order.
+- `ModuleGraphFacts::outgoing(node)`, `edges_from_file(file)`,
+  `imports_between(from, to)`, and `incoming(node)` build lazy ordered adjacency
+  indexes separately for outgoing and incoming edges (`O(E)` on first use over
+  `E` edges), preserving exact database edge order. `imports_between` filters
+  the source file node's outgoing adjacency instead of scanning all graph edges.
+- `ModuleGraphFacts::reachable_from(node)` reuses the lazy outgoing adjacency
+  index to run deterministic breadth-first search over `Resolved` and `External`
+  edges in `O(V_r + E_r)` time over visited nodes and their outgoing edges. It
+  never includes `node` itself even when self-edges or cycles exist, uses a
+  compact visited bitmap when all edge endpoints lie in a validated bounded
+  dense ID domain, and falls back to a hash set for sparse IDs.
+
 ## Status, Precision, And Reasons
 
 `ResolutionStatus` is the main control point for architecture rules:

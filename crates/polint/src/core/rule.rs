@@ -12,17 +12,16 @@ use crate::rule_error::RuleResult;
 use crate::rule_manifest::FactViewRequirement;
 #[cfg(any(feature = "engine", test))]
 use crate::rule_manifest::RuleManifest;
+use crate::sdk::scope::CompiledRuleScope;
 #[cfg(feature = "engine")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-#[cfg(feature = "engine")]
-use std::sync::OnceLock;
 #[cfg(feature = "engine")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Arbitrary per-rule configuration value from `.polint.toml`.
@@ -207,6 +206,7 @@ pub struct RuleCtx<'a> {
     diagnostics: Vec<Diagnostic>,
     rule: RuleMeta,
     options: RuleOptions,
+    compiled_scope: OnceLock<CompiledRuleScope>,
     capability_support: CapabilitySupportView,
     completeness: CompletenessView,
 }
@@ -246,14 +246,74 @@ impl<'a> RuleCtx<'a> {
             diagnostics: Vec::new(),
             rule,
             options,
+            compiled_scope: OnceLock::new(),
             capability_support,
             completeness,
         }
     }
 
+    fn compiled_scope(&self) -> &CompiledRuleScope {
+        self.compiled_scope
+            .get_or_init(|| CompiledRuleScope::from_options(&self.options))
+    }
+
     /// Returns resolved options for the current rule.
     pub fn options(&self) -> &RuleOptions {
         &self.options
+    }
+
+    /// Returns `true` when `path` is within this rule's path scope (`files`,
+    /// `allow_files`, and exact-path `allow`).
+    ///
+    /// Equivalent to [`crate::sdk::scope::file_in_scope`] evaluated against
+    /// [`Self::options`], reusing a lazily compiled matcher across repeated
+    /// checks in the same rule run.
+    #[must_use]
+    pub fn path_in_scope(&self, path: &str) -> bool {
+        self.compiled_scope().in_scope(path)
+    }
+
+    /// Returns `true` when `path` matches this rule's `files` and `allow_files`
+    /// globs without consulting `options.allow`.
+    ///
+    /// Equivalent to [`crate::sdk::scope::file_matches_globs`] evaluated
+    /// against [`Self::options`], reusing a lazily compiled matcher across
+    /// repeated checks in the same rule run.
+    #[must_use]
+    pub fn path_matches_globs(&self, path: &str) -> bool {
+        self.compiled_scope().matches_globs(path)
+    }
+
+    /// Returns `true` when the display path of `file` is within this rule's
+    /// path scope (`files`, `allow_files`, and exact-path `allow`).
+    ///
+    /// Equivalent to calling [`crate::sdk::scope::file_in_scope`] with
+    /// [`Self::options`] and [`Self::file_path`], without allocating a path
+    /// string on every call.
+    #[must_use]
+    pub fn file_in_scope(&self, file: FileId) -> bool {
+        let path = self
+            .db
+            .file(file)
+            .map(|source| source.relative_path.as_str())
+            .unwrap_or("<unknown>");
+        self.compiled_scope().in_scope(path)
+    }
+
+    /// Returns `true` when the display path of `file` matches this rule's
+    /// `files` and `allow_files` globs without consulting `options.allow`.
+    ///
+    /// Equivalent to calling [`crate::sdk::scope::file_matches_globs`] with
+    /// [`Self::options`] and [`Self::file_path`], without allocating a path
+    /// string on every call.
+    #[must_use]
+    pub fn file_matches_globs(&self, file: FileId) -> bool {
+        let path = self
+            .db
+            .file(file)
+            .map(|source| source.relative_path.as_str())
+            .unwrap_or("<unknown>");
+        self.compiled_scope().matches_globs(path)
     }
 
     /// Returns the stable ID of the current rule.
@@ -786,6 +846,69 @@ mod rule_config_value_tests {
         let value = RuleConfigValue::from("strict");
         assert_eq!(format!("{value}"), "\"strict\"");
         assert_eq!(format!("{}", RuleConfigValue::from(3)), "3");
+    }
+
+    #[test]
+    fn rule_ctx_scope_helpers_compile_lazily_and_match_free_scope_api() {
+        use super::{AnalysisDb, FileId, RuleCtx, RuleKind, RuleMeta, RuleOptions, Severity};
+        use crate::sdk::scope::{file_in_scope, file_matches_globs};
+        use std::path::PathBuf;
+
+        let mut db = AnalysisDb::new();
+        let in_scope_file = db.add_file(
+            PathBuf::from("src/service.ts"),
+            "src/service.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+        let allowed_file = db.add_file(
+            PathBuf::from("src/exact.ts"),
+            "src/exact.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+        let generated_file = db.add_file(
+            PathBuf::from("src/generated/out.ts"),
+            "src/generated/out.ts".to_string(),
+            "export const ok = true;\n".to_string(),
+        );
+        let missing_file = FileId::from_raw(999);
+
+        let options = RuleOptions {
+            files: vec!["./src/**/*.ts".to_string()],
+            allow_files: vec!["**/generated/**".to_string()],
+            allow: vec!["src/exact.ts".to_string()],
+            ..RuleOptions::default()
+        };
+        let meta = RuleMeta {
+            id: "local/scope-helper".to_string(),
+            description: "Scope helper check".to_string(),
+            severity: Severity::Warn,
+            kind: RuleKind::Check,
+        };
+        let ctx = RuleCtx::new(&db, meta, options);
+        assert!(ctx.compiled_scope.get().is_none());
+
+        for file in [in_scope_file, allowed_file, generated_file, missing_file] {
+            let path = ctx.file_path(file);
+            assert_eq!(ctx.file_in_scope(file), file_in_scope(ctx.options(), &path));
+            assert_eq!(
+                ctx.file_matches_globs(file),
+                file_matches_globs(ctx.options(), &path)
+            );
+            assert_eq!(
+                ctx.path_in_scope(&path),
+                file_in_scope(ctx.options(), &path)
+            );
+            assert_eq!(
+                ctx.path_matches_globs(&path),
+                file_matches_globs(ctx.options(), &path)
+            );
+        }
+        assert!(ctx.compiled_scope.get().is_some());
+        assert!(ctx.file_in_scope(in_scope_file));
+        assert!(!ctx.file_in_scope(allowed_file));
+        assert!(ctx.file_matches_globs(allowed_file));
+        assert!(!ctx.file_matches_globs(generated_file));
+        assert!(!ctx.file_in_scope(missing_file));
     }
 }
 

@@ -3,6 +3,7 @@
 //! Extracted from the core monolith without behaviour changes.
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// How a path changed relative to the target ref, in a `polint review` diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,4 +45,203 @@ pub(crate) struct ChangedFile {
 pub(crate) struct ReviewChangeset {
     /// Changed files, sorted by `path` for deterministic output.
     pub(crate) files: Vec<ChangedFile>,
+}
+
+impl ReviewChangeset {
+    /// Validates path ordering once and returns a reusable lookup handle
+    /// without reordering [`Self::files`].
+    pub(crate) fn path_lookup(&self) -> ChangesetLookup {
+        ChangesetLookup::new(self)
+    }
+}
+
+/// Validated path lookup over a [`ReviewChangeset`] that preserves stored slice
+/// order for iteration while avoiding repeated linear scans.
+///
+/// When `files` is already in non-decreasing path order, lookups use a
+/// lower-bound binary search directly with zero heap allocation. If an unsorted
+/// changeset arrives, a fallback index table is built lazily on first lookup
+/// and preserves exact first-match semantics without reordering `files`.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangesetLookup {
+    is_sorted: bool,
+    unsorted_order: OnceLock<Box<[usize]>>,
+}
+
+impl ChangesetLookup {
+    pub(crate) fn new(changeset: &ReviewChangeset) -> Self {
+        let is_sorted = changeset
+            .files
+            .windows(2)
+            .all(|pair| pair[0].path <= pair[1].path);
+        Self {
+            is_sorted,
+            unsorted_order: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn find<'a>(
+        &self,
+        changeset: &'a ReviewChangeset,
+        path: &str,
+    ) -> Option<&'a ChangedFile> {
+        let files = changeset.files.as_slice();
+        if files.is_empty() {
+            return None;
+        }
+        if self.is_sorted {
+            let index = files.partition_point(|file| file.path.as_str() < path);
+            return files.get(index).filter(|file| file.path == path);
+        }
+        let order = self.unsorted_order.get_or_init(|| {
+            let mut indices: Vec<usize> = (0..files.len()).collect();
+            #[cfg(feature = "engine")]
+            indices.sort_by(|&left, &right| {
+                files[left]
+                    .path
+                    .cmp(&files[right].path)
+                    .then_with(|| left.cmp(&right))
+            });
+            #[cfg(not(feature = "engine"))]
+            crate::internal_core::sort_by_dyn(&mut indices, |&left, &right| {
+                files[left]
+                    .path
+                    .cmp(&files[right].path)
+                    .then_with(|| left.cmp(&right))
+            });
+            indices.into_boxed_slice()
+        });
+        let pos = order.partition_point(|&index| files[index].path.as_str() < path);
+        order
+            .get(pos)
+            .and_then(|&index| files.get(index))
+            .filter(|file| file.path == path)
+    }
+}
+
+/// A [`ReviewChangeset`] paired with its validated [`ChangesetLookup`].
+///
+/// Constructed once at injection or snapshot hydration so lookup state is
+/// atomically replaced whenever the changeset changes.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedChangeset {
+    changeset: ReviewChangeset,
+    lookup: ChangesetLookup,
+}
+
+impl IndexedChangeset {
+    pub(crate) fn new(changeset: ReviewChangeset) -> Self {
+        let lookup = changeset.path_lookup();
+        Self { changeset, lookup }
+    }
+
+    pub(crate) fn changeset(&self) -> &ReviewChangeset {
+        &self.changeset
+    }
+
+    pub(crate) fn find(&self, path: &str) -> Option<&ChangedFile> {
+        self.lookup.find(&self.changeset, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, status: ChangeStatus, ranges: &[(u32, u32)]) -> ChangedFile {
+        ChangedFile {
+            path: path.to_string(),
+            status,
+            new_line_ranges: ranges.to_vec(),
+        }
+    }
+
+    #[test]
+    fn sorted_changeset_uses_zero_alloc_lower_bound_with_first_match() {
+        let changeset = ReviewChangeset {
+            files: vec![
+                entry("a.go", ChangeStatus::Added, &[(1, 3)]),
+                entry("b.go", ChangeStatus::Modified, &[(10, 12)]),
+                entry("b.go", ChangeStatus::Deleted, &[]),
+                entry("c.go", ChangeStatus::Renamed, &[(4, 4)]),
+            ],
+        };
+        let lookup = changeset.path_lookup();
+        assert!(lookup.is_sorted);
+        assert!(lookup.unsorted_order.get().is_none());
+
+        assert_eq!(
+            lookup
+                .find(&changeset, "b.go")
+                .map(|file| file.new_line_ranges.as_slice()),
+            Some(&[(10, 12)][..])
+        );
+        assert_eq!(
+            lookup.find(&changeset, "a.go").map(|file| file.status),
+            Some(ChangeStatus::Added)
+        );
+        assert_eq!(
+            lookup.find(&changeset, "c.go").map(|file| file.status),
+            Some(ChangeStatus::Renamed)
+        );
+        assert!(lookup.find(&changeset, "missing.go").is_none());
+        assert!(lookup.unsorted_order.get().is_none());
+    }
+
+    #[test]
+    fn unsorted_changeset_builds_fallback_lazily_and_preserves_first_match_and_order() {
+        let changeset = ReviewChangeset {
+            files: vec![
+                entry("src/z.ts", ChangeStatus::Modified, &[(5, 9)]),
+                entry("src/a.ts", ChangeStatus::Added, &[(1, 2)]),
+                entry("src/z.ts", ChangeStatus::Modified, &[(20, 25)]),
+                entry("src/m.ts", ChangeStatus::Deleted, &[]),
+            ],
+        };
+        let indexed = IndexedChangeset::new(changeset);
+        assert!(!indexed.lookup.is_sorted);
+        assert!(indexed.lookup.unsorted_order.get().is_none());
+
+        // Iteration order is never reordered.
+        let stored_paths = indexed
+            .changeset()
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stored_paths,
+            ["src/z.ts", "src/a.ts", "src/z.ts", "src/m.ts"]
+        );
+
+        // First lookup materializes fallback index and matches first occurrence.
+        assert_eq!(
+            indexed
+                .find("src/z.ts")
+                .map(|file| file.new_line_ranges.as_slice()),
+            Some(&[(5, 9)][..])
+        );
+        assert!(indexed.lookup.unsorted_order.get().is_some());
+        assert_eq!(
+            indexed
+                .find("src/a.ts")
+                .map(|file| file.new_line_ranges.as_slice()),
+            Some(&[(1, 2)][..])
+        );
+        assert!(
+            indexed
+                .find("src/m.ts")
+                .is_some_and(|file| file.new_line_ranges.is_empty())
+        );
+        assert!(indexed.find("src/missing.ts").is_none());
+    }
+
+    #[test]
+    fn empty_changeset_lookup_returns_none_without_allocating() {
+        let changeset = ReviewChangeset::default();
+        let lookup = changeset.path_lookup();
+        assert!(lookup.is_sorted);
+        assert!(lookup.find(&changeset, "any.go").is_none());
+        assert!(lookup.unsorted_order.get().is_none());
+    }
 }

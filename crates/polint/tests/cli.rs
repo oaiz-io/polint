@@ -16327,3 +16327,288 @@ fn main() -> ExitCode {{
         "multi-host --stat mismatch:\n{stat_out}"
     );
 }
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn external_rule_pack_indexed_views_and_scope_agree_across_thin_and_embedded_hosts() {
+    let polint_path = repo_root()
+        .join("crates/polint")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let rule_source = r#"use std::process::ExitCode;
+use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/indexed-graph-and-scope",
+    description = "Verify ResolvedImports, ModuleGraphFacts BFS, and scope helpers.",
+    severity = "warn"
+)]
+fn indexed_graph_and_scope(
+    ctx: &mut RuleCtx<'_>,
+    files: SourceFiles<'_>,
+    imports: Imports<'_>,
+    resolved: ResolvedImports<'_>,
+    graph: ModuleGraphFacts<'_>,
+) -> RuleResult {
+    let in_scope_paths: Vec<&str> = files
+        .in_scope(ctx.options())
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    let glob_paths: Vec<&str> = files
+        .matching_globs(ctx.options())
+        .map(|file| file.relative_path.as_str())
+        .collect();
+
+    for file in files.iter() {
+        let path = file.relative_path.as_str();
+        assert_eq!(ctx.path_in_scope(path), file_in_scope(ctx.options(), path));
+        assert_eq!(ctx.file_in_scope(file.id), file_in_scope(ctx.options(), path));
+        assert_eq!(
+            ctx.path_matches_globs(path),
+            file_matches_globs(ctx.options(), path)
+        );
+        assert_eq!(
+            ctx.file_matches_globs(file.id),
+            file_matches_globs(ctx.options(), path)
+        );
+    }
+
+    let entry = files
+        .iter()
+        .find(|file| file.relative_path == "src/entry.ts")
+        .expect("entry file present");
+    let cycle_a = files
+        .iter()
+        .find(|file| file.relative_path == "src/a.ts")
+        .expect("cycle_a file present");
+    let leaf = files
+        .iter()
+        .find(|file| file.relative_path == "src/leaf.ts")
+        .expect("leaf file present");
+
+    let ext_resolved: Vec<_> = resolved.by_specifier("node:path").collect();
+    assert_eq!(ext_resolved.len(), 1);
+    assert_eq!(ext_resolved[0].status, ResolutionStatus::External);
+    for import in imports.for_file(entry.id) {
+        assert!(resolved.for_import(import.id).is_some());
+    }
+
+    let entry_node = graph.node_for_file(entry.id).expect("entry node");
+    let leaf_node = graph.node_for_file(leaf.id).expect("leaf node");
+    let reachable_labels: Vec<String> = graph
+        .reachable_from(entry_node)
+        .into_iter()
+        .filter_map(|id| graph.nodes().iter().find(|n| n.id == id))
+        .map(|n| n.label.clone())
+        .collect();
+
+    let summary = format!(
+        "in_scope={} globs={} ext={} entry_out={} entry_to_a={} leaf_in={} pkg_hits={} reachable={}",
+        in_scope_paths.join(","),
+        glob_paths.join(","),
+        ext_resolved.len(),
+        graph.edges_from_file(entry.id).count(),
+        graph.imports_between(entry.id, cycle_a.id).count(),
+        graph.incoming(leaf_node).count(),
+        graph.nodes_for_package("src/a.ts").count(),
+        reachable_labels.join(","),
+    );
+    ctx.report(Diagnostic::warning(
+        ctx.rule_id(),
+        entry.relative_path.clone(),
+        DiagnosticRange::point(1, 1),
+        summary,
+    ));
+    Ok(())
+}
+
+#[polint::rule(
+    id = "review/indexed-changed-files",
+    description = "Verify ChangedFiles path and line lookups under review.",
+    severity = "warn",
+    kind = "review"
+)]
+fn indexed_changed_files(ctx: &mut RuleCtx<'_>, changes: ChangedFiles<'_>) -> RuleResult {
+    if changes.contains_path("src/entry.ts") && !changes.contains_path("src/leaf.ts") {
+        let lines = changes.lines_for("src/entry.ts");
+        let anchor = lines.first().map(|&(lo, _)| lo).unwrap_or(1);
+        let all_changed: Vec<&str> = changes.iter().map(|entry| entry.path()).collect();
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            "src/entry.ts".to_string(),
+            DiagnosticRange::point(anchor, 1),
+            format!(
+                "changed={} ranges={}",
+                all_changed.join(","),
+                lines.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    polint::runner::run_cli(vec![indexed_graph_and_scope(), indexed_changed_files()])
+}
+"#;
+
+    let mut check_diags_by_mode = std::collections::BTreeMap::new();
+    let mut review_diags_by_mode = std::collections::BTreeMap::new();
+
+    for (mode, dep_suffix) in [
+        ("thin", r#", default-features = false, features = ["sdk"]"#),
+        ("embedded", ""),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+
+        write_file(
+            &root.join(".polint.toml"),
+            r#"
+[workspace]
+include = ["src/**"]
+exclude = []
+
+[rules]
+paths = [".polint/rules"]
+
+[[rules.config]]
+id = "local/indexed-graph-and-scope"
+severity = "warn"
+files = ["./src/**/*.ts"]
+allow_files = ["**/generated/**"]
+allow = ["src/exact_allowed.ts"]
+"#,
+        );
+        write_file(
+            &root.join("package.json"),
+            r#"{ "name": "sdk-index-fixture", "private": true, "type": "module", "dependencies": { "react": "19.0.0" } }"#,
+        );
+        write_file(
+            &root.join(".polint/rules/Cargo.toml"),
+            &format!(
+                r#"[package]
+name = "polint-rules-sdk-indexes-{mode}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+polint = {{ path = "{polint_path}"{dep_suffix} }}
+
+[workspace]
+"#
+            ),
+        );
+        write_file(&root.join(".polint/rules/src/main.rs"), rule_source);
+
+        // Diamond + cycle + external + unresolved import graph.
+        write_file(
+            &root.join("src/entry.ts"),
+            "import { a } from './a';\nimport { c } from './c';\nimport path from 'node:path';\nimport missing from './missing';\nexport const entry = [a, c, path, missing];\n",
+        );
+        write_file(
+            &root.join("src/a.ts"),
+            "import { b } from './b';\nimport { leaf } from './leaf';\nexport const a = [b, leaf];\n",
+        );
+        write_file(
+            &root.join("src/b.ts"),
+            "import { a } from './a';\nexport const b = a;\n",
+        );
+        write_file(
+            &root.join("src/c.ts"),
+            "import { leaf } from './leaf';\nexport const c = leaf;\n",
+        );
+        write_file(&root.join("src/leaf.ts"), "export const leaf = 42;\n");
+        write_file(
+            &root.join("src/exact_allowed.ts"),
+            "export const exactAllowed = true;\n",
+        );
+        write_file(
+            &root.join("src/generated/out.ts"),
+            "export const generated = true;\n",
+        );
+
+        let check_report = stdout_json(
+            polint_cmd()
+                .current_dir(root)
+                .args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        );
+        let check_diags = diagnostics_for_rule(&check_report, "local/indexed-graph-and-scope");
+        assert_eq!(
+            check_diags.len(),
+            1,
+            "{mode} check report: {check_report:#?}"
+        );
+        let msg = check_diags[0]["message"].as_str().expect("message");
+        assert!(
+            msg.contains("in_scope=src/a.ts,src/b.ts,src/c.ts,src/entry.ts,src/leaf.ts"),
+            "{mode}: unexpected in_scope: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "globs=src/a.ts,src/b.ts,src/c.ts,src/entry.ts,src/exact_allowed.ts,src/leaf.ts"
+            ),
+            "{mode}: unexpected globs: {msg}"
+        );
+        assert!(msg.contains("ext=1"), "{mode}: {msg}");
+        assert!(msg.contains("entry_out=2"), "{mode}: {msg}");
+        assert!(msg.contains("entry_to_a=1"), "{mode}: {msg}");
+        assert!(msg.contains("leaf_in=3"), "{mode}: {msg}");
+        assert!(msg.contains("pkg_hits=1"), "{mode}: {msg}");
+        assert!(
+            msg.contains("reachable=src/a.ts,src/c.ts,src/b.ts,src/leaf.ts"),
+            "{mode}: unexpected BFS reachability order: {msg}"
+        );
+        assert!(
+            diagnostics_for_rule(&check_report, "review/indexed-changed-files").is_empty(),
+            "{mode}: check must not run review rules"
+        );
+        check_diags_by_mode.insert(mode, check_report["diagnostics"].clone());
+
+        if review_git_available() {
+            review_git_init_identity(root);
+            let base = review_git_commit_all(root, "base");
+            write_file(
+                &root.join("src/entry.ts"),
+                "import { a } from './a';\nimport { c } from './c';\nimport path from 'node:path';\nimport missing from './missing';\nexport const entry = [a, c, path, missing, 1];\n",
+            );
+            review_git_commit_all(root, "edit entry");
+
+            let review_report = stdout_json(
+                polint_cmd()
+                    .current_dir(root)
+                    .args(["review", &base, "--format", "json", "--fail-on", "none"])
+                    .assert()
+                    .success(),
+            );
+            let review_diags = diagnostics_for_rule(&review_report, "review/indexed-changed-files");
+            assert_eq!(
+                review_diags.len(),
+                1,
+                "{mode} review report: {review_report:#?}"
+            );
+            assert_eq!(
+                review_diags[0]["message"].as_str(),
+                Some("changed=src/entry.ts ranges=1"),
+                "{mode}: unexpected review message"
+            );
+            assert_eq!(review_diags[0]["range"]["start_line"].as_u64(), Some(5));
+            review_diags_by_mode.insert(mode, review_report["diagnostics"].clone());
+        }
+    }
+
+    assert_eq!(
+        check_diags_by_mode["thin"], check_diags_by_mode["embedded"],
+        "thin and embedded check diagnostics must match identically"
+    );
+    if !review_diags_by_mode.is_empty() {
+        assert_eq!(
+            review_diags_by_mode["thin"], review_diags_by_mode["embedded"],
+            "thin and embedded review diagnostics must match identically"
+        );
+    }
+}

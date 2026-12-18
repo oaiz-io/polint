@@ -34,7 +34,7 @@
 //! ```
 
 use crate::core::RuleOptions;
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -74,15 +74,18 @@ thread_local! {
 /// and `src/?.ts` does not.
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
-    GLOB_CACHE.with_borrow_mut(|cache| {
-        if !cache.matchers.contains_key(pattern) {
-            cache
-                .matchers
-                .insert(pattern.to_string(), CompiledGlob::compile(pattern));
-        }
-        let matcher = cache.matchers.get(pattern).and_then(Option::as_ref);
-        matches_memoized(matcher, pattern, value, &mut cache.scratch)
-    })
+    GLOB_CACHE.with_borrow_mut(|cache| match_in_cache(cache, pattern, value))
+}
+
+fn match_in_cache(cache: &mut ThreadGlobCache, pattern: &str, value: &str) -> bool {
+    let ThreadGlobCache { matchers, scratch } = cache;
+    if let Some(entry) = matchers.get(pattern) {
+        return matches_memoized(entry.as_ref(), pattern, value, scratch);
+    }
+    let compiled = CompiledGlob::compile(pattern);
+    let matched = matches_memoized(compiled.as_ref(), pattern, value, scratch);
+    matchers.insert(pattern.to_string(), compiled);
+    matched
 }
 
 /// Decide a single match from a memo entry: `Some` is a compiled matcher tried
@@ -454,6 +457,65 @@ impl CompiledGlob {
     }
 
     #[inline]
+    fn try_match_without_scratch(&self, value: &str) -> Option<bool> {
+        #[cfg(windows)]
+        let owned;
+        #[cfg(windows)]
+        let value = if value.contains('\\') {
+            owned = value.replace('\\', "/");
+            owned.as_str()
+        } else {
+            value
+        };
+
+        if let Some(matched) = self.is_match_normalized_fast(value) {
+            if matched {
+                return Some(true);
+            }
+            return self.try_reject_dot_slash_without_scratch(value);
+        }
+        None
+    }
+
+    #[inline]
+    fn try_reject_dot_slash_without_scratch(&self, value: &str) -> Option<bool> {
+        match self {
+            Self::AnyMatch => Some(true),
+            Self::Exact(literal) => {
+                Some(literal.strip_prefix("./").is_some_and(|rest| value == rest))
+            }
+            Self::Prefix(prefix) => Some(
+                prefix == "."
+                    || prefix == "./"
+                    || prefix
+                        .strip_prefix("./")
+                        .is_some_and(|rest| value.starts_with(rest)),
+            ),
+            Self::Suffix(suffix) => (suffix.len() <= value.len()).then_some(false),
+            Self::PrefixSuffix { prefix, suffix } => ((!prefix.is_empty()
+                && !prefix.starts_with('.'))
+                || (prefix.is_empty() && suffix.len() <= value.len()))
+            .then_some(false),
+            Self::PrefixSuffixes { prefix, suffixes } => ((!prefix.is_empty()
+                && !prefix.starts_with('.'))
+                || (prefix.is_empty() && suffixes.iter().all(|s| s.len() <= value.len())))
+            .then_some(false),
+            Self::RecursiveExact { prefix, exact, .. } => {
+                let impossible = match prefix {
+                    Some(p) => !p.starts_with('.'),
+                    None => !exact.starts_with('.') && !exact.starts_with('/'),
+                };
+                impossible.then_some(false)
+            }
+            Self::ContainsSegment { seg_slash, .. } => {
+                (!seg_slash.starts_with('.')).then_some(false)
+            }
+            Self::PrefixMidSuffix { prefix, .. } => (!prefix.starts_with('.')).then_some(false),
+            Self::Nfa { .. } => None,
+        }
+    }
+
+    #[inline]
     fn is_match_or_dot_slash(&self, value: &str, scratch: &mut MatchScratch) -> bool {
         #[cfg(windows)]
         let owned;
@@ -471,66 +533,10 @@ impl CompiledGlob {
         // Fast reject for `./value` without allocating when the matcher's
         // structure cannot possibly match a string starting with `./` unless
         // `value` itself already matched.
-        match self {
-            Self::AnyMatch => true,
-            Self::Exact(literal) => literal.strip_prefix("./").is_some_and(|rest| value == rest),
-            Self::Prefix(prefix) => {
-                prefix == "."
-                    || prefix == "./"
-                    || prefix
-                        .strip_prefix("./")
-                        .is_some_and(|rest| value.starts_with(rest))
-            }
-            Self::Suffix(suffix) => {
-                // `value` did not end with `suffix`; `./value` can only match
-                // if `suffix` extends into the prepended `./`.
-                if suffix.len() <= value.len() {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::PrefixSuffix { prefix, suffix } => {
-                if !prefix.is_empty() && !prefix.starts_with('.') {
-                    return false;
-                }
-                if prefix.is_empty() && suffix.len() <= value.len() {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::PrefixSuffixes { prefix, suffixes } => {
-                if !prefix.is_empty() && !prefix.starts_with('.') {
-                    return false;
-                }
-                if prefix.is_empty() && suffixes.iter().all(|s| s.len() <= value.len()) {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::RecursiveExact { prefix, exact, .. } => {
-                if let Some(p) = prefix {
-                    if !p.starts_with('.') {
-                        return false;
-                    }
-                } else if !exact.starts_with('.') && !exact.starts_with('/') {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::ContainsSegment { seg_slash, .. } => {
-                if !seg_slash.starts_with('.') {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::PrefixMidSuffix { prefix, .. } => {
-                if !prefix.starts_with('.') {
-                    return false;
-                }
-                self.match_with_dot_slash_scratch(value, scratch)
-            }
-            Self::Nfa { .. } => self.match_with_dot_slash_scratch(value, scratch),
+        if let Some(matched) = self.try_reject_dot_slash_without_scratch(value) {
+            return matched;
         }
+        self.match_with_dot_slash_scratch(value, scratch)
     }
 
     fn match_with_dot_slash_scratch(&self, value: &str, scratch: &mut MatchScratch) -> bool {
@@ -544,8 +550,8 @@ impl CompiledGlob {
     }
 
     #[inline]
-    fn is_match_normalized(&self, value: &str, scratch: &mut MatchScratch) -> bool {
-        match self {
+    fn is_match_normalized_fast(&self, value: &str) -> Option<bool> {
+        let matched = match self {
             Self::AnyMatch => true,
             Self::Exact(literal) => value == literal,
             Self::Prefix(prefix) => value.starts_with(prefix.as_str()),
@@ -570,7 +576,7 @@ impl CompiledGlob {
                 let rest = match prefix {
                     Some(prefix) => match value.strip_prefix(prefix.as_str()) {
                         Some(rest) => rest,
-                        None => return false,
+                        None => return Some(false),
                     },
                     None => value,
                 };
@@ -587,15 +593,27 @@ impl CompiledGlob {
                 suffix,
             } => {
                 let Some(rest) = value.strip_prefix(prefix.as_str()) else {
-                    return false;
+                    return Some(false);
                 };
                 let Some(before_suffix) = rest.strip_suffix(suffix.as_str()) else {
-                    return false;
+                    return Some(false);
                 };
                 before_suffix.starts_with(seg_slash.as_str())
                     || before_suffix.contains(slash_seg_slash.as_str())
             }
+            Self::Nfa { .. } => return None,
+        };
+        Some(matched)
+    }
+
+    #[inline]
+    fn is_match_normalized(&self, value: &str, scratch: &mut MatchScratch) -> bool {
+        if let Some(matched) = self.is_match_normalized_fast(value) {
+            return matched;
+        }
+        match self {
             Self::Nfa { insts, classes } => run_nfa(insts, classes, value, scratch),
+            _ => unreachable!("non-NFA variants handled by is_match_normalized_fast"),
         }
     }
 }
@@ -986,10 +1004,157 @@ pub fn file_matches_globs(options: &RuleOptions, file: &str) -> bool {
 }
 
 pub(crate) fn path_matches_globs(files: &[String], allow_files: &[String], file: &str) -> bool {
-    (files.is_empty() || files.iter().any(|pattern| glob_matches(pattern, file)))
-        && !allow_files
-            .iter()
-            .any(|pattern| glob_matches(pattern, file))
+    if files.is_empty() && allow_files.is_empty() {
+        return true;
+    }
+    GLOB_CACHE.with_borrow_mut(|cache| {
+        (files.is_empty()
+            || files
+                .iter()
+                .any(|pattern| match_in_cache(cache, pattern, file)))
+            && !allow_files
+                .iter()
+                .any(|pattern| match_in_cache(cache, pattern, file))
+    })
+}
+
+/// Threshold below which exact `allow` paths stay in a contiguous slice rather
+/// than allocating a hash set.
+const SMALL_ALLOW_SET_LIMIT: usize = 8;
+
+#[derive(Debug, Clone)]
+enum CompiledPattern {
+    Glob(CompiledGlob),
+    InvalidSubstring(Box<str>),
+}
+
+impl CompiledPattern {
+    fn compile(pattern: &str) -> Self {
+        match CompiledGlob::compile(pattern) {
+            Some(glob) => Self::Glob(glob),
+            None => Self::InvalidSubstring(Box::from(pattern.trim_matches('*'))),
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Glob(glob) => {
+                if let Some(matched) = glob.try_match_without_scratch(value) {
+                    return matched;
+                }
+                GLOB_CACHE
+                    .with_borrow_mut(|cache| glob.is_match_or_dot_slash(value, &mut cache.scratch))
+            }
+            Self::InvalidSubstring(needle) => value.contains(needle.as_ref()),
+        }
+    }
+}
+
+fn compile_patterns(patterns: &[String]) -> Box<[CompiledPattern]> {
+    if patterns.is_empty() {
+        return Box::default();
+    }
+    patterns
+        .iter()
+        .map(|pattern| CompiledPattern::compile(pattern))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+#[derive(Debug, Clone, Default)]
+enum ExactAllowSet {
+    #[default]
+    Empty,
+    Small(Box<[Box<str>]>),
+    Hashed(HashSet<Box<str>>),
+}
+
+impl ExactAllowSet {
+    fn compile(entries: &[String]) -> Self {
+        if entries.is_empty() {
+            return Self::Empty;
+        }
+        if entries.len() <= SMALL_ALLOW_SET_LIMIT {
+            return Self::Small(
+                entries
+                    .iter()
+                    .map(|entry| Box::<str>::from(entry.as_str()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+        }
+        let mut set: HashSet<Box<str>> =
+            HashSet::with_capacity_and_hasher(entries.len(), Default::default());
+        for entry in entries {
+            set.insert(Box::<str>::from(entry.as_str()));
+        }
+        Self::Hashed(set)
+    }
+
+    #[inline]
+    fn contains(&self, path: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Small(items) => items.iter().any(|allowed| allowed.as_ref() == path),
+            Self::Hashed(set) => set.contains(path),
+        }
+    }
+}
+
+/// Precompiled, immutable path scope built once from a resolved [`RuleOptions`]
+/// set for repeated path filtering without per-file thread-local pattern
+/// lookups or linear exact-allow scans.
+///
+/// Preserves exact [`file_in_scope`] and [`file_matches_globs`] semantics,
+/// including UTF-8 byte matching, `./` prefix variants, invalid-glob substring
+/// fallback, empty-set handling, and distinct `allow_files` (glob) vs `allow`
+/// (exact path) matching.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledRuleScope {
+    files: Box<[CompiledPattern]>,
+    allow_files: Box<[CompiledPattern]>,
+    allow: ExactAllowSet,
+}
+
+impl CompiledRuleScope {
+    pub(crate) fn compile(files: &[String], allow_files: &[String], allow: &[String]) -> Self {
+        Self {
+            files: compile_patterns(files),
+            allow_files: compile_patterns(allow_files),
+            allow: ExactAllowSet::compile(allow),
+        }
+    }
+
+    pub(crate) fn compile_globs(files: &[String], allow_files: &[String]) -> Self {
+        Self {
+            files: compile_patterns(files),
+            allow_files: compile_patterns(allow_files),
+            allow: ExactAllowSet::Empty,
+        }
+    }
+
+    pub(crate) fn from_options(options: &RuleOptions) -> Self {
+        Self::compile(&options.files, &options.allow_files, &options.allow)
+    }
+
+    pub(crate) fn globs_from_options(options: &RuleOptions) -> Self {
+        Self::compile_globs(&options.files, &options.allow_files)
+    }
+
+    #[inline]
+    pub(crate) fn matches_globs(&self, file: &str) -> bool {
+        (self.files.is_empty() || self.files.iter().any(|pattern| pattern.is_match(file)))
+            && !self
+                .allow_files
+                .iter()
+                .any(|pattern| pattern.is_match(file))
+    }
+
+    #[inline]
+    pub(crate) fn in_scope(&self, file: &str) -> bool {
+        self.matches_globs(file) && !self.allow.contains(file)
+    }
 }
 
 #[cfg(test)]
@@ -1406,5 +1571,169 @@ mod tests {
     ) -> impl Strategy<Value = String> {
         proptest::collection::vec(proptest::sample::select(pieces), 0..=max_pieces)
             .prop_map(|pieces| pieces.concat())
+    }
+
+    #[test]
+    fn compiled_rule_scope_preserves_byte_dot_slash_invalid_and_distinct_allow_semantics() {
+        for &(pattern, value, expected) in BYTE_SEMANTICS_CASES {
+            let options = opts(&[pattern], &[], &[]);
+            let scope = CompiledRuleScope::from_options(&options);
+            assert_eq!(scope.matches_globs(value), expected);
+            assert_eq!(scope.in_scope(value), expected);
+            assert_eq!(scope.in_scope(value), file_in_scope(&options, value));
+        }
+
+        // Invalid glob fallback, `./` variant, empty sets, and `allow_files` vs exact `allow`.
+        let small_allow = opts(
+            &["./src/**/*.ts", "*[unclosed*"],
+            &["**/generated/**", "src/skip-*.ts"],
+            &["src/exact.ts", "src/*.ts", "./src/dot_not_exact.ts"],
+        );
+        let small_scope = CompiledRuleScope::from_options(&small_allow);
+
+        let large_allow_entries: Vec<String> = (0..16)
+            .map(|i| format!("src/allowed_{i}.ts"))
+            .chain(std::iter::once("src/exact.ts".to_string()))
+            .collect();
+        let large_allow = RuleOptions {
+            files: small_allow.files.clone(),
+            allow_files: small_allow.allow_files.clone(),
+            allow: large_allow_entries,
+            ..RuleOptions::default()
+        };
+        let large_scope = CompiledRuleScope::from_options(&large_allow);
+        let empty_scope = CompiledRuleScope::from_options(&opts(&[], &[], &[]));
+
+        let sample_paths = [
+            "src/a.ts",
+            "src/exact.ts",
+            "src/*.ts",
+            "src/dot_not_exact.ts",
+            "./src/dot_not_exact.ts",
+            "src/generated/out.ts",
+            "src/skip-one.ts",
+            "src/allowed_0.ts",
+            "src/allowed_15.ts",
+            "other/x[unclosedy",
+            "other/plain.ts",
+            "",
+        ];
+
+        for path in sample_paths {
+            assert_eq!(
+                small_scope.in_scope(path),
+                file_in_scope(&small_allow, path)
+            );
+            assert_eq!(
+                small_scope.matches_globs(path),
+                file_matches_globs(&small_allow, path)
+            );
+            assert_eq!(
+                large_scope.in_scope(path),
+                file_in_scope(&large_allow, path)
+            );
+            assert_eq!(
+                large_scope.matches_globs(path),
+                file_matches_globs(&large_allow, path)
+            );
+            assert!(empty_scope.in_scope(path));
+            assert!(empty_scope.matches_globs(path));
+        }
+
+        // `allow` is exact string equality (must not treat globs or `./` variants as wildcards).
+        assert!(small_scope.in_scope("src/a.ts"));
+        assert!(!small_scope.in_scope("src/*.ts"));
+        assert!(small_scope.in_scope("src/dot_not_exact.ts"));
+        assert!(!small_scope.in_scope("./src/dot_not_exact.ts"));
+        assert!(!small_scope.in_scope("src/exact.ts"));
+        assert!(small_scope.matches_globs("src/exact.ts"));
+        assert!(!small_scope.matches_globs("src/skip-one.ts"));
+        assert!(!large_scope.in_scope("src/allowed_11.ts"));
+        assert!(large_scope.matches_globs("src/allowed_11.ts"));
+    }
+
+    #[test]
+    fn compiled_rule_scope_isolates_differing_configs_across_reused_threads() {
+        let configs = vec![
+            opts(
+                &["src/[a-m]?*.ts", "./packages/**/*.tsx"],
+                &["**/generated/**"],
+                &["src/alpha.ts"],
+            ),
+            opts(
+                &["src/[n-z]?*.ts", "[broken"],
+                &["**/*.test.ts"],
+                &[
+                    "src/n0.ts",
+                    "src/n1.ts",
+                    "src/n2.ts",
+                    "src/n3.ts",
+                    "src/n4.ts",
+                    "src/n5.ts",
+                    "src/n6.ts",
+                    "src/n7.ts",
+                    "src/n8.ts",
+                    "src/omega.ts",
+                ],
+            ),
+            opts(&[], &["vendor/**"], &["README.md"]),
+        ];
+        let compiled: Vec<CompiledRuleScope> = configs
+            .iter()
+            .map(CompiledRuleScope::from_options)
+            .collect();
+        let paths = vec![
+            "src/alpha.ts",
+            "src/beta.ts",
+            "src/omega.ts",
+            "src/zeta.ts",
+            "src/zeta.test.ts",
+            "src/generated/a.ts",
+            "packages/ui/Button.tsx",
+            "vendor/pkg/a.ts",
+            "README.md",
+            "has[broken_part",
+            "src/éa.ts",
+        ];
+
+        // Interleave differing scopes and free API calls on reused worker threads.
+        std::thread::scope(|scope| {
+            let configs_ref = &configs;
+            let compiled_ref = &compiled;
+            let paths_ref = &paths;
+            for worker in 0..4 {
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        let idx = (worker + round) % configs_ref.len();
+                        let opts = &configs_ref[idx];
+                        let compiled_scope = &compiled_ref[idx];
+                        for &path in paths_ref {
+                            assert_eq!(compiled_scope.in_scope(path), file_in_scope(opts, path));
+                            assert_eq!(
+                                compiled_scope.matches_globs(path),
+                                file_matches_globs(opts, path)
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn compiled_rule_scope_matches_free_api_across_every_shipped_pattern_and_path() {
+        let patterns = scope_patterns();
+        let values = corpus_paths();
+        for pattern in &patterns {
+            let options = opts(&[pattern.as_str()], &[], &[]);
+            let compiled = CompiledRuleScope::from_options(&options);
+            for value in &values {
+                assert_eq!(
+                    compiled.matches_globs(value),
+                    file_matches_globs(&options, value)
+                );
+            }
+        }
     }
 }

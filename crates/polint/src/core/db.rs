@@ -136,7 +136,7 @@ use super::ids::{
 use super::labels::*;
 use super::lang::Language;
 use super::metadata::*;
-use super::review::ReviewChangeset;
+use super::review::{ChangedFile, IndexedChangeset, ReviewChangeset};
 use super::span::Span;
 use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
 use super::{
@@ -145,13 +145,23 @@ use super::{
     MODULE_GRAPH_PROVIDER_ID, MODULE_TOPOLOGY_PROVIDER_ID, POLINT_DIRECT_SUMMARIES_PROVIDER_ID,
     SEMANTIC_MIR_PROVIDER_ID, SYMBOL_GRAPH_PROVIDER_ID, TS_SYNTAX_PROVIDER_ID,
 };
+use crate::sdk::facts::{
+    CheckedDenseIdIndex, IndexedFactIter, ModuleEdgeAdjacencyIndex, StringRowIndex,
+};
 
 #[derive(Debug, Clone, Default)]
 struct FactViewIndexes {
     functions_by_file: OnceLock<DenseFileIndex>,
+    package_by_id: OnceLock<CheckedDenseIdIndex>,
     imports_by_file: OnceLock<DenseFileIndex>,
+    import_by_id: OnceLock<CheckedDenseIdIndex>,
     resolved_imports_by_file: OnceLock<DenseFileIndex>,
+    resolved_import_by_import: OnceLock<CheckedDenseIdIndex>,
+    resolved_imports_by_specifier: OnceLock<StringRowIndex>,
     module_node_by_file: OnceLock<DenseIdIndex>,
+    module_nodes_by_package: OnceLock<StringRowIndex>,
+    module_edges_outgoing: OnceLock<ModuleEdgeAdjacencyIndex>,
+    module_edges_incoming: OnceLock<ModuleEdgeAdjacencyIndex>,
     branches_by_file: OnceLock<DenseFileIndex>,
     tests_by_file: OnceLock<DenseFileIndex>,
     related_go_tests: OnceLock<GoRelatedTestsIndex>,
@@ -197,7 +207,7 @@ pub struct AnalysisDb {
     /// runner via [`AnalysisDb::set_changeset`] after the kernel runs, not
     /// derived by a provider. It is `None` under `polint check` (so the
     /// `ChangedFiles` view is empty there) and excluded from all cache digests.
-    pub(crate) changeset: Option<ReviewChangeset>,
+    changeset: Option<IndexedChangeset>,
     /// Syntax facts restored while metadata is deferred, in restore order. See
     /// [`AnalysisDb::defer_syntax_fact_metadata`].
     deferred_syntax_metadata: Vec<FactRef>,
@@ -762,12 +772,19 @@ impl AnalysisDb {
     /// changeset is excluded from all cache digests by construction (it is set
     /// post-kernel), so a changing diff never busts the analysis cache.
     pub(crate) fn set_changeset(&mut self, changeset: ReviewChangeset) {
-        self.changeset = Some(changeset);
+        self.changeset = Some(IndexedChangeset::new(changeset));
     }
 
     /// Returns the injected changeset, or `None` under `polint check`.
     pub(crate) fn changeset(&self) -> Option<&ReviewChangeset> {
-        self.changeset.as_ref()
+        self.changeset.as_ref().map(IndexedChangeset::changeset)
+    }
+
+    /// Looks up the first matching changed file by exact repo-relative path.
+    pub(crate) fn changed_file_by_path(&self, path: &str) -> Option<&ChangedFile> {
+        self.changeset
+            .as_ref()
+            .and_then(|indexed| indexed.find(path))
     }
 
     pub(crate) fn reserve_files(&mut self, additional: usize) {
@@ -3776,6 +3793,19 @@ impl AnalysisDb {
         self.go_syntax_store().packages()
     }
 
+    pub(crate) fn package_by_id(&self, id: PackageId) -> Option<&PackageFact> {
+        let packages = self.packages();
+        if packages.is_empty() {
+            return None;
+        }
+        self.fact_view_indexes()
+            .package_by_id
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(packages.len(), packages, |fact| fact.id.raw())
+            })
+            .get(id.raw(), packages)
+    }
+
     pub fn functions(&self) -> &[FunctionFact] {
         self.go_syntax_store().functions()
     }
@@ -3814,6 +3844,19 @@ impl AnalysisDb {
         self.go_syntax_store().imports()
     }
 
+    pub(crate) fn import_by_id(&self, id: ImportId) -> Option<&ImportFact> {
+        let imports = self.imports();
+        if imports.is_empty() {
+            return None;
+        }
+        self.fact_view_indexes()
+            .import_by_id
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(imports.len(), imports, |fact| fact.id.raw())
+            })
+            .get(id.raw(), imports)
+    }
+
     pub(crate) fn imports_for_file(&self, file: FileId) -> impl Iterator<Item = &ImportFact> + '_ {
         let imports = self.imports();
         self.fact_view_indexes()
@@ -3843,6 +3886,40 @@ impl AnalysisDb {
             .facts(file, resolved_imports)
     }
 
+    pub(crate) fn resolved_import_for_import(
+        &self,
+        import: ImportId,
+    ) -> Option<&ResolvedImportFact> {
+        let resolved_imports = self.resolved_imports();
+        if resolved_imports.is_empty() {
+            return None;
+        }
+        self.fact_view_indexes()
+            .resolved_import_by_import
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(
+                    self.imports().len().max(resolved_imports.len()),
+                    resolved_imports,
+                    |fact| fact.import.raw(),
+                )
+            })
+            .get(import.raw(), resolved_imports)
+    }
+
+    pub(crate) fn resolved_imports_by_specifier(
+        &self,
+        specifier: &str,
+    ) -> IndexedFactIter<'_, ResolvedImportFact> {
+        let resolved_imports = self.resolved_imports();
+        if resolved_imports.is_empty() || self.imports().is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.fact_view_indexes()
+            .resolved_imports_by_specifier
+            .get_or_init(|| StringRowIndex::build_resolved_imports_by_specifier(self))
+            .rows(specifier, resolved_imports)
+    }
+
     pub fn module_nodes(&self) -> &[ModuleNode] {
         self.module_graph_store().module_nodes()
     }
@@ -3859,8 +3936,61 @@ impl AnalysisDb {
             .get(u64::from(file.raw()), module_nodes)
     }
 
+    pub(crate) fn module_nodes_for_package(
+        &self,
+        package_name: &str,
+    ) -> IndexedFactIter<'_, ModuleNode> {
+        let module_nodes = self.module_nodes();
+        if module_nodes.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.fact_view_indexes()
+            .module_nodes_by_package
+            .get_or_init(|| StringRowIndex::build_module_nodes_by_package(self))
+            .rows(package_name, module_nodes)
+    }
+
     pub fn module_edges(&self) -> &[ModuleEdge] {
         self.module_graph_store().module_edges()
+    }
+
+    pub(crate) fn module_edges_outgoing_index(&self) -> &ModuleEdgeAdjacencyIndex {
+        self.fact_view_indexes()
+            .module_edges_outgoing
+            .get_or_init(|| {
+                ModuleEdgeAdjacencyIndex::build(
+                    self.module_nodes().len(),
+                    self.module_edges(),
+                    |edge| edge.from,
+                )
+            })
+    }
+
+    pub(crate) fn module_edges_outgoing(
+        &self,
+        node: ModuleNodeId,
+    ) -> IndexedFactIter<'_, ModuleEdge> {
+        let edges = self.module_edges();
+        if edges.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.module_edges_outgoing_index().edges(node, edges)
+    }
+
+    pub(crate) fn module_edges_incoming(
+        &self,
+        node: ModuleNodeId,
+    ) -> IndexedFactIter<'_, ModuleEdge> {
+        let edges = self.module_edges();
+        if edges.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.fact_view_indexes()
+            .module_edges_incoming
+            .get_or_init(|| {
+                ModuleEdgeAdjacencyIndex::build(self.module_nodes().len(), edges, |edge| edge.to)
+            })
+            .edges(node, edges)
     }
 
     pub(crate) fn workspace_roots(&self) -> &[WorkspaceRootFact] {
@@ -7667,9 +7797,16 @@ mod lazy_index_tests {
             .get()
             .expect("index table initialized on first indexed query");
         assert!(indexes.functions_by_file.get().is_some());
+        assert!(indexes.package_by_id.get().is_none());
         assert!(indexes.imports_by_file.get().is_none());
+        assert!(indexes.import_by_id.get().is_none());
         assert!(indexes.resolved_imports_by_file.get().is_none());
+        assert!(indexes.resolved_import_by_import.get().is_none());
+        assert!(indexes.resolved_imports_by_specifier.get().is_none());
         assert!(indexes.module_node_by_file.get().is_none());
+        assert!(indexes.module_nodes_by_package.get().is_none());
+        assert!(indexes.module_edges_outgoing.get().is_none());
+        assert!(indexes.module_edges_incoming.get().is_none());
         assert!(indexes.branches_by_file.get().is_none());
         assert!(indexes.tests_by_file.get().is_none());
         assert!(indexes.related_go_tests.get().is_none());
@@ -7849,31 +7986,100 @@ mod lazy_index_tests {
             Some(7)
         );
 
-        // replace_module_graph_facts invalidates module_node_by_file and resolved_imports_by_file.
+        // replace_module_graph_facts invalidates module_node_by_file, resolved_imports,
+        // specifier/import/package/adjacency indexes.
+        let pkg0 = db.push_package(PackageFact::new(
+            PackageId::from_raw(0),
+            go_file,
+            "payments".to_string(),
+            sample_span(go_file),
+            Language::Go,
+        ));
+        let imp0 = db.push_import(ImportFact::new(
+            ImportId::from_raw(0),
+            go_test,
+            None,
+            "fmt".to_string(),
+            sample_span(go_test),
+            Language::Go,
+        ));
         assert!(db.module_node_for_file(go_file).is_none());
         db.replace_module_graph_facts(
             vec![ResolvedImportFact::new(
                 ResolvedImportId::from_raw(0),
-                ImportId::from_raw(0),
+                imp0,
                 go_file,
-                Some(ModuleNodeId::from_raw(0)),
-                ResolutionStatus::Resolved,
-                ResolutionPrecision::ExactFile,
+                Some(ModuleNodeId::from_raw(1)),
+                ResolutionStatus::External,
+                ResolutionPrecision::ExternalPackage,
                 None,
             )],
-            vec![ModuleNode::new(
+            vec![
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(0),
+                    ModuleNodeKind::File,
+                    "src/payments/payment.go".to_string(),
+                    Some(go_file),
+                    Some(pkg0),
+                    Some(Language::Go),
+                ),
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(1),
+                    ModuleNodeKind::External,
+                    "fmt".to_string(),
+                    None,
+                    None,
+                    Some(Language::Go),
+                ),
+            ],
+            vec![ModuleEdge::new(
+                ModuleEdgeId::from_raw(0),
                 ModuleNodeId::from_raw(0),
-                ModuleNodeKind::File,
-                "src/payments/payment.go".to_string(),
-                Some(go_file),
-                None,
-                Some(Language::Go),
+                ModuleNodeId::from_raw(1),
+                Some(imp0),
+                Some(ResolvedImportId::from_raw(0)),
+                crate::core::ModuleEdgeKind::DependsOn,
+                ResolutionStatus::External,
             )],
-            Vec::new(),
         );
         assert!(db.fact_view_indexes.get().is_none());
         assert!(db.module_node_for_file(go_file).is_some());
         assert_eq!(db.resolved_imports_for_file(go_file).count(), 1);
+        assert!(db.resolved_import_for_import(imp0).is_some());
+        assert_eq!(db.resolved_imports_by_specifier("fmt").count(), 1);
+        assert_eq!(db.module_nodes_for_package("payments").count(), 1);
+        assert_eq!(
+            db.module_edges_outgoing(ModuleNodeId::from_raw(0)).count(),
+            1
+        );
+        assert!(
+            db.fact_view_indexes
+                .get()
+                .expect("indexes allocated")
+                .module_edges_incoming
+                .get()
+                .is_none(),
+            "querying outgoing edges must not eagerly build incoming index"
+        );
+        assert_eq!(
+            db.module_edges_incoming(ModuleNodeId::from_raw(1)).count(),
+            1
+        );
+
+        // Replacing module graph facts clears specifier, package, import, and adjacency indexes.
+        db.replace_module_graph_facts(Vec::new(), Vec::new(), Vec::new());
+        assert!(db.fact_view_indexes.get().is_none());
+        assert!(db.resolved_import_for_import(imp0).is_none());
+        assert_eq!(db.resolved_imports_by_specifier("fmt").count(), 0);
+        assert_eq!(db.module_nodes_for_package("payments").count(), 0);
+        assert_eq!(
+            db.module_edges_outgoing(ModuleNodeId::from_raw(0)).count(),
+            0
+        );
+        assert_eq!(
+            db.module_edges_incoming(ModuleNodeId::from_raw(1)).count(),
+            0
+        );
 
         // replace_symbol_graph_facts invalidates symbols/definitions/references indexes.
         assert_eq!(db.references_for_file(go_file).count(), 0);
