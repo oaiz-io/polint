@@ -788,7 +788,9 @@ struct Solve<'a> {
     /// Computed stores have no named field in the projected graph. Keep
     /// their source variables for consumers that read every index.
     keyed_sources: HashMap<Tok, Vec<usize>>,
-    member_sources: HashMap<Tok, Vec<(bool, usize)>>,
+    member_sources: HashMap<Tok, Vec<(usize, usize)>>,
+    /// The original object for each Object.getOwnPropertyDescriptors result.
+    reflected_maps: HashMap<Tok, usize>,
     collections: HashSet<Tok>,
     numeric_elements: usize,
     enumerated_value: usize,
@@ -924,6 +926,7 @@ impl<'a> Solve<'a> {
             keyed: 0,
             keyed_sources: HashMap::new(),
             member_sources: HashMap::new(),
+            reflected_maps: HashMap::new(),
             collections: HashSet::new(),
             numeric_elements: 0,
             enumerated_value: 0,
@@ -1469,6 +1472,17 @@ impl<'a> Solve<'a> {
                 }
             }
             for &(var, kind) in &flows.intrinsic_roots {
+                if let Intrinsic::DescriptorSource {
+                    target,
+                    plural: true,
+                } = kind
+                {
+                    let result = self.var(file, var);
+                    let source = self.var(file, target);
+                    for token in self.sets[result].iter().filter(|&t| t > PRIM) {
+                        self.reflected_maps.insert(token, source);
+                    }
+                }
                 if matches!(kind, Intrinsic::Collection) {
                     // The allocation temporary still holds only its own token.
                     let node = self.var(file, var);
@@ -1809,7 +1823,7 @@ impl<'a> Solve<'a> {
                 self.member_sources
                     .entry(token)
                     .or_default()
-                    .push((self.numeric[store.field], store.src));
+                    .push((store.field, store.src));
             }
             if store.possible && self.open_fields.insert((token, store.field)) {
                 self.chains_changed = true;
@@ -2774,6 +2788,7 @@ impl<'a> Solve<'a> {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
                     Intrinsic::DescriptorMap(_)
+                    | Intrinsic::DescriptorValue(_)
                     | Intrinsic::ReadProperties
                     | Intrinsic::Collection
                     | Intrinsic::DescriptorGetter { .. } => continue,
@@ -3479,8 +3494,8 @@ impl<'a> Solve<'a> {
                     // stores for dynamic reads and shallow copies.
                     if self.vars[src].is_some() && !self.has_array_elements(token) {
                         let members = self.member_sources.entry(token).or_default();
-                        if !members.contains(&(true, src)) {
-                            members.push((true, src));
+                        if !members.contains(&(self.numeric_elements, src)) {
+                            members.push((self.numeric_elements, src));
                         }
                     }
                     if let Some((file, var)) = self.vars[src]
@@ -4236,11 +4251,14 @@ impl<'a> Solve<'a> {
         // Both argument lists and iterable consumers can obtain their
         // indexed inputs from a descriptor map, including through aliases.
         let mut descriptors = Vec::new();
+        let mut single = Vec::new();
         let mut getters = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 if let Intrinsic::DescriptorMap(map) = kind {
                     descriptors.push((self.var(file, var), self.var(file, map)));
+                } else if let Intrinsic::DescriptorValue(descriptor) = kind {
+                    single.push((self.var(file, var), self.var(file, descriptor)));
                 } else if let Intrinsic::ReadProperties = kind {
                     let node = self.var(file, var);
                     self.serialized.push(node);
@@ -4260,6 +4278,9 @@ impl<'a> Solve<'a> {
                 for token in self.sets[target].iter().filter(|&t| t > PRIM) {
                     maps.entry(token).or_default().push(map);
                 }
+            }
+            for &(dst, descriptor) in &single {
+                self.link_descriptor_value(dst, descriptor);
             }
             self.link_indexed_reads(&maps);
             self.link_getter_receivers();

@@ -125,6 +125,8 @@ pub(crate) enum Intrinsic {
     /// Object.create and Object.defineProperties take an own descriptor
     /// map. Its numeric keys can supply values to array-like consumers.
     DescriptorMap(FlowVar),
+    /// A single property descriptor can supply either data or a getter.
+    DescriptorValue(FlowVar),
     /// Serialization can invoke getters on nested values.
     ReadProperties,
     /// Activate a possible installed getter only when its holder is read.

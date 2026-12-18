@@ -161,6 +161,9 @@ impl Solve<'_> {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
+                if let Some(&source) = self.reflected_maps.get(&token) {
+                    self.reflected_values(source, position, results);
+                }
                 if let Some(field) = position {
                     descriptors.extend(self.slots.get(&(token, field)));
                     let getter = self.accessors.get(&field);
@@ -179,7 +182,49 @@ impl Solve<'_> {
                 }
             }
         }
-        visited.clear();
+        self.descriptor_fields(descriptors, results)
+    }
+
+    /// Reading a reflected descriptor map installs own getters without
+    /// invoking them. Only a subsequent read consumes their results.
+    fn reflected_values(&self, source: usize, position: Option<usize>, results: &mut Vec<usize>) {
+        for token in self.sets[source].iter() {
+            results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+            for &(field, src) in self.member_sources.get(&token).into_iter().flatten() {
+                if field == self.numeric_elements
+                    || (self.numeric[field] && position.is_none_or(|key| key == field))
+                {
+                    results.push(src);
+                }
+            }
+            if let Some(field) = position {
+                for getter in [self.accessors.get(&field), self.accessors.get(&self.keyed)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(&slot) = self.slots.get(&(token, *getter)) {
+                        results.extend(self.getter_results(slot));
+                    }
+                }
+            } else {
+                self.indexed_getter_results(token, true, results);
+            }
+        }
+    }
+
+    pub(super) fn link_descriptor_value(&mut self, dst: usize, descriptor: usize) {
+        let mut results = Vec::new();
+        // Ordinary value loads already follow named data fields.
+        self.descriptor_fields(vec![descriptor], &mut results);
+        self.link_element_sources(dst, Vec::new(), results, None);
+    }
+
+    fn descriptor_fields(
+        &self,
+        mut descriptors: Vec<usize>,
+        results: &mut Vec<usize>,
+    ) -> Vec<(Tok, usize)> {
+        let mut visited = HashSet::new();
         let mut fields = Vec::new();
         // A program using only accessors may never intern a data key.
         let value = self.fields.get("exact:value").copied();
@@ -351,8 +396,8 @@ impl Solve<'_> {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
-                if numeric && token == root && array {
+            for &(field, source) in self.member_sources.get(&token).into_iter().flatten() {
+                if self.numeric[field] && token == root && array {
                     continue;
                 }
                 // Even if several parameter paths obscure the eventual
@@ -442,7 +487,10 @@ impl Solve<'_> {
                                 .get(&token)
                                 .into_iter()
                                 .flatten()
-                                .filter_map(|&(numeric, src)| numeric.then_some(src)),
+                                .filter_map(|&(field, src)| {
+                                    (self.numeric[field] || field == self.numeric_elements)
+                                        .then_some(src)
+                                }),
                         );
                     }
                     descriptors.extend(maps.get(&token).into_iter().flatten());

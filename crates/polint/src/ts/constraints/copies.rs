@@ -333,6 +333,9 @@ fn copy_function(
                 Intrinsic::IndexedSource(list) => Intrinsic::IndexedSource(renaming.var(list)),
                 Intrinsic::IterationSource(list) => Intrinsic::IterationSource(renaming.var(list)),
                 Intrinsic::DescriptorMap(map) => Intrinsic::DescriptorMap(renaming.var(map)),
+                Intrinsic::DescriptorValue(descriptor) => {
+                    Intrinsic::DescriptorValue(renaming.var(descriptor))
+                }
                 Intrinsic::DescriptorGetter { target, getter } => Intrinsic::DescriptorGetter {
                     target: renaming.var(target),
                     getter: renaming.var(getter),

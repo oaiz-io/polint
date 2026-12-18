@@ -804,8 +804,8 @@ fn recursive_object_methods_do_not_abort_analysis() {
 /// argument flow reaches the real one.
 #[test]
 fn parameters_shadow_module_scope_in_every_binding_form() {
-    // (source, call snippet, exact resolved targets, what it used to report)
-    let cases: &[(&str, &str, &[&str], &str)] = &[
+    // (source, call snippet, exact resolved targets, previous result, must stay open)
+    let cases: &[(&str, &str, &[&str], &str, bool)] = &[
         // Return summary, simple parameter. `identity` returns its
         // parameter, so its summary must not claim it returns the module's
         // `callback` — that invalid summary used to overwrite the
@@ -815,6 +815,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "result()",
             &["function right() {}"],
             "function wrong() {}",
+            false,
         ),
         // Return summary, destructured parameter.
         (
@@ -822,6 +823,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "result()",
             &["function right() {}"],
             "function wrong() {}",
+            false,
         ),
         // The rest array supplies its elements as possible targets. The
         // module binding is still shadowed and the position stays open.
@@ -830,6 +832,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "result()",
             &["function right() {}"],
             "function wrong() {}",
+            true,
         ),
         // Constructor and method parameters receive arguments through
         // the row call, including object and array destructuring. Rest
@@ -839,6 +842,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "callback();",
             &["function right() {}"],
             "function callback() {}",
+            false,
         ),
         // Class constructor, array-destructured parameter.
         (
@@ -846,6 +850,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "callback();",
             &["function right() {}"],
             "function callback() {}",
+            false,
         ),
         // Class constructor, rest parameter.
         (
@@ -853,6 +858,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "callback[0]();",
             &["function right() {}"],
             "function callback() {}",
+            true,
         ),
         // A destructured parameter on an ordinary method, not just the
         // constructor.
@@ -861,6 +867,7 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "callback();",
             &["function right() {}"],
             "function callback() {}",
+            false,
         ),
         // Controls: the plain identifier and default-valued forms were
         // already shadowed, and must stay that way.
@@ -869,16 +876,18 @@ fn parameters_shadow_module_scope_in_every_binding_form() {
             "callback();",
             &["function right() {}"],
             "(already unresolved)",
+            false,
         ),
         (
             "function callback() {}\nclass C {\n  constructor(callback = function dflt() {}) { callback(); }\n}\nnew C(function right() {});\n",
             "callback();",
             &["function right() {}", "function dflt() {}"],
             "(already unresolved)",
+            false,
         ),
     ];
-    for (source, call, expected, previously) in cases {
-        if source.contains("...callback") {
+    for &(source, call, expected, previously, must_stay_open) in cases {
+        if must_stay_open {
             assert!(complete_targets_at(&[("main.js", source)], call).is_empty());
         }
         assert_eq!(

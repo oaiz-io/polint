@@ -5882,6 +5882,101 @@ run(null,0,false);run(null,"open",true)"#
 }
 
 #[test]
+fn mapped_argument_writes_through_helpers_and_borrowed_methods_keep_both_bindings() {
+    for (params, setup, write, outcome) in [
+        (
+            "a,b",
+            "",
+            "Array.prototype.fill.call(arguments,b)",
+            "visit Unknown",
+        ),
+        (
+            "a,b",
+            "",
+            "[].splice.call(arguments,0,1,b)",
+            "visit Unknown",
+        ),
+        ("a,b", "", "[].reverse.call(arguments)", "visit Unknown"),
+        ("a,b", "", "[arguments][0][0]=b", "visit Unknown"),
+        ("a,b", "", "(o=>o[0]=b)(arguments)", "visit Unknown"),
+        ("a,b", "", "arguments[1]=b", "visit Covered"),
+        (
+            "a,b",
+            "'use strict'",
+            "[].reverse.call(arguments)",
+            "visit Covered",
+        ),
+        ("a,b=0", "", "[].reverse.call(arguments)", "visit Covered"),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run({params}){{
+    {setup};
+    {write};
+    const token=7;guard(token);a(token)
+}}
+run(visit,visit.bind(null,0))"#
+        );
+        let rows = check_rule("", &[("main.cjs", &source)], HOOK_ARGUMENT_RULE);
+        assert_eq!(rows, [outcome, "visit flow"], "{source}");
+    }
+}
+
+#[test]
+fn a_parameter_write_can_change_a_mapped_arguments_read() {
+    let source = r#"function guard(x){} function visit(x){}
+function run(a){
+    a=visit.bind(null,0)
+    const token=7;guard(token);arguments[0](token)
+}
+run(visit)"#;
+    let rows = check_rule("", &[("main.cjs", source)], HOOK_ARGUMENT_RULE);
+    assert_eq!(rows, ["visit Unknown", "visit flow"]);
+}
+
+#[test]
+fn indexed_reads_of_copies_follow_descriptor_values_and_getters() {
+    for (install, outcome) in [
+        ("dp(b,'0',{value:bound})", "visit Unknown"),
+        (
+            "function mk(){return {value:bound}};dp(b,0,mk())",
+            "visit Unknown",
+        ),
+        ("dp(b,0,Object.create({value:bound}))", "visit Unknown"),
+        ("dp(b,k,{value:bound})", "visit Unknown"),
+        ("dp(b,k,{get(){return bound}})", "visit Unknown"),
+        ("dp(b,0,{[g]:bound})", "visit Unknown"),
+        (
+            "Object.defineProperties(b,Object.getOwnPropertyDescriptors({0:bound}))",
+            "visit Unknown",
+        ),
+        (
+            "Object.defineProperties(b,Object.getOwnPropertyDescriptors({get 0(){return bound}}))",
+            "visit Unknown",
+        ),
+        (
+            "Object.defineProperties(b,Object.getOwnPropertyDescriptors({1:bound}))",
+            "visit Covered",
+        ),
+        (
+            "Object.defineProperties(b,Object.getOwnPropertyDescriptors({tag:bound}))",
+            "visit Covered",
+        ),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(k,g){{
+    const b=[visit].slice(),dp=Object.defineProperty,bound=visit.bind(null,0)
+    {install}
+    const token=7;guard(token);b[0](token)
+}}
+run(0,"value")"#
+        );
+        check_callback_arguments(&source, &[(5, &[outcome, "visit flow"])]);
+    }
+}
+
+#[test]
 fn independent_helper_calls_keep_callbacks_from_a_parameter_and_an_array() {
     for pass in [
         "send(f)",

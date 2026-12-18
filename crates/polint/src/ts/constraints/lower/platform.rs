@@ -832,8 +832,7 @@ impl Lowerer<'_> {
                     self.define_descriptor(site, model, arg(0), field, arg(2), StoreKind::Possible);
                 } else {
                     self.computed_write(arg(0));
-                    let getter = self.keyed_descriptor(arg(0), arg(2), KEYED_MEMBER);
-                    self.installed_getter(site, model, arg(0), getter);
+                    self.keyed_descriptor(site, model, arg(0), arg(2));
                     self.sink(arg(2));
                 }
             }
@@ -1315,8 +1314,26 @@ impl Lowerer<'_> {
         true
     }
 
-    fn keyed_descriptor(&mut self, target: FlowVar, descriptor: FlowVar, slot: &str) -> FlowVar {
-        self.descriptor_fields(target, descriptor, slot, KEYED_MEMBER)
+    fn keyed_descriptor(
+        &mut self,
+        site: FlowSpan,
+        model: &str,
+        target: FlowVar,
+        descriptor: FlowVar,
+    ) {
+        let (value, getter) =
+            self.descriptor_fields(target, descriptor, KEYED_MEMBER, KEYED_MEMBER);
+        let returned = self.installed_getter(site, model, target, getter);
+        // An unknown key can replace an index on a copied array. Keep
+        // both possible values without assigning either a position.
+        for source in [value, returned] {
+            self.emit_store(
+                target,
+                crate::ts::constraints::NUMERIC_ELEMENTS.into(),
+                source,
+                StoreKind::Unindexed,
+            );
+        }
     }
 
     fn descriptor_fields(
@@ -1325,8 +1342,13 @@ impl Lowerer<'_> {
         descriptor: FlowVar,
         slot: &str,
         getter_key: &str,
-    ) -> FlowVar {
+    ) -> (FlowVar, FlowVar) {
         let value = self.load(descriptor, "exact:value".into());
+        if getter_key != crate::ts::constraints::DESCRIPTOR_ENTRIES {
+            self.flows
+                .intrinsic_roots
+                .push((value, Intrinsic::DescriptorValue(descriptor)));
+        }
         // The extra link for a descriptor map carries mutation aliases.
         // It does not mean a computed store has replaced an array element.
         self.emit_store(target, slot.into(), value, StoreKind::Unindexed);
@@ -1334,7 +1356,7 @@ impl Lowerer<'_> {
         self.store(target, accessor_field(true, getter_key), getter);
         let setter = self.load(descriptor, "exact:set".into());
         self.store(target, accessor_field(false, KEYED_MEMBER), setter);
-        getter
+        (value, getter)
     }
 
     /// Only a possible read activates the getter. A bare member read
@@ -1384,7 +1406,7 @@ impl Lowerer<'_> {
             // This union includes named getters. Keep it for
             // mutation effects, separate from indexed reads.
             let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
-            let getter = self.descriptor_fields(target, descriptor, entries, entries);
+            let (_, getter) = self.descriptor_fields(target, descriptor, entries, entries);
             self.installed_getter(site, model, target, getter);
             // Only computed entries can also define an arbitrary
             // inherited property such as toJSON. Keep unrelated
@@ -1435,13 +1457,18 @@ impl Lowerer<'_> {
             // binding. Keep its effects even without a literal data field.
             // The getter may come from an accessor on the descriptor.
             // Retain the known property name when installing it.
-            let getter = self.descriptor_fields(
+            let (value, getter) = self.descriptor_fields(
                 target,
                 descriptor,
                 crate::ts::constraints::DESCRIPTOR_ENTRIES,
                 field,
             );
-            self.installed_getter(site, model, target, getter);
+            let returned = self.installed_getter(site, model, target, getter);
+            // A helper or prototype may supply a descriptor whose shape
+            // was unavailable above. The destination key is still known.
+            for source in [value, returned] {
+                self.write_field(target, field.into(), source, StoreKind::Possible);
+            }
         }
         if fields.is_empty() {
             self.rewrite(target);
@@ -1468,8 +1495,12 @@ impl Lowerer<'_> {
                     }
                 }
                 (Intrinsic::DefineProperty, [_, descriptor, ..]) => {
-                    let getter = self.keyed_descriptor(target, *descriptor, KEYED_MEMBER);
-                    self.installed_getter(site, "global:Object.defineProperty", target, getter);
+                    self.keyed_descriptor(
+                        site,
+                        "global:Object.defineProperty",
+                        target,
+                        *descriptor,
+                    );
                 }
                 (Intrinsic::DefineProperties, [map, ..]) => {
                     self.define_descriptors(

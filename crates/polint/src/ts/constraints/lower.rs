@@ -647,7 +647,15 @@ impl Lowerer<'_> {
             object: FlowObject::Site(at),
         });
         for position in 0..params {
-            self.store(array, "$elements".into(), FlowVar::Param(span, position));
+            let param = FlowVar::Param(span, position);
+            let field: Box<str> = format!("exact:{position}").into();
+            self.emit_store(array, field.clone(), param, StoreKind::Unindexed);
+            if mapped {
+                // A helper or a borrowed array method can write through
+                // the arguments object after it leaves this function.
+                let current = self.load(array, field);
+                self.copy(param, current);
+            }
         }
         if rest {
             self.store(array, "$elements".into(), FlowVar::Rest(span));
@@ -771,6 +779,20 @@ impl Lowerer<'_> {
         self.bind_params(span, &function.params);
         self.require(&function.params, &body.statements);
         self.body_statements(&body.statements);
+        if self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.maps_arguments && frame.arguments_opened)
+        {
+            // Mapped arguments also reflect assignments to the binding.
+            for (position, param) in (0..params).zip(&function.params.items) {
+                if let BindingPattern::BindingIdentifier(id) = &param.pattern
+                    && let Some(local) = self.binding_local(id.symbol_id.get())
+                {
+                    self.copy(FlowVar::Param(span, position), local);
+                }
+            }
+        }
         self.frames.pop();
         let invocable = Invocable {
             construct: invocable.construct && !function.r#async && !function.generator,

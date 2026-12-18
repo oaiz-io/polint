@@ -533,6 +533,10 @@ can retain a known property name. Passing the installer through
 `Reflect.apply` can still lose the key and its target. A computed field
 on the descriptor can supply either the value or the getter. An accessor
 on the descriptor can itself return a getter with bound arguments.
+An indexed read of a copied array can also pick up a replacement from
+a helper's descriptor, an inherited `value`, or an own property copied
+with `Object.getOwnPropertyDescriptors`. When the destination index is
+unknown, a read can include the replacement alongside the original value.
 Installing the getter alone does not pass those arguments to it.
 When a read is possible,
 the graph records a conservative callback at the descriptor installation.
@@ -566,8 +570,12 @@ branch has already ruled out an object. For a saved callback, a preceding
 replaces `a` with an array literal. This assumes the built-in check and
 requires a binding without redeclarations whose assignments all use array
 literals. In non-strict functions with simple parameters, a write to
-`arguments[0]` can replace the first parameter. A default parameter
-or a strict function disables this aliasing.
+`arguments[0]` can replace the first parameter. This includes writes
+through helpers and borrowed array methods such as `reverse`. Assigning
+to the parameter can also change the result of reading `arguments[0]`.
+A default parameter or a strict function disables this aliasing. The
+graph can retain an earlier value after a write and can miss arguments
+beyond the declared parameters.
 A saved callback can pass through several helpers even if only one
 invokes it. When a single call can reach multiple functions, the graph
 can still miss members of an alternative receiver.
