@@ -111,6 +111,8 @@ pub(crate) enum Intrinsic {
     ApplySource(FlowVar),
     /// An indexed consumer can read computed keys and getter results.
     IndexedSource(FlowVar),
+    /// Ordinary iteration consults array indices only on an array.
+    IterationSource(FlowVar),
     /// A dynamic key on a known array may read a named member as well.
     ComputedArray(FlowVar),
     /// Object.create and Object.defineProperties take an own descriptor

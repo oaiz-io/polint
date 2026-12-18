@@ -328,6 +328,7 @@ fn copy_function(
             let kind = match kind {
                 Intrinsic::ComputedArray(list) => Intrinsic::ComputedArray(renaming.var(list)),
                 Intrinsic::IndexedSource(list) => Intrinsic::IndexedSource(renaming.var(list)),
+                Intrinsic::IterationSource(list) => Intrinsic::IterationSource(renaming.var(list)),
                 Intrinsic::DescriptorMap(map) => Intrinsic::DescriptorMap(renaming.var(map)),
                 Intrinsic::ApplySource(list) => Intrinsic::ApplySource(renaming.var(list)),
                 Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {

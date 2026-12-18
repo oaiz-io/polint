@@ -264,6 +264,15 @@ impl Solve<'_> {
         }
     }
 
+    // An iterator override alone stores an open value in the same slot.
+    // Only the primitive marker establishes an array's indexed contents.
+    fn has_array_elements(&self, token: Tok) -> bool {
+        self.fields
+            .get("$array")
+            .and_then(|&field| self.slots.get(&(token, field)))
+            .is_some_and(|&slot| self.sets[slot].contains(PRIM))
+    }
+
     /// Link the source variables so bound callbacks keep their captured
     /// arguments, whether read through a getter or a computed data property.
     pub(super) fn link_list_values(
@@ -271,6 +280,7 @@ impl Solve<'_> {
         list: usize,
         dst: usize,
         maps: Option<&HashMap<Tok, Vec<usize>>>,
+        arrays_only: bool,
     ) {
         // Iteration visits every element. For an apply spread, propagating
         // a getter of unknown key to every parameter would also pass
@@ -290,7 +300,12 @@ impl Solve<'_> {
         let mut descriptors = Vec::new();
         while let Some(node) = pending.pop() {
             for token in self.sets[node].iter() {
-                if token <= PRIM || !visited.insert(token) {
+                // Copies and prototypes of an array can be plain objects.
+                // Restrict only the original iterable, before following them.
+                if token <= PRIM
+                    || (arrays_only && node == list && !self.has_array_elements(token))
+                    || !visited.insert(token)
+                {
                     continue;
                 }
                 if let Some(maps) = maps {

@@ -5303,6 +5303,15 @@ run(1)"#
         );
         check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
     }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function run(i){
+    const jobs={[i]:other,*[Symbol.iterator](){yield visit}}
+    for(const f of jobs){const token=7;guard(token);f(token)}
+}
+run(0)"#,
+        &[(4, &["visit Covered", "visit flow"])],
+    );
 }
 
 #[test]

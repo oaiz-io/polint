@@ -496,7 +496,10 @@ impl Lowerer<'_> {
     /// An iterator can yield unknown values without changing the array's
     /// numeric contents. Only iterator consumers need the extra alternative.
     fn iteration_values(&mut self, base: FlowVar) -> FlowVar {
-        let elements = self.indexed_values(base);
+        let elements = self.load(base, "$elements".into());
+        self.flows
+            .intrinsic_roots
+            .push((elements, Intrinsic::IterationSource(base)));
         let marker = self.load(base, "$array".into());
         self.join(elements, marker)
     }

@@ -2680,10 +2680,12 @@ impl<'a> Solve<'a> {
                         computed_arrays.extend(self.sets[base].iter().map(|token| (token, dst)));
                         continue;
                     }
-                    Intrinsic::ApplySource(list) | Intrinsic::IndexedSource(list) => {
+                    Intrinsic::ApplySource(list)
+                    | Intrinsic::IndexedSource(list)
+                    | Intrinsic::IterationSource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
-                        applied.push((list, dst, matches!(kind, Intrinsic::IndexedSource(_))));
+                        applied.push((list, dst, kind));
                         continue;
                     }
                     Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
@@ -2732,8 +2734,15 @@ impl<'a> Solve<'a> {
         for (array, dst) in computed_arrays {
             self.link_array_members(array, dst, maps);
         }
-        for (list, dst, all_elements) in applied {
-            self.link_list_values(list, dst, all_elements.then_some(maps));
+        for (list, dst, kind) in applied {
+            let iteration = matches!(kind, Intrinsic::IterationSource(_));
+            let all_elements = !matches!(kind, Intrinsic::ApplySource(_));
+            self.link_list_values(list, dst, all_elements.then_some(maps), iteration);
+            if iteration {
+                // Yielded values already carry the mutation aliases. An
+                // iterable need not enumerate any of its own properties.
+                continue;
+            }
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }

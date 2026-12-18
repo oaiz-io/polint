@@ -840,7 +840,9 @@ impl Lowerer<'_> {
             Some(Operation::ArrayFrom) => {
                 // Array.from also accepts array-like objects. Their indexed
                 // getters and computed fields can supply mutation receivers.
-                let elements = self.iteration_values(arg(0));
+                let elements = self.indexed_values(arg(0));
+                let marker = self.load(arg(0), "$array".into());
+                let elements = self.join(elements, marker);
                 let elements = if arguments.len() > 1 {
                     self.model_invoke(
                         site,
@@ -1255,7 +1257,7 @@ impl Lowerer<'_> {
         true
     }
 
-    pub(super) fn indexed_values(&mut self, receiver: FlowVar) -> FlowVar {
+    fn indexed_values(&mut self, receiver: FlowVar) -> FlowVar {
         let values = self.load(receiver, "$elements".into());
         self.flows
             .intrinsic_roots
