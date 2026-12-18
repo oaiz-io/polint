@@ -553,7 +553,7 @@ branch has already ruled out an object. For a saved callback, a preceding
 replaces `a` with an array literal. This assumes the built-in check and
 requires a binding without redeclarations whose assignments all use array
 literals.
-A dispatcher can invoke the saved callback through a parameter. When a
+A function can invoke a saved callback passed as an argument. When a
 value reaches several parameters, the graph can miss alternatives whose
 properties were unavailable at the read.
 Named and computed properties can reach the array through `Object.assign`
