@@ -257,7 +257,7 @@ impl AnalysisDb {
     }
 
     pub(crate) fn file(&self, id: FileId) -> Option<&SourceFile> {
-        self.files.get(id.0 as usize)
+        self.files.get(id.0 as usize).filter(|file| file.id == id)
     }
 
     pub(crate) fn path_for(&self, file: FileId) -> String {
@@ -1244,5 +1244,60 @@ mod lazy_index_tests {
             0
         );
         assert!(db.indexes.get().is_none());
+    }
+
+    #[test]
+    fn file_lookup_verifies_matching_file_id_for_defense_in_depth() {
+        let mut db = AnalysisDb::new();
+        db.files = vec![SourceFile::new_thin(
+            FileId::from_raw(2),
+            Path::new("/repo/src/c.go").to_path_buf(),
+            "src/c.go".to_string(),
+            super::super::Language::Go,
+            Arc::from("package c\n"),
+            "h-c".to_string(),
+        )];
+        assert!(db.file(FileId::from_raw(0)).is_none());
+        assert!(db.file(FileId::from_raw(2)).is_none());
+        assert_eq!(db.path_for(FileId::from_raw(0)), "<unknown>");
+
+        db.files = vec![
+            SourceFile::new_thin(
+                FileId::from_raw(0),
+                Path::new("/repo/src/a.go").to_path_buf(),
+                "src/a.go".to_string(),
+                super::super::Language::Go,
+                Arc::from(""),
+                "h-a".to_string(),
+            ),
+            SourceFile::new_thin(
+                FileId::from_raw(1),
+                Path::new("/repo/src/b.go").to_path_buf(),
+                "src/b.go".to_string(),
+                super::super::Language::Go,
+                Arc::from(""),
+                "h-b".to_string(),
+            ),
+            SourceFile::new_thin(
+                FileId::from_raw(2),
+                Path::new("/repo/src/c.go").to_path_buf(),
+                "src/c.go".to_string(),
+                super::super::Language::Go,
+                Arc::from("package c\n"),
+                "h-c".to_string(),
+            ),
+        ];
+        assert_eq!(
+            db.file(FileId::from_raw(0))
+                .map(|file| file.relative_path.as_str()),
+            Some("src/a.go")
+        );
+        assert_eq!(
+            db.file(FileId::from_raw(2))
+                .map(|file| file.relative_path.as_str()),
+            Some("src/c.go")
+        );
+        assert_eq!(db.path_for(FileId::from_raw(0)), "src/a.go");
+        assert_eq!(db.path_for(FileId::from_raw(2)), "src/c.go");
     }
 }

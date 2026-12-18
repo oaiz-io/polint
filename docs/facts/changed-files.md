@@ -89,9 +89,9 @@ Rust instead of TOML.
   unknown views), `--no-diff-gate`, `[path_contexts]`, multi-pack execution, or
   ambiguous ignore rules on a changed path's ancestor chain falls back to
   ordinary full repository discovery. On thin-SDK fallback runs where no active
-  rule requests full `SourceFiles<'_>` / `Imports<'_>`, polint still streams
-  only eligible changed files' source bytes over the snapshot wire (zero
-  unrelated source bytes).
+  rule requests `SourceFiles<'_>`, `Imports<'_>`, or coarse/legacy `syntax`
+  facts, polint still streams only eligible changed files' source bytes over
+  the snapshot wire (zero unrelated source bytes).
 - Rules that need full-repository source lookup alongside `SourceFiles<'_>` can
   use `SourceFiles::by_path(path)` for indexed `O(log N)` exact-path lookup
   without changing `SourceFiles::iter()` order.

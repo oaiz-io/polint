@@ -31,8 +31,8 @@ use crate::rule_manifest::{InspectRuleReport, RuleManifest, RuleManifestWire};
 use crate::snapshot_protocol::{
     ChildMessage, EngineQueryRequest, EngineQueryResponse, HOST_INFO_MAGIC, HostExecutionMode,
     HostInfo, HostInfoHeader, HostRuleEntry, SNAPSHOT_PROTOCOL_VERSION, SnapshotFactSelection,
-    SnapshotHeader, WireRuleOptions, read_frame, timings_from_nanos, timings_to_nanos, write_frame,
-    write_snapshot_to_writer,
+    SnapshotHeader, SnapshotSourcePlan, WireRuleOptions, read_frame, timings_from_nanos,
+    timings_to_nanos, write_frame, write_snapshot_to_writer_with_plan,
 };
 
 use super::{
@@ -248,7 +248,12 @@ fn run_thin_sdk_rule_host_inner(
         has_source_text: source_plan.has_source_text,
     };
     let snap_t0 = Instant::now();
-    let snapshot_file = SnapshotTempFile::write_streaming(&snapshot_header, &output.db, selection)?;
+    let snapshot_file = SnapshotTempFile::write_streaming_with_plan(
+        &snapshot_header,
+        &output.db,
+        selection,
+        &source_plan,
+    )?;
     let snap_ms = snap_t0.elapsed().as_millis();
 
     let child_t0 = Instant::now();
@@ -657,10 +662,21 @@ enum SnapshotTempFile {
 }
 
 impl SnapshotTempFile {
+    #[cfg(test)]
     fn write_streaming(
         header: &SnapshotHeader,
         db: &AnalysisDb,
         selection: SnapshotFactSelection,
+    ) -> Result<Self> {
+        let source_plan = selection.source_plan(db);
+        Self::write_streaming_with_plan(header, db, selection, &source_plan)
+    }
+
+    fn write_streaming_with_plan(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+        source_plan: &SnapshotSourcePlan<'_>,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if Path::new("/proc/self/fd").is_dir()
@@ -672,7 +688,7 @@ impl SnapshotTempFile {
             let file = fs::File::from(fd);
             let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            write_snapshot_to_writer(&mut writer, header, db, selection)
+            write_snapshot_to_writer_with_plan(&mut writer, header, db, selection, source_plan)
                 .with_context(|| format!("failed to write snapshot {}", fd_path.display()))?;
             writer
                 .flush()
@@ -689,15 +705,26 @@ impl SnapshotTempFile {
             });
         }
 
-        Self::write_temp_file(header, db, selection)
+        Self::write_temp_file_with_plan(header, db, selection, source_plan)
     }
 
     /// Writes the snapshot to a private file under `std::env::temp_dir()`,
     /// the path taken where no anonymous memory file is available.
+    #[cfg(test)]
     fn write_temp_file(
         header: &SnapshotHeader,
         db: &AnalysisDb,
         selection: SnapshotFactSelection,
+    ) -> Result<Self> {
+        let source_plan = selection.source_plan(db);
+        Self::write_temp_file_with_plan(header, db, selection, &source_plan)
+    }
+
+    fn write_temp_file_with_plan(
+        header: &SnapshotHeader,
+        db: &AnalysisDb,
+        selection: SnapshotFactSelection,
+        source_plan: &SnapshotSourcePlan<'_>,
     ) -> Result<Self> {
         let dir = std::env::temp_dir();
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -707,7 +734,7 @@ impl SnapshotTempFile {
             .with_context(|| format!("failed to create snapshot {}", path.display()))?;
         let guard = Self::TempFile { path };
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        write_snapshot_to_writer(&mut writer, header, db, selection)
+        write_snapshot_to_writer_with_plan(&mut writer, header, db, selection, source_plan)
             .with_context(|| format!("failed to write snapshot {}", guard.path().display()))?;
         writer
             .flush()

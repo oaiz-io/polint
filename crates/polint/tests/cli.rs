@@ -16878,6 +16878,62 @@ fn review_changed_with_functions(
     Ok(())
 }
 
+#[polint::rule(
+    id = "review/changed-with-dataflow",
+    description = "Combine ChangedFiles and DataFlow without SourceFiles",
+    severity = "warn",
+    kind = "review"
+)]
+fn review_changed_with_dataflow(
+    ctx: &mut RuleCtx<'_>,
+    changes: ChangedFiles<'_>,
+    flow: DataFlow<'_>,
+) -> RuleResult {
+    let mut query = FlowQuery::new(
+        SourcePattern::secret_like(["token"]),
+        SinkPattern::logger(),
+    );
+    query.minimum_precision = PolicyPrecision::Heuristic;
+    query.max_paths = 4;
+    let flow_hits = flow.forbidden(query).len();
+
+    // Dense FileId table must remain intact on thin snapshots even when a
+    // policy RPC view (DataFlow) sets no extra section flag.
+    let mut resolved_paths = Vec::new();
+    for raw in 0u32..16u32 {
+        let path = ctx.file_path(FileId(raw));
+        if path == "<unknown>" {
+            break;
+        }
+        resolved_paths.push(path);
+    }
+    let has_unchanged_meta = resolved_paths
+        .iter()
+        .any(|path| path == "src/unchanged_big.go");
+    let empty_is_some_empty = changes.source("src/empty.ts") == Some("");
+    let added_present = changes
+        .source("src/added.go")
+        .is_some_and(|text| text.contains("MARKER_REVIEW added"));
+    let unchanged_is_none = changes.source("src/unchanged_big.go").is_none();
+    assert!(
+        has_unchanged_meta && empty_is_some_empty && added_present && unchanged_is_none,
+        "unexpected ChangedFiles+DataFlow state: paths={resolved_paths:?} empty={empty_is_some_empty} added={added_present} unchanged_none={unchanged_is_none}"
+    );
+    if let Some(added) = changes.iter().find(|c| c.path() == "src/added.go") {
+        let line = added.lines().first().map(|&(lo, _)| lo).unwrap_or(1);
+        ctx.report(Diagnostic::warning(
+            ctx.rule_id(),
+            "src/added.go",
+            DiagnosticRange::point(line, 1),
+            format!(
+                "mixed-df:files={},unchanged_meta={has_unchanged_meta},empty={empty_is_some_empty},flows={flow_hits}",
+                resolved_paths.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     polint::runner::run_cli(vec![
         check_by_path(),
@@ -16885,6 +16941,7 @@ fn main() -> ExitCode {
         review_narrow_source(),
         review_full_source(),
         review_changed_with_functions(),
+        review_changed_with_dataflow(),
     ])
 }
 "#;
@@ -16938,6 +16995,10 @@ polint = {{ path = "{polint_path}"{dep_suffix} }}
         );
         write_file(&root.join(".polint/rules/src/main.rs"), rule_source);
 
+        write_file(
+            &root.join("go.mod"),
+            "module example.com/reviewtest\n\ngo 1.24\n",
+        );
         write_file(&root.join("src/nested/.gitignore"), "*.ts\n");
         write_file(&root.join("src/nested/.ignore"), "!kept.ts\n");
 
@@ -17282,6 +17343,44 @@ polint = {{ path = "{polint_path}"{dep_suffix} }}
             "{mode}: {mixed_fn_json:#?}"
         );
         mode_records.insert("mixed_functions", mixed_fn_json["diagnostics"].clone());
+
+        // 4c. Mixed `ChangedFiles` + `DataFlow` (RPC policy view that sets no
+        //     extra section flag): dense FileId metadata resolves every file
+        //     including unchanged files while streaming ZERO unchanged source bytes.
+        let (mixed_df_json, mixed_df_stderr) = run_traced_json(
+            root,
+            &[
+                "review",
+                &base,
+                "--only-rule",
+                "review/changed-with-dataflow",
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ],
+        );
+        assert!(
+            mixed_df_stderr.contains("changed_only=false"),
+            "{mode}: ChangedFiles+DataFlow must run full discovery, stderr:\n{mixed_df_stderr}"
+        );
+        if mode == "thin" {
+            let source_files = parse_kv_usize(&mixed_df_stderr, "source_files")
+                .unwrap_or_else(|| panic!("missing source_files in stderr:\n{mixed_df_stderr}"));
+            let source_bytes = parse_kv_usize(&mixed_df_stderr, "source_bytes")
+                .unwrap_or_else(|| panic!("missing source_bytes in stderr:\n{mixed_df_stderr}"));
+            assert_eq!(source_files, 5);
+            assert!(
+                source_bytes < 4096,
+                "ChangedFiles+DataFlow snapshot must omit 64 KiB unchanged file (got {source_bytes})"
+            );
+        }
+        assert_eq!(
+            diagnostics_for_rule(&mixed_df_json, "review/changed-with-dataflow").len(),
+            1,
+            "{mode}: {mixed_df_json:#?}"
+        );
+        mode_records.insert("mixed_dataflow", mixed_df_json["diagnostics"].clone());
 
         // 5. `--whole-file` keeps the off-diff marker on `src/edited.go`.
         let (whole_json, whole_stderr) = run_traced_json(
