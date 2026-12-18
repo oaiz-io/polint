@@ -1393,19 +1393,28 @@ fn ts_resolution_stable_key(
     step: ResolutionStepKind,
     status: SemanticStatus,
 ) -> StableKeyId {
-    let mut targets = target_stable_keys.to_vec();
-    targets.sort();
-    targets.dedup();
+    let joined;
+    let targets = match target_stable_keys {
+        [] => "",
+        [only] => only.as_str(),
+        many => {
+            let mut keys = many.iter().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            joined = keys.join("\n");
+            &joined
+        }
+    };
     stable_key_from_parts(
         interner,
         FactFamily::Resolution,
         &[
-            ("language", format!("{:?}", file.language)),
-            ("file", file.relative_path.clone()),
-            ("source", source_stable_key.to_string()),
-            ("targets", targets.join("\n")),
-            ("step", format!("{step:?}")),
-            ("status", format!("{status:?}")),
+            ("language", format!("{:?}", file.language).as_str()),
+            ("file", file.relative_path.as_str()),
+            ("source", source_stable_key),
+            ("targets", targets),
+            ("step", &format!("{step:?}")),
+            ("status", &format!("{status:?}")),
         ],
     )
 }
@@ -1686,21 +1695,27 @@ fn add_ts_semantic_resolution_rows(
                 .map(move |reference| (symbol, *reference))
         })
         .collect::<Vec<_>>();
-    resolved.sort_by(|left, right| {
-        reference_order_key(scoping, nodes, left.1)
-            .cmp(&reference_order_key(scoping, nodes, right.1))
-    });
+    resolved.sort_by(|left, right| compare_references(scoping, nodes, left.1, right.1));
 
+    let mut targets = BTreeMap::new();
     for (symbol, reference_id) in resolved {
         let reference = scoping.get_reference(reference_id);
-        let target_key =
-            ts_symbol_stable_key_input(file, source, scoping, nodes, symbol, &parameter_symbols);
+        let target = targets.entry(symbol).or_insert_with(|| {
+            ts_symbol_stable_key(file, source, scoping, nodes, symbol, &parameter_symbols)
+        });
+        let span = span_from_oxc(file, nodes.kind(reference.node_id()).span());
         add_resolution_row(
             interner,
             builder,
             file,
-            semantic_resolved_reference_key(file, source, nodes, reference, target_key.clone()),
-            vec![target_key.stable_key()],
+            StableReferenceKey::encode(
+                Some(target),
+                file.language,
+                &file.relative_path,
+                scoping.symbol_name(symbol),
+                &span,
+            ),
+            vec![target.clone()],
             ResolutionStepKind::LexicalLookup,
             SemanticStatus::Resolved,
         );
@@ -1710,9 +1725,7 @@ fn add_ts_semantic_resolution_rows(
         .root_unresolved_references_ids()
         .flat_map(|references| references.collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    unresolved.sort_by(|left, right| {
-        reference_order_key(scoping, nodes, *left).cmp(&reference_order_key(scoping, nodes, *right))
-    });
+    unresolved.sort_by(|left, right| compare_references(scoping, nodes, *left, *right));
     unresolved.dedup();
 
     for reference_id in unresolved {
@@ -1722,43 +1735,18 @@ fn add_ts_semantic_resolution_rows(
             interner,
             builder,
             file,
-            semantic_unresolved_reference_key(file, source, nodes, reference, &name),
+            StableReferenceKey::encode(
+                None,
+                file.language,
+                &file.relative_path,
+                &name,
+                &span_from_oxc(file, nodes.kind(reference.node_id()).span()),
+            ),
             Vec::new(),
             ResolutionStepKind::UnknownFallback,
             SemanticStatus::Unresolved,
         );
     }
-}
-
-fn semantic_resolved_reference_key(
-    file: &SourceFile,
-    _source: &str,
-    nodes: &AstNodes<'_>,
-    reference: &Reference,
-    target: StableSymbolKey,
-) -> String {
-    StableReferenceKey::resolved(
-        target,
-        file.relative_path.clone(),
-        span_from_oxc(file, nodes.kind(reference.node_id()).span()),
-    )
-    .stable_key()
-}
-
-fn semantic_unresolved_reference_key(
-    file: &SourceFile,
-    _source: &str,
-    nodes: &AstNodes<'_>,
-    reference: &Reference,
-    name: &str,
-) -> String {
-    StableReferenceKey::unresolved(
-        file.language,
-        file.relative_path.clone(),
-        name.to_string(),
-        span_from_oxc(file, nodes.kind(reference.node_id()).span()),
-    )
-    .stable_key()
 }
 
 /// Enclosing scopes a scope path or an owner chain names. A path names the
@@ -1914,10 +1902,7 @@ fn collect_ts_references(
                 .map(|reference| (*reference, *target))
         })
         .collect::<Vec<_>>();
-    resolved.sort_by(|left, right| {
-        reference_order_key(scoping, nodes, left.0)
-            .cmp(&reference_order_key(scoping, nodes, right.0))
-    });
+    resolved.sort_by(|left, right| compare_references(scoping, nodes, left.0, right.0));
 
     let resolved_drafts = resolved
         .into_iter()
@@ -1939,9 +1924,7 @@ fn collect_ts_references(
         .root_unresolved_references_ids()
         .flat_map(|references| references.collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    unresolved.sort_by(|left, right| {
-        reference_order_key(scoping, nodes, *left).cmp(&reference_order_key(scoping, nodes, *right))
-    });
+    unresolved.sort_by(|left, right| compare_references(scoping, nodes, *left, *right));
     unresolved.dedup();
 
     let unresolved_drafts = unresolved
@@ -2290,14 +2273,21 @@ fn import_alias_reference_draft(alias: &ImportAlias, precision: SymbolPrecision)
     }
 }
 
-fn reference_order_key(
+fn compare_references(
     scoping: &Scoping,
     nodes: &AstNodes<'_>,
-    reference_id: OxcReferenceId,
-) -> (u32, u32, String) {
-    let reference = scoping.get_reference(reference_id);
-    let span = nodes.kind(reference.node_id()).span();
-    (span.start, span.end, reference_name(nodes, reference))
+    left: OxcReferenceId,
+    right: OxcReferenceId,
+) -> std::cmp::Ordering {
+    let left = scoping.get_reference(left);
+    let right = scoping.get_reference(right);
+    let key = |reference: &Reference| {
+        let span = nodes.kind(reference.node_id()).span();
+        (span.start, span.end)
+    };
+    key(left)
+        .cmp(&key(right))
+        .then_with(|| reference_name(nodes, left).cmp(&reference_name(nodes, right)))
 }
 
 fn reference_draft(

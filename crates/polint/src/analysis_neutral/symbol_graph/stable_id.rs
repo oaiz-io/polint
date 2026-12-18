@@ -150,20 +150,35 @@ impl StableReferenceKey {
     }
 
     pub fn stable_key(&self) -> String {
-        encode_tagged_parts(
-            "reference",
-            [
-                ("target", optional_part(self.target_stable_key().as_deref())),
-                ("language", language_key(self.language)),
-                ("file", &self.file_key),
-                ("name", &self.name),
-                ("span", &span_part(&self.span)),
-            ],
+        let target = self.target.as_ref().map(StableSymbolKey::stable_key);
+        Self::encode(
+            target.as_deref(),
+            self.language,
+            &self.file_key,
+            &self.name,
+            &self.span,
         )
     }
 
-    fn target_stable_key(&self) -> Option<String> {
-        self.target.as_ref().map(StableSymbolKey::stable_key)
+    /// Write a reference from an already encoded symbol. A file can
+    /// contain many references to the same declaration.
+    pub(crate) fn encode(
+        target: Option<&str>,
+        language: Language,
+        file: &str,
+        name: &str,
+        span: &Span,
+    ) -> String {
+        encode_tagged_parts(
+            "reference",
+            [
+                ("target", optional_part(target)),
+                ("language", language_key(language)),
+                ("file", file),
+                ("name", name),
+                ("span", &span_part(span)),
+            ],
+        )
     }
 }
 
