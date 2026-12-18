@@ -22,8 +22,7 @@ impl AdaptationModelStore {
         {
             let keys = interner.read_view();
             crate::internal_core::sort_by_dyn(&mut loaded, |left, right| {
-                left.sort_key_with_view(&keys)
-                    .cmp(&right.sort_key_with_view(&keys))
+                left.sort_key(&keys).cmp(&right.sort_key(&keys))
             });
         }
 
@@ -59,14 +58,10 @@ impl AdaptationModelStore {
         {
             let keys = interner.read_view();
             crate::internal_core::sort_by_dyn(&mut accepted, |left, right| {
-                left.fact
-                    .sort_key_with_view(&keys)
-                    .cmp(&right.fact.sort_key_with_view(&keys))
+                left.fact.sort_key(&keys).cmp(&right.fact.sort_key(&keys))
             });
             crate::internal_core::sort_by_dyn(&mut rejected, |left, right| {
-                left.fact
-                    .sort_key_with_view(&keys)
-                    .cmp(&right.fact.sort_key_with_view(&keys))
+                left.fact.sort_key(&keys).cmp(&right.fact.sort_key(&keys))
             });
         }
         Self {

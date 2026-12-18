@@ -51,12 +51,12 @@ pub fn derive_trust_boundaries(
         }
     }
 
-    {
-        let keys = interner.read_view();
-        crate::internal_core::sort_by_dyn(&mut boundaries, |left, right| {
-            keys.text(left.stable_key).cmp(keys.text(right.stable_key))
-        });
-    }
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
+        &mut boundaries,
+        |row| row.stable_key,
+        |_, _| std::cmp::Ordering::Equal,
+    );
     boundaries
 }
 

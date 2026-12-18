@@ -107,18 +107,8 @@ fn sorted_candidates(
     {
         let keys = interner.read_view();
         crate::internal_core::sort_by_dyn(&mut candidates, |left, right| {
-            (
-                left.extension_id.as_str(),
-                left.provider_id.as_str(),
-                left.fact_family.as_str(),
-                keys.text(left.stable_key),
-            )
-                .cmp(&(
-                    right.extension_id.as_str(),
-                    right.provider_id.as_str(),
-                    right.fact_family.as_str(),
-                    keys.text(right.stable_key),
-                ))
+            left.output_sort_key(&keys)
+                .cmp(&right.output_sort_key(&keys))
         });
     }
     candidates

@@ -133,8 +133,7 @@ pub fn load_model_file(
     {
         let keys = interner.read_view();
         crate::internal_core::sort_by_dyn(&mut facts, |left, right| {
-            left.sort_key_with_view(&keys)
-                .cmp(&right.sort_key_with_view(&keys))
+            left.sort_key(&keys).cmp(&right.sort_key(&keys))
         });
     }
     Ok(facts)

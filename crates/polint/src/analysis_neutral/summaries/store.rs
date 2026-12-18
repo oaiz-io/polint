@@ -17,17 +17,21 @@ impl SummaryOutput {
     }
 
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        let keys = interner.read_view();
-        crate::internal_core::sort_by_dyn(&mut self.summaries, |left, right| {
-            keys.text(left.stable_key)
-                .cmp(keys.text(right.stable_key))
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        crate::internal_core::sort_by_dyn(&mut self.events, |left, right| {
-            keys.text(left.stable_key)
-                .cmp(keys.text(right.stable_key))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.summaries,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.events,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+        }
         for (index, fact) in self.summaries.iter_mut().enumerate() {
             fact.id = SummaryId(index as u64);
         }
@@ -109,14 +113,12 @@ impl SummaryStore {
 
         if !events.is_empty() {
             self.output.events.extend(events.iter().cloned());
-            {
-                let keys = interner.read_view();
-                crate::internal_core::sort_by_dyn(&mut self.output.events, |left, right| {
-                    keys.text(left.stable_key)
-                        .cmp(keys.text(right.stable_key))
-                        .then_with(|| left.id.cmp(&right.id))
-                });
-            }
+            crate::internal_core::sort_by_stable_key_dyn(
+                interner,
+                &mut self.output.events,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
             for (index, fact) in self.output.events.iter_mut().enumerate() {
                 fact.id = SummaryEventId(index as u64);
             }

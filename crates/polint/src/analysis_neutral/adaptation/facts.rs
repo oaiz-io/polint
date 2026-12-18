@@ -78,23 +78,7 @@ impl LoadedModelFact {
         parts
     }
 
-    pub fn sort_key<'a>(&'a self, interner: &'a StableKeyInterner) -> impl Ord + 'a {
-        (
-            self.model_path.as_str(),
-            self.source_pattern.as_str(),
-            self.target_pattern.as_str(),
-            self.confidence,
-            self.language,
-            self.scope.as_str(),
-            interner.resolve(self.stable_key),
-            self.evidence.as_slice(),
-        )
-    }
-
-    pub(crate) fn sort_key_with_view<'a>(
-        &'a self,
-        keys: &'a StableKeyReadView<'_>,
-    ) -> impl Ord + 'a {
+    pub(crate) fn sort_key<'a>(&'a self, keys: &'a StableKeyReadView<'_>) -> impl Ord + 'a {
         (
             self.model_path.as_str(),
             self.source_pattern.as_str(),

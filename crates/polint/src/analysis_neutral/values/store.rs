@@ -14,14 +14,12 @@ pub struct ValueOutput {
 
 impl ValueOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        {
-            let keys = interner.read_view();
-            crate::internal_core::sort_by_dyn(&mut self.allocations, |left, right| {
-                keys.text(left.stable_key)
-                    .cmp(keys.text(right.stable_key))
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-        }
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut self.allocations,
+            |row| row.stable_key,
+            |left, right| left.id.cmp(&right.id),
+        );
         let allocation_remap = self
             .allocations
             .iter()
@@ -31,14 +29,12 @@ impl ValueOutput {
         for (index, row) in self.allocations.iter_mut().enumerate() {
             row.id = AllocationTokenId(index as u64);
         }
-        {
-            let keys = interner.read_view();
-            crate::internal_core::sort_by_dyn(&mut self.values, |left, right| {
-                keys.text(left.stable_key)
-                    .cmp(keys.text(right.stable_key))
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-        }
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut self.values,
+            |row| row.stable_key,
+            |left, right| left.id.cmp(&right.id),
+        );
         for (index, row) in self.values.iter_mut().enumerate() {
             row.id = ValueFactId(index as u64);
             row.value = AbstractValueId(index as u64);
