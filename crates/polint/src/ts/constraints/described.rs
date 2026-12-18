@@ -418,6 +418,10 @@ impl TokenSet {
         }
     }
 
+    fn multiple_receivers(&self) -> bool {
+        self.iter().filter(|&token| token > PRIM).nth(1).is_some()
+    }
+
     fn iter(&self) -> TokenIter<'_> {
         match self {
             Self::Few(tokens) => TokenIter::Few(tokens.iter()),
@@ -1976,12 +1980,37 @@ impl<'a> Solve<'a> {
     /// A possible write does not establish that the receiver had an
     /// own property at every read. Preserve the inherited alternatives.
     fn may_inherit(&self, token: Tok, field: usize) -> bool {
-        !self.stored.contains(&(token, field))
-            || ((self.rewritten_objects[token as usize]
-                || self.open_fields.contains(&(token, field)))
-                && !self.internal[field]
-                && field != self.proto
-                && self.slots.contains_key(&(token, self.proto)))
+        if !self.stored.contains(&(token, field)) {
+            return true;
+        }
+        if self.internal[field]
+            || field == self.proto
+            || !self.open_fields.contains(&(token, field))
+        {
+            return false;
+        }
+        // Look for a field supplied by a real ancestor. Treating every
+        // missing member as an alternative to an own write introduces an
+        // unknown value at every read of an initialized instance.
+        let Some(&link) = self.slots.get(&(token, self.proto)) else {
+            return false;
+        };
+        let mut pending = self.sets[link].iter().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if parent <= PRIM || !seen.insert(parent) {
+                continue;
+            }
+            if self.stored.contains(&(parent, field)) {
+                return true;
+            }
+            for link in [self.proto, self.copied] {
+                if let Some(&slot) = self.slots.get(&(parent, link)) {
+                    pending.extend(self.sets[slot].iter());
+                }
+            }
+        }
+        false
     }
 
     /// Reads lookup `index` from what its object inherits through its
@@ -2616,6 +2645,78 @@ impl<'a> Solve<'a> {
         false
     }
 
+    /// Trace a computed write back to the unknown calls that could
+    /// return one of their inputs. A method on an unrelated object
+    /// does not become writable merely because it also escaped.
+    fn returned_write_targets(&self) -> HashSet<Tok> {
+        if self.computed_stores.is_empty() {
+            return HashSet::new();
+        }
+        // A copy or a field read can carry the returned alias. Do not
+        // cross another call or a shared heap slot in reverse: those
+        // edges merge independent invocations of the same function.
+        let mut sources = HashMap::<usize, Vec<usize>>::new();
+        let mut pending = Vec::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            let node = |v| self.index.get(&(Self::var_file(file, v), v)).copied();
+            for &(var, kind) in &flows.rewritten {
+                if matches!(kind, super::Rewrite::Computed) {
+                    pending.extend(node(var));
+                }
+            }
+            for row in &flows.rows {
+                let (dst, src) = match *row {
+                    FlowRow::Copy { dst, src } | FlowRow::Load { dst, base: src, .. } => (dst, src),
+                    _ => continue,
+                };
+                if let (Some(dst), Some(src)) = (node(dst), node(src))
+                    && dst != self.sink
+                    && dst != self.export
+                    && self.sets[src].contains(UNKNOWN)
+                {
+                    sources.entry(dst).or_default().push(src);
+                }
+            }
+        }
+        let mut written = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if written.insert(node) {
+                pending.extend(sources.remove(&node).unwrap_or_default());
+            }
+        }
+        let inputs = self
+            .calls_by_callee
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| self.sets[*node].contains(UNKNOWN))
+            .flat_map(|(_, calls)| calls)
+            .filter(|call| written.contains(&call.result))
+            .flat_map(|call| call.receiver.iter().chain(&call.arguments).copied())
+            .filter(|&node| {
+                !self.sets[node].contains(UNKNOWN) && !self.sets[node].multiple_receivers()
+            });
+        let mut returned = HashSet::new();
+        let mut pending = inputs.collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter().filter(|&t| t > PRIM) {
+                if returned.insert(token) {
+                    pending.extend(
+                        self.member_sources
+                            .get(&token)
+                            .into_iter()
+                            .flatten()
+                            .map(|&(_, src)| src)
+                            .filter(|&src| {
+                                !self.sets[src].contains(UNKNOWN)
+                                    && !self.sets[src].multiple_receivers()
+                            }),
+                    );
+                }
+            }
+        }
+        returned
+    }
+
     /// By node: whether an unknown value reaches it that outside code
     /// writing a field of an object it holds does not explain. Every value
     /// follows the edges, so such a value reaches what its node reaches.
@@ -2625,11 +2726,10 @@ impl<'a> Solve<'a> {
         // An unknown receiver may be an array that escaped and came
         // back. Moving its elements is a write by this package, so an
         // indexed read cannot rely on outside code leaving it intact.
-        // Named properties and arrays kept local are unaffected.
-        let computed = self.mutates_outside(&self.computed_stores, dynamic);
-        if !computed
-            && (self.mutates_outside(&self.array_mutations, dynamic)
-                || self.mutates_outside(&self.array_resizes, dynamic))
+        // Check named properties separately against actual call inputs.
+        if self.mutates_outside(&self.computed_stores, dynamic)
+            || self.mutates_outside(&self.array_mutations, dynamic)
+            || self.mutates_outside(&self.array_resizes, dynamic)
         {
             work.extend(
                 self.indexed_reads
@@ -2640,9 +2740,10 @@ impl<'a> Solve<'a> {
         // A read from an object the package may have rewritten, or from one
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
+        let returned = self.returned_write_targets();
         for token in 0..self.tokens.len() {
             if !self.loads_of[token].is_empty()
-                && ((computed && self.outside_writes(token as Tok))
+                && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
                     || self.reads_rewritten(token as Tok))
             {
                 work.extend(&self.loads_of[token]);
@@ -2756,13 +2857,15 @@ impl<'a> Solve<'a> {
                     pending.push(target);
                     continue;
                 };
-                // A parameter or its local binding can dispatch the
-                // callback even when another helper ignores the value.
-                if !self.calls_by_callee[target].is_empty() {
+                // A saved callback can be passed independently to a
+                // dispatcher and an unrelated helper. A shared expression
+                // result can instead merge arguments of unrelated callees.
+                let saved = matches!(self.vars[node], Some((_, FlowVar::Local(_))));
+                if saved && !self.calls_by_callee[target].is_empty() {
                     return true;
                 }
                 for &binding in &self.successors[target] {
-                    if !self.calls_by_callee[binding].is_empty() {
+                    if saved && !self.calls_by_callee[binding].is_empty() {
                         return true;
                     }
                     if self.vars[binding] == Some(returned) {
@@ -2932,6 +3035,9 @@ impl<'a> Solve<'a> {
             self.link_array_members(array, dst, maps, array_reads.contains(&dst));
         }
         for (list, dst, kind) in applied {
+            if self.sets[list].multiple_receivers() && self.sets[list].contains(UNKNOWN) {
+                continue;
+            }
             let iteration = matches!(kind, Intrinsic::IterationSource(_));
             let all_elements = !matches!(kind, Intrinsic::ApplySource(_));
             self.link_list_values(list, dst, all_elements.then_some(maps), iteration);
@@ -3445,11 +3551,13 @@ impl<'a> Solve<'a> {
         // value. Forward the invocation's receiver and return there too,
         // without assigning a concrete callee to an unknown property.
         for (source, calls) in computed_calls {
-            let aliases = computed_receivers
-                .get(&source)
-                .into_iter()
-                .flat_map(|values| values.values.iter());
-            let receivers = self.sets[source].iter().chain(aliases);
+            let receivers = self.sets[source].iter().chain(
+                computed_receivers
+                    .get(&source)
+                    .into_iter()
+                    .filter(|aliases| !aliases.values.multiple_receivers())
+                    .flat_map(|aliases| aliases.values.iter()),
+            );
             for (file, span) in self.accessor_functions(receivers) {
                 let ret = self.index.get(&(file, FlowVar::Return(span)));
                 let this = self.index.get(&(file, FlowVar::This(span)));
@@ -3495,8 +3603,17 @@ impl<'a> Solve<'a> {
                 self.link_extracted_accessors(receivers, dst, field, inherited);
             }
         }
-        self.link_consumer_writes(computed_receivers, &mut targets);
-        self.link_setter_writes(&prototypes, dynamic, computed_receivers);
+        self.link_consumer_writes(computed_receivers, &mut array_targets);
+        let implicit = prototypes
+            .iter()
+            .copied()
+            .filter(|&node| {
+                seen.contains(&(node, Intrinsic::ImplicitPrototype))
+                    || installers.contains(&node)
+                    || writes.accessors.contains(&node)
+            })
+            .collect::<BTreeSet<_>>();
+        self.link_setter_writes(&implicit, dynamic, computed_receivers);
         for (receiver, src) in insertions {
             let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
             for token in tokens {
@@ -3554,9 +3671,14 @@ impl<'a> Solve<'a> {
             .any(|node| installers.contains(node) || writes.accessors.contains(node));
         self.link_iteration(&prototypes, &seen, open);
         for node in prototypes {
-            intercepts |= installers.contains(&node)
-                || writes.accessors.contains(&node)
-                || self.computed_stores.contains(&node);
+            let installed = installers.contains(&node) || writes.accessors.contains(&node);
+            intercepts |=
+                installed || (implicit.contains(&node) && self.computed_stores.contains(&node));
+            // A prototype obtained from an arbitrary instance is not
+            // necessarily a prototype shared by all object literals.
+            if !implicit.contains(&node) {
+                continue;
+            }
             for store in &self.stores_by_base[node] {
                 if self.getter[store.field] {
                     intercepts = true;
@@ -3871,10 +3993,16 @@ impl<'a> Solve<'a> {
             let FlowRow::Load { base, .. } = self.files[load.file].rows[load.row] else {
                 continue;
             };
+            let invoked = !self.calls_by_callee[load.dst].is_empty()
+                || self.descriptor_inputs.contains(&load.dst);
             for getter in self.getters_read(load.file, load.row, base) {
                 if let Token::Function(file, span) = getter {
                     let result = self.var(file as usize, FlowVar::Return(span));
-                    self.edge(result, load.dst);
+                    if invoked {
+                        self.edge(result, load.dst);
+                    } else {
+                        self.accessor_effects.insert((result, load.dst));
+                    }
                 }
             }
         }
@@ -3941,6 +4069,9 @@ impl<'a> Solve<'a> {
         let mut visited = vec![usize::MAX; self.tokens.len()];
         let mut results = Vec::new();
         for (group, (load, receivers)) in groups.into_iter().enumerate() {
+            // A read shared by several snapshots can expose a mutation
+            // without making their fields interchangeable in ordinary calls.
+            let shared = receivers.len() > 1;
             // Each receiver's own slot was already linked by load().
             for &receiver in &receivers {
                 visited[receiver as usize] = group;
@@ -3973,7 +4104,11 @@ impl<'a> Solve<'a> {
                                 .entry(load.dst)
                                 .or_insert_with(|| self.reaches_write(load.dst, targets)))
                     {
-                        self.edge(slot, load.dst);
+                        if shared {
+                            self.accessor_effects.insert((slot, load.dst));
+                        } else {
+                            self.edge(slot, load.dst);
+                        }
                     }
                 }
             }
@@ -4250,7 +4385,7 @@ impl<'a> Solve<'a> {
         }
     }
 
-    fn finish(mut self) -> Vec<Described> {
+    fn finish(&mut self) -> Vec<Described> {
         self.accessors = self
             .fields
             .iter()

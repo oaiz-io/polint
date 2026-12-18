@@ -3707,6 +3707,33 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
 }
 
 #[test]
+fn unrelated_outside_writes_preserve_instance_and_factory_methods() {
+    let rows = edges(
+        r#"import {send, read} from "pkg";
+class Recorder { record() {} }
+function context() { return { format: (id) => String(id) } }
+export function run(key) {
+    const recorder = new Recorder(), contextValue = context()
+    send(recorder, contextValue)
+    read({})[key] = () => {}
+    recorder.record()
+    contextValue.format(1)
+}"#,
+        &[],
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row == "Recorder.record Exact PointsTo"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("<polint:anonymous:") && row.ends_with(" Exact PointsTo")),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn computed_stores_through_outside_values_can_change_escaped_methods() {
     for (receiver, tier) in [
         ("mystery(a)", "Conservative"),

@@ -101,6 +101,9 @@ impl<'a> FileNodes<'a> {
 #[derive(Default)]
 struct Pending {
     constraints: Vec<(ConstraintKind, String)>,
+    /// A lookup's receiver holds one allocation and is never assigned
+    /// another value. Share it across reads of the same allocation.
+    receivers: HashMap<Token, SemanticNodeId>,
     /// Call sites whose callee the rows name: earlier writes of their callee
     /// value and earlier calls at them are removed.
     named: HashSet<SemanticNodeId>,
@@ -1421,12 +1424,18 @@ impl FileProjection<'_, '_> {
     }
 
     fn token_value(&mut self, token: Token) -> SemanticNodeId {
+        if let Some(&receiver) = self.pending.receivers.get(&token) {
+            // Reserve the original row so later identities stay stable.
+            self.rows += 1;
+            return receiver;
+        }
         let rows = self.rows;
         let tmp = self.place_fmt(format_args!("lookup#{rows}"));
         match token {
             Token::Object(file, object) => {
                 let object = self.object_place(file as usize, object);
                 self.push(ConstraintKind::Alloc { dst: tmp, object });
+                self.pending.receivers.insert(token, tmp);
             }
             Token::Function(file, span) => {
                 let src = self.function_value(file, span);

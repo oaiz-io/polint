@@ -457,9 +457,9 @@ impl Lowerer<'_> {
         }
     }
 
-    /// An actual write through an unknown key can affect any escaped
-    /// object if its destination came from outside. Merely losing shape
-    /// information about an object literal does not have this effect.
+    /// Keep a write through an unknown key distinct from losing shape
+    /// information about an object literal. Its destination can also
+    /// be an input returned by an outside call.
     fn computed_write(&mut self, base: FlowVar) {
         self.flows.rewritten.push((base, Rewrite::Computed));
         self.sink(base);
@@ -2350,9 +2350,15 @@ impl Lowerer<'_> {
         // alongside the unknown key, without selecting a fixed position.
         let sources = self.sources(base);
         if sources.iter().any(|source| {
-            self.field_sources
-                .get(source)
-                .is_some_and(|fields| fields.contains_key("$array"))
+            self.field_sources.get(source).is_some_and(|fields| {
+                // Wrapping a parameter as `x = [x]` stores the old
+                // value. Reading the merged binding back as its own
+                // element would make every argument a recursive array.
+                fields.contains_key("$array")
+                    && !fields
+                        .get("$elements")
+                        .is_some_and(|elements| elements.iter().all(|&element| element == base))
+            })
         }) {
             let elements = self.load(base, super::NUMERIC_ELEMENTS.into());
             self.copy(value, elements);
@@ -3008,6 +3014,28 @@ mod tests {
             })
             .count();
         assert_eq!(loads, 1);
+    }
+
+    #[test]
+    fn wrapping_a_parameter_does_not_make_it_its_own_element() {
+        for (rhs, expected) in [
+            ("[x]", false),
+            ("[callback]", true),
+            ("[x, callback]", true),
+        ] {
+            let flows = lower(&format!(
+                "function read(x, k, callback) {{ if (!Array.isArray(x)) x = {rhs}; return x[k] }}"
+            ));
+            assert!(flows.lowered);
+            assert_eq!(
+                flows
+                    .intrinsic_roots
+                    .iter()
+                    .any(|(_, kind)| matches!(kind, Intrinsic::ComputedArray { .. })),
+                expected,
+                "{rhs}"
+            );
+        }
     }
 
     #[test]

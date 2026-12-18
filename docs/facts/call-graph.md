@@ -554,6 +554,10 @@ uses another key at runtime.
 An unresolved call or an export can expose getters to outside code.
 The graph can include extra callbacks when it cannot distinguish keys,
 enumerability or the properties that outside code reads.
+When a computed key, an argument list or a chain of accessors has
+several possible receivers, the analysis can miss a callback or a write
+through one of those receivers. Wrapping a parameter as `x = [x]` alone
+does not establish which elements a later `x[k]` can return.
 A named descriptor such as `label` alone does not supply an element.
 A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
@@ -749,9 +753,13 @@ An array passed to unknown code can come back as the receiver of
 `reverse`, `fill` or another method that changes existing positions.
 This includes receivers read through globals, caught exceptions, generator
 resumption values, `arguments` and computed properties of unknown objects.
-A write through an unknown key on such a receiver can also replace a named
-method of an escaped object, so this may weaken unrelated method calls.
-Such a call can weaken indexed reads of any escaped array in the package,
+A write through an unknown key on a call result can also replace a named
+method of an input to that call. The analysis follows local copies and
+property reads back to the call, then checks identifiable receivers,
+arguments and their named fields. It can miss aliases when several
+objects reach the same input or when one call saves an object and a
+different call returns it through hidden state.
+An unknown write can weaken indexed reads of any escaped array in the package,
 even when the receiver at runtime is a different array. Appending with
 `push` alone does not move existing elements. Reversing a fresh spread
 copy keeps the original positions intact. A call to `slice()` can also

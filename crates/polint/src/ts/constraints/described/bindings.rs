@@ -217,13 +217,33 @@ impl Solve<'_> {
     /// before projecting the graph. Keeping them would pass a written
     /// argument to a parameter already filled by bind.
     pub(super) fn resolve(
-        self,
+        mut self,
         has_node: impl Fn(usize, FlowSpan) -> bool,
         request_target: impl Fn(usize, u32) -> Option<usize>,
     ) -> Vec<Described> {
         let (files, substitutions) = (self.files, self.substitutions);
         let descriptions = self.finish();
-        if descriptions.iter().all(|d| d.bound_inputs.is_empty()) {
+        // An external call can use positional spread information in the
+        // projected graph, but has no local signature to reconnect. Keep
+        // its inputs without repeating an unchanged whole-program solve.
+        let reconnect = descriptions.iter().enumerate().any(|(file, description)| {
+            description.bound_inputs.iter().any(|(&index, inputs)| {
+                let call = &files[file].calls[index];
+                let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
+                !inputs.receivers.is_empty()
+                    || inputs.open_from.is_none()
+                    || inputs
+                        .positions
+                        .iter()
+                        .flatten()
+                        .any(|&(origin, _)| origin != file && origin != usize::MAX)
+                    || self.sets[callee]
+                        .iter()
+                        .any(|id| matches!(self.tokens[id as usize], Token::Function(..)))
+            })
+        });
+        drop(self);
+        if !reconnect {
             return descriptions;
         }
         // A captured callback can itself be a bound dispatcher. Rebuild

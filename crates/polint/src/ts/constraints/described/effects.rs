@@ -393,7 +393,6 @@ impl Solve<'_> {
             // cannot replace fields on the source or reach its prototype
             // merely by receiving the copy.
             let (node, fields_only) = if let Some(node) = pending.pop() {
-                targets.insert(node);
                 (node, false)
             } else if let Some(node) = copies.pop() {
                 (node, true)
@@ -406,6 +405,9 @@ impl Solve<'_> {
             {
                 if token <= PRIM {
                     continue;
+                }
+                if !fields_only && self.has_array_elements(token) {
+                    targets.insert(node);
                 }
                 if !std::mem::replace(&mut seen_fields[token as usize], true) {
                     self.effect_slots(token, self.dynamic_value, &mut pending);
@@ -477,7 +479,12 @@ impl Solve<'_> {
         let mut active = HashSet::new();
         let mut inputs = Vec::new();
         for (&src, &(this, value)) in &self.setter_inputs {
-            for token in receivers(src) {
+            // A projected set on an unknown descriptor need not contain
+            // any setters. Only bind inputs to identified function values.
+            if self.sets[src].contains(super::UNKNOWN) && self.sets[src].multiple_receivers() {
+                continue;
+            }
+            for token in self.sets[src].iter().filter(|&t| t > PRIM) {
                 let Token::Function(file, span) = self.tokens[token as usize] else {
                     continue;
                 };
@@ -487,12 +494,7 @@ impl Solve<'_> {
                 ] {
                     if let Some(&dst) = self.index.get(&(file as usize, param)) {
                         self.accessor_effects.insert((input, dst));
-                        // Follow calls inside identified setter bodies. The
-                        // effect-only set can include arbitrary functions
-                        // from a computed descriptor.
-                        if self.sets[src].contains(token) {
-                            inputs.push(dst);
-                        }
+                        inputs.push(dst);
                         active.insert(src);
                     }
                 }
@@ -593,7 +595,7 @@ impl Solve<'_> {
             let Some(values) = aliases.get(&node) else {
                 continue;
             };
-            if self.calls_by_callee[node].is_empty() {
+            if self.calls_by_callee[node].is_empty() || values.values.multiple_receivers() {
                 continue;
             }
             inputs.extend(self.calls_by_callee[node].iter().map(|call| call.result));
@@ -707,6 +709,17 @@ impl Solve<'_> {
         visible
     }
 
+    fn single_holder(&self, load: super::Load) -> bool {
+        if load.file == super::OUTSIDE_FIELD {
+            return false;
+        }
+        let super::FlowRow::Load { base, .. } = self.files[load.file].rows[load.row] else {
+            return false;
+        };
+        let holder = &self.sets[self.index[&(Self::var_file(load.file, base), base)]];
+        !load.outside && !holder.contains(super::UNKNOWN) && !holder.multiple_receivers()
+    }
+
     pub(super) fn dynamic_sources(&self, state: &mut Projections) {
         let mut initial = BTreeMap::<usize, Vec<Tok>>::new();
         let callees = self
@@ -720,6 +733,10 @@ impl Solve<'_> {
         }
         let mut reads = initial
             .into_iter()
+            // Project an unknown key only when the read identifies its
+            // holder. Pooling every field of unrelated input objects
+            // creates new aliases between independent calls.
+            .filter(|(_, receivers)| receivers.len() == 1)
             .map(|(dst, receivers)| Read {
                 field: self.dynamic_value,
                 dst,
@@ -733,7 +750,11 @@ impl Solve<'_> {
         if !keyed.is_empty() {
             for lookup in &self.lookups {
                 let field = lookup.load.field;
-                if keyed[lookup.token as usize] && !self.internal[field] && field != self.proto {
+                if keyed[lookup.token as usize]
+                    && (!self.escaped[lookup.token as usize] || self.single_holder(lookup.load))
+                    && !self.internal[field]
+                    && field != self.proto
+                {
                     reads.push(Read {
                         field: self.keyed,
                         dst: lookup.load.dst,
@@ -846,6 +867,13 @@ impl Solve<'_> {
                 if values.forward(&delta, self.tokens.len()) {
                     pending.push_back(next);
                 }
+            }
+            // The receiver of an inherited accessor can be any of
+            // its descendants. Its body reads from those descendants.
+            if aliases[&node].values.multiple_receivers()
+                && !matches!(self.vars[node], Some((_, super::FlowVar::This(_))))
+            {
+                continue;
             }
             for load in &self.loads_by_base[node] {
                 let field =

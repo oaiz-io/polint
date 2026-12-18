@@ -1334,14 +1334,17 @@ impl Lowerer<'_> {
             self.descriptor_fields(target, descriptor, KEYED_MEMBER, KEYED_MEMBER);
         let returned = self.installed_getter(site, model, target, getter);
         // An unknown key can also replace a known named property.
-        for key in self
-            .known_fields(target)
-            .into_keys()
-            .filter(|k| k.starts_with("exact:"))
-        {
+        let fields = self.known_fields(target);
+        let indexed = fields.contains_key("$array")
+            || fields.contains_key("$elements")
+            || fields.contains_key("exact:length");
+        for key in fields.into_keys().filter(|k| k.starts_with("exact:")) {
             for source in [value, returned] {
                 self.emit_store(target, key.clone(), source, StoreKind::Possible);
             }
+        }
+        if !indexed {
+            return;
         }
         // An unknown key can replace an index on a copied array. Keep
         // both possible values without assigning either a position.
