@@ -88,7 +88,7 @@ pub(crate) struct ArgumentPaths {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct BoundInputs {
     open_from: Option<usize>,
-    pub(crate) receivers: BTreeSet<(usize, FlowVar)>,
+    pub(crate) receivers: BTreeSet<(Token, usize, FlowVar)>,
     pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
     pub(crate) spread_from: Option<usize>,
 }
@@ -97,6 +97,8 @@ pub(crate) struct BoundInputs {
 pub(crate) struct Described {
     /// Array-like consumers read the results of indexed accessors.
     pub(crate) element_returns: BTreeSet<(FlowVar, usize, FlowVar)>,
+    /// Receiver reads routed to the function that actually bound them.
+    pub(crate) receiver_reads: BTreeSet<(FlowSpan, usize, FlowVar)>,
     pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
     pub(crate) named: BTreeMap<FlowSpan, u8>,
     /// Local candidates of open calls on outside instances and named
@@ -610,7 +612,7 @@ struct Found {
 
 #[derive(Clone)]
 struct LocalInputs {
-    receiver: Option<usize>,
+    receivers: HashMap<Token, Vec<usize>>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
 }
@@ -624,7 +626,7 @@ struct Call {
     spread_from: Option<usize>,
     /// Only local function parameters consume the recovered prefix.
     /// Intrinsic and package alternatives use their own argument mapping.
-    local_inputs: Option<Box<LocalInputs>>,
+    local_inputs: Option<Rc<LocalInputs>>,
     /// The functions the call runs a copy of, each with its copy.
     copies: Vec<(Tok, Tok)>,
 }
@@ -1749,6 +1751,7 @@ impl<'a> Solve<'a> {
     }
 
     fn call(&mut self, call: &Call, token: Tok) {
+        let original = self.tokens[token as usize];
         let token = call
             .copies
             .iter()
@@ -1767,9 +1770,30 @@ impl<'a> Solve<'a> {
         let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
         let this = self.var(file as usize, FlowVar::This(span));
         let local = call.local_inputs.as_deref();
-        match local.and_then(|inputs| inputs.receiver).or(call.receiver) {
-            Some(receiver) => self.edge(receiver, this),
-            None => self.add_unknown(this),
+        if let Some(inputs) = local.filter(|inputs| !inputs.receivers.is_empty()) {
+            // Different functions at the same site can have different bound
+            // receivers. Route them to their own signatures, including copies.
+            let sources = inputs
+                .receivers
+                .get(&original)
+                .map_or_else(|| call.receiver.as_slice(), Vec::as_slice);
+            if sources.is_empty() {
+                self.add_unknown(this);
+            }
+            for &src in sources {
+                self.edge(src, this);
+                let (origin, var) = self.vars[src].expect("receiver variable");
+                self.descriptions[file as usize]
+                    .receiver_reads
+                    .insert((span, origin, var));
+                if origin != file as usize && origin != usize::MAX {
+                    self.descriptions[origin].capture_sources.insert(var);
+                }
+            }
+        } else if let Some(receiver) = call.receiver {
+            self.edge(receiver, this);
+        } else {
+            self.add_unknown(this);
         }
         let (arguments, spread_from) = local
             .map_or((&call.arguments, call.spread_from), |inputs| {
@@ -3829,7 +3853,7 @@ impl<'a> Solve<'a> {
                         .or_default()
                         .insert((id, source));
                 } else {
-                    direct.insert(call.origin);
+                    direct.insert((call.origin, id));
                 }
                 if self.files[file].calls[index].model.is_some() {
                     if bound {
@@ -3852,7 +3876,7 @@ impl<'a> Solve<'a> {
             }
         }
         for (origin, sources) in prefixes {
-            self.collect_bound_inputs(origin, sources, &previous, direct.contains(&origin));
+            self.collect_bound_inputs(origin, sources, &previous, &direct);
         }
         self.spread_inputs();
         // Copies of a closure share one source site. A separate copy

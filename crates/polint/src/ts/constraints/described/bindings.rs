@@ -8,8 +8,9 @@ use super::*;
 pub(super) type Previous = HashMap<(Tok, usize), BTreeSet<Option<usize>>>;
 
 impl BoundInputs {
-    fn receiver(&mut self, file: usize, var: FlowVar) {
-        self.receivers.insert((Solve::var_file(file, var), var));
+    fn receiver(&mut self, target: Token, file: usize, var: FlowVar) {
+        self.receivers
+            .insert((target, Solve::var_file(file, var), var));
     }
 
     fn spread(&mut self, start: usize) {
@@ -132,7 +133,7 @@ impl Solve<'_> {
         (file, index): (usize, usize),
         sources: BTreeSet<(Tok, usize)>,
         previous: &Previous,
-        direct: bool,
+        direct: &HashSet<((usize, usize), Tok)>,
     ) {
         let call = &self.files[file].calls[index];
         let written_receiver = call.receiver.unwrap_or(FlowVar::Open);
@@ -140,9 +141,10 @@ impl Solve<'_> {
         let mut bound = HashSet::new();
         let mut inputs = BoundInputs::default();
         for (id, source) in sources {
+            let target = self.tokens[id as usize];
             if !self.bound_results.contains_key(&source) {
                 lengths.insert(0);
-                inputs.receiver(file, written_receiver);
+                inputs.receiver(target, file, written_receiver);
                 continue;
             }
             bound.insert(id);
@@ -167,7 +169,7 @@ impl Solve<'_> {
                         .get(&(id, node))
                         .is_none_or(|parents| parents.contains(&None))
                 {
-                    inputs.receiver(binding.0, binding.1.receiver);
+                    inputs.receiver(target, binding.0, binding.1.receiver);
                 }
                 chain.push(binding);
                 if let Some(parents) = previous.get(&(id, node)) {
@@ -192,12 +194,16 @@ impl Solve<'_> {
         }
         // A direct alternative may pass its written arguments unchanged.
         let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
+        for &id in &bound {
+            if direct.contains(&((file, index), id)) {
+                lengths.insert(0);
+                inputs.receiver(self.tokens[id as usize], file, written_receiver);
+            }
+        }
         if self.sets[callee].iter().any(|id| {
             matches!(self.tokens[id as usize], Token::Function(..)) && !bound.contains(&id)
-        }) || direct
-        {
+        }) {
             lengths.insert(0);
-            inputs.receiver(file, written_receiver);
         }
         for offset in lengths {
             inputs.append(offset, file, self, &call.arguments, call.spread_from);
@@ -234,15 +240,13 @@ impl Solve<'_> {
                 for (&index, inputs) in bindings {
                     let callee = files[file].calls[index].callee;
                     let node = solve.index[&(Self::var_file(file, callee), callee)];
-                    let receiver = if inputs.receivers.is_empty() {
-                        None
-                    } else {
-                        let receiver = solve.node(None);
-                        for source in &inputs.receivers {
-                            solve.edge(solve.index[source], receiver);
-                        }
-                        Some(receiver)
-                    };
+                    let mut receivers = HashMap::<_, Vec<_>>::new();
+                    for &(target, source, var) in &inputs.receivers {
+                        receivers
+                            .entry(target)
+                            .or_default()
+                            .push(solve.index[&(source, var)]);
+                    }
                     let mut arguments = Vec::new();
                     let shifted = inputs.open_from.map(|_| solve.node(None));
                     for (position, sources) in inputs.positions.iter().enumerate() {
@@ -274,8 +278,8 @@ impl Solve<'_> {
                         .iter_mut()
                         .find(|call| call.origin == (file, index))
                     {
-                        call.local_inputs = Some(Box::new(LocalInputs {
-                            receiver,
+                        call.local_inputs = Some(Rc::new(LocalInputs {
+                            receivers,
                             arguments,
                             spread_from: inputs.spread_from,
                         }));
@@ -300,7 +304,9 @@ impl Solve<'_> {
                     }
                     let call = &files[file].calls[index];
                     let mut written = BoundInputs::default();
-                    written.receiver(file, call.receiver.unwrap_or(FlowVar::Open));
+                    for &(target, _, _) in &inputs.receivers {
+                        written.receiver(target, file, call.receiver.unwrap_or(FlowVar::Open));
+                    }
                     written.add(0, file, &call.arguments, call.spread_from);
                     changed |= inputs.include(written);
                     true
@@ -324,10 +330,7 @@ impl Solve<'_> {
             }
         };
         for (file, bindings) in recovered.into_iter().enumerate() {
-            for sources in bindings
-                .values()
-                .flat_map(|args| args.positions.iter().chain([&args.receivers]))
-            {
+            for sources in bindings.values().flat_map(|args| &args.positions) {
                 for &(origin, var) in sources {
                     if origin != file && origin != usize::MAX {
                         result[origin].capture_sources.insert(var);

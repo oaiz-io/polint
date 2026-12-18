@@ -498,8 +498,9 @@ effects even though the graph can miss the value it returned.
 When a bound local function passes through a hook or a property, the
 solver can recover the arguments captured by each successive `bind`.
 It keeps the first bound receiver even through a later `call`, `apply`
-or `bind`. A constructor call uses the new instance instead. If both bound
-and unbound paths reach a call, their receivers can be combined.
+or `bind`. A constructor call uses the new instance instead. Each function receives its
+own captured receiver. If both bound and unbound paths reach the same
+function, their receivers can be combined.
 Written arguments follow the full prefix, including literals.
 A spread of unknown length leaves positions uncertain from the spread
 onward.

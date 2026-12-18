@@ -748,6 +748,10 @@ impl FileProjection<'_, '_> {
             });
         }
 
+        for &(span, file, var) in &described.receiver_reads {
+            let dst = self.var(FlowVar::This(span), true);
+            self.capture(file, var, dst);
+        }
         for &(values, file, var) in &described.element_returns {
             let dst = self.var(values, true);
             self.capture(file, var, dst);
@@ -1101,11 +1105,9 @@ impl FileProjection<'_, '_> {
         if let Some(inputs) = described.bound_inputs.get(&index)
             && !inputs.receivers.is_empty()
         {
-            let dst = self.place(format!("bound#{index}#receiver"));
-            for &(file, var) in &inputs.receivers {
-                self.capture(file, var, dst);
-            }
-            return Some(dst);
+            // The individual signature copies supply the values. Keep a
+            // receiver dependency so a weak callee still weakens its this.
+            return Some(self.var(FlowVar::Prim, false));
         }
         call.receiver.map(|var| self.var(var, false))
     }

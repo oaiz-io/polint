@@ -5129,6 +5129,33 @@ export function App(){
 }
 
 #[test]
+fn receiver_alternatives_stay_with_their_own_functions() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function left(){const token=5;guard(token);this.f(token)}
+function right(){const token=5;guard(token);this.f(token)}
+function first(){const token=5;guard(token);this.f(token)}
+function second(){const token=5;guard(token);this.f(token)}
+function both(){const token=5;guard(token);this.f(token)}
+export function App(flag){
+    const mixed=flag?left:right.bind({f:visit});
+    mixed.call({f:other});
+    const bound=flag?first.bind({f:visit.bind(null,0)}):second.bind({f:other});
+    bound();
+    const same=flag?both:both.bind({f:visit.bind(null,0)});
+    same.call({f:visit});
+}"#,
+        &[
+            (2, &["other Covered", "other flow"]),
+            (3, &["visit Covered", "visit flow"]),
+            (4, &["visit Unknown"]),
+            (5, &["other Covered", "other flow"]),
+            (6, &["visit Unknown", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
 fn array_from_keeps_indexed_getter_returns_and_their_bindings() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){} function other(x){}
