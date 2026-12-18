@@ -28,8 +28,6 @@ pub mod object_model;
 #[cfg(feature = "lang-typescript")]
 pub mod parse;
 pub mod points_to;
-#[allow(dead_code)]
-mod repo_fs;
 pub mod scope;
 #[cfg(feature = "lang-typescript")]
 mod sealed_bindings;
@@ -47,6 +45,7 @@ pub(crate) mod types;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::frontend_repo_fs as repo_fs;
 use crate::internal_core::{StableKeyId, StableKeyInterner};
 
 #[cfg(all(test, feature = "lang-typescript"))]

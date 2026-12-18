@@ -24,8 +24,6 @@ pub(crate) mod rta;
 #[cfg(feature = "lang-go")]
 #[doc(hidden)]
 pub use mir::{lower_go_mir, lower_go_mir_by_file};
-#[allow(dead_code)]
-mod repo_fs;
 pub mod semantic;
 pub mod semantic_graph;
 mod stable_key;
@@ -37,6 +35,8 @@ mod test_cache;
 #[cfg(all(test, feature = "lang-go"))]
 mod tests;
 pub(crate) mod typed_calls;
+
+use crate::frontend_repo_fs as repo_fs;
 
 /// Re-export for `polint::_bench::go`; production callers use the plan-aware entrypoint.
 #[cfg(feature = "lang-go")]
