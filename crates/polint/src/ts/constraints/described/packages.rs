@@ -457,13 +457,13 @@ impl Solve<'_> {
         let getter = self
             .fields
             .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
-        let mut pending = lists.to_vec();
+        let mut pending: Vec<_> = lists.iter().map(|&node| (node, false)).collect();
         let mut visited = HashSet::new();
         let mut sources = Vec::new();
         let mut descriptors = Vec::new();
-        while let Some(node) = pending.pop() {
+        while let Some((node, reordered)) = pending.pop() {
             for token in self.sets[node].iter() {
-                if token <= PRIM || !visited.insert(token) {
+                if token <= PRIM || !visited.insert((token, reordered)) {
                     continue;
                 }
                 // A getter supplies its return value, not the function
@@ -481,12 +481,13 @@ impl Solve<'_> {
                 let array = self.is_array(token);
                 // Generic array methods can move the numeric properties
                 // of an ordinary array-like object as well.
-                let moved = self.rewritten_objects[token as usize]
-                    && (array
-                        || self
-                            .array_mutations
-                            .iter()
-                            .any(|&node| self.sets[node].contains(token)));
+                let moved = reordered
+                    || (self.rewritten_objects[token as usize]
+                        && (array
+                            || self
+                                .array_mutations
+                                .iter()
+                                .any(|&node| self.sets[node].contains(token))));
                 if moved {
                     self.indexed_getter_results(token, false, &mut sources);
                     if let Some(inputs) = maps.get(&token) {
@@ -515,9 +516,13 @@ impl Solve<'_> {
                 // Computed stores are absent from the projected field
                 // graph. Capture their original variables instead.
                 sources.extend(self.keyed_sources.get(&token).into_iter().flatten());
-                if position.is_none_or(|field| self.may_inherit(token, field)) {
+                // Reordering reads other indices through the receiver's
+                // prototype even if the requested position is an own field.
+                if moved || position.is_none_or(|field| self.may_inherit(token, field)) {
                     for link in [self.proto, self.copied, self.snapshot] {
-                        pending.extend(self.slots.get(&(token, link)));
+                        if let Some(&next) = self.slots.get(&(token, link)) {
+                            pending.push((next, moved));
+                        }
                     }
                 }
             }

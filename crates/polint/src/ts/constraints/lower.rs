@@ -554,16 +554,21 @@ impl Lowerer<'_> {
             .is_some_and(|key| key.parse::<usize>().is_ok());
         self.store_slot(base, field, src, kind);
         if numeric {
-            self.store_slot(base, "$elements".into(), src, kind);
+            self.store_slot(base, super::NUMERIC_ELEMENTS.into(), src, kind);
         }
     }
 
     fn store_slot(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
         if kind != StoreKind::Unindexed {
+            let key = if field.as_ref() == super::NUMERIC_ELEMENTS {
+                "$elements".into()
+            } else {
+                field.clone()
+            };
             self.field_sources
                 .entry(base)
                 .or_default()
-                .entry(field.clone())
+                .entry(key)
                 .or_default()
                 .push(src);
         }

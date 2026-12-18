@@ -5266,6 +5266,131 @@ export function App(){
 }
 
 #[test]
+fn forwarded_hooks_follow_moved_inherited_getters() {
+    for (mutation, expected) in [
+        ("Array.prototype.shift.call(args)", "visit Unknown"),
+        ("", "visit Covered"),
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}}
+export function App(){{
+    const args={{0:visit,length:2,__proto__:{{get 1(){{return visit.bind(null,0)}}}}}}
+    {mutation}
+    const apply=Function.prototype.apply.bind(useCallback)
+    const f=apply(null,args), token=7;guard(token)
+    f(token)
+}}"#
+        );
+        check_callback_arguments(&source, &[(8, &[expected, "visit flow"])]);
+    }
+}
+
+#[test]
+fn computed_array_calls_distinguish_copied_properties_from_inherited_ones() {
+    for (install, expected) in [
+        ("a.open=visit;copy(a,{open:bound})", "visit Unknown"),
+        (
+            "a.first=visit;Object.setPrototypeOf(a,{open:bound})",
+            "visit Unknown",
+        ),
+        (
+            "a.open=visit;copy(a,Object.create({open:bound}))",
+            "visit Covered",
+        ),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function copy(dst,src){{Object.assign(dst,src)}}
+function run(k){{
+    const a=[],bound=visit.bind(null,0);{install}
+    const token=7;guard(token);a[k](token)
+}}
+run("open")"#
+        );
+        check_callback_arguments(&source, &[(5, &[expected, "visit flow"])]);
+    }
+}
+
+#[test]
+fn descriptor_getter_arguments_require_a_possible_read() {
+    for key in ["[k]", "0"] {
+        for (read, expected) in [
+            ("", &[][..]),
+            ("get(other)", &["other Violation", "other flow"][..]),
+            (
+                "const b=a;Array.from(b)",
+                &["visit Violation", "visit flow"][..],
+            ),
+            ("a[0]", &["visit Violation", "visit flow"][..]),
+        ] {
+            let source = format!(
+                r#"function visit(x){{}} function other(x){{}}
+function get(f){{const token=7;f(token)}}
+function run(k){{
+    const a={{length:1}}
+    Object.defineProperties(a,{{{key}:{{get:get.bind(null,visit)}}}})
+    {read}
+}}
+run(0)"#
+            );
+            check_callback_arguments(&source, &[(2, expected)]);
+        }
+    }
+}
+
+#[test]
+fn iterator_values_keep_numeric_properties_separate_from_collection_entries() {
+    for collection in ["new Set([visit])", "new Map([[0,visit]])"] {
+        for install in [
+            "Object.defineProperty(jobs,0,{get(){return other}})",
+            "const a=[visit];put(a);put(jobs)",
+            "put(jobs)",
+        ] {
+            let source = format!(
+                r#"function guard(x){{}} function visit(x){{}} function other(x){{}}
+function put(o){{o[0]=other}}
+function run(){{
+    const jobs={collection};{install}
+    for(const f of jobs.values()){{const token=7;guard(token);f(token)}}
+}}
+run()"#
+            );
+            check_callback_arguments(&source, &[(5, &["visit Covered", "visit flow"])]);
+        }
+    }
+}
+
+#[test]
+fn iteration_can_mutate_arrays_stored_in_platform_results_and_numeric_copies() {
+    for setup in [
+        "const rows=Array.from([[]]);rows[k]=a",
+        "const rows=Array.of([]);rows[k]=a",
+        "const rows=[[]];copy(rows,{0:a})",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function other(x){{}}
+function copy(dst,src){{Object.assign(dst,src)}}
+function run(k){{
+    const a=[guard,other];{setup}
+    for(const x of rows)x.shift()
+    a[0](7)
+}}
+run(0)"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "guard Conservative PointsTo"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("guard Exact")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
 fn computed_array_reads_follow_writes_copied_from_other_objects() {
     for copy in [
         "Object.assign(a,{[k]:visit.bind(null,0)})",

@@ -581,6 +581,17 @@ impl Lowerer<'_> {
                 dst: result,
                 object: FlowObject::Site(site),
             });
+            match method.allocate.as_deref() {
+                Some("array") => {
+                    // This is an array, but its positions need not be known.
+                    self.emit_store(result, "$array".into(), FlowVar::Prim, StoreKind::Unindexed);
+                }
+                Some("collection") => self
+                    .flows
+                    .intrinsic_roots
+                    .push((result, Intrinsic::Collection)),
+                _ => {}
+            }
         }
         let arg = |position: usize| arguments.get(position).copied().unwrap_or(FlowVar::Prim);
         // A stored spread can be empty, so its element union and any
@@ -786,10 +797,7 @@ impl Lowerer<'_> {
                     // mutation effects, separate from indexed reads.
                     let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
                     let getter = self.descriptor_fields(target, descriptor, entries, entries);
-                    // An installed getter can itself be bound. Its arguments
-                    // feed later reads, but installing it does not call it.
-                    // Give this constraint no source invocation.
-                    self.model_invoke((site.0, site.0), model, getter, target, Vec::new(), None);
+                    self.installed_getter(site, model, target, getter);
                 }
                 for (field, values) in descriptors {
                     for value in values {
@@ -1282,6 +1290,23 @@ impl Lowerer<'_> {
         getter
     }
 
+    /// Installation does not call the getter. Keep its bound arguments
+    /// available for a later read without emitting a call at this site.
+    fn installed_getter(
+        &mut self,
+        site: FlowSpan,
+        model: &str,
+        target: FlowVar,
+        getter: FlowVar,
+    ) -> FlowVar {
+        let invoked = self.temp();
+        self.copy(invoked, FlowVar::Prim);
+        self.flows
+            .intrinsic_roots
+            .push((invoked, Intrinsic::DescriptorGetter { target, getter }));
+        self.model_invoke((site.0, site.0), model, invoked, target, Vec::new(), None)
+    }
+
     fn define_descriptor(
         &mut self,
         site: FlowSpan,
@@ -1300,7 +1325,7 @@ impl Lowerer<'_> {
         if let Some(getters) = fields.get("exact:get") {
             for &getter in getters {
                 self.store(target, super::accessor_field(true, field), getter);
-                let returned = self.model_invoke(site, model, getter, target, Vec::new(), None);
+                let returned = self.installed_getter(site, model, target, getter);
                 self.store(target, field.into(), returned);
             }
             self.rewrite(target);

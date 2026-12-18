@@ -96,6 +96,9 @@ pub(crate) struct BoundInputs {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
+    /// Numeric stores through aliases of collections apply only to the
+    /// other possible receivers, which can still be arrays.
+    pub(crate) numeric_targets: BTreeMap<FlowVar, Vec<Token>>,
     /// Array-like consumers can read getter results and computed data values.
     pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
     /// Receiver reads routed to the function that actually bound them.
@@ -775,7 +778,9 @@ struct Solve<'a> {
     /// Computed stores have no named field in the projected graph. Keep
     /// their source variables for consumers that read every index.
     keyed_sources: HashMap<Tok, Vec<usize>>,
-    array_members: HashMap<Tok, Vec<usize>>,
+    member_sources: HashMap<Tok, Vec<(bool, usize)>>,
+    collections: HashSet<Tok>,
+    numeric_elements: usize,
     enumerated_value: usize,
     descriptor_entries: usize,
     descriptor_maps: Vec<(Tok, usize)>,
@@ -903,7 +908,9 @@ impl<'a> Solve<'a> {
             dynamic_value: 0,
             keyed: 0,
             keyed_sources: HashMap::new(),
-            array_members: HashMap::new(),
+            member_sources: HashMap::new(),
+            collections: HashSet::new(),
+            numeric_elements: 0,
             enumerated_value: 0,
             descriptor_entries: 0,
             descriptor_maps: Vec::new(),
@@ -943,6 +950,7 @@ impl<'a> Solve<'a> {
         solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
         solve.descriptor_entries = solve.field(super::DESCRIPTOR_ENTRIES);
         solve.elements = solve.field("$elements");
+        solve.numeric_elements = solve.field(super::NUMERIC_ELEMENTS);
         solve.rewritten = solve.field(REWRITTEN);
         solve
     }
@@ -1436,6 +1444,14 @@ impl<'a> Solve<'a> {
                     }
                 }
             }
+            for &(var, kind) in &flows.intrinsic_roots {
+                if matches!(kind, Intrinsic::Collection) {
+                    // The allocation temporary still holds only its own token.
+                    let node = self.var(file, var);
+                    self.collections
+                        .extend(self.sets[node].iter().filter(|&t| t > PRIM));
+                }
+            }
             for &(var, kind) in &flows.rewritten {
                 read.insert(var);
                 let node = self.var(file, var);
@@ -1733,7 +1749,13 @@ impl<'a> Solve<'a> {
         }
     }
 
-    fn store(&mut self, store: Store, token: Tok) {
+    fn store(&mut self, mut store: Store, token: Tok) {
+        if store.field == self.numeric_elements {
+            if self.collections.contains(&token) {
+                return;
+            }
+            store.field = self.elements;
+        }
         if store.field == self.rewritten {
             if token != UNKNOWN
                 && token != PRIM
@@ -1756,12 +1778,11 @@ impl<'a> Solve<'a> {
             let slot = self.slot(token, store.field);
             if store.field == self.keyed {
                 self.keyed_sources.entry(token).or_default().push(store.src);
-            } else if !self.internal[store.field]
-                && !self.numeric[store.field]
-                && store.field != self.proto
-                && self.is_array(token)
-            {
-                self.array_members.entry(token).or_default().push(store.src);
+            } else if !self.internal[store.field] && store.field != self.proto {
+                self.member_sources
+                    .entry(token)
+                    .or_default()
+                    .push((self.numeric[store.field], store.src));
             }
             if store.possible && self.open_fields.insert((token, store.field)) {
                 self.chains_changed = true;
@@ -2673,7 +2694,9 @@ impl<'a> Solve<'a> {
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::DescriptorMap(_) => continue,
+                    Intrinsic::DescriptorMap(_)
+                    | Intrinsic::Collection
+                    | Intrinsic::DescriptorGetter { .. } => continue,
                     Intrinsic::ComputedArray(base) => {
                         let base = self.var(file, base);
                         let dst = self.index[&(file, var)];
@@ -3976,10 +3999,15 @@ impl<'a> Solve<'a> {
         // Both argument lists and iterable consumers can obtain their
         // indexed inputs from a descriptor map, including through aliases.
         let mut descriptors = Vec::new();
+        let mut getters = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 if let Intrinsic::DescriptorMap(map) = kind {
                     descriptors.push((self.var(file, var), self.var(file, map)));
+                } else if let Intrinsic::DescriptorGetter { target, getter } = kind {
+                    let invoked = self.var(file, var);
+                    self.descriptor_inputs.insert(invoked);
+                    getters.push((self.var(file, target), self.var(file, getter), invoked));
                 }
             }
         }
@@ -3989,6 +4017,7 @@ impl<'a> Solve<'a> {
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             self.link_getter_receivers();
+            self.link_descriptor_getters(&getters);
             let mut maps = HashMap::<Tok, Vec<usize>>::new();
             for &(target, map) in &descriptors {
                 for token in self.sets[target].iter().filter(|&t| t > PRIM) {
@@ -4005,6 +4034,32 @@ impl<'a> Solve<'a> {
         let plain = self.plain_unknown_nodes(&projections.dynamic);
         drop(projections);
         self.bound_calls();
+        if !self.collections.is_empty() {
+            for (file, flows) in self.files.iter().enumerate() {
+                for row in &flows.rows {
+                    if let FlowRow::Store { base, field, .. } = row
+                        && field.as_ref() == super::NUMERIC_ELEMENTS
+                    {
+                        let node = self.index[&(Self::var_file(file, *base), *base)];
+                        if self.sets[node]
+                            .iter()
+                            .any(|id| self.collections.contains(&id))
+                        {
+                            self.descriptions[file]
+                                .numeric_targets
+                                .entry(*base)
+                                .or_insert_with(|| {
+                                    self.sets[node]
+                                        .iter()
+                                        .filter(|id| *id > PRIM && !self.collections.contains(id))
+                                        .map(|id| self.tokens[id as usize])
+                                        .collect()
+                                });
+                        }
+                    }
+                }
+            }
+        }
         // Moving elements invalidates their positions, not the set of
         // candidates of a computed call. Check the contents of each array
         // independently, including stores through an unknown key.

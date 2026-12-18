@@ -180,7 +180,7 @@ returns = ["$result"]
 
 [[methods]]
 names = ["member:entries"]
-allocate = "array"
+allocate = "object"
 operation = "iterator_entries"
 returns = ["$result"]
 

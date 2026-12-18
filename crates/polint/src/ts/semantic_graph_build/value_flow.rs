@@ -36,7 +36,7 @@ use crate::ts::constraints::described::{
 };
 use crate::ts::constraints::{
     CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
-    KEYED_MEMBER, TsValueFlows, lower_ts_source_value_flows,
+    KEYED_MEMBER, NUMERIC_ELEMENTS, TsValueFlows, lower_ts_source_value_flows,
 };
 
 use super::{FunctionPlaces, GraphBuilder, TsFileAnalysis};
@@ -686,6 +686,23 @@ impl FileProjection<'_, '_> {
             {
                 continue;
             }
+            if let FlowRow::Store {
+                base, field, src, ..
+            } = row
+                && field.as_ref() == NUMERIC_ELEMENTS
+                && let Some(targets) = described.numeric_targets.get(base)
+            {
+                for &target in targets {
+                    let base = self.token_value(target);
+                    let src = self.var(*src, false);
+                    self.push(ConstraintKind::FieldStore {
+                        base,
+                        field: "$elements".into(),
+                        src,
+                    });
+                }
+                continue;
+            }
             let kind = match row {
                 FlowRow::Copy { dst, src } => ConstraintKind::CopyEdge {
                     dst: self.var(*dst, true),
@@ -704,7 +721,11 @@ impl FileProjection<'_, '_> {
                     base, field, src, ..
                 } => ConstraintKind::FieldStore {
                     base: self.var(*base, false),
-                    field: field.to_string(),
+                    field: if field.as_ref() == NUMERIC_ELEMENTS {
+                        "$elements".into()
+                    } else {
+                        field.to_string()
+                    },
                     src: self.var(*src, false),
                 },
             };

@@ -41,6 +41,10 @@ pub(super) const DESCRIPTOR_ENTRIES: &str = "$descriptor_entries";
 /// possible mutation aliases and method receivers, never exact targets.
 pub(crate) const KEYED_MEMBER: &str = "$keyed";
 
+/// A numeric property contributes to array-like elements, but never
+/// to the internal entries of a Map or Set.
+pub(crate) const NUMERIC_ELEMENTS: &str = "$numeric_elements";
+
 /// The prefixes of the fields that hold the getter and the setter of a
 /// field: `$get:exact:size` holds the getter of `size`.
 pub(crate) const GETTER_PREFIX: &str = "$get:";
@@ -118,6 +122,12 @@ pub(crate) enum Intrinsic {
     /// Object.create and Object.defineProperties take an own descriptor
     /// map. Its numeric keys can supply values to array-like consumers.
     DescriptorMap(FlowVar),
+    /// Activate a possible installed getter only when its holder is read.
+    DescriptorGetter {
+        target: FlowVar,
+        getter: FlowVar,
+    },
+    Collection,
     PropertyWrite,
     /// Object.assign can install a symbol method from any source.
     Assign,

@@ -510,22 +510,28 @@ installed by `Object.defineProperties`. A separate computed lookup on
 an ordinary object, as in `useCallback(fns[k], [])`, can still be missed.
 Borrowed array methods such as `Array.prototype.shift.call(args)` can
 move a later argument to the first position even on a plain object. The
-model can retain both positions when it detects such a call.
+model can retain both positions, including a value supplied by an
+inherited getter.
 For `Array.from`, indexed getters and computed properties can supply
 callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An accessor on the descriptor
-can itself return a getter with bound arguments. A named descriptor such as `label` alone
-does not supply an element. A computed read of a local array can carry a
+can itself return a getter with bound arguments. Installing the getter
+alone does not pass those arguments to it. A possible read of the object
+can activate several getters when the graph cannot separate their keys.
+A named descriptor such as `label` alone does not supply an element.
+A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
 values include the original elements, computed writes and named properties.
 Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
 Only the first form passes `a` as the receiver.
-Computed writes can also reach the array through `Object.assign` and
-spread copies. For a local array literal, iteration and `values()` can expose
-the same writes as possible elements, including when another method returns
-the iterator. The graph can miss later computed writes when `map`,
-`Array.from` or `new Array()` created the array.
+Named and computed properties can reach the array through `Object.assign`
+and spread copies. A read can also find a property on the array's prototype.
+Iteration and `values()` can expose computed writes as possible elements
+of an array literal or a result of `map`, `Array.from` or `Array.of`.
+The graph can miss a write to an array created with `new Array()` or a
+computed write followed by a fixed-index read. On a Map or Set, assigning
+a numeric property does not add a collection entry.
 The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify

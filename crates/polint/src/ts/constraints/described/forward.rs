@@ -229,6 +229,36 @@ impl Solve<'_> {
         fields
     }
 
+    /// Binding a getter supplies arguments only if a read can invoke it.
+    /// A read through a derived object also consults its prototype.
+    pub(super) fn link_descriptor_getters(&mut self, getters: &[(usize, usize, usize)]) {
+        if getters.is_empty() {
+            return;
+        }
+        let mut read = HashSet::new();
+        let mut pending = Vec::new();
+        pending.extend(self.lookups.iter().filter_map(|lookup| {
+            let field = lookup.load.field;
+            (!self.internal[field] || field == self.elements).then_some(lookup.token)
+        }));
+        pending.extend(self.indirect_reads.iter().map(|&(token, _)| token));
+        pending.extend(self.indexed_reads.iter().map(|&(token, _, _)| token));
+        while let Some(token) = pending.pop() {
+            if token > PRIM && read.insert(token) {
+                for link in [self.proto, self.copied, self.snapshot] {
+                    if let Some(&slot) = self.slots.get(&(token, link)) {
+                        pending.extend(self.sets[slot].iter());
+                    }
+                }
+            }
+        }
+        for &(target, source, invoked) in getters {
+            if self.sets[target].iter().any(|id| read.contains(&id)) {
+                self.edge(source, invoked);
+            }
+        }
+    }
+
     /// Dynamic reads of known arrays can select both indexed and named
     /// properties. Numeric data already travels through the element union.
     pub(super) fn link_array_members(
@@ -239,14 +269,19 @@ impl Solve<'_> {
     ) {
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
-        let mut pending = vec![token];
+        let root = token;
+        let mut pending = vec![(token, true)];
         let mut seen = HashSet::new();
-        while let Some(token) = pending.pop() {
-            if token <= PRIM || !seen.insert(token) {
+        while let Some((token, inherited)) = pending.pop() {
+            if token <= PRIM || !seen.insert((token, inherited)) {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            results.extend(self.array_members.get(&token).into_iter().flatten());
+            for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
+                if !numeric || token != root {
+                    results.push(source);
+                }
+            }
             descriptors.extend(maps.get(&token).into_iter().flatten());
             for &slot in self.getter_slots.get(&token).into_iter().flatten() {
                 results.extend(self.getter_results(slot));
@@ -255,8 +290,11 @@ impl Solve<'_> {
             // whose key was unavailable during lowering.
             for link in [self.copied, self.snapshot] {
                 if let Some(&slot) = self.slots.get(&(token, link)) {
-                    pending.extend(self.sets[slot].iter());
+                    pending.extend(self.sets[slot].iter().map(|id| (id, false)));
                 }
+            }
+            if inherited && let Some(&slot) = self.slots.get(&(token, self.proto)) {
+                pending.extend(self.sets[slot].iter().map(|id| (id, true)));
             }
         }
         if !results.is_empty() || !descriptors.is_empty() {
@@ -289,6 +327,7 @@ impl Solve<'_> {
             && maps.is_none_or(|m| {
                 m.is_empty()
                     && self.keyed_sources.is_empty()
+                    && self.member_sources.is_empty()
                     && !self.accessors.contains_key(&self.keyed)
             })
         {
@@ -310,6 +349,15 @@ impl Solve<'_> {
                 }
                 if let Some(maps) = maps {
                     results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+                    if node != list {
+                        results.extend(
+                            self.member_sources
+                                .get(&token)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|&(numeric, src)| numeric.then_some(src)),
+                        );
+                    }
                     descriptors.extend(maps.get(&token).into_iter().flatten());
                 }
                 self.indexed_getter_results(token, maps.is_some(), &mut results);
