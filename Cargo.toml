@@ -62,7 +62,6 @@ oxc_parser = "=0.129.0"
 oxc_resolver = "=11.19.1"
 oxc_semantic = "=0.129.0"
 oxc_span = "=0.129.0"
-petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
 predicates = { version = "3.1.4", default-features = false }
 proc-macro2 = "1.0.103"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
