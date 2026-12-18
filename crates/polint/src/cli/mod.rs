@@ -3770,9 +3770,7 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
     let rule_scope = config_rule_scope(&config, enabled.as_ref());
     let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
     let reuse_request = (local_rule_hosts.len() == 1).then_some(HostReuseRequest {
-        want_file_counts: false,
-        want_apply_ignores: true,
-        want_ignore_report: true,
+        mode: HostReuseMode::IgnoreReportOnly,
         expected_scope: expected_scope.as_ref(),
     });
     let mut diagnostics = Vec::new();
@@ -3781,16 +3779,10 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
         let host_output = run_local_rule_host(
             root,
             manifest,
-            &check_args,
-            false,
-            false,
-            reuse_request.as_ref(),
+            HostRunOptions::check(&check_args, false, false, reuse_request),
         )?;
         diagnostics.extend(host_output.diagnostics);
-        if let Some(reuse) = host_output.reuse
-            && reuse.ignores_applied
-            && let Some(report) = reuse.ignore_report
-        {
+        if let Some(HostReuseData::IgnoreReport(report)) = host_output.reuse {
             reused_report = Some(report);
         }
     }
@@ -3831,11 +3823,50 @@ struct CheckStats {
     suppressed_diagnostics: usize,
 }
 
+#[derive(Clone, Copy)]
+enum HostReuseMode {
+    /// Compute discovered file counts without applying comment ignores.
+    FileCountsOnly,
+    /// Apply comment ignores without constructing a full ignore report.
+    ApplyIgnoresOnly,
+    /// Apply comment ignores and return the full [`crate::ignores::IgnoreReport`].
+    IgnoreReportOnly,
+    /// Compute discovered file counts, apply comment ignores, and return the full report.
+    FileCountsAndIgnoreReport,
+}
+
+#[derive(Clone, Copy)]
 struct HostReuseRequest<'a> {
-    want_file_counts: bool,
-    want_apply_ignores: bool,
-    want_ignore_report: bool,
+    mode: HostReuseMode,
     expected_scope: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct HostRunOptions<'a> {
+    args: &'a CheckArgs,
+    apply_ignore_comments: bool,
+    need_run_summary: bool,
+    reuse_request: Option<HostReuseRequest<'a>>,
+    kind: &'a str,
+    changed_files: Option<&'a Path>,
+}
+
+impl<'a> HostRunOptions<'a> {
+    fn check(
+        args: &'a CheckArgs,
+        apply_ignore_comments: bool,
+        need_run_summary: bool,
+        reuse_request: Option<HostReuseRequest<'a>>,
+    ) -> Self {
+        Self {
+            args,
+            apply_ignore_comments,
+            need_run_summary,
+            reuse_request,
+            kind: "check",
+            changed_files: None,
+        }
+    }
 }
 
 struct HostFileCounts {
@@ -3843,11 +3874,14 @@ struct HostFileCounts {
     by_language: BTreeMap<&'static str, usize>,
 }
 
-#[derive(Default)]
-struct HostReuseData {
-    file_counts: Option<HostFileCounts>,
-    ignore_report: Option<crate::ignores::IgnoreReport>,
-    ignores_applied: bool,
+enum HostReuseData {
+    FileCountsOnly(HostFileCounts),
+    IgnoresApplied,
+    IgnoreReport(crate::ignores::IgnoreReport),
+    FileCountsAndIgnoreReport {
+        file_counts: HostFileCounts,
+        ignore_report: crate::ignores::IgnoreReport,
+    },
 }
 
 struct LocalRuleHostOutput {
@@ -4096,9 +4130,7 @@ fn collect_diagnostics_for_baseline(
         let rule_scope = config_rule_scope(&config, enabled.as_ref());
         let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
         let reuse_request = (local_rule_hosts.len() == 1).then_some(HostReuseRequest {
-            want_file_counts: false,
-            want_apply_ignores: true,
-            want_ignore_report: false,
+            mode: HostReuseMode::ApplyIgnoresOnly,
             expected_scope: expected_scope.as_ref(),
         });
         let mut diagnostics = Vec::new();
@@ -4108,10 +4140,7 @@ fn collect_diagnostics_for_baseline(
             let host_output = run_local_rule_host(
                 root,
                 manifest,
-                &check_args,
-                false,
-                true,
-                reuse_request.as_ref(),
+                HostRunOptions::check(&check_args, false, true, reuse_request),
             )?;
             diagnostics.extend(host_output.diagnostics);
             run_summary.rules.extend(host_output.run_summary.rules);
@@ -4119,11 +4148,7 @@ fn collect_diagnostics_for_baseline(
                 .providers
                 .extend(host_output.run_summary.providers);
             run_summary.budgets.extend(host_output.run_summary.budgets);
-            if host_output
-                .reuse
-                .as_ref()
-                .is_some_and(|reuse| reuse.ignores_applied)
-            {
+            if matches!(host_output.reuse, Some(HostReuseData::IgnoresApplied)) {
                 ignores_applied = true;
             }
         }
@@ -4272,7 +4297,7 @@ fn discover_local_rule_hosts(root: &Path) -> Result<Vec<PathBuf>> {
 /// is unsafe: no configured rules, or any enabled rule entry without a `files`
 /// scope (which matches every file). `None` falls back to full workspace loading.
 ///
-/// This mirrors `AnalysisKernel::rule_scope_globset`, but reads scopes from
+/// This mirrors `AnalysisKernel::rule_discovery_scope`, but reads scopes from
 /// `.polint.toml` instead of the in-process plan, because the outer CLI never
 /// registers the repo-local rules itself — they live in the rule-host subprocess.
 fn config_rule_scope(
@@ -4306,7 +4331,7 @@ fn config_rule_scope(
 }
 
 fn rule_scope_pattern_set(scope: Option<&DiscoveryScope>) -> Option<BTreeSet<String>> {
-    scope.map(|scope| scope.patterns.iter().cloned().collect())
+    scope.map(DiscoveryScope::pattern_set)
 }
 
 /// Ensures every diagnostic's file is present in `db` so ignore-comment
@@ -4357,9 +4382,11 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
     let rule_scope = config_rule_scope(&config, enabled.as_ref());
     let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
     let reuse_request = (manifests.len() == 1 && render_stats).then_some(HostReuseRequest {
-        want_file_counts: true,
-        want_apply_ignores: args.ignore_comments,
-        want_ignore_report: args.ignore_comments,
+        mode: if args.ignore_comments {
+            HostReuseMode::FileCountsAndIgnoreReport
+        } else {
+            HostReuseMode::FileCountsOnly
+        },
         expected_scope: expected_scope.as_ref(),
     });
 
@@ -4370,10 +4397,7 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
         let host_output = run_local_rule_host(
             root,
             manifest,
-            args,
-            child_applies_ignores,
-            need_run_summary,
-            reuse_request.as_ref(),
+            HostRunOptions::check(args, child_applies_ignores, need_run_summary, reuse_request),
         )?;
         diagnostics.extend(host_output.diagnostics);
         run_summary.rules.extend(host_output.run_summary.rules);
@@ -4394,33 +4418,52 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
     // only when its analyzed scope and backfilled population match identically;
     // retain the full scoped-load fallback otherwise.
     if args.ignore_comments && !child_applies_ignores {
-        if let Some(reuse) = reused
-            && reuse.ignores_applied
-            && (!render_stats || reuse.file_counts.is_some())
-        {
-            file_counts = reuse.file_counts;
-            ignore_report = reuse.ignore_report;
-        } else {
-            let (mut loaded_db, _) = load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
-            backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-            if render_stats {
-                let ignore_application =
-                    apply_ignores(&loaded_db, diagnostics, &config.config.ignores);
-                diagnostics = ignore_application.diagnostics;
-                ignore_report = Some(ignore_application.report);
-                file_counts = Some(file_counts_from_db(&loaded_db));
-            } else {
-                diagnostics =
-                    apply_ignores_diagnostics(&loaded_db, diagnostics, &config.config.ignores);
+        match reused {
+            Some(HostReuseData::FileCountsAndIgnoreReport {
+                file_counts: counts,
+                ignore_report: report,
+            }) => {
+                file_counts = Some(counts);
+                ignore_report = Some(report);
+            }
+            Some(HostReuseData::IgnoresApplied) => {
+                debug_assert!(!render_stats);
+            }
+            Some(HostReuseData::IgnoreReport(report)) => {
+                debug_assert!(!render_stats);
+                ignore_report = Some(report);
+            }
+            Some(HostReuseData::FileCountsOnly(_)) | None => {
+                let (mut loaded_db, _) =
+                    load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
+                backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
+                if render_stats {
+                    let ignore_application =
+                        apply_ignores(&loaded_db, diagnostics, &config.config.ignores);
+                    diagnostics = ignore_application.diagnostics;
+                    ignore_report = Some(ignore_application.report);
+                    file_counts = Some(file_counts_from_db(&loaded_db));
+                } else {
+                    diagnostics =
+                        apply_ignores_diagnostics(&loaded_db, diagnostics, &config.config.ignores);
+                }
             }
         }
     } else if render_stats {
-        if let Some(counts) = reused.and_then(|reuse| reuse.file_counts) {
-            file_counts = Some(counts);
-        } else {
-            let (mut loaded_db, _) = load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
-            backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-            file_counts = Some(file_counts_from_db(&loaded_db));
+        match reused {
+            Some(HostReuseData::FileCountsOnly(counts))
+            | Some(HostReuseData::FileCountsAndIgnoreReport {
+                file_counts: counts,
+                ..
+            }) => {
+                file_counts = Some(counts);
+            }
+            Some(HostReuseData::IgnoresApplied | HostReuseData::IgnoreReport(_)) | None => {
+                let (mut loaded_db, _) =
+                    load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
+                backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
+                file_counts = Some(file_counts_from_db(&loaded_db));
+            }
         }
     }
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
@@ -4544,12 +4587,14 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
             let output = run_local_rule_host_kind(
                 &root,
                 manifest,
-                &check_args,
-                child_applies_ignores,
-                need_run_summary,
-                None,
-                "review",
-                Some(changeset_path),
+                HostRunOptions {
+                    args: &check_args,
+                    apply_ignore_comments: child_applies_ignores,
+                    need_run_summary,
+                    reuse_request: None,
+                    kind: "review",
+                    changed_files: Some(changeset_path),
+                },
             )?;
             Ok((output.diagnostics, output.run_summary))
         })?;
@@ -4809,22 +4854,10 @@ fn gate_to_changeset(
 fn run_local_rule_host(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    need_run_summary: bool,
-    reuse_request: Option<&HostReuseRequest<'_>>,
+    options: HostRunOptions<'_>,
 ) -> Result<LocalRuleHostOutput> {
     // The outer `check` path always runs Check-kind rules and injects no diff.
-    run_local_rule_host_kind(
-        root,
-        manifest,
-        args,
-        apply_ignore_comments,
-        need_run_summary,
-        reuse_request,
-        "check",
-        None,
-    )
+    run_local_rule_host_kind(root, manifest, options)
 }
 
 /// Run a repo-local rule host, selecting the rule `kind` and optionally
@@ -4844,32 +4877,25 @@ fn run_local_rule_host(
 /// evicts it meanwhile. Once it has exited, this run brings the rules target
 /// directory back within its budget, which removes only hosts nobody holds and
 /// therefore never changes what this or any concurrent check reports.
-#[allow(clippy::too_many_arguments)]
 fn run_local_rule_host_kind(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    need_run_summary: bool,
-    reuse_request: Option<&HostReuseRequest<'_>>,
-    kind: &str,
-    changed_files: Option<&Path>,
+    options: HostRunOptions<'_>,
 ) -> Result<LocalRuleHostOutput> {
     if delegated_host_binary().as_deref() == Some(manifest) {
         let cache_layout = CacheLayout::for_repo(root);
-        let host_args =
-            local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+        let host_args = local_rule_host_arguments(
+            options.args,
+            options.apply_ignore_comments,
+            options.kind,
+            options.changed_files,
+        )?;
         if let Some(result) = execute_compiled_rule_host(
             root,
             manifest,
             manifest,
             &cache_layout,
-            args,
-            apply_ignore_comments,
-            need_run_summary,
-            reuse_request,
-            kind,
-            changed_files,
+            options,
             &host_args,
             false,
         ) {
@@ -4882,16 +4908,7 @@ fn run_local_rule_host_kind(
     }
     let rules_target_dir = CacheLayout::for_repo(root).rules_target_dir();
     let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
-    let result = run_leased_local_rule_host(
-        root,
-        manifest,
-        args,
-        apply_ignore_comments,
-        need_run_summary,
-        reuse_request,
-        kind,
-        changed_files,
-    );
+    let result = run_leased_local_rule_host(root, manifest, options);
     if lease.is_some()
         && let Some(budget) = rules_budget::rules_target_budget()
     {
@@ -5031,20 +5048,19 @@ pub(crate) fn resolve_local_rule_host(
 }
 
 /// [`run_local_rule_host_kind`] while its lease is held.
-#[allow(clippy::too_many_arguments)]
 fn run_leased_local_rule_host(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    need_run_summary: bool,
-    reuse_request: Option<&HostReuseRequest<'_>>,
-    kind: &str,
-    changed_files: Option<&Path>,
+    options: HostRunOptions<'_>,
 ) -> Result<LocalRuleHostOutput> {
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
-    let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+    let host_args = local_rule_host_arguments(
+        options.args,
+        options.apply_ignore_comments,
+        options.kind,
+        options.changed_files,
+    )?;
     let resolved = resolve_local_rule_host(root, manifest, &cache_layout, true);
 
     if let Some(binary) = resolved.binary.as_deref()
@@ -5053,12 +5069,7 @@ fn run_leased_local_rule_host(
             manifest,
             binary,
             &cache_layout,
-            args,
-            apply_ignore_comments,
-            need_run_summary,
-            reuse_request,
-            kind,
-            changed_files,
+            options,
             &host_args,
             resolved.through_cargo,
         )
@@ -5073,7 +5084,7 @@ fn run_leased_local_rule_host(
         &resolved.cargo,
         &cache_layout,
         &host_args,
-        args.timings,
+        options.args.timings,
     )?;
     Ok(LocalRuleHostOutput {
         diagnostics,
@@ -5082,18 +5093,12 @@ fn run_leased_local_rule_host(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_compiled_rule_host(
     root: &Path,
     manifest: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    need_run_summary: bool,
-    reuse_request: Option<&HostReuseRequest<'_>>,
-    kind: &str,
-    changed_files: Option<&Path>,
+    options: HostRunOptions<'_>,
     host_args: &[OsString],
     through_cargo: bool,
 ) -> Option<Result<LocalRuleHostOutput>> {
@@ -5115,12 +5120,7 @@ fn execute_compiled_rule_host(
             binary,
             cache_layout,
             &host_info,
-            args,
-            apply_ignore_comments,
-            need_run_summary,
-            reuse_request,
-            kind,
-            changed_files,
+            options,
             cargo_env.as_deref(),
         ));
     }
@@ -5135,7 +5135,7 @@ fn execute_compiled_rule_host(
         binary,
         cache_layout,
         host_args,
-        args.timings,
+        options.args.timings,
     )
     .map(|result| {
         result.map(|(diagnostics, run_summary)| LocalRuleHostOutput {

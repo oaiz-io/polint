@@ -10,7 +10,6 @@ use ignore::{
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -28,54 +27,6 @@ pub(crate) const SOURCE_FILE_MAX_BYTES: u64 = 16 * 1_048_576;
 pub(crate) enum FsError {
     #[error("failed to strip root prefix for {path}")]
     StripPrefix { path: PathBuf },
-}
-
-/// Thread-local active rule-scope patterns used when discovery is entered via
-/// a `GlobSet`-only boundary (`AnalysisKernel::run_for_rule_check`).
-///
-/// Always ignored unless the caller actually passes `scope: Some(_)` for the
-/// same repository root, and restored automatically on drop.
-struct ActiveScopeHint {
-    root: PathBuf,
-    patterns: Vec<String>,
-}
-
-thread_local! {
-    static ACTIVE_SCOPE_HINT: RefCell<Option<ActiveScopeHint>> = const { RefCell::new(None) };
-}
-
-pub(crate) struct ScopePatternsGuard {
-    previous: Option<ActiveScopeHint>,
-}
-
-impl ScopePatternsGuard {
-    pub(crate) fn enter(root: &Path, patterns: Option<Vec<String>>) -> Self {
-        let next = patterns.map(|patterns| ActiveScopeHint {
-            root: root.to_path_buf(),
-            patterns,
-        });
-        let previous =
-            ACTIVE_SCOPE_HINT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next));
-        Self { previous }
-    }
-}
-
-impl Drop for ScopePatternsGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        ACTIVE_SCOPE_HINT.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
-    }
-}
-
-fn active_scope_hint_for_root(root: &Path) -> Option<Vec<String>> {
-    ACTIVE_SCOPE_HINT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|hint| hint.root == root)
-            .map(|hint| hint.patterns.clone())
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +76,12 @@ enum ExcludeSubtree {
 /// is proven unable to match the effective include ∩ scope predicate or proven
 /// matched by an exclude subtree pattern. All file predicates remain enforced
 /// by the original `GlobSet` filters in `DiscoveryVisitor`.
+///
+/// Because `WalkBuilder::filter_entry` skips descending into pruned directories
+/// before reading them, walk errors (such as unreadable permissions) located
+/// strictly inside pruned subtrees do not abort discovery. Walk errors on the
+/// repository root, unpruned ancestors, or in-scope subtrees still fail
+/// discovery deterministically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiscoveryPrunePlan {
     /// `None` means unconstrained (repository root). `Some(vec)` is a collapsed
@@ -450,22 +407,22 @@ pub(crate) fn discover_files(config: &LoadedConfig) -> Result<Vec<DiscoveredFile
     discover_files_scoped(config, None)
 }
 
-/// Discover files, optionally narrowed to an extra `scope` glob set.
+/// Discover files, optionally narrowed to an extra [`DiscoveryScope`].
 ///
 /// `scope` is applied on top of the workspace include/exclude. The kernel passes
 /// the union of enabled rules' file scopes when no whole-repo capability is
 /// requested, so a syntactic rule set never loads (or parses) files that no rule
-/// could ever match. When `scope` is `None` the behavior is identical to the
-/// plain workspace discovery.
+/// could ever match. Its source patterns also inform [`DiscoveryPrunePlan`] so
+/// disjoint subtrees are pruned deterministically on any worker thread. When
+/// `scope` is `None` the behavior is identical to plain workspace discovery.
 #[cfg(test)]
 pub(crate) fn discover_files_scoped(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
+    scope: Option<&DiscoveryScope>,
 ) -> Result<Vec<DiscoveredFile>> {
-    let (files, _) = discover_files_scoped_with_jobs_and_patterns(
+    let (files, _) = discover_files_scoped_with_jobs_and_stats(
         config,
         scope,
-        None,
         crate::jobs::resolved_job_count(),
     )?;
     Ok(files)
@@ -474,36 +431,24 @@ pub(crate) fn discover_files_scoped(
 #[cfg(test)]
 fn discover_files_scoped_with_jobs(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
+    scope: Option<&DiscoveryScope>,
     jobs: usize,
 ) -> Result<Vec<DiscoveredFile>> {
-    let (files, _) = discover_files_scoped_with_jobs_and_patterns(config, scope, None, jobs)?;
+    let (files, _) = discover_files_scoped_with_jobs_and_stats(config, scope, jobs)?;
     Ok(files)
 }
 
-fn discover_files_scoped_with_jobs_and_patterns(
+fn discover_files_scoped_with_jobs_and_stats(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
-    explicit_scope_patterns: Option<&[String]>,
+    scope: Option<&DiscoveryScope>,
     jobs: usize,
 ) -> Result<(Vec<DiscoveredFile>, DiscoveryWalkStats)> {
     let include = config.include_set()?;
     let exclude = config.exclude_set()?;
 
-    let hinted_scope_patterns = if scope.is_some() && explicit_scope_patterns.is_none() {
-        active_scope_hint_for_root(&config.root)
-    } else {
-        None
-    };
-    let effective_scope_patterns = if scope.is_some() {
-        explicit_scope_patterns.or(hinted_scope_patterns.as_deref())
-    } else {
-        None
-    };
-
     let prune_plan = DiscoveryPrunePlan::build(
         config.effective_include_patterns(),
-        effective_scope_patterns,
+        scope.map(|scope| scope.patterns.as_slice()),
         &config.config.workspace.exclude,
     );
 
@@ -562,7 +507,7 @@ fn discover_files_scoped_with_jobs_and_patterns(
         root: config.root.as_path(),
         include: &include,
         exclude: &exclude,
-        scope,
+        scope: scope.map(|scope| &scope.glob_set),
         buckets: &buckets,
         failure: &failure,
     };
@@ -757,14 +702,14 @@ pub(crate) fn load_analysis_files(config: &LoadedConfig) -> Result<AnalysisDb> {
     Ok(db)
 }
 
-/// Load files narrowed to an extra `scope` glob set (see [`discover_files_scoped`]).
+/// Load files narrowed to an extra [`DiscoveryScope`] (see [`discover_files_scoped`]).
 ///
 /// Oversized sources are omitted from the DB and reported as `polint/capability`
 /// diagnostics instead of being read into memory.
 #[cfg(test)]
 pub(crate) fn load_analysis_files_scoped(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
+    scope: Option<&DiscoveryScope>,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
     load_analysis_files_scoped_with_deferred_metadata(config, scope, false)
 }
@@ -775,24 +720,24 @@ pub(crate) fn load_analysis_files_with_scope(
     config: &LoadedConfig,
     scope: Option<&DiscoveryScope>,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
-    let (db, _, diagnostics) = load_analysis_files_with_timings_scoped_and_patterns(
-        config,
-        scope.map(|scope| &scope.glob_set),
-        scope.map(|scope| scope.patterns.as_slice()),
-        false,
-    )?;
-    Ok((db, diagnostics))
+    load_analysis_files_scoped_with_deferred_metadata(config, scope, false)
 }
 
-/// Load files narrowed to an extra `scope` glob set, optionally deferring
+/// Load files narrowed to an extra [`DiscoveryScope`], optionally deferring
 /// `SourceFile` metadata before pushing files into the database.
+///
+/// Passing `scope` directly ensures conservative directory pruning runs
+/// identically regardless of whether discovery executes on the caller thread or
+/// on a `rayon::join` worker thread. Walk errors inside provably pruned
+/// subtrees are skipped by `WalkBuilder::filter_entry`, while errors on the
+/// repository root or any unpruned subtree surface deterministically.
 pub(crate) fn load_analysis_files_scoped_with_deferred_metadata(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
+    scope: Option<&DiscoveryScope>,
     defer_metadata: bool,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
     let (db, _, diagnostics) =
-        load_analysis_files_with_timings_scoped_and_patterns(config, scope, None, defer_metadata)?;
+        load_analysis_files_with_timings_scoped(config, scope, defer_metadata)?;
     Ok((db, diagnostics))
 }
 
@@ -802,24 +747,21 @@ pub(crate) fn load_analysis_files_scoped_with_deferred_metadata(
 pub fn load_analysis_files_with_timings(
     config: &LoadedConfig,
 ) -> Result<(AnalysisDb, LoadSourcesTimings)> {
-    let (db, timings, _) =
-        load_analysis_files_with_timings_scoped_and_patterns(config, None, None, false)?;
+    let (db, timings, _) = load_analysis_files_with_timings_scoped(config, None, false)?;
     Ok((db, timings))
 }
 
-fn load_analysis_files_with_timings_scoped_and_patterns(
+fn load_analysis_files_with_timings_scoped(
     config: &LoadedConfig,
-    scope: Option<&GlobSet>,
-    scope_patterns: Option<&[String]>,
+    scope: Option<&DiscoveryScope>,
     defer_metadata: bool,
 ) -> Result<(AnalysisDb, LoadSourcesTimings, Vec<Diagnostic>)> {
     let mut timings = LoadSourcesTimings::default();
 
     let t0 = Instant::now();
-    let (discovered, walk_stats) = discover_files_scoped_with_jobs_and_patterns(
+    let (discovered, walk_stats) = discover_files_scoped_with_jobs_and_stats(
         config,
         scope,
-        scope_patterns,
         crate::jobs::resolved_job_count(),
     )?;
     timings.discover = t0.elapsed();
@@ -1408,7 +1350,7 @@ exclude = ["./src/api/excluded.ts"]
         write_file(temp.path().join("pkg/lib/util.go"), "package lib\n");
 
         let config = load_config(temp.path()).unwrap();
-        let scope = crate::config::build_glob_set(&[
+        let scope = DiscoveryScope::from_patterns(vec![
             "./src/api/**/*.ts".to_string(),
             "cmd/**/*.go".to_string(),
         ])
@@ -1611,13 +1553,11 @@ exclude = ["./src/api/excluded.ts"]
         scope: Option<&DiscoveryScope>,
     ) -> (Vec<DiscoveredFile>, DiscoveryWalkStats, usize) {
         let glob_set = scope.map(|s| &s.glob_set);
-        let patterns = scope.map(|s| s.patterns.as_slice());
         let (unpruned, unpruned_visited) =
             discover_files_unpruned_for_test(config, glob_set, 1).unwrap();
         let (pruned_1, stats_1) =
-            discover_files_scoped_with_jobs_and_patterns(config, glob_set, patterns, 1).unwrap();
-        let (pruned_4, _) =
-            discover_files_scoped_with_jobs_and_patterns(config, glob_set, patterns, 4).unwrap();
+            discover_files_scoped_with_jobs_and_stats(config, scope, 1).unwrap();
+        let (pruned_4, _) = discover_files_scoped_with_jobs_and_stats(config, scope, 4).unwrap();
         assert_eq!(path_pairs(&pruned_1), path_pairs(&unpruned));
         assert_eq!(path_pairs(&pruned_4), path_pairs(&unpruned));
         (pruned_1, stats_1, unpruned_visited)
@@ -1923,33 +1863,254 @@ exclude = ["./src/api/excluded.ts"]
         let _ = assert_pruned_matches_unpruned(&full_cfg, None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn scope_patterns_guard_applies_only_when_scope_is_present_and_restores_on_drop() {
+    fn discovery_pruning_skips_unreadable_entries_inside_pruned_subtrees_and_preserves_in_scope_errors()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        write_file(root.join("target/in_scope.go"), "package t\n");
-        write_file(root.join("other/out.go"), "package o\n");
-        for idx in 0..10 {
-            write_file(root.join(format!("extra/d_{idx}/f.go")), "package e\n");
+        write_file(root.join("target/in_scope.go"), "package target\n");
+        write_file(root.join("target/blocked/inside.go"), "package blocked\n");
+        let restricted = root.join("unrelated/restricted");
+        write_file(restricted.join("secret.go"), "package secret\n");
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restricted_guard = RestorePermissions(restricted.clone());
+
+        if fs::read_dir(&restricted).is_ok() {
+            // Skip permission assertions when running as a privileged user.
+            return;
         }
 
-        let mut cfg = load_config(root).unwrap();
-        cfg.config.workspace.exclude.clear();
-        let scope = crate::config::build_glob_set(&["target/**".to_string()]).unwrap();
+        let mut full_cfg = load_config(root).unwrap();
+        full_cfg.config.workspace.exclude.clear();
+        assert!(
+            discover_files(&full_cfg).is_err(),
+            "unconstrained walk must surface unreadable directory errors"
+        );
 
+        // Narrowed workspace include prunes `unrelated` before entering `restricted`.
+        let mut include_cfg = full_cfg.clone();
+        include_cfg.config.workspace.include = vec!["target/**".to_string()];
+        let (include_1, stats_1) =
+            discover_files_scoped_with_jobs_and_stats(&include_cfg, None, 1).unwrap();
+        let (include_4, _) =
+            discover_files_scoped_with_jobs_and_stats(&include_cfg, None, 4).unwrap();
+        assert_eq!(path_pairs(&include_1), path_pairs(&include_4));
+        assert_eq!(
+            relative_paths(&include_1),
+            ["target/blocked/inside.go", "target/in_scope.go"]
+        );
+        assert!(stats_1.pruned_dirs >= 1);
+
+        // Active rule scope also prunes `unrelated` before entering `restricted`.
+        let scope = DiscoveryScope::from_patterns(vec!["target/**".to_string()]).unwrap();
+        let (scoped_1, scoped_stats_1) =
+            discover_files_scoped_with_jobs_and_stats(&full_cfg, Some(&scope), 1).unwrap();
+        let (scoped_4, _) =
+            discover_files_scoped_with_jobs_and_stats(&full_cfg, Some(&scope), 4).unwrap();
+        assert_eq!(path_pairs(&scoped_1), path_pairs(&scoped_4));
+        assert_eq!(path_pairs(&scoped_1), path_pairs(&include_1));
+        assert!(scoped_stats_1.pruned_dirs >= 1);
+
+        // An unreadable directory inside the active subtree still fails deterministically.
+        let in_scope_blocked = root.join("target/blocked");
+        fs::set_permissions(&in_scope_blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _blocked_guard = RestorePermissions(in_scope_blocked);
+        let serial_err = discover_files_scoped_with_jobs(&full_cfg, Some(&scope), 1)
+            .unwrap_err()
+            .to_string();
+        let parallel_err = discover_files_scoped_with_jobs(&full_cfg, Some(&scope), 4)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(parallel_err, serial_err);
+    }
+
+    #[test]
+    fn analysis_kernel_rule_scope_pruning_matches_with_cache_on_and_off() {
+        use crate::analysis_kernel::AnalysisKernel;
+        use crate::analysis_plan::{AnalysisPlan, RulePlanInputs};
+        use crate::core::{Capabilities, RuleKind, RuleMeta};
+        use crate::diagnostics::Severity;
+        use crate::snapshot_protocol::HostRuleEntry;
+        use std::collections::BTreeSet;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_file(
+            root.join(".polint.toml"),
+            r#"
+[workspace]
+include = ["**/*"]
+exclude = []
+
+[[rules.config]]
+id = "local/scoped-rule"
+severity = "warn"
+files = ["target/**/*.ts"]
+
+[[rules.config]]
+id = "local/unscoped-rule"
+severity = "warn"
+"#,
+        );
+        write_file(root.join("target/in_scope.ts"), "export const ok = 1;\n");
+        write_file(root.join("unrelated/out.ts"), "export const no = 2;\n");
+
+        let loaded = load_config(root).unwrap();
+        let make_plan = |entries: Vec<HostRuleEntry>| {
+            let inputs = RulePlanInputs::collect_host_rules(&entries, None);
+            let options = inputs.rule_options_from_config(&loaded);
+            AnalysisPlan::from_inputs(&inputs, &options)
+        };
+
+        // Empty rules -> None.
+        assert!(AnalysisKernel::rule_discovery_scope(&make_plan(Vec::new())).is_none());
+
+        // Shallow rule with explicit `files` -> Some(DiscoveryScope).
+        let scoped_entry = HostRuleEntry::Rule {
+            meta: RuleMeta {
+                id: "local/scoped-rule".to_string(),
+                description: "Scoped syntax check.".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            capabilities: Capabilities::new().syntax().string_literals(),
+            fact_views: Vec::new(),
+        };
+        let scoped_plan = make_plan(vec![scoped_entry.clone()]);
+        let scope = AnalysisKernel::rule_discovery_scope(&scoped_plan)
+            .expect("shallow rule with explicit files should yield DiscoveryScope");
+        assert_eq!(
+            scope.pattern_set(),
+            BTreeSet::from(["target/**/*.ts".to_string()])
+        );
+
+        // Any rule without `files` widens the union to None.
+        let unscoped_entry = HostRuleEntry::Rule {
+            meta: RuleMeta {
+                id: "local/unscoped-rule".to_string(),
+                description: "Unscoped syntax check.".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            capabilities: Capabilities::new().syntax().string_literals(),
+            fact_views: Vec::new(),
+        };
+        let mixed_plan = make_plan(vec![scoped_entry, unscoped_entry.clone()]);
+        assert!(AnalysisKernel::rule_discovery_scope(&mixed_plan).is_none());
+        let _ = &unscoped_entry;
+
+        // Cross-file demand forces whole-repo discovery (None) even with explicit `files`.
+        let cross_file_entry = HostRuleEntry::Rule {
+            meta: RuleMeta {
+                id: "local/scoped-rule".to_string(),
+                description: "Cross-file check.".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            capabilities: Capabilities::new().call_graph(),
+            fact_views: Vec::new(),
+        };
+        let cross_file_plan = make_plan(vec![cross_file_entry]);
+        assert!(AnalysisKernel::rule_discovery_scope(&cross_file_plan).is_none());
+
+        // End-to-end kernel run with `parallel: true`: cache ON takes `rayon::join(load, open_cache)`
+        // and cache OFF takes sequential `(load(), open_cache())`. Both must prune identically.
+        #[cfg(feature = "lang-typescript")]
         {
-            let _guard = ScopePatternsGuard::enter(root, Some(vec!["target/**".to_string()]));
-            // When `scope` is `None`, the hint must be ignored.
-            let all = discover_files_scoped(&cfg, None).unwrap();
-            assert_eq!(all.len(), 12);
+            use crate::analysis_kernel::KernelInput;
+            use crate::cache::Cache;
 
-            // When `scope` is `Some`, the hint narrows traversal without altering matches.
-            let (scoped, stats) =
-                discover_files_scoped_with_jobs_and_patterns(&cfg, Some(&scope), None, 1).unwrap();
-            assert_eq!(relative_paths(&scoped), ["target/in_scope.go"]);
-            assert!(stats.pruned_dirs >= 2);
+            #[cfg(unix)]
+            struct RestorePermissions(PathBuf);
+            #[cfg(unix)]
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let cache_dir = tempfile::tempdir().unwrap();
+            let cache_on = Cache::new(cache_dir.path(), true);
+            let cache_off = Cache::new(cache_dir.path(), false);
+
+            #[cfg(unix)]
+            let _restricted_guard = {
+                use std::os::unix::fs::PermissionsExt;
+                let restricted = root.join("unrelated/restricted");
+                write_file(restricted.join("secret.ts"), "export const secret = 1;\n");
+                fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+                let guard = RestorePermissions(restricted.clone());
+                if fs::read_dir(&restricted).is_err() {
+                    // Without pruning (unscoped plan), kernel discovery must fail on `restricted`.
+                    let unscoped_plan = make_plan(vec![unscoped_entry]);
+                    let unscoped_err = AnalysisKernel::run_for_rule_check(KernelInput {
+                        loaded: &loaded,
+                        cache: &cache_on,
+                        config_digest: "cfg",
+                        rule_digest: "rules-unscoped",
+                        plan: &unscoped_plan,
+                        parallel: true,
+                    });
+                    assert!(
+                        unscoped_err.is_err(),
+                        "unscoped kernel run must surface unreadable directory error"
+                    );
+                }
+                guard
+            };
+
+            let out_cached = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &loaded,
+                cache: &cache_on,
+                config_digest: "cfg",
+                rule_digest: "rules-scoped",
+                plan: &scoped_plan,
+                parallel: true,
+            })
+            .expect(
+                "rule-scoped kernel run with cache enabled (rayon::join) must prune unrelated dir",
+            );
+            let out_no_cache = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &loaded,
+                cache: &cache_off,
+                config_digest: "cfg",
+                rule_digest: "rules-scoped",
+                plan: &scoped_plan,
+                parallel: true,
+            })
+            .expect("rule-scoped kernel run with --no-cache must prune unrelated dir");
+
+            let cached_files = out_cached
+                .db
+                .files()
+                .iter()
+                .map(|file| (file.id, file.relative_path.as_str()))
+                .collect::<Vec<_>>();
+            let no_cache_files = out_no_cache
+                .db
+                .files()
+                .iter()
+                .map(|file| (file.id, file.relative_path.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(cached_files, no_cache_files);
+            assert_eq!(
+                cached_files
+                    .iter()
+                    .map(|(_, path)| *path)
+                    .collect::<Vec<_>>(),
+                vec!["target/in_scope.ts"]
+            );
         }
-
-        assert!(active_scope_hint_for_root(root).is_none());
     }
 }

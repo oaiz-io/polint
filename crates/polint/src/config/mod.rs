@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -279,6 +279,10 @@ impl DiscoveryScope {
     pub(crate) fn from_patterns(patterns: Vec<String>) -> Result<Self> {
         let glob_set = build_glob_set(&patterns)?;
         Ok(Self { glob_set, patterns })
+    }
+
+    pub(crate) fn pattern_set(&self) -> BTreeSet<String> {
+        self.patterns.iter().cloned().collect()
     }
 }
 

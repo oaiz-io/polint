@@ -363,11 +363,11 @@ impl BaselineConfig {
             .map(|entry| scope.contains_entry(entry))
             .collect();
         let ignore_matches =
-            match_entries_to_diagnostics(&self.ignore, &identities, &[], false, None);
+            match_entries_to_diagnostics(&self.ignore, &identities, None, false, None);
         let baseline_matches = match_entries_to_diagnostics(
             baseline_entries.as_ref(),
             &identities,
-            &ignore_matches.matched_diagnostics,
+            Some(&ignore_matches.matched_diagnostics),
             true,
             Some(&in_scope_mask),
         );
@@ -622,7 +622,7 @@ struct RelocationDiagSlot {
 fn match_entries_to_diagnostics(
     entries: &[BaselineEntry],
     identities: &[DiagnosticIdentity<'_>],
-    excluded_diagnostics: &[bool],
+    excluded_diagnostics: Option<&[bool]>,
     allow_relocation: bool,
     relocatable_entries: Option<&[bool]>,
 ) -> EntryMatches {
@@ -631,11 +631,24 @@ fn match_entries_to_diagnostics(
         return matches;
     }
 
-    let mut consumed = if excluded_diagnostics.len() == identities.len() {
-        excluded_diagnostics.to_vec()
-    } else {
-        vec![false; identities.len()]
+    let mut consumed = match excluded_diagnostics {
+        Some(excluded) => {
+            debug_assert_eq!(
+                excluded.len(),
+                identities.len(),
+                "excluded_diagnostics length must match identities length",
+            );
+            excluded.to_vec()
+        }
+        None => vec![false; identities.len()],
     };
+    if let Some(relocatable) = relocatable_entries {
+        debug_assert_eq!(
+            relocatable.len(),
+            entries.len(),
+            "relocatable_entries length must match entries length",
+        );
+    }
 
     // Stage 1: exact `(rule_id, fingerprint, file)` matching in entry order.
     // Index both distinct aliases in diagnostic order so FIFO pops select the
@@ -1095,11 +1108,11 @@ pub(crate) fn classify_diagnostics_in_scope(
         .map(|entry| scope.contains_entry(entry))
         .collect();
     let ignore_matches =
-        match_entries_to_diagnostics(&config.ignore, &identities, &[], false, None);
+        match_entries_to_diagnostics(&config.ignore, &identities, None, false, None);
     let baseline_matches = match_entries_to_diagnostics(
         baseline_entries.as_ref(),
         &identities,
-        &ignore_matches.matched_diagnostics,
+        Some(&ignore_matches.matched_diagnostics),
         true,
         Some(&in_scope_mask),
     );
@@ -2221,7 +2234,7 @@ ignore:
         let actual = normalize_indexed_matches(&match_entries_to_diagnostics(
             entries,
             identities,
-            &excluded_bits,
+            Some(&excluded_bits),
             allow_relocation,
             relocatable,
         ));
