@@ -1759,10 +1759,7 @@ impl<'a> Solve<'a> {
             } else if !self.internal[store.field]
                 && !self.numeric[store.field]
                 && store.field != self.proto
-                && self
-                    .fields
-                    .get("$array")
-                    .is_some_and(|&field| self.stored.contains(&(token, field)))
+                && self.is_array(token)
             {
                 self.array_members.entry(token).or_default().push(store.src);
             }
@@ -2678,7 +2675,9 @@ impl<'a> Solve<'a> {
                 let kind = match kind {
                     Intrinsic::DescriptorMap(_) => continue,
                     Intrinsic::ComputedArray(base) => {
-                        computed_arrays.push((self.var(file, base), self.index[&(file, var)]));
+                        let base = self.var(file, base);
+                        let dst = self.index[&(file, var)];
+                        computed_arrays.extend(self.sets[base].iter().map(|token| (token, dst)));
                         continue;
                     }
                     Intrinsic::ApplySource(list) | Intrinsic::ArrayFromSource(list) => {
@@ -2721,6 +2720,15 @@ impl<'a> Solve<'a> {
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
         let before_elements = self.edges.len();
+        // A direct a[k]() has its own element load to preserve the
+        // receiver. It can select the same callbacks as const f = a[k].
+        computed_arrays.extend(
+            self.indexed_reads
+                .iter()
+                .filter_map(|&(token, field, dst)| {
+                    (field == self.callee_elements && self.is_array(token)).then_some((token, dst))
+                }),
+        );
         for (array, dst) in computed_arrays {
             self.link_array_members(array, dst, maps);
         }
@@ -3374,14 +3382,17 @@ impl<'a> Solve<'a> {
         changed
     }
 
+    fn is_array(&self, token: Tok) -> bool {
+        self.fields
+            .get("$array")
+            .is_some_and(|&id| self.stored.contains(&(token, id)))
+    }
+
     fn has_builtin(&self, token: Tok, field: usize) -> bool {
         match self.builtin[field] {
             Builtin::Object => true,
             Builtin::Function => matches!(self.tokens[token as usize], Token::Function(..)),
-            Builtin::Array => self
-                .fields
-                .get("$array")
-                .is_some_and(|&id| self.stored.contains(&(token, id))),
+            Builtin::Array => self.is_array(token),
             Builtin::Unnamed | Builtin::Other => false,
         }
     }

@@ -479,10 +479,7 @@ impl Solve<'_> {
                 }
                 // A getter on an array-like object does not move its other
                 // numeric fields. A rewritten array can still be reordered.
-                let array = self
-                    .fields
-                    .get("$array")
-                    .is_some_and(|&field| self.stored.contains(&(token, field)));
+                let array = self.is_array(token);
                 let indexed = position.and_then(|field| self.slots.get(&(token, field)));
                 if let Some(&slot) = indexed {
                     captures.insert(Capture::Field(self.tokens[token as usize], key));

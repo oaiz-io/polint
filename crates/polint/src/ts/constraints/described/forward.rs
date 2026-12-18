@@ -228,21 +228,20 @@ impl Solve<'_> {
     /// properties. Numeric data already travels through the element union.
     pub(super) fn link_array_members(
         &mut self,
-        array: usize,
+        token: Tok,
         dst: usize,
         maps: &HashMap<Tok, Vec<usize>>,
     ) {
         let mut results = Vec::new();
-        let mut descriptors = Vec::new();
-        for token in self.sets[array].iter() {
-            results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            results.extend(self.array_members.get(&token).into_iter().flatten());
-            descriptors.extend(maps.get(&token).into_iter().flatten());
-            for &slot in self.getter_slots.get(&token).into_iter().flatten() {
-                results.extend(self.getter_results(slot));
-            }
+        results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+        results.extend(self.array_members.get(&token).into_iter().flatten());
+        for &slot in self.getter_slots.get(&token).into_iter().flatten() {
+            results.extend(self.getter_results(slot));
         }
-        self.link_element_sources(dst, descriptors, results);
+        let descriptors = maps.get(&token).cloned().unwrap_or_default();
+        if !results.is_empty() || !descriptors.is_empty() {
+            self.link_element_sources(dst, descriptors, results);
+        }
     }
 
     /// Link the source variables so bound callbacks keep their captured

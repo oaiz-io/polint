@@ -5272,6 +5272,45 @@ app(0)"#,
 }
 
 #[test]
+fn computed_array_calls_in_handlers_keep_the_same_inputs_as_extracted_callbacks() {
+    for call in ["a[k](token)", "const f=a[k];f(token)", "a[k]?.(token)"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+export function App(k){{return <button onClick={{()=>{{
+    const a=[visit];a.cb=visit.bind(null,0)
+    const token=5;guard(token)
+    {call}
+}}}}/>}}"#
+        );
+        check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn computed_array_calls_through_parameters_keep_possible_replacements() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function invoke(a,k){const token=5;guard(token);a[k](token)}
+function stable(a,k){const token=5;guard(token);a[k](token)}
+function named(a,k){const token=5;guard(token);a[k](token)}
+function app(k){
+    const a=[visit];a[k]=visit.bind(null,0);invoke(a,k)
+    stable([visit],k)
+    const b=[visit];b.cb=other;named(b,"cb")
+}
+app(0)"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (3, &["visit Covered", "visit flow"]),
+            (
+                4,
+                &["other Covered", "other flow", "visit Covered", "visit flow"],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn returned_builtin_iterators_contribute_bound_alternatives() {
     for method in [".values()", "[Symbol.iterator]()"] {
         for read in [

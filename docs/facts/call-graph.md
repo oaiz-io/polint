@@ -512,6 +512,8 @@ can itself return the getter. A named descriptor such as `label` alone
 does not supply an element. A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
 values include the original elements, computed writes and named properties.
+Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
+Only the first form passes `a` as the receiver.
 The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify
