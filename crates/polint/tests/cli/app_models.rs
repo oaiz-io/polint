@@ -3759,8 +3759,14 @@ export function run(key, name) {{
 #[test]
 fn copying_known_data_does_not_replace_unrelated_methods() {
     for statement in [
+        "api.length=0",
+        "Array.prototype.reverse.call(api)",
+        "const box={value:api}; box[key].length=3",
+        "const box={value:api}; Array.prototype.reverse.call(box[key])",
         "Object.assign(api,{tag:1})",
         "Object.assign(api,{})",
+        "Object.defineProperty(Array.prototype,key,{get(){return input}})",
+        "Object.defineProperty(Function.prototype,key,{set(v){}})",
         "Array.prototype[key]=42",
         "Function.prototype[key]=42",
         "const p=Array.prototype; p.pop()",

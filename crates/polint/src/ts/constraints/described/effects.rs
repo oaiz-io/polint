@@ -925,7 +925,8 @@ impl Solve<'_> {
         &self,
         dynamic: &[Vec<usize>],
         targets: &BTreeSet<usize>,
-    ) -> (Vec<usize>, BTreeSet<usize>) {
+    ) -> (Vec<usize>, BTreeSet<usize>, Vec<usize>) {
+        let mut indexed = Vec::new();
         let mut aliases = Vec::new();
         let mut fields = BTreeSet::new();
         let mut demanded = HashMap::new();
@@ -938,6 +939,12 @@ impl Solve<'_> {
                     aliases.push(src);
                     break;
                 };
+                if keys.contains(&self.rewritten_indices) {
+                    indexed.push(src);
+                    if keys.len() == 1 {
+                        continue;
+                    }
+                }
                 if !keys.is_empty() {
                     // The same receiver can occur in many slots. A named
                     // store only needs to open each affected field once.
@@ -952,7 +959,7 @@ impl Solve<'_> {
                 }
             }
         }
-        (aliases, fields)
+        (aliases, fields, indexed)
     }
 }
 

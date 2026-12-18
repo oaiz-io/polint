@@ -806,6 +806,8 @@ struct Solve<'a> {
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
+    rewritten_indices: usize,
+    named_rewrites: Vec<bool>,
     /// By token: whether a store marked the object as [`REWRITTEN`].
     rewritten_objects: Vec<bool>,
     consumed: Vec<usize>,
@@ -940,6 +942,8 @@ impl<'a> Solve<'a> {
             descriptor_inputs: HashSet::new(),
             elements: 0,
             rewritten: 0,
+            rewritten_indices: 0,
+            named_rewrites: Vec::new(),
             rewritten_objects: Vec::new(),
             consumed: Vec::new(),
             array_mutations: BTreeSet::new(),
@@ -976,6 +980,7 @@ impl<'a> Solve<'a> {
         solve.elements = solve.field("$elements");
         solve.numeric_elements = solve.field(super::NUMERIC_ELEMENTS);
         solve.rewritten = solve.field(REWRITTEN);
+        solve.rewritten_indices = solve.field("$rewritten_indices");
         solve
     }
 
@@ -1078,6 +1083,7 @@ impl<'a> Solve<'a> {
         self.exported = vec![false; tokens.len()];
         self.held = vec![false; tokens.len()];
         self.rewritten_objects = vec![false; tokens.len()];
+        self.named_rewrites = vec![false; tokens.len()];
         self.dynamic_members = vec![false; tokens.len()];
         self.tokens = tokens;
         // Outside code reaches a file's module objects by importing the file.
@@ -1515,7 +1521,12 @@ impl<'a> Solve<'a> {
                 self.stores_by_base[node].push(Store {
                     possible: false,
                     src: node,
-                    field: self.rewritten,
+                    field: match kind {
+                        super::Rewrite::ArraySlots | super::Rewrite::ArrayLength => {
+                            self.rewritten_indices
+                        }
+                        _ => self.rewritten,
+                    },
                 });
             }
             for (&var, binding) in &flows.bound_values {
@@ -1802,7 +1813,10 @@ impl<'a> Solve<'a> {
         if store.field == self.numeric_elements && !self.collections.contains(&token) {
             store.field = self.elements;
         }
-        if store.field == self.rewritten {
+        if store.field == self.rewritten || store.field == self.rewritten_indices {
+            if token > PRIM && store.field == self.rewritten {
+                self.named_rewrites[token as usize] = true;
+            }
             if token != UNKNOWN
                 && token != PRIM
                 && !std::mem::replace(&mut self.rewritten_objects[token as usize], true)
@@ -2763,9 +2777,20 @@ impl<'a> Solve<'a> {
         for token in 0..self.tokens.len() {
             if !self.loads_of[token].is_empty()
                 && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
-                    || self.reads_rewritten(token as Tok))
+                    || self.reads_rewritten(token as Tok, &self.named_rewrites))
             {
                 work.extend(&self.loads_of[token]);
+            }
+        }
+        // Array methods and length changes can replace indices, including
+        // inherited indices, while leaving named methods untouched.
+        let length = self.fields.get("exact:length").copied();
+        for lookup in &self.lookups {
+            let field = lookup.load.field;
+            if (self.numeric[field] || self.internal[field] || Some(field) == length)
+                && self.reads_rewritten(lookup.token, &self.rewritten_objects)
+            {
+                work.push(lookup.load.dst);
             }
         }
         while let Some(node) = work.pop() {
@@ -2806,13 +2831,21 @@ impl<'a> Solve<'a> {
 
     /// Whether `token`, or an object it inherits or was copied from, is one
     /// the package may have rewritten. A chain past the depth limit counts.
-    fn reads_rewritten(&self, token: Tok) -> bool {
+    fn reads_rewritten(&self, token: Tok, writes: &[bool]) -> bool {
+        if writes[token as usize] {
+            return true;
+        }
+        if !self.slots.contains_key(&(token, self.proto))
+            && !self.slots.contains_key(&(token, self.copied))
+        {
+            return false;
+        }
         let mut seen = BTreeSet::from([token]);
         let mut frontier = vec![token];
         for _ in 0..16 {
             let mut next = Vec::new();
             for token in frontier {
-                if self.rewritten_objects[token as usize] {
+                if writes[token as usize] {
                     return true;
                 }
                 for link in [self.proto, self.copied] {
@@ -3680,9 +3713,9 @@ impl<'a> Solve<'a> {
         self.array_mutations.extend(&array_targets);
         // Forwarding a property writer can install a descriptor. An
         // array method only moves indices and cannot install an accessor.
-        let mut intercepts = implicit.iter().any(|node| targets.contains(node));
-        targets.extend(array_targets);
-        let (aliases, fields) = self.computed_mutations(dynamic, &targets);
+        let mut intercepts = BTreeSet::new();
+        let (aliases, fields, indexed_aliases) = self.computed_mutations(dynamic, &targets);
+        array_targets.extend(indexed_aliases);
         // A named store through an alias can change that field without
         // replacing every method of every possible receiver.
         let open = self.var(0, FlowVar::Open);
@@ -3696,7 +3729,7 @@ impl<'a> Solve<'a> {
             let installed = installers.contains(&node) || writes.accessors.contains(&node);
             // Assigning an ordinary data property, even with an unknown
             // key, cannot install an accessor on unrelated objects.
-            intercepts |= installed;
+
             // A prototype obtained from an arbitrary instance is not
             // necessarily a prototype shared by all object literals.
             if !implicit.contains(&node) {
@@ -3706,9 +3739,12 @@ impl<'a> Solve<'a> {
             if seen.contains(&(node, Intrinsic::InstancePrototype)) || sources.is_empty() {
                 sources.insert(PrototypeFamily::Any);
             }
+            if installed || targets.contains(&node) {
+                intercepts.extend(sources.iter().copied());
+            }
             for store in &self.stores_by_base[node] {
                 if self.getter[store.field] {
-                    intercepts = true;
+                    intercepts.extend(sources.iter().copied());
                 } else if (self.internal[store.field] || store.field == self.proto)
                     && store.field != self.keyed
                     && store.field != self.descriptor_entries
@@ -3723,8 +3759,8 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        if intercepts {
-            self.open_inherited_assignments(open);
+        if !intercepts.is_empty() {
+            self.open_inherited_assignments(open, &intercepts);
         }
         for (family, properties) in inherited {
             self.link_implicit_properties(family, properties);
@@ -3733,6 +3769,9 @@ impl<'a> Solve<'a> {
             self.edge(open, slot);
         }
         targets.extend(aliases);
+        let all_writes = targets;
+        let mut targets = array_targets;
+        targets.extend(&all_writes);
         self.link_getter_writes(&targets);
         self.link_descriptor_entries();
         self.link_snapshot_writes(&targets, &seen);
@@ -3759,7 +3798,11 @@ impl<'a> Solve<'a> {
                     Store {
                         src: node,
                         possible: false,
-                        field: self.rewritten,
+                        field: if all_writes.contains(&node) {
+                            self.rewritten
+                        } else {
+                            self.rewritten_indices
+                        },
                     },
                     token,
                 );
@@ -3807,9 +3850,9 @@ impl<'a> Solve<'a> {
 
     // An accessor on a built-in prototype can intercept even the
     // first assignment to a fresh object. The implicit prototype has no
-    // local allocation. Without the key, open every assignment slot but
-    // keep the own data properties supplied by literals.
-    fn open_inherited_assignments(&mut self, open: usize) {
+    // local allocation. Open assignments only on receivers that can
+    // inherit the accessor. Literal properties are defined directly.
+    fn open_inherited_assignments(&mut self, open: usize, families: &BTreeSet<PrototypeFamily>) {
         let mut slots = BTreeSet::new();
         for (base, stores) in self.stores_by_base.iter().enumerate() {
             let temporary = matches!(self.vars[base], Some((_, FlowVar::Temp(_))));
@@ -3818,7 +3861,11 @@ impl<'a> Solve<'a> {
                     continue;
                 }
                 for token in self.sets[base].iter() {
-                    if let Some(&slot) = self.slots.get(&(token, store.field)) {
+                    if let Some(&slot) = self.slots.get(&(token, store.field))
+                        && families
+                            .iter()
+                            .any(|&family| self.inherits_builtin(token, family))
+                    {
                         slots.insert(slot);
                     }
                 }
@@ -4221,11 +4268,11 @@ impl<'a> Solve<'a> {
             if node == self.sink || node == self.export || !seen.insert(node) {
                 continue;
             }
-            if targets.contains(&node)
-                || self.array_mutations.contains(&node)
-                || self.array_resizes.contains(&node)
-            {
+            if targets.contains(&node) {
                 return None;
+            }
+            if self.array_mutations.contains(&node) || self.array_resizes.contains(&node) {
+                keys.insert(self.rewritten_indices);
             }
             for store in &self.stores_by_base[node] {
                 // A computed assignment or length change can replace
