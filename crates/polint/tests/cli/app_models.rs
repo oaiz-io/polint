@@ -3707,6 +3707,29 @@ const a=[localGuard,fresh],o={{a}};{statement};a[0]();save()
 }
 
 #[test]
+fn a_descriptor_does_not_become_the_receiver_of_its_getter() {
+    let source = r#"function visit() {}
+function first() { return this.get() }
+function second() { return this.get() }
+const api = module.exports = {};
+api.get = visit;
+function install(o, key, get) { Object.defineProperty(o, key, {get}) }
+install(api, "first", first);
+install(api, "second", second);
+function run() { return api.first + api.second }"#;
+    let report = check_report("", &[("api.js", source)], EDGE_RULE);
+    let hits = diagnostics_for_rule(&report, "local/boundary");
+    for line in [2, 3] {
+        let calls = hits
+            .iter()
+            .filter(|hit| hit["range"]["start_line"] == line)
+            .map(|hit| hit["message"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["visit Conservative PointsTo"]);
+    }
+}
+
+#[test]
 fn copying_known_data_does_not_replace_unrelated_methods() {
     for statement in [
         "Object.assign(api,{tag:1})",
