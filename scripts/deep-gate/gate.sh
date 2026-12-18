@@ -8,7 +8,8 @@
 # writes from this run's directory.
 #
 # Steps, in order:
-#   0. the dense-id sweep (section 2.1 standing rule); a failure stops the gate
+#   0. the dense-id sweep (rejects new scope-dependent dense IDs in persisted
+#      keys or payloads); a failure stops the gate
 #   1. one probe per cell, through scripts/deep-gate/probe.sh
 #   2. the provider-set check and the digest oracle (I1a) against the before capture
 #   3. the fact-row oracle (I1b) against the before dump, when one is given

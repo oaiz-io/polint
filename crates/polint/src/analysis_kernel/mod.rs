@@ -852,13 +852,22 @@ fn deep_rule_check_fast_path_applies(
             .all(|component| component.status == crate::analysis_api::InputComponentStatus::Absent)
 }
 
+#[derive(Clone, Copy)]
+enum ValidationMode {
+    Default,
+    #[cfg(test)]
+    ForceEnabled,
+    #[cfg(test)]
+    ForceDisabled,
+}
+
 impl AnalysisKernel {
     pub(crate) fn provider_manifests() -> &'static [ProviderManifest] {
         provider::provider_manifests()
     }
 
     pub(crate) fn run(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, false, false)
+        Self::run_with(input, false, ValidationMode::Default)
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run
@@ -869,20 +878,27 @@ impl AnalysisKernel {
     /// [`AnalysisDb::defer_syntax_fact_metadata`]), and the go.syntax identity
     /// is the adapter's native digest rather than the canonical projection.
     pub(crate) fn run_for_rule_check(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, false)
+        Self::run_with(input, true, ValidationMode::Default)
+    }
+
+    #[cfg(test)]
+    fn run_for_rule_check_with_validation_for_test(
+        input: KernelInput<'_>,
+    ) -> anyhow::Result<KernelOutput> {
+        Self::run_with(input, true, ValidationMode::ForceEnabled)
     }
 
     #[cfg(test)]
     fn run_for_rule_check_without_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, true)
+        Self::run_with(input, true, ValidationMode::ForceDisabled)
     }
 
     fn run_with(
         input: KernelInput<'_>,
         rule_check: bool,
-        skip_validation_for_test: bool,
+        validation_mode: ValidationMode,
     ) -> anyhow::Result<KernelOutput> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
@@ -896,8 +912,13 @@ impl AnalysisKernel {
             .iter()
             .all(|id| crate::analysis_plan::is_shallow_provider(id));
         let syntax_level_rule_check = rule_check && shallow_enabled;
-        let validate_fact_metadata =
-            !skip_validation_for_test && validation::fact_metadata_validation_enabled();
+        let validate_fact_metadata = match validation_mode {
+            ValidationMode::Default => validation::fact_metadata_validation_enabled(),
+            #[cfg(test)]
+            ValidationMode::ForceEnabled => true,
+            #[cfg(test)]
+            ValidationMode::ForceDisabled => false,
+        };
         let disposable_shallow_check = syntax_level_rule_check
             && !validate_fact_metadata
             && !input.cache.semantic_store_enabled();
@@ -3915,7 +3936,9 @@ mod tests {
                 plan: &plan,
                 parallel: false,
             };
-            let eager = AnalysisKernel::run_with(input(&uncached), true, false).expect("eager run");
+            let eager =
+                AnalysisKernel::run_for_rule_check_with_validation_for_test(input(&uncached))
+                    .expect("eager run");
             let fast =
                 AnalysisKernel::run_for_rule_check_without_validation_for_test(input(&cached))
                     .expect("fast-path run");
@@ -5448,15 +5471,16 @@ function setup() {
         let snapshot_before = input_snapshot_build_calls_for_test();
         let projections_before = source_summary_projection_calls_for_test();
         let validated_cache = Cache::new(temp.path().join("cache-validated"), true);
-        let validated_output = AnalysisKernel::run_for_rule_check(KernelInput {
-            loaded: &loaded,
-            cache: &validated_cache,
-            config_digest: "config",
-            rule_digest: "rules",
-            plan: &source_plan,
-            parallel: false,
-        })
-        .expect("validated rule check should succeed");
+        let validated_output =
+            AnalysisKernel::run_for_rule_check_with_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &validated_cache,
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &source_plan,
+                parallel: false,
+            })
+            .expect("validated rule check should succeed");
         assert_eq!(input_snapshot_build_calls_for_test() - snapshot_before, 1);
         assert_eq!(
             source_summary_projection_calls_for_test() - projections_before,
@@ -6569,15 +6593,16 @@ function setup() {
                 None,
                 &BTreeMap::new(),
             );
-            let ts_only_validated = AnalysisKernel::run_for_rule_check(KernelInput {
-                loaded: &loaded,
-                cache: &uncached,
-                config_digest: "cfg",
-                rule_digest: "rules",
-                plan: &ts_only_full_plan,
-                parallel: true,
-            })
-            .expect("ts validated full");
+            let ts_only_validated =
+                AnalysisKernel::run_for_rule_check_with_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &uncached,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &ts_only_full_plan,
+                    parallel: true,
+                })
+                .expect("ts validated full");
             let ts_components_warm =
                 AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
                     loaded: &loaded,
@@ -6655,15 +6680,16 @@ function setup() {
             // 3. Conservative full-restore fallbacks on the smallest bucket case.
             if bucket_count == 1 {
                 // Validation mode falls back to SyntaxRestoreMask::ALL.
-                let validated = AnalysisKernel::run_for_rule_check(KernelInput {
-                    loaded: &loaded,
-                    cache: &broad_first_cache,
-                    config_digest: "cfg",
-                    rule_digest: "rules",
-                    plan: &imports_plan,
-                    parallel: false,
-                })
-                .expect("validated fallback");
+                let validated =
+                    AnalysisKernel::run_for_rule_check_with_validation_for_test(KernelInput {
+                        loaded: &loaded,
+                        cache: &broad_first_cache,
+                        config_digest: "cfg",
+                        rule_digest: "rules",
+                        plan: &imports_plan,
+                        parallel: false,
+                    })
+                    .expect("validated fallback");
                 assert_eq!(syntax_row_count(&validated.db), full_rows);
 
                 // Non-rule-check AnalysisKernel::run falls back to SyntaxRestoreMask::ALL.
@@ -7414,8 +7440,9 @@ function setup() {
             );
             assert_eq!(!masked.db.go_types().is_empty(), expected_mask.go_types());
 
-            // Full unmasked reference run (run_for_rule_check runs with validation -> ALL).
-            let full = AnalysisKernel::run_for_rule_check(KernelInput {
+            // Full unmasked reference run (forced validation -> SyntaxRestoreMask::ALL
+            // regardless of debug or release build configuration).
+            let full = AnalysisKernel::run_for_rule_check_with_validation_for_test(KernelInput {
                 loaded: &loaded,
                 cache: &full_ref_cache,
                 config_digest: "cfg",
@@ -7646,6 +7673,97 @@ function setup() {
             json(shared_disjoint_warm.functions()),
             json(shared_broad_warm.functions())
         );
+    }
+
+    #[test]
+    fn syntax_restore_mask_covers_enabled_providers_rejects_insufficient_masks() {
+        use crate::analysis_plan::SyntaxRestoreMask;
+
+        let all_except_functions = SyntaxRestoreMask::PACKAGES
+            .union(SyntaxRestoreMask::IMPORTS)
+            .union(SyntaxRestoreMask::BRANCHES)
+            .union(SyntaxRestoreMask::TESTS)
+            .union(SyntaxRestoreMask::COVERAGE)
+            .union(SyntaxRestoreMask::TS_COMPONENTS)
+            .union(SyntaxRestoreMask::TS_CLASSES)
+            .union(SyntaxRestoreMask::STRING_LITERALS)
+            .union(SyntaxRestoreMask::JSX_ATTRIBUTES)
+            .union(SyntaxRestoreMask::GO_TYPES);
+        assert!(!all_except_functions.is_all());
+        assert!(!all_except_functions.functions());
+
+        // Shallow providers without syntax inputs accept narrow masks.
+        let shallow_syntax_only =
+            BTreeSet::from(["polint.source", "polint.go.syntax", "polint.ts.syntax"]);
+        assert!(
+            AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                SyntaxRestoreMask::EMPTY,
+                &shallow_syntax_only
+            )
+        );
+        assert!(
+            AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                SyntaxRestoreMask::IMPORTS,
+                &shallow_syntax_only
+            )
+        );
+
+        // Metrics declares `"functions"` as an input, so any mask missing
+        // `FUNCTIONS` must fail the enabled-provider coverage guard.
+        let with_metrics = BTreeSet::from([
+            "polint.source",
+            "polint.go.syntax",
+            "polint.ts.syntax",
+            "polint.metrics",
+        ]);
+        for insufficient in [
+            SyntaxRestoreMask::EMPTY,
+            SyntaxRestoreMask::IMPORTS,
+            all_except_functions,
+        ] {
+            assert!(
+                !AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                    insufficient,
+                    &with_metrics
+                ),
+                "polint.metrics must reject mask without FUNCTIONS"
+            );
+        }
+        assert!(
+            AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                SyntaxRestoreMask::FUNCTIONS,
+                &with_metrics
+            )
+        );
+        assert!(
+            AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                SyntaxRestoreMask::ALL,
+                &with_metrics
+            )
+        );
+
+        // Any non-shallow provider requires `SyntaxRestoreMask::ALL` and must
+        // reject every narrow mask.
+        for non_shallow in ["polint.module_graph", "polint.symbol_graph", "polint.calls"] {
+            let enabled = BTreeSet::from(["polint.source", "polint.go.syntax", non_shallow]);
+            for narrow in [
+                SyntaxRestoreMask::EMPTY,
+                SyntaxRestoreMask::IMPORTS,
+                SyntaxRestoreMask::FUNCTIONS,
+                all_except_functions,
+            ] {
+                assert!(
+                    !AnalysisKernel::syntax_restore_mask_covers_enabled_providers(narrow, &enabled),
+                    "{non_shallow} must reject narrow syntax restore mask"
+                );
+            }
+            assert!(
+                AnalysisKernel::syntax_restore_mask_covers_enabled_providers(
+                    SyntaxRestoreMask::ALL,
+                    &enabled
+                )
+            );
+        }
     }
 
     #[cfg(not(feature = "lang-go"))]

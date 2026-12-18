@@ -3138,11 +3138,24 @@ paths = [".polint/rules"]
         // unset, isolated HOME/XDG_CACHE_HOME) across narrow-cold -> broad-warm -> narrow-warm.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
+
+            const AMBIENT_GIT_ENVS: &[&str] = &[
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_OBJECT_DIRECTORY",
+            ];
+
             if !root.join(".git").exists() {
-                let init = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .arg("init")
+                let mut init_cmd = StdCommand::new("git");
+                init_cmd.arg("-C").arg(&root).arg("init");
+                for name in AMBIENT_GIT_ENVS {
+                    init_cmd.env_remove(name);
+                }
+                let init = init_cmd
                     .output()
                     .expect("git init for shared syntax parity");
                 assert!(
@@ -3154,9 +3167,8 @@ paths = [".polint/rules"]
             let shared_home = temp.path().join(format!("shared-home-{mode}"));
             let shared_xdg = shared_home.join("cache");
             let shared_macos_caches = shared_home.join("Library/Caches");
-            std::fs::create_dir_all(&shared_xdg).expect("create isolated XDG cache home");
-            std::fs::create_dir_all(&shared_macos_caches)
-                .expect("create isolated macOS cache home");
+            fs::create_dir_all(&shared_xdg).expect("create isolated XDG cache home");
+            fs::create_dir_all(&shared_macos_caches).expect("create isolated macOS cache home");
             let shared_cache_root = if cfg!(target_os = "macos") {
                 shared_macos_caches.join("polint/facts/v1")
             } else {
@@ -3170,7 +3182,7 @@ paths = [".polint/rules"]
                 .map(PathBuf::from)
                 .or_else(|| parent_home.as_ref().map(|home| home.join(".rustup")));
 
-            let run_shared = |rule: &str| -> String {
+            let build_shared_cmd = |format: &str, rule: &str| -> Command {
                 let mut cmd = polint_cmd();
                 if let Some(ref cargo_home) = cargo_home {
                     cmd.env("CARGO_HOME", cargo_home);
@@ -3184,24 +3196,128 @@ paths = [".polint/rules"]
                     .env_remove("POLINT_CACHE_DIR")
                     .env_remove("CI")
                     .env_remove("GITHUB_ACTIONS")
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .env_remove("GIT_COMMON_DIR")
-                    .env_remove("GIT_INDEX_FILE")
-                    .env_remove("POLINT_FACT_CACHE")
-                    .args([
-                        "check",
-                        "--format",
-                        "json",
-                        "--fail-on",
-                        "none",
-                        "--only-rule",
-                        rule,
-                    ]);
-                stdout_text(cmd.assert().success())
+                    .env_remove("POLINT_FACT_CACHE");
+                for name in AMBIENT_GIT_ENVS {
+                    cmd.env_remove(name);
+                }
+                cmd.args([
+                    "check",
+                    "--format",
+                    format,
+                    "--fail-on",
+                    "none",
+                    "--only-rule",
+                    rule,
+                ]);
+                cmd
             };
 
-            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let run_shared = |rule: &str| -> String {
+                stdout_text(build_shared_cmd("json", rule).assert().success())
+            };
+
+            let run_shared_provider_telemetry = |rule: &str| -> serde_json::Value {
+                let _ = fs::remove_dir_all(root.join(".polint/cache"));
+                let _ = fs::remove_dir_all(root.join(".polint/output"));
+                build_shared_cmd("ai-friendly", rule).assert().success();
+                let raw = fs::read_to_string(root.join(".polint/output/latest.json"))
+                    .expect("ai-friendly latest.json written");
+                let _ = fs::remove_dir_all(root.join(".polint/output"));
+                serde_json::from_str(&raw).expect("parse latest.json")
+            };
+
+            let assert_provider_cache_hit =
+                |report: &serde_json::Value, provider_id: &str, label: &str| {
+                    let row = report["summary"]["providers"]
+                        .as_array()
+                        .expect("summary.providers array")
+                        .iter()
+                        .find(|row| row["provider_id"].as_str() == Some(provider_id))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{mode}: missing provider row {provider_id} in {label} telemetry"
+                            )
+                        });
+                    let cache = &row["cache"];
+                    let hits = cache["hits"].as_u64().unwrap_or(0);
+                    let misses = cache["misses"].as_u64().unwrap_or(u64::MAX);
+                    let recomputes = cache["recomputes"].as_u64().unwrap_or(u64::MAX);
+                    let writes = cache["writes"].as_u64().unwrap_or(u64::MAX);
+                    assert!(
+                        hits > 0 && misses == 0 && recomputes == 0 && writes == 0,
+                        "{mode}: expected warm shared-cache hit for {provider_id} in {label} \
+                         (hits={hits}, misses={misses}, recomputes={recomputes}, writes={writes})"
+                    );
+                };
+
+            let shared_family_dir = |cache_root: &Path| -> PathBuf {
+                let mut families = fs::read_dir(cache_root)
+                    .expect("read shared cache root")
+                    .filter_map(|entry| {
+                        let path = entry.expect("shared cache entry").path();
+                        path.is_dir().then_some(path)
+                    })
+                    .collect::<Vec<_>>();
+                families.sort();
+                assert_eq!(
+                    families.len(),
+                    1,
+                    "{mode}: expected 1 shared syntax cache family dir under {}",
+                    cache_root.display()
+                );
+                families.pop().expect("single family dir")
+            };
+
+            let shard_records = |family: &Path, category: &str| -> BTreeMap<PathBuf, u64> {
+                fs::read_dir(family.join(category))
+                    .expect("read shared cache category dir")
+                    .map(|entry| {
+                        let entry = entry.expect("shared cache record entry");
+                        let path = entry.path();
+                        assert_eq!(
+                            path.extension().and_then(|ext| ext.to_str()),
+                            Some("bin"),
+                            "{mode}: unexpected non-.bin file {} in shared {category}",
+                            path.display()
+                        );
+                        let ino = entry.metadata().expect("record metadata").ino();
+                        (path, ino)
+                    })
+                    .collect()
+            };
+
+            let local_non_timing_records = |category: &str| -> Vec<String> {
+                fn collect(base: &Path, dir: &Path, out: &mut Vec<String>) {
+                    let Ok(entries) = fs::read_dir(dir) else {
+                        return;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            collect(base, &path, out);
+                        } else if path.is_file() {
+                            let is_rule_timings = fs::read_to_string(&path)
+                                .map(|body| body.contains("\"rule-timings-v1\""))
+                                .unwrap_or(false);
+                            if !is_rule_timings {
+                                let rel = path
+                                    .strip_prefix(base)
+                                    .unwrap_or(&path)
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                out.push(rel);
+                            }
+                        }
+                    }
+                }
+                let dir = root.join(".polint/cache").join(category);
+                let mut out = Vec::new();
+                collect(&dir, &dir, &mut out);
+                out.sort();
+                out
+            };
+
+            let _ = fs::remove_dir_all(root.join(".polint/cache"));
             let shared_narrow = run_shared("restore/imports");
             assert_eq!(
                 shared_narrow, narrow_cold,
@@ -3212,18 +3328,78 @@ paths = [".polint/rules"]
                 "{mode}: expected shared syntax cache root {} to be populated",
                 shared_cache_root.display()
             );
-            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let family = shared_family_dir(&shared_cache_root);
+            let cold_layers = shard_records(&family, "layers");
+            let cold_analysis = shard_records(&family, "analysis");
+            assert!(
+                cold_layers.len() >= 2 && !cold_analysis.is_empty(),
+                "{mode}: expected cold shared run to populate Go and TS layers and analysis shards"
+            );
+            assert!(
+                local_non_timing_records("layers").is_empty()
+                    && local_non_timing_records("analysis").is_empty(),
+                "{mode}: cold shared run must populate shared syntax cache instead of local cache"
+            );
+
+            let _ = fs::remove_dir_all(root.join(".polint/cache"));
             let shared_broad = run_shared("restore/broad");
             assert_eq!(
                 shared_broad, broad_validated,
                 "{mode}: shared-cache broad warm after narrow cold must match validated broad output"
             );
-            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            assert_eq!(
+                shard_records(&family, "layers"),
+                cold_layers,
+                "{mode}: warm broad run must reuse shared layer records without rewriting"
+            );
+            assert_eq!(
+                shard_records(&family, "analysis"),
+                cold_analysis,
+                "{mode}: warm broad run must reuse shared analysis records without rewriting"
+            );
+            assert!(
+                local_non_timing_records("analysis").is_empty(),
+                "{mode}: warm broad run must hit shared syntax cache without writing local file records"
+            );
+            // The outer `polint` binary runs `AnalysisKernel` directly for thin
+            // hosts and preserves per-provider cache counters in `latest.json`
+            // (embedded hosts report through `--format json`, which strips
+            // non-deterministic measurements before returning to the wrapper).
+            if mode == "thin" {
+                let broad_telemetry = run_shared_provider_telemetry("restore/broad");
+                assert_provider_cache_hit(&broad_telemetry, "polint.go.syntax", "broad warm");
+                assert_provider_cache_hit(&broad_telemetry, "polint.ts.syntax", "broad warm");
+                assert_eq!(shard_records(&family, "layers"), cold_layers);
+                assert_eq!(shard_records(&family, "analysis"), cold_analysis);
+            }
+
+            let _ = fs::remove_dir_all(root.join(".polint/cache"));
             let shared_disjoint = run_shared("restore/ts-components");
             assert_eq!(
                 shared_disjoint, runs["restore/ts-components"],
                 "{mode}: shared-cache disjoint narrow warm must match validated output"
             );
+            assert_eq!(
+                shard_records(&family, "layers"),
+                cold_layers,
+                "{mode}: warm disjoint narrow run must reuse shared layer records without rewriting"
+            );
+            assert_eq!(
+                shard_records(&family, "analysis"),
+                cold_analysis,
+                "{mode}: warm disjoint narrow run must reuse shared analysis records without rewriting"
+            );
+            assert!(
+                local_non_timing_records("layers").is_empty()
+                    && local_non_timing_records("analysis").is_empty(),
+                "{mode}: warm disjoint narrow run must hit shared syntax cache without local fallback"
+            );
+            if mode == "thin" {
+                let disjoint_telemetry = run_shared_provider_telemetry("restore/ts-components");
+                assert_provider_cache_hit(&disjoint_telemetry, "polint.ts.syntax", "disjoint warm");
+                assert_eq!(shard_records(&family, "layers"), cold_layers);
+                assert_eq!(shard_records(&family, "analysis"), cold_analysis);
+            }
         }
     }
 
