@@ -453,19 +453,25 @@ impl Solve<'_> {
         mut results: Vec<usize>,
         position: Option<usize>,
     ) {
-        let (file, values) = self.vars[dst].expect("element load");
+        // A shared read from instances constructed outside the package
+        // needs points-to links but has no source variable to project.
         if !descriptors.is_empty() {
             for (token, slot) in self.descriptor_values(descriptors, position, &mut results) {
                 self.edge(slot, dst);
-                let field = Capture::Field(self.tokens[token as usize], "exact:value");
-                self.descriptions[file]
-                    .element_sources
-                    .insert((values, field));
+                if let Some((file, values)) = self.vars[dst] {
+                    let field = Capture::Field(self.tokens[token as usize], "exact:value");
+                    self.descriptions[file]
+                        .element_sources
+                        .insert((values, field));
+                }
             }
         }
         for src in results {
-            let (origin, var) = self.vars[src].expect("element source");
             self.edge(src, dst);
+            let Some((file, values)) = self.vars[dst] else {
+                continue;
+            };
+            let (origin, var) = self.vars[src].expect("element source");
             self.descriptions[file]
                 .element_sources
                 .insert((values, Capture::Variable(origin, var)));

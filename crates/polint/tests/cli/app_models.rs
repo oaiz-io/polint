@@ -5529,6 +5529,28 @@ export function App(){{return <button onClick={{()=>{{
 }
 
 #[test]
+fn indexed_reads_follow_descriptors_on_instances_constructed_outside_the_package() {
+    for descriptor in ["get(){return visit}", "value:visit"] {
+        let source = format!(
+            r#"function visit(){{}}
+export class Box {{
+    constructor(){{
+        const put=Object.defineProperties
+        put(this,{{0:{{{descriptor}}}}})
+    }}
+}}
+export function run(box){{box[0](7)}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "visit Conservative PointsTo"),
+            "{descriptor}: {calls:?}"
+        );
+        assert!(!calls.iter().any(|row| row.starts_with("visit Exact")));
+    }
+}
+
+#[test]
 fn aliased_property_writers_follow_descriptor_accessors_at_indexed_reads() {
     for descriptor in [
         "get(){return a}",
