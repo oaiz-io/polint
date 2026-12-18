@@ -230,9 +230,8 @@ impl StableKeyRemap {
 impl StableKeyInterner {
     /// Returns the id for `key`, assigning a new one the first time it is seen.
     ///
-    /// Text already interned is answered under a read lock and without
-    /// allocating, so callers holding a `&str` pay nothing extra on the common
-    /// path; the owned form is only materialized when the key is new.
+    /// Most fact keys are new. Look up and insert under one lock so
+    /// a miss does not repeat the probe. Existing text is never copied.
     pub fn intern(&self, key: impl AsRef<str> + Into<String>) -> StableKeyId {
         let key_str = key.as_ref();
         let hash = key_hash(key_str);
@@ -240,12 +239,7 @@ impl StableKeyInterner {
             return id;
         }
         let base = self.base();
-        if let Some(id) = self.read().find(base, hash, key_str) {
-            return id;
-        }
-
-        let mut state = self.write();
-        state.intern_str(base, hash, key_str)
+        self.write().intern_str(base, hash, key_str)
     }
 
     /// Interns a slice of keys in order under a single write lock, pre-reserving

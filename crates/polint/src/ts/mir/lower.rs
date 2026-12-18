@@ -106,9 +106,10 @@ fn lower_control_flow(
     operations_draft: &[OperationDraft],
     control_effects: &[ControlEffect],
 ) -> (Vec<MirBlock>, Vec<MirStatement>, Vec<MirTerminator>) {
-    let mut blocks = Vec::new();
-    let mut statements = Vec::new();
-    let mut terminators = Vec::new();
+    let capacity = bodies.len() * 2 + control_effects.len();
+    let mut blocks = Vec::with_capacity(capacity);
+    let mut statements = Vec::with_capacity(operations.len());
+    let mut terminators = Vec::with_capacity(capacity);
 
     // Draft ids are positions in the lowering stream. Keep each body's
     // operations and control effects in that order without allocating a
@@ -873,18 +874,27 @@ fn closure_capture_names(
     source: &str,
     functions: &[(TsFunctionCandidate<'_>, FunctionId, MirBody)],
 ) -> BTreeMap<(u32, u32), Vec<String>> {
+    if functions.is_empty() {
+        return BTreeMap::new();
+    }
+    // Resolve only the references in each closure instead of collecting the
+    // entire file again for every function. Nested spans may overlap.
+    let mut references = db
+        .references_for_file(file)
+        .into_iter()
+        .filter_map(|r| Some((r.primary_span.as_ref()?, r)))
+        .collect::<Vec<_>>();
+    references.sort_unstable_by_key(|(span, _)| span.start_byte);
     functions
         .iter()
         .map(|(function, _, _)| {
-            let mut names = db
-                .references_for_file(file)
-                .into_iter()
-                .filter(|reference| {
-                    reference.primary_span.as_ref().is_some_and(|span| {
-                        span.start_byte >= function.span.start && span.end_byte <= function.span.end
-                    })
-                })
-                .filter_map(|reference| {
+            let first =
+                references.partition_point(|(span, _)| span.start_byte < function.span.start);
+            let mut names = references[first..]
+                .iter()
+                .take_while(|(span, _)| span.start_byte <= function.span.end)
+                .filter(|(span, _)| span.end_byte <= function.span.end)
+                .filter_map(|(_, reference)| {
                     let target = reference.target?;
                     let definition = db.definition_for_symbol(target)?;
                     let definition_span = definition.primary_span.as_ref()?;
@@ -2057,10 +2067,13 @@ impl<'source> FunctionLowering<'source> {
             bindings,
             function,
             body: body.id,
+            // Every place and operation embeds the same compact owner and body.
             stable_context: PlaceStableContext::new(
                 file.relative_path.clone(),
-                interner.resolve(body.owner_stable_key).to_string(),
-                interner.resolve(body.stable_key).to_string(),
+                crate::analysis_api::compact_key_reference(
+                    &interner.resolve(body.owner_stable_key),
+                ),
+                crate::analysis_api::compact_key_reference(&interner.resolve(body.stable_key)),
             ),
             closure_bodies,
             closure_capture_names,
@@ -3990,15 +4003,40 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         span: oxc_span::Span,
     ) {
+        // With no intervening user operation or handler boundary, an
+        // arbitrary property write subsumes the next one. An exception
+        // can still happen on either side of the write.
+        let follows_write = |operation: &OperationDraft| {
+            operation.body == self.body
+                && matches!(
+                    operation.kind,
+                    OperationKindDraft::Assign {
+                        value: ValueDraft::ImplicitPropertyWrite,
+                        ..
+                    }
+                )
+        };
+        match operations.as_slice() {
+            [.., write, last]
+                if follows_write(write)
+                    && last.body == self.body
+                    && matches!(last.kind, OperationKindDraft::Step(Step::MayThrow)) =>
+            {
+                return;
+            }
+            [.., write] if follows_write(write) => {
+                self.implicit_throw(interner, operations, span);
+                return;
+            }
+            _ => {}
+        }
         self.implicit_throw(interner, operations, span);
         self.push_assign(
             interner,
             operations,
             span,
             self.insert_temporary(places, span, PlaceStatus::Unknown),
-            ValueDraft::Unknown {
-                evidence: "implicit property write".into(),
-            },
+            ValueDraft::ImplicitPropertyWrite,
             AssignMode::UnknownWrite,
         );
     }
@@ -5469,6 +5507,7 @@ impl OperationKindDraft {
 
 #[derive(Debug, Clone)]
 enum ValueDraft {
+    ImplicitPropertyWrite,
     PlaceKey(String),
     Literal {
         value: String,
@@ -5528,6 +5567,9 @@ impl ValueDraft {
                     .filter_map(|key| place_ids.get(key.as_str()).copied())
                     .collect(),
             },
+            Self::ImplicitPropertyWrite => MirValue::Unknown {
+                evidence: "implicit property write".into(),
+            },
             Self::Unknown { evidence } => MirValue::Unknown {
                 evidence: evidence.clone(),
             },
@@ -5551,7 +5593,7 @@ impl ValueDraft {
                     visit(key);
                 }
             }
-            Self::Literal { .. } | Self::Unknown { .. } => {}
+            Self::ImplicitPropertyWrite | Self::Literal { .. } | Self::Unknown { .. } => {}
         }
     }
 }
@@ -7147,6 +7189,30 @@ export function loop(target, index, items, map) {
             assert!(row.is_complete());
             assert!(row.affected_domains.contains(&UnsupportedDomain::Mir));
         }
+    }
+
+    #[test]
+    fn jsx_property_writes_remain_on_both_sides_of_user_calls() {
+        let (output, _) = lower(
+            "src/view.tsx",
+            "export function view() { return <><A/><B/>{read()}<C/><D/></> }",
+        );
+        let effects = output
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                MirOperationKind::Assign {
+                    value: MirValue::Unknown { evidence },
+                    ..
+                } if evidence == "implicit property write" => Some("write"),
+                MirOperationKind::Call {
+                    callee: MirValue::Unknown { evidence },
+                    ..
+                } if evidence == "read" => Some("read"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(effects, ["write", "read", "write"]);
     }
 
     #[test]
