@@ -81,7 +81,7 @@ tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mimalloc = { version = "0.1.52", features = ["v2"], optional = true }
+mimalloc = { version = "0.1.52", features = ["v2", "no_thp"], optional = true }
 
 [build-dependencies]
 cc = { workspace = true, optional = true }
