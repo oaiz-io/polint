@@ -6388,6 +6388,31 @@ run(m,0);run(a,0)"#,
 }
 
 #[test]
+fn missing_array_slots_do_not_call_unrelated_callbacks() {
+    for init in [
+        "const a=[other]",
+        "const a=[]; a[0]=other",
+        "const a=[other,,]",
+    ] {
+        let calls = edges(
+            &format!(
+                "function visit(){{}} function other(){{}}
+                 {init}; const fallback=[visit]; (a[1] || fallback[0])()"
+            ),
+            &[],
+        );
+        assert!(
+            calls.iter().any(|row| row.starts_with("visit ")),
+            "{init}: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("other ")),
+            "{init}: {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn numbered_array_writes_keep_unrelated_slots_out_of_fixed_reads() {
     for read in ["a[0]()", "const f=a[0];f()", "const i=0;const f=a[i];f()"] {
         let calls = edges(

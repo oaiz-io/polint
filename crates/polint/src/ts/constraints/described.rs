@@ -4384,11 +4384,10 @@ impl<'a> Solve<'a> {
             let reordered = !array && self.numeric[field] && self.reordered_indices(token);
             // A write to a[1] cannot supply a[0] just because both
             // assignments happened after the literal was allocated.
-            let positioned = array
-                && self.numeric[field]
-                && !inserted
-                && !unpositioned.contains(&token)
-                && self.stored.contains(&(token, field));
+            // If all positions are known, a missing position is a hole,
+            // not a reason to consider every other element.
+            let positioned =
+                array && self.numeric[field] && !inserted && !unpositioned.contains(&token);
             if (collection && !inserted && !reordered)
                 || ((positioned || self.initial_indices.contains(&(token, field)))
                     && !self.rewritten_objects[token as usize]
