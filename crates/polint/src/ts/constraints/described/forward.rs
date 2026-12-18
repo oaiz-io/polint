@@ -151,7 +151,7 @@ impl Solve<'_> {
     pub(super) fn descriptor_values(
         &self,
         mut maps: Vec<usize>,
-        position: Option<&str>,
+        position: Option<usize>,
         results: &mut Vec<usize>,
     ) -> Vec<(Tok, usize)> {
         let mut visited = HashSet::new();
@@ -161,13 +161,9 @@ impl Solve<'_> {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                if let Some(key) = position {
-                    if let Some(&field) = self.fields.get(key) {
-                        descriptors.extend(self.slots.get(&(token, field)));
-                    }
-                    let getter = self
-                        .fields
-                        .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
+                if let Some(field) = position {
+                    descriptors.extend(self.slots.get(&(token, field)));
+                    let getter = self.accessors.get(&field);
                     for &field in getter.into_iter().chain(self.accessors.get(&self.keyed)) {
                         if let Some(&slot) = self.slots.get(&(token, field)) {
                             descriptors.extend(self.getter_results(slot));
@@ -266,10 +262,12 @@ impl Solve<'_> {
             if self.sets[target].iter().any(|id| {
                 read.contains(&id)
                     || self.exported[id as usize]
-                    || to_json.get(&id).is_some_and(|&slot| {
-                        self.sets[source]
-                            .iter()
-                            .any(|getter| getter > PRIM && self.sets[slot].contains(getter))
+                    || to_json.get(&id).is_some_and(|slots| {
+                        slots.iter().any(|&slot| {
+                            self.sets[source]
+                                .iter()
+                                .any(|getter| getter > PRIM && self.sets[slot].contains(getter))
+                        })
                     })
             }) {
                 self.edge(source, invoked);
@@ -280,19 +278,22 @@ impl Solve<'_> {
     // JSON serialization looks up toJSON through the prototype chain
     // before visiting own enumerable properties. Only that getter is
     // eligible on an object reached exclusively as a prototype.
-    fn inherited_json_getters(&self, serialized: &HashSet<Tok>) -> HashMap<Tok, usize> {
-        let mut getters = HashMap::new();
-        let Some(&field) = self.fields.get("$get:exact:toJSON") else {
-            return getters;
-        };
+    fn inherited_json_getters(&self, serialized: &HashSet<Tok>) -> HashMap<Tok, Vec<usize>> {
+        let mut getters = HashMap::<Tok, Vec<usize>>::new();
+        let fields = [
+            self.fields.get("$get:exact:toJSON"),
+            self.accessors.get(&self.keyed),
+        ];
         let mut visited = HashSet::new();
         let mut pending = serialized.iter().copied().collect::<Vec<_>>();
         while let Some(token) = pending.pop() {
             if token <= PRIM || !visited.insert(token) {
                 continue;
             }
-            if let Some(&slot) = self.slots.get(&(token, field)) {
-                getters.insert(token, slot);
+            for &field in fields.into_iter().flatten() {
+                if let Some(&slot) = self.slots.get(&(token, field)) {
+                    getters.entry(token).or_default().push(slot);
+                }
             }
             if let Some(&slot) = self.slots.get(&(token, self.proto)) {
                 pending.extend(self.sets[slot].iter());
@@ -369,7 +370,7 @@ impl Solve<'_> {
             }
         }
         if !results.is_empty() || !descriptors.is_empty() {
-            self.link_element_sources(dst, descriptors, results);
+            self.link_element_sources(dst, descriptors, results, None);
         }
     }
 
@@ -442,18 +443,19 @@ impl Solve<'_> {
                 }
             }
         }
-        self.link_element_sources(dst, descriptors, results);
+        self.link_element_sources(dst, descriptors, results, None);
     }
 
-    fn link_element_sources(
+    pub(super) fn link_element_sources(
         &mut self,
         dst: usize,
         descriptors: Vec<usize>,
         mut results: Vec<usize>,
+        position: Option<usize>,
     ) {
         let (file, values) = self.vars[dst].expect("element load");
         if !descriptors.is_empty() {
-            for (token, slot) in self.descriptor_values(descriptors, None, &mut results) {
+            for (token, slot) in self.descriptor_values(descriptors, position, &mut results) {
                 self.edge(slot, dst);
                 let field = Capture::Field(self.tokens[token as usize], "exact:value");
                 self.descriptions[file]

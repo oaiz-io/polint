@@ -512,10 +512,16 @@ Borrowed array methods such as `Array.prototype.shift.call(args)` can
 move a later argument to the first position even on a plain object. The
 model can retain both positions, including a value supplied by an
 inherited getter.
+An append after a length change can replace the first argument.
+Borrowed `push`, `unshift` and `splice` can also create numeric properties
+on a Map or Set. A shallow copy can carry these properties through an
+intermediate object without copying the collection's entries.
 For `Array.from`, indexed getters and computed properties can supply
 callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
-`Object.defineProperties` or `Object.create`. An accessor on the descriptor
+`Object.defineProperties` or `Object.create`. An indexed read or array
+destructuring can also see a descriptor installed by an alias of
+`Object.defineProperties`. An accessor on the descriptor
 can itself return a getter with bound arguments. Installing the getter
 alone does not pass those arguments to it. When a read is possible,
 the graph records a conservative callback at the descriptor installation.
@@ -524,7 +530,9 @@ the getter to a reachability query, but does not establish when it ran.
 Object spread, rest and
 `Object.assign` can read getters on the source even if the program
 discards the copy. `JSON.stringify` can also read nested objects and
-look up an inherited `toJSON` getter before enumerating own properties.
+look up an inherited `toJSON` getter installed by a property descriptor
+before enumerating own properties. The graph can miss `toJSON` methods
+and getters declared directly in an object literal or class.
 An unresolved call or an export can expose getters to outside code.
 The graph can include extra callbacks when it cannot distinguish keys,
 enumerability or the properties that outside code reads.
@@ -540,11 +548,20 @@ example, if `a` can be `[visit]` or `{open: visit.bind(null, 0)}`,
 the argument reaching `visit` can be `token` or `0`.
 The graph can miss saved callbacks when the array comes only from a
 parameter or a factory. It can also include extra candidates when a
-branch has already ruled out an object.
+branch has already ruled out an object. For a saved callback, a preceding
+`if (!Array.isArray(a))` can exclude nonarrays when the branch exits or
+replaces `a` with an array literal. This assumes the built-in check and
+requires a binding without redeclarations whose assignments all use array
+literals.
+A dispatcher can invoke the saved callback through a parameter. When a
+value reaches several parameters, the graph can miss alternatives whose
+properties were unavailable at the read.
 Named and computed properties can reach the array through `Object.assign`
 and spread copies. A read can also find a property on the array's prototype.
 Iteration and `values()` can expose computed writes as possible elements
 of an array literal or a result of `map`, `Array.from` or `Array.of`.
+`toSorted` returns a new array with the original element candidates in
+unknown positions. It leaves the source array's positions intact.
 The graph can miss a write to an array created with `new Array()` or a
 computed write followed by a fixed-index read. On a Map or Set, assigning
 a numeric property does not add a collection entry. Computed reads

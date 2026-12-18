@@ -486,7 +486,14 @@ impl Solve<'_> {
                         .array_mutations
                         .iter()
                         .any(|&node| self.sets[node].contains(token));
+                // Shrinking a list allows an append to reuse an index.
+                // Unlike a reorder, that does not copy inherited indices.
+                let resized = self
+                    .array_resizes
+                    .iter()
+                    .any(|&node| self.sets[node].contains(token));
                 let moved = reordered
+                    || resized
                     || reordered_here
                     || (array && self.rewritten_objects[token as usize]);
                 if moved {
@@ -542,7 +549,11 @@ impl Solve<'_> {
             }
         }
         if !descriptors.is_empty() {
-            for (token, slot) in self.descriptor_values(descriptors, Some(key), &mut sources) {
+            for (token, slot) in self.descriptor_values(
+                descriptors,
+                Some(position.unwrap_or(self.keyed)),
+                &mut sources,
+            ) {
                 captures.insert(Capture::Field(self.tokens[token as usize], "exact:value"));
                 sources.push(slot);
             }

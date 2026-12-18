@@ -5370,6 +5370,27 @@ run(true,"open");run(false,0)"#,
 }
 
 #[test]
+fn computed_array_reads_keep_values_from_redeclared_parameters() {
+    for declaration in [
+        "var a=flag?{open:visit.bind(null,0)}:a",
+        "var {a}={a:flag?{open:visit.bind(null,0)}:a}",
+        "for(var a of [flag?{open:visit.bind(null,0)}:a]){}",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(a,k,flag){{
+    if(!Array.isArray(a))a=[visit]
+    {declaration}
+    const token=7;guard(token);const f=a[k]
+    f(token)
+}}
+run(null,0,false);run(null,"open",true)"#
+        );
+        check_callback_arguments(&source, &[(6, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
 fn computed_array_reads_omit_members_of_an_unrelated_object() {
     let source = r#"function guard(x){} function visit(x){} function other(x){}
 function run(a,k){
@@ -5508,6 +5529,68 @@ export function App(){{return <button onClick={{()=>{{
 }
 
 #[test]
+fn aliased_property_writers_follow_descriptor_accessors_at_indexed_reads() {
+    for descriptor in [
+        "get(){return a}",
+        "get value(){return a}",
+        "get get(){return ()=>a}",
+        "value:a",
+    ] {
+        for read in [
+            "rows[0].reverse()",
+            "const [x]=rows;x.reverse()",
+            "for(const x of rows)x.reverse()",
+        ] {
+            let source = format!(
+                r#"function first(){{}} function second(){{}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[first,second],rows=[[]]
+    const put=Object.defineProperties
+    put(rows,{{0:{{{descriptor}}}}})
+    {read}
+    a[0]()
+}}}}/>}}"#
+            );
+            let calls = edges(&source, &[]);
+            assert!(
+                calls.iter().any(|row| row == "first Conservative PointsTo"),
+                "{descriptor} {read}: {calls:?}"
+            );
+            assert!(!calls.iter().any(|row| row.starts_with("first Exact")));
+        }
+    }
+}
+
+#[test]
+fn installed_getters_reach_inherited_serialization_through_aliases_and_dynamic_keys() {
+    for (install, outcome) in [
+        (
+            r#"const put=Object.defineProperty;put(p,"toJSON",desc)"#,
+            "visit Unknown",
+        ),
+        ("Object.defineProperty(p,key,desc)", "visit Unknown"),
+        (
+            "const put=Object.defineProperties;put(p,{toJSON:desc})",
+            "visit Unknown",
+        ),
+        (r#"Object.defineProperty(p,"name",desc)"#, "visit Covered"),
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function get(f){{const token=7;guard(token);f(token)}}
+function run(key){{
+    get(visit)
+    const p={{}},desc={{get:get.bind(null,visit.bind(null,0))}}
+    {install}
+    JSON.stringify(Object.create(p))
+}}
+run("toJSON")"#
+        );
+        check_callback_arguments(&source, &[(2, &[outcome, "visit flow"])]);
+    }
+}
+
+#[test]
 fn installed_getters_reach_their_callees_on_possible_reads() {
     for read in [
         "JSON.stringify(Object.create(proto))",
@@ -5612,6 +5695,59 @@ run(m,0);run({alternative},0)"#
 }
 
 #[test]
+fn computed_collection_calls_keep_named_properties_on_alternative_collections() {
+    for collection in ["new Set()", "new Map()"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function run(a,k){{const token=7;guard(token);const f=a[k];f(token)}}
+const m=new Map(),a={collection};m[0]=visit;a.open=visit.bind(null,0)
+run(m,0);run(a,"open")"#
+        );
+        check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn computed_array_reads_preserve_bound_alternatives_through_dispatchers() {
+    for pass in [
+        "send(x[k])",
+        "const f=x[k];send(f)",
+        "send.call(null,x[k])",
+        "forward(x[k])",
+        "const f=x[k];ignore(f);send(f)",
+        "const g=flag?send:ignore;g(x[k])",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function send(f){{const token=7;guard(token);f(token)}}
+function forward(g){{send(g)}} function ignore(g){{}}
+function run(flag,k){{
+    const x=flag?{{open:visit.bind(null,0)}}:[visit]
+    {pass}
+}}
+run(true,"open");run(false,0)"#
+        );
+        check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn sorted_copy_can_move_a_bound_callback_without_mutating_the_source() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+const a=[visit,visit.bind(null,0)]
+const b=a.toSorted((a,b)=>a.name.localeCompare(b.name))
+const token=7;guard(token)
+b[0](token)
+a[0](token)"#,
+        &[
+            (5, &["visit Unknown", "visit flow"]),
+            (6, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
 fn computed_array_calls_include_alternative_receivers() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){}
@@ -5681,6 +5817,44 @@ const f=apply(null,args),token=7;guard(token)
 f(token)"#
         );
         check_callback_arguments(&source, &[(8, &[outcome, "visit flow"])]);
+    }
+}
+
+#[test]
+fn forwarded_hooks_keep_insertions_separate_from_collection_entries_through_copies() {
+    for collection in ["new Set([other])", "new Map([[0,other]])"] {
+        for (setup, outcome) in [
+            ("Object.assign(args,{...src})", "visit Covered"),
+            ("Object.assign(args,Object.assign({},src))", "visit Covered"),
+            (
+                "Array.prototype.push.call(src,bound,[]);Object.assign(args,src)",
+                "visit Unknown",
+            ),
+            (
+                "Array.prototype.unshift.call(src,bound,[]);Object.assign(args,src)",
+                "visit Unknown",
+            ),
+            (
+                "Array.prototype.splice.call(src,0,0,bound,[]);Object.assign(args,src)",
+                "visit Unknown",
+            ),
+            (
+                "args.length=0;Array.prototype.push.call(args,bound,[])",
+                "visit Unknown",
+            ),
+        ] {
+            let source = format!(
+                r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}} function other(x){{}}
+const args={{0:visit,1:[],length:2}},bound=visit.bind(null,0)
+const src={collection}
+{setup}
+const apply=Function.prototype.apply.bind(useCallback)
+const f=apply(null,args),token=7;guard(token)
+f(token)"#
+            );
+            check_callback_arguments(&source, &[(8, &[outcome, "visit flow"])]);
+        }
     }
 }
 

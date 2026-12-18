@@ -1002,6 +1002,11 @@ impl<'a> Solve<'a> {
         if let Some(&id) = self.fields.get(field) {
             return id;
         }
+        // An accessor can be the only mention of the property in the
+        // program. Descriptor reads still need a key for that property.
+        if let Some(key) = field.strip_prefix(super::GETTER_PREFIX) {
+            self.field(key);
+        }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
         self.getter.push(field.starts_with(super::GETTER_PREFIX));
@@ -2715,12 +2720,26 @@ impl<'a> Solve<'a> {
             if !self.calls_by_callee[node].is_empty() {
                 return true;
             }
-            // A parameter may collect unrelated data from many callers.
-            // For a helper that returns its argument, follow the return
-            // back to the caller without importing unrelated parameter uses.
-            if let Some((file, FlowVar::Param(span, _))) = self.vars[node] {
-                let returned = (file, FlowVar::Return(span));
-                for &binding in &self.successors[node] {
+            // A dispatcher can call its argument or pass it to another
+            // dispatcher. If one value fans out to unrelated parameters,
+            // a use in one callback does not describe the other calls.
+            // Keep identity returns across those ambiguous handoffs.
+            let successors = &self.successors[node];
+            let parameter = |dst: usize| match self.vars[dst] {
+                Some((file, FlowVar::Param(span, _))) => Some((file, FlowVar::Return(span))),
+                _ => None,
+            };
+            let mut parameters = successors.iter().filter_map(|&dst| parameter(dst));
+            if parameters.nth(1).is_none() {
+                pending.extend(successors);
+                continue;
+            }
+            for &target in successors {
+                let Some(returned) = parameter(target) else {
+                    pending.push(target);
+                    continue;
+                };
+                for &binding in &self.successors[target] {
                     if self.vars[binding] == Some(returned) {
                         pending.push(binding);
                     }
@@ -2731,9 +2750,7 @@ impl<'a> Solve<'a> {
                             .filter(|&dst| self.vars[dst] == Some(returned)),
                     );
                 }
-                continue;
             }
-            pending.extend(&self.successors[node]);
         }
         false
     }
@@ -2845,7 +2862,6 @@ impl<'a> Solve<'a> {
                     && self.stored.contains(&(token, self.numeric_elements))
                     && !self.enumerated.contains(&dst)
                 {
-                    computed_arrays.push((token, dst));
                     collection_reads.insert(dst);
                 }
             }
@@ -2855,7 +2871,7 @@ impl<'a> Solve<'a> {
             if !collection_reads.is_empty() {
                 let mut elements = Vec::new();
                 for &(token, dst) in &self.indirect_reads {
-                    if !collection_reads.contains(&dst) || self.collections.contains(&token) {
+                    if !collection_reads.contains(&dst) {
                         continue;
                     }
                     computed_arrays.push((token, dst));
@@ -3453,7 +3469,7 @@ impl<'a> Solve<'a> {
                         Store {
                             src,
                             possible: false,
-                            field: self.elements,
+                            field: self.numeric_elements,
                         },
                         token,
                     );
@@ -3982,7 +3998,7 @@ impl<'a> Solve<'a> {
     /// property writer. Resolve the whole value through the normal heap
     /// links after stores through aliases have reached the receiver.
     /// The union cannot establish which element occupies this position.
-    fn link_indexed_reads(&mut self) {
+    fn link_indexed_reads(&mut self, maps: &HashMap<Tok, Vec<usize>>) {
         let computed_receivers = self
             .indexed_reads
             .iter()
@@ -3990,6 +4006,11 @@ impl<'a> Solve<'a> {
             .collect::<HashSet<_>>();
         for index in 0..self.indexed_reads.len() {
             let (token, field, dst) = self.indexed_reads[index];
+            if self.numeric[field]
+                && let Some(entries) = maps.get(&token)
+            {
+                self.link_element_sources(dst, entries.clone(), Vec::new(), Some(field));
+            }
             if !self.collections.contains(&token)
                 && (self.rewritten_objects[token as usize]
                     || computed_receivers.contains(&token)
@@ -4144,15 +4165,15 @@ impl<'a> Solve<'a> {
         loop {
             // Imported names share an unknown token. A new link can
             // propagate a name even if it did not enqueue an ordinary token.
-            self.link_indexed_reads();
-            self.link_getter_receivers();
-            self.link_descriptor_getters(&getters);
             let mut maps = HashMap::<Tok, Vec<usize>>::new();
             for &(target, map) in &descriptors {
                 for token in self.sets[target].iter().filter(|&t| t > PRIM) {
                     maps.entry(token).or_default().push(map);
                 }
             }
+            self.link_indexed_reads(&maps);
+            self.link_getter_receivers();
+            self.link_descriptor_getters(&getters);
             let new_link = self.package_calls(&maps);
             let new_insertion = self.apply_intrinsic_writes(&mut projections, &maps);
             if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {

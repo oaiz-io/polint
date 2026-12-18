@@ -1165,7 +1165,12 @@ impl Lowerer<'_> {
             }
             _ => false,
         };
-        if !rejects || self.dynamic.reaches(symbol) {
+        // A var redeclaration can initialize the binding again without
+        // creating a write reference, including in a for-of loop.
+        if !rejects
+            || self.dynamic.reaches(symbol)
+            || !self.scoping.symbol_redeclarations(symbol).is_empty()
+        {
             return None;
         }
         for reference in self
@@ -2272,7 +2277,8 @@ impl Lowerer<'_> {
         // A computed read of a local array can return a callback or the
         // receiver of a subsequent write. Keep the actual element links
         // alongside the unknown key, without selecting a fixed position.
-        if self.sources(base).iter().any(|source| {
+        let sources = self.sources(base);
+        if sources.iter().any(|source| {
             self.field_sources
                 .get(source)
                 .is_some_and(|fields| fields.contains_key("$array"))
@@ -2283,6 +2289,26 @@ impl Lowerer<'_> {
                 .frames
                 .last()
                 .is_some_and(|frame| frame.normalized_arrays.contains(&base));
+            if !arrays_only {
+                // A local alternative can supply a bound callback even
+                // when the read is handed to several different helpers.
+                // Keep its data fields before those argument paths join.
+                let mut members = BTreeSet::new();
+                for source in sources {
+                    if let Some(fields) = self.field_sources.get(&source)
+                        && !fields.contains_key("$array")
+                    {
+                        for (key, values) in fields {
+                            if key.starts_with("exact:") {
+                                members.extend(values.iter().copied());
+                            }
+                        }
+                    }
+                }
+                for member in members {
+                    self.copy(value, member);
+                }
+            }
             self.flows
                 .intrinsic_roots
                 .push((value, Intrinsic::ComputedArray { base, arrays_only }));

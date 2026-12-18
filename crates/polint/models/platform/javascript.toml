@@ -48,8 +48,10 @@ returns = ["$this"]
 
 [[methods]]
 names = ["member:toSorted"]
+allocate = "array"
 calls = [{ param = 0, args = ["$this.$elements", "$this.$elements"] }]
-returns = ["$this"]
+stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+returns = ["$result"]
 
 [[methods]]
 names = ["member:replace", "member:replaceAll"]

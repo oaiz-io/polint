@@ -274,7 +274,11 @@ impl Lowerer<'_> {
             // A spread may contain both fixed parameters and inserted values.
             let start = spread.map_or(first, |index| first.min(index));
             for &value in arguments.iter().skip(start) {
-                self.store(receiver, "$elements".into(), value);
+                self.store(
+                    receiver,
+                    crate::ts::constraints::NUMERIC_ELEMENTS.into(),
+                    value,
+                );
             }
         }
         let key = call
@@ -393,7 +397,7 @@ impl Lowerer<'_> {
         let callee = self.load(receiver, field);
         let result = self.temp();
         if forwards {
-            self.invalidate_receiver(callee, receiver, &arguments);
+            self.invalidate_receiver(site, callee, receiver, &arguments);
             self.forward_bound_calls(callee, site, &arguments, spread_from, result);
         }
         self.flows.calls.push(FlowCall {
@@ -660,7 +664,7 @@ impl Lowerer<'_> {
                 let mut forwarded = spread.map(|start| start.saturating_sub(1));
                 if matches!(method.operation, Some(Operation::Bind)) {
                     self.copy(result, receiver);
-                    self.invalidate_receiver(receiver, this, &values);
+                    self.invalidate_receiver(site, receiver, this, &values);
                     self.flows.bound_values.insert(
                         result,
                         BoundValue {
@@ -1269,8 +1273,9 @@ impl Lowerer<'_> {
         if fields.contains_key("$elements") {
             // Array insertion can create enumerable numeric keys with
             // unknown positions. A spread can copy those values too.
-            let elements = self.load(source, "$elements".into());
-            self.emit_store(target, "$elements".into(), elements, StoreKind::Unindexed);
+            let numeric = crate::ts::constraints::NUMERIC_ELEMENTS;
+            let elements = self.load(source, numeric.into());
+            self.emit_store(target, numeric.into(), elements, StoreKind::Unindexed);
         }
         for (field, values) in fields {
             if field.starts_with("exact:") {
@@ -1388,7 +1393,12 @@ impl Lowerer<'_> {
         }
     }
 
-    fn indirect_property_write(&mut self, writer: Intrinsic, arguments: &[FlowVar]) {
+    fn indirect_property_write(
+        &mut self,
+        site: FlowSpan,
+        writer: Intrinsic,
+        arguments: &[FlowVar],
+    ) {
         // The property name or descriptor may no longer be available.
         // Leave reads through any alias open, including iterator reads.
         if let Some((&target, values)) = arguments.split_first() {
@@ -1402,12 +1412,27 @@ impl Lowerer<'_> {
                     }
                 }
                 (Intrinsic::DefineProperty, [_, descriptor, ..]) => {
-                    self.keyed_descriptor(target, *descriptor, KEYED_MEMBER);
+                    let getter = self.keyed_descriptor(target, *descriptor, KEYED_MEMBER);
+                    self.installed_getter(site, "global:Object.defineProperty", target, getter);
                 }
                 (Intrinsic::DefineProperties, [map, ..]) => {
                     self.flows
                         .intrinsic_roots
                         .push((target, Intrinsic::DescriptorMap(*map)));
+                    for (field, values) in self.known_fields(*map) {
+                        if field.starts_with("exact:") {
+                            for descriptor in values {
+                                self.define_descriptor(
+                                    site,
+                                    "global:Object.defineProperties",
+                                    target,
+                                    &field,
+                                    descriptor,
+                                    StoreKind::Possible,
+                                );
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1440,7 +1465,7 @@ impl Lowerer<'_> {
         let positional = self.array_arguments(*args);
         let spread = positional.is_none().then_some(0);
         let values = positional.unwrap_or_else(|| vec![self.apply_elements(*args)]);
-        self.forward_write(*callee, *receiver, &values);
+        self.forward_write(site, *callee, *receiver, &values);
         Some(self.model_invoke(
             site,
             "global:Reflect.apply",
@@ -1488,7 +1513,13 @@ impl Lowerer<'_> {
         }
     }
 
-    fn invalidate_receiver(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
+    fn invalidate_receiver(
+        &mut self,
+        site: FlowSpan,
+        callee: FlowVar,
+        receiver: FlowVar,
+        arguments: &[FlowVar],
+    ) {
         self.install_accessor(callee, receiver, arguments);
         if self.has_intrinsic(callee, Intrinsic::ArrayMutation) {
             self.rewrite_array_slots(receiver, self.known_fields(receiver), Rewrite::ArraySlots);
@@ -1519,7 +1550,7 @@ impl Lowerer<'_> {
                         self.reflect_write(&args);
                     }
                     for &writer in &writers {
-                        self.indirect_property_write(writer, &args);
+                        self.indirect_property_write(site, writer, &args);
                     }
                 }
             }
@@ -1527,7 +1558,7 @@ impl Lowerer<'_> {
                 self.reflect_write(arguments);
             }
             for writer in writers {
-                self.indirect_property_write(writer, arguments);
+                self.indirect_property_write(site, writer, arguments);
             }
         }
     }
@@ -1540,7 +1571,7 @@ impl Lowerer<'_> {
         arguments: &[FlowVar],
         result: FlowVar,
     ) {
-        self.forward_write(callee, receiver, arguments);
+        self.forward_write(site, callee, receiver, arguments);
         if self.has_intrinsic(callee, Intrinsic::ReflectApply)
             && let Some(returned) = self.reflect_apply(site, arguments)
         {
@@ -1548,13 +1579,19 @@ impl Lowerer<'_> {
         }
     }
 
-    fn forward_write(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
-        self.invalidate_receiver(callee, receiver, arguments);
+    fn forward_write(
+        &mut self,
+        site: FlowSpan,
+        callee: FlowVar,
+        receiver: FlowVar,
+        arguments: &[FlowVar],
+    ) {
+        self.invalidate_receiver(site, callee, receiver, arguments);
         // A forwarded call or apply passes the actual method as its
         // receiver and the object to mutate as the first argument.
         if let Some((&target, rest)) = arguments.split_first() {
             if self.has_intrinsic(callee, Intrinsic::Call) {
-                self.invalidate_receiver(receiver, target, rest);
+                self.invalidate_receiver(site, receiver, target, rest);
             }
             if self.has_intrinsic(callee, Intrinsic::Apply) {
                 // apply accepts an omitted argument list. For a stored
@@ -1562,7 +1599,7 @@ impl Lowerer<'_> {
                 let values = rest
                     .first()
                     .map_or_else(Vec::new, |&args| self.applied_arguments(args));
-                self.invalidate_receiver(receiver, target, &values);
+                self.invalidate_receiver(site, receiver, target, &values);
             }
         }
     }
@@ -1580,7 +1617,7 @@ impl Lowerer<'_> {
         for source in &sources {
             match self.intrinsics.get(source) {
                 Some(&writer) if writer.is_property_writer() => {
-                    self.indirect_property_write(writer, arguments)
+                    self.indirect_property_write(site, writer, arguments)
                 }
                 Some(Intrinsic::Set) => self.reflect_write(arguments),
                 Some(Intrinsic::ReflectApply) => applies = true,
