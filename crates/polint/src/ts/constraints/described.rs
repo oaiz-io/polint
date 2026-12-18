@@ -775,6 +775,7 @@ struct Solve<'a> {
     /// Computed stores have no named field in the projected graph. Keep
     /// their source variables for consumers that read every index.
     keyed_sources: HashMap<Tok, Vec<usize>>,
+    array_members: HashMap<Tok, Vec<usize>>,
     enumerated_value: usize,
     descriptor_entries: usize,
     descriptor_maps: Vec<(Tok, usize)>,
@@ -902,6 +903,7 @@ impl<'a> Solve<'a> {
             dynamic_value: 0,
             keyed: 0,
             keyed_sources: HashMap::new(),
+            array_members: HashMap::new(),
             enumerated_value: 0,
             descriptor_entries: 0,
             descriptor_maps: Vec::new(),
@@ -1754,12 +1756,32 @@ impl<'a> Solve<'a> {
             let slot = self.slot(token, store.field);
             if store.field == self.keyed {
                 self.keyed_sources.entry(token).or_default().push(store.src);
+            } else if !self.internal[store.field]
+                && !self.numeric[store.field]
+                && store.field != self.proto
+                && self
+                    .fields
+                    .get("$array")
+                    .is_some_and(|&field| self.stored.contains(&(token, field)))
+            {
+                self.array_members.entry(token).or_default().push(store.src);
             }
             if store.possible && self.open_fields.insert((token, store.field)) {
                 self.chains_changed = true;
             }
             self.store_field(token, store.field);
             self.edge(store.src, slot);
+        }
+    }
+
+    fn bind_receiver(&mut self, file: usize, span: FlowSpan, this: usize, src: usize) {
+        self.edge(src, this);
+        let (origin, var) = self.vars[src].expect("receiver variable");
+        self.descriptions[file]
+            .receiver_reads
+            .insert((span, origin, var));
+        if origin != file && origin != usize::MAX {
+            self.descriptions[origin].capture_sources.insert(var);
         }
     }
 
@@ -1794,14 +1816,7 @@ impl<'a> Solve<'a> {
                 self.add_unknown(this);
             }
             for &src in sources {
-                self.edge(src, this);
-                let (origin, var) = self.vars[src].expect("receiver variable");
-                self.descriptions[file as usize]
-                    .receiver_reads
-                    .insert((span, origin, var));
-                if origin != file as usize && origin != usize::MAX {
-                    self.descriptions[origin].capture_sources.insert(var);
-                }
+                self.bind_receiver(file as usize, span, this, src);
             }
         } else if let Some(receiver) = call.receiver {
             self.edge(receiver, this);
@@ -2650,19 +2665,20 @@ impl<'a> Solve<'a> {
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
-    fn apply_intrinsic_writes(&mut self, state: &mut effects::Projections) -> bool {
+    fn apply_intrinsic_writes(
+        &mut self,
+        state: &mut effects::Projections,
+        maps: &HashMap<Tok, Vec<usize>>,
+    ) -> bool {
         let mut pending = Vec::new();
         let mut applied = Vec::new();
-        let mut maps = HashMap::<Tok, Vec<usize>>::new();
+        let mut computed_arrays = Vec::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
-                    Intrinsic::DescriptorMap(map) => {
-                        let target = self.var(file, var);
-                        let map = self.var(file, map);
-                        for token in self.sets[target].iter().filter(|&t| t > PRIM) {
-                            maps.entry(token).or_default().push(map);
-                        }
+                    Intrinsic::DescriptorMap(_) => continue,
+                    Intrinsic::ComputedArray(base) => {
+                        computed_arrays.push((self.var(file, base), self.index[&(file, var)]));
                         continue;
                     }
                     Intrinsic::ApplySource(list) | Intrinsic::ArrayFromSource(list) => {
@@ -2705,8 +2721,11 @@ impl<'a> Solve<'a> {
         let reads_before = self.indirect_reads.len();
         let effects_before = self.accessor_effects.len();
         let before_elements = self.edges.len();
+        for (array, dst) in computed_arrays {
+            self.link_array_members(array, dst, maps);
+        }
         for (list, dst, all_elements) in applied {
-            self.link_list_values(list, dst, all_elements.then_some(&maps));
+            self.link_list_values(list, dst, all_elements.then_some(maps));
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
@@ -3934,14 +3953,30 @@ impl<'a> Solve<'a> {
                 ))
             })
             .collect();
+        // Both argument lists and iterable consumers can obtain their
+        // indexed inputs from a descriptor map, including through aliases.
+        let mut descriptors = Vec::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            for &(var, kind) in &flows.intrinsic_roots {
+                if let Intrinsic::DescriptorMap(map) = kind {
+                    descriptors.push((self.var(file, var), self.var(file, map)));
+                }
+            }
+        }
         let mut projections = effects::Projections::default();
         loop {
             // Imported names share an unknown token. A new link can
             // propagate a name even if it did not enqueue an ordinary token.
             self.link_indexed_reads();
             self.link_getter_receivers();
-            let new_link = self.package_calls();
-            let new_insertion = self.apply_intrinsic_writes(&mut projections);
+            let mut maps = HashMap::<Tok, Vec<usize>>::new();
+            for &(target, map) in &descriptors {
+                for token in self.sets[target].iter().filter(|&t| t > PRIM) {
+                    maps.entry(token).or_default().push(map);
+                }
+            }
+            let new_link = self.package_calls(&maps);
+            let new_insertion = self.apply_intrinsic_writes(&mut projections, &maps);
             if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {
                 break;
             }

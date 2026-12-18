@@ -213,7 +213,7 @@ impl Solve<'_> {
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
     /// Returns whether a new link can carry names on another pass.
-    pub(super) fn package_calls(&mut self) -> bool {
+    pub(super) fn package_calls(&mut self, maps: &HashMap<Tok, Vec<usize>>) -> bool {
         let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
             return false;
         };
@@ -351,7 +351,9 @@ impl Solve<'_> {
                         let field = ["exact:0", "exact:1", "exact:2"][usize::from(index)];
                         // Only the final load supplies the identity result.
                         captures.clear();
-                        slots = self.list_arguments(&slots, field, &mut captures).into();
+                        slots = self
+                            .list_arguments(&slots, field, &mut captures, maps)
+                            .into();
                     }
                     let candidates = slots.as_ref();
                     for &arg in candidates {
@@ -449,6 +451,7 @@ impl Solve<'_> {
         lists: &[usize],
         key: &'static str,
         captures: &mut BTreeSet<Capture>,
+        maps: &HashMap<Tok, Vec<usize>>,
     ) -> Vec<usize> {
         let position = self.fields.get(key).copied();
         let getter = self
@@ -457,11 +460,13 @@ impl Solve<'_> {
         let mut pending = lists.to_vec();
         let mut visited = HashSet::new();
         let mut sources = Vec::new();
+        let mut descriptors = Vec::new();
         while let Some(node) = pending.pop() {
             for token in self.sets[node].iter() {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
+                descriptors.extend(maps.get(&token).into_iter().flatten());
                 // A getter supplies its return value, not the function
                 // object stored in the accessor slot.
                 let keyed_getter = self.accessors.get(&self.keyed);
@@ -484,7 +489,7 @@ impl Solve<'_> {
                     sources.push(slot);
                 }
                 if (array || !has_getter)
-                    && (indexed.is_none() || self.rewritten_objects[token as usize])
+                    && (indexed.is_none() || (array && self.rewritten_objects[token as usize]))
                     && let Some(&slot) = self.slots.get(&(token, self.elements))
                 {
                     captures.insert(Capture::Field(self.tokens[token as usize], "$elements"));
@@ -498,6 +503,12 @@ impl Solve<'_> {
                         pending.extend(self.slots.get(&(token, link)));
                     }
                 }
+            }
+        }
+        if !descriptors.is_empty() {
+            for (token, slot) in self.descriptor_values(descriptors, Some(key), &mut sources) {
+                captures.insert(Capture::Field(self.tokens[token as usize], "exact:value"));
+                sources.push(slot);
             }
         }
         sources

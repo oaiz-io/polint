@@ -167,8 +167,15 @@ stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
 returns = ["$result"]
 
 [[methods]]
-names = ["member:slice", "member:toReversed", "member:values"]
+names = ["member:slice", "member:toReversed"]
 allocate = "array"
+stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
+returns = ["$result"]
+
+[[methods]]
+names = ["member:values"]
+allocate = "object"
+operation = "iterator_values"
 stores = [{ base = "$result", field = "$elements", value = "$this.$elements" }]
 returns = ["$result"]
 

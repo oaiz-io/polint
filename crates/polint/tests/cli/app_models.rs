@@ -5208,6 +5208,134 @@ App(1)"#,
 }
 
 #[test]
+fn named_iterator_mutations_use_the_iterated_receiver() {
+    for install in [
+        "a[key]=take",
+        "Object.defineProperty(a,key,{value:take})",
+        "function put(obj,fn){obj[key]=fn} put(a,take)",
+        "Object.assign(Array.prototype,{[key]:take})",
+    ] {
+        let source = format!(
+            r#"import {{ save }} from "pkg"
+function localGuard(){{}} function skip(){{}} function* take(){{yield this.shift()}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[localGuard,skip],key=Symbol.iterator; {install}; const [first]=a;
+    a[0]();save()
+}}}}/>}}"#
+        );
+        assert_uncertain_handler_guards(&source, 5..=5);
+    }
+    let source = r#"function guard(x){} function visit(x){} function skip(x){}
+function* take(){yield this.shift()}
+function run(){const a=[guard,skip], key=Symbol.iterator;a[key]=take;
+    const [first]=a;const token=5;a[0](token);visit(token)}
+run()"#;
+    let calls = edges(source, &[]);
+    assert!(
+        calls.iter().any(|row| row == "guard Conservative PointsTo"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|row| row.starts_with("guard Exact")),
+        "{calls:?}"
+    );
+    check_callback_arguments(source, &[(4, &["visit Unknown", "visit flow"])]);
+}
+
+#[test]
+fn computed_array_reads_keep_replacement_values_alongside_original_elements() {
+    for write in [
+        "a[k]=visit.bind(null,0)",
+        "function put(a,i,f){a[i]=f} put(a,k,visit.bind(null,0))",
+        "a.named=visit.bind(null,0);k='named'",
+        "Object.defineProperty(a,k,{get:()=>visit.bind(null,0)})",
+        "Object.defineProperties(a,{[k]:{get:()=>visit.bind(null,0)}})",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function app(k){{const a=[visit];{write};
+    const f=a[k],token=5;guard(token);f(token)}}
+app(0)"#
+        );
+        check_callback_arguments(&source, &[(3, &["visit Unknown", "visit flow"])]);
+    }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function app(k){const a=[visit];a[k]=other;const f=a[k],token=5;guard(token);
+    f(token)}
+app(0)"#,
+        &[(
+            3,
+            &["other Covered", "other flow", "visit Covered", "visit flow"],
+        )],
+    );
+}
+
+#[test]
+fn returned_builtin_iterators_contribute_bound_alternatives() {
+    for method in [".values()", "[Symbol.iterator]()"] {
+        for read in [
+            "for(const f of a){const token=5;guard(token);f(token)}",
+            "const [f]=a;const token=5;guard(token);f(token)",
+        ] {
+            let source = format!(
+                r#"function guard(x){{}} function visit(x){{}}
+function* direct(){{yield visit}}
+function app(i){{
+    const a={{[Symbol.iterator](){{return i?direct():[visit.bind(null,0)]{method}}}}}
+    {read}
+}}
+app(0)"#
+            );
+            check_callback_arguments(&source, &[(5, &["visit Unknown", "visit flow"])]);
+        }
+    }
+}
+
+#[test]
+fn forwarded_hooks_read_descriptor_values_and_installed_getters_at_the_selected_index() {
+    for descriptor in [
+        "{get(){return visit.bind(null,0)}}",
+        "{value:visit.bind(null,0)}",
+        "{get get(){return ()=>visit.bind(null,0)}}",
+        "Object.create({get(){return visit.bind(null,0)}})",
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}} function other(x){{}}
+function app(i){{
+    const args={{0:visit,1:[],length:2}}
+    Object.defineProperties(args,{{[i]:{descriptor},1:{{get(){{return other}}}},label:{{get(){{return other}}}}}})
+    const apply=Function.prototype.apply.bind(useCallback)
+    const f=apply(null,args),token=5;guard(token)
+    f(token)
+}}
+app(0)"#
+        );
+        check_callback_arguments(&source, &[(8, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn array_from_reads_the_getter_returned_by_a_descriptor_accessor() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function invoke(f){const token=5;guard(token);f(token)}
+function app(i){
+    const a={length:2}
+    Object.defineProperties(a,{
+        [i]:{value:visit},
+        [i+1]:{get get(){return ()=>visit.bind(null,0)}},
+        label:{get get(){return ()=>other}}
+    })
+    Array.from(a,invoke)
+}
+app(0)"#,
+        &[(2, &["visit Unknown", "visit flow"])],
+    );
+}
+
+#[test]
 fn computed_array_reads_preserve_callback_and_receiver_alternatives() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){}

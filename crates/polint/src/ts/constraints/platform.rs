@@ -108,6 +108,7 @@ pub(crate) enum Operation {
     Values,
     Entries,
     IteratorEntries,
+    IteratorValues,
     Collection,
     PromiseAll,
     PromiseAllSettled,

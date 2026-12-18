@@ -793,7 +793,11 @@ impl Lowerer<'_> {
                     }
                 }
             }
+            Some(Operation::IteratorValues) => {
+                self.store(result, "$iterator".into(), FlowVar::Prim);
+            }
             Some(Operation::IteratorEntries) => {
+                self.store(result, "$iterator".into(), FlowVar::Prim);
                 // Array and map iterators yield [key, value] pairs. The
                 // element union also covers values inserted through aliases.
                 let keys = self.load(receiver, "$keys".into());
@@ -1295,10 +1299,13 @@ impl Lowerer<'_> {
         if !fields.contains_key("exact:value") && !fields.contains_key("exact:get") {
             // The descriptor itself can come from a parameter or a rest
             // binding. Keep its effects even without a literal data field.
-            self.keyed_descriptor(
+            // The getter may come from an accessor on the descriptor.
+            // Retain the known property name when installing it.
+            self.descriptor_fields(
                 target,
                 descriptor,
                 crate::ts::constraints::DESCRIPTOR_ENTRIES,
+                field,
             );
         }
         if fields.is_empty() {

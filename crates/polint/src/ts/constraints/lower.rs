@@ -2186,6 +2186,9 @@ impl Lowerer<'_> {
         }) {
             let elements = self.load(base, "$elements".into());
             self.copy(value, elements);
+            self.flows
+                .intrinsic_roots
+                .push((value, Intrinsic::ComputedArray(base)));
         }
         self.join(value, FlowVar::Open)
     }

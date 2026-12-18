@@ -143,9 +143,10 @@ impl Solve<'_> {
 
     /// Only own indices of the map define elements. The descriptor itself,
     /// however, can inherit its value or supply it through an accessor.
-    fn descriptor_values(
+    pub(super) fn descriptor_values(
         &self,
         mut maps: Vec<usize>,
+        position: Option<&str>,
         results: &mut Vec<usize>,
     ) -> Vec<(Tok, usize)> {
         let mut visited = HashSet::new();
@@ -155,10 +156,23 @@ impl Solve<'_> {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                for field in [self.elements, self.keyed] {
-                    descriptors.extend(self.slots.get(&(token, field)));
+                if let Some(key) = position {
+                    if let Some(&field) = self.fields.get(key) {
+                        descriptors.extend(self.slots.get(&(token, field)));
+                    }
+                    let getter = self
+                        .fields
+                        .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
+                    for &field in getter.into_iter().chain(self.accessors.get(&self.keyed)) {
+                        if let Some(&slot) = self.slots.get(&(token, field)) {
+                            descriptors.extend(self.getter_results(slot));
+                        }
+                    }
+                } else {
+                    descriptors.extend(self.slots.get(&(token, self.elements)));
+                    self.indexed_getter_results(token, true, &mut descriptors);
                 }
-                self.indexed_getter_results(token, true, &mut descriptors);
+                descriptors.extend(self.slots.get(&(token, self.keyed)));
                 for link in [self.copied, self.snapshot] {
                     maps.extend(self.slots.get(&(token, link)));
                 }
@@ -182,6 +196,17 @@ impl Solve<'_> {
                 {
                     results.extend(self.getter_results(slot));
                 }
+                // Reading the descriptor's get property can itself
+                // invoke an accessor. The returned function supplies
+                // the installed getter, whose result is the element.
+                if let Some(&get) = self.fields.get("exact:get")
+                    && let Some(&accessor) = self.accessors.get(&get)
+                    && let Some(&slot) = self.slots.get(&(token, accessor))
+                {
+                    for getter in self.getter_results(slot) {
+                        results.extend(self.getter_results(getter));
+                    }
+                }
                 // A computed key on the descriptor can be "value" too.
                 results.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 for field in [value, self.keyed] {
@@ -197,6 +222,27 @@ impl Solve<'_> {
             }
         }
         fields
+    }
+
+    /// Dynamic reads of known arrays can select both indexed and named
+    /// properties. Numeric data already travels through the element union.
+    pub(super) fn link_array_members(
+        &mut self,
+        array: usize,
+        dst: usize,
+        maps: &HashMap<Tok, Vec<usize>>,
+    ) {
+        let mut results = Vec::new();
+        let mut descriptors = Vec::new();
+        for token in self.sets[array].iter() {
+            results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+            results.extend(self.array_members.get(&token).into_iter().flatten());
+            descriptors.extend(maps.get(&token).into_iter().flatten());
+            for &slot in self.getter_slots.get(&token).into_iter().flatten() {
+                results.extend(self.getter_results(slot));
+            }
+        }
+        self.link_element_sources(dst, descriptors, results);
     }
 
     /// Link the source variables so bound callbacks keep their captured
@@ -238,9 +284,18 @@ impl Solve<'_> {
                 }
             }
         }
+        self.link_element_sources(dst, descriptors, results);
+    }
+
+    fn link_element_sources(
+        &mut self,
+        dst: usize,
+        descriptors: Vec<usize>,
+        mut results: Vec<usize>,
+    ) {
         let (file, values) = self.vars[dst].expect("element load");
         if !descriptors.is_empty() {
-            for (token, slot) in self.descriptor_values(descriptors, &mut results) {
+            for (token, slot) in self.descriptor_values(descriptors, None, &mut results) {
                 self.edge(slot, dst);
                 let field = Capture::Field(self.tokens[token as usize], "exact:value");
                 self.descriptions[file]

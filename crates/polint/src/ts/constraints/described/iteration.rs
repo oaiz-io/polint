@@ -76,17 +76,43 @@ impl Solve<'_> {
         }
     }
 
+    /// A named function, import or property can supply the method long
+    /// after lowering the assignment. Its receiver is the iterated object,
+    /// even when the method itself was inherited or copied.
+    fn iterator_receivers(&mut self, methods: &Methods, base: usize) {
+        for &method in &methods.iterators {
+            let functions = self.sets[method]
+                .iter()
+                .filter_map(|id| {
+                    let Token::Function(file, span) = self.tokens[id as usize] else {
+                        return None;
+                    };
+                    let this = self.index.get(&(file as usize, FlowVar::This(span)))?;
+                    Some((file as usize, span, *this))
+                })
+                .collect::<Vec<_>>();
+            for (file, span, this) in functions {
+                self.bind_receiver(file, span, this, base);
+            }
+        }
+    }
+
     fn yielded_fields(&self, methods: &Methods) -> BTreeSet<(Tok, usize, &'static str)> {
         let mut fields = BTreeSet::new();
         let mut next = methods.next.clone();
         for &method in &methods.iterators {
             for result in self.getter_results(method) {
                 for token in self.sets[result].iter() {
-                    // Only a generator's result object stores yields in
-                    // its element union. Returning an ordinary array from
-                    // an iterator method does not iterate that array.
-                    if let Token::Object(file, Obj::Site(span)) = self.tokens[token as usize]
-                        && self.functions.contains_key(&(file, span))
+                    // A generator or a modeled iterator carries its
+                    // yields in the element union. An ordinary array
+                    // returned by a method has no such next operation.
+                    let generator = matches!(self.tokens[token as usize],
+                        Token::Object(file, Obj::Site(span)) if self.functions.contains_key(&(file, span)));
+                    let iterator = self
+                        .fields
+                        .get("$iterator")
+                        .is_some_and(|&field| self.stored.contains(&(token, field)));
+                    if (generator || iterator)
                         && self.stored.contains(&(token, self.elements))
                         && let Some(&slot) = self.slots.get(&(token, self.elements))
                     {
@@ -181,6 +207,8 @@ impl Solve<'_> {
             if !self.iterator_replaced && !own.changed {
                 continue;
             }
+            self.iterator_receivers(&shared, base);
+            self.iterator_receivers(&own, base);
             self.edge(open, dst);
             let (file, values) = self.vars[dst].expect("iterator read");
             for (token, slot, name) in common.iter().copied().chain(self.yielded_fields(&own)) {
