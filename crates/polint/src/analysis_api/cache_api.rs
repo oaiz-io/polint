@@ -941,8 +941,7 @@ pub(crate) fn run_sharded_syntax_provider<'src, D: SyntaxShardDriver>(
         .map_or(
             crate::analysis_plan::SyntaxRestoreMask::ALL,
             crate::core::AnalysisDb::syntax_restore_mask,
-        )
-        .with_required_joins();
+        );
 
     if !cache.is_enabled() {
         cache_stats.record_disabled_bypass();

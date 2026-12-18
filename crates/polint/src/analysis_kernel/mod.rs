@@ -403,7 +403,7 @@ fn run_scheduled_providers<'a>(
         let deferred_by_provider = db.deferred_syntax_metadata_len() > deferred_before;
         if !disposable_shallow_check
             && output_digest.is_none()
-            && is_syntax_provider(provider_id)
+            && crate::analysis_plan::is_syntax_provider(provider_id)
             && deferred_by_provider
         {
             db.record_deferred_syntax_metadata();
@@ -895,7 +895,9 @@ impl AnalysisKernel {
         if !rule_check {
             enabled_providers.extend(providers_enabled_for_empty_plan());
         }
-        let shallow_enabled = enabled_providers.iter().all(|id| is_shallow_provider(id));
+        let shallow_enabled = enabled_providers
+            .iter()
+            .all(|id| crate::analysis_plan::is_shallow_provider(id));
         let syntax_level_rule_check = rule_check && shallow_enabled;
         let validate_fact_metadata =
             !skip_validation_for_test && validation::fact_metadata_validation_enabled();
@@ -903,9 +905,24 @@ impl AnalysisKernel {
             && !validate_fact_metadata
             && !input.cache.semantic_store_enabled();
         let syntax_restore_mask = if disposable_shallow_check {
-            input
+            let derived = input
                 .plan
-                .syntax_restore_mask(&active_demand, &enabled_providers)
+                .syntax_restore_mask(&active_demand, &enabled_providers);
+            let covered = input.plan.syntax_restore_mask_covers_active_rules(derived)
+                && Self::syntax_restore_mask_covers_enabled_providers(derived, &enabled_providers);
+            debug_assert!(
+                covered,
+                "derived SyntaxRestoreMask missed an active rule or enabled provider input"
+            );
+            if covered {
+                derived
+            } else {
+                tracing::warn!(
+                    target: "polint::kernel",
+                    "derived syntax restore mask missed an active demand; falling back to full restore"
+                );
+                crate::analysis_plan::SyntaxRestoreMask::ALL
+            }
         } else {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
@@ -919,8 +936,10 @@ impl AnalysisKernel {
             "analysis kernel pipeline gate"
         );
 
-        let share_syntax =
-            input.cache.is_enabled() && enabled_providers.iter().any(|id| is_syntax_provider(id));
+        let share_syntax = input.cache.is_enabled()
+            && enabled_providers
+                .iter()
+                .any(|id| crate::analysis_plan::is_syntax_provider(id));
         let load = || {
             crate::fs::load_analysis_files_scoped_with_deferred_metadata(
                 input.loaded,
@@ -1352,17 +1371,37 @@ impl AnalysisKernel {
         }
         providers
     }
-}
 
-fn is_syntax_provider(provider_id: &str) -> bool {
-    matches!(provider_id, "polint.go.syntax" | "polint.ts.syntax")
-}
-
-fn is_shallow_provider(provider_id: &str) -> bool {
-    matches!(
-        provider_id,
-        "polint.source" | "polint.go.syntax" | "polint.ts.syntax" | "polint.metrics"
-    )
+    fn syntax_restore_mask_covers_enabled_providers(
+        mask: crate::analysis_plan::SyntaxRestoreMask,
+        enabled_providers: &std::collections::BTreeSet<&'static str>,
+    ) -> bool {
+        for &provider_id in enabled_providers {
+            if !crate::analysis_plan::is_shallow_provider(provider_id) {
+                if !mask.is_all() {
+                    return false;
+                }
+                continue;
+            }
+            let manifest = Self::provider_manifest(provider_id);
+            for &input in manifest.inputs {
+                match input {
+                    "workspace_config" | "file_discovery" | "source_files" => {}
+                    syntax_input => {
+                        let Some(required) =
+                            provider::syntax_restore_mask_for_manifest_input(syntax_input)
+                        else {
+                            return mask.is_all();
+                        };
+                        if !mask.contains(required) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 fn typed_go_frontend_unloaded_diagnostic(rule_id: &str, capability: &str) -> Diagnostic {
@@ -6766,6 +6805,834 @@ function setup() {
                 assert_eq!(syntax_row_count(&broad_after_heal.db), full_rows);
             }
         }
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
+    #[test]
+    fn masked_syntax_restore_embedded_thin_snapshot_and_shared_cache_parity() {
+        use crate::analysis_api::{
+            AnalysisCache, Digest, FileCacheBatch, FileCacheKeyParts, FileCacheReadOutcome,
+            LayerCacheBatch, LayerCacheEntryDigests, LayerCacheKeyParts, LayerCachePrecision,
+            LayerCacheReadOutcome, LayerCacheWriteStatus,
+        };
+        use crate::analysis_plan::SyntaxRestoreMask;
+        use crate::cache::analysis_cache_adapter::{CacheAnalysisCache, SharedAnalysisCache};
+        use crate::core::{
+            Capabilities, Rule, RuleKind, RuleMeta, RuleOptions, RuleRuntimeViews,
+            run_rules_observed,
+        };
+        use crate::diagnostics::{Diagnostic, Severity, TextRange};
+        use crate::rule_manifest::FactViewRequirement;
+        use crate::sdk::facts::{
+            BranchObligations, ComplexityMetrics, FactView, FileMetrics, FunctionMetrics,
+            Functions, GoTests, GoTypeDecls, Imports, JsxAttributes, Packages, StringLiterals,
+            TsClasses, TsComponents,
+        };
+        use crate::snapshot_protocol::{
+            HostRuleEntry, SnapshotFactSelection, SnapshotHeader, write_snapshot_to_writer,
+        };
+
+        fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
+            serde_json::to_string(value).expect("serialize test value")
+        }
+
+        fn emit_summary(ctx: &mut crate::core::RuleCtx<'_>, label: &str, payload: String) {
+            ctx.report(
+                Diagnostic::info(
+                    ctx.rule_id(),
+                    "<workspace>",
+                    TextRange::point(1, 1),
+                    label.to_string(),
+                )
+                .with_evidence("payload", payload),
+            );
+        }
+
+        fn make_rule<F>(
+            id: &'static str,
+            capabilities: Capabilities,
+            views: &[(&'static str, &'static str)],
+            run: F,
+        ) -> (Rule, HostRuleEntry)
+        where
+            F: Fn(&AnalysisDb, &mut crate::core::RuleCtx<'_>) -> crate::rule_error::RuleResult
+                + Send
+                + Sync
+                + 'static,
+        {
+            let requirements: Vec<FactViewRequirement> = views
+                .iter()
+                .map(|&(view_type, capability)| {
+                    FactViewRequirement::generated(view_type, view_type, capability, "view")
+                })
+                .collect();
+            let meta = RuleMeta {
+                id: id.to_string(),
+                description: id.to_string(),
+                severity: Severity::Info,
+                kind: RuleKind::Check,
+            };
+            let entry = HostRuleEntry::Rule {
+                meta: meta.clone(),
+                capabilities,
+                fact_views: requirements.clone(),
+            };
+            let rule = Rule::from_parts_with_fact_views(
+                move || meta.clone(),
+                move || capabilities,
+                requirements,
+                run,
+            );
+            (rule, entry)
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("go_pkg")).expect("go dir");
+        std::fs::create_dir_all(repo.join("web")).expect("ts dir");
+        std::fs::write(
+            repo.join(".polint.toml"),
+            "[workspace]\ninclude = [\"**/*.go\", \"**/*.ts\", \"**/*.tsx\"]\nexclude = []\n",
+        )
+        .expect("write config");
+
+        for idx in 0..48 {
+            std::fs::write(
+                repo.join(format!("go_pkg/file_{idx:03}.go")),
+                format!(
+                    "package gopkg\n\nimport \"fmt\"\n\ntype Widget{idx} struct {{ Name string }}\n\nfunc Run{idx}(n int) error {{\n\tif n > 0 {{ fmt.Println(\"go-{idx}\") }}\n\treturn nil\n}}\n"
+                ),
+            )
+            .expect("write go file");
+            std::fs::write(
+                repo.join(format!("web/comp_{idx:03}.tsx")),
+                format!(
+                    "import {{ dep }} from './dep-{idx}';\nexport class Box{idx} {{}}\nexport function Card{idx}() {{ return <div data-id=\"ts-{idx}\">{{dep}}</div>; }}\nexport function helper{idx}(n: number) {{ return n > 0 ? \"hi-{idx}\" : \"lo-{idx}\"; }}\n"
+                ),
+            )
+            .expect("write tsx file");
+        }
+        std::fs::write(
+            repo.join("go_pkg/file_000_test.go"),
+            "package gopkg\n\nimport \"testing\"\n\nfunc TestRun000(t *testing.T) {\n\tt.Run(\"case\", func(t *testing.T) { if Run000(1) != nil { t.Fatal(\"err\") } })\n}\n",
+        )
+        .expect("write go test file");
+        std::fs::write(
+            repo.join("go_pkg/broken.go"),
+            "package gopkg\nfunc broken( {\n",
+        )
+        .expect("write broken go");
+        std::fs::write(repo.join("web/broken.ts"), "export function broken( {\n")
+            .expect("write broken ts");
+
+        let loaded = load_config(&repo).expect("load config");
+        let empty_options = std::collections::BTreeMap::<String, RuleOptions>::new();
+
+        let (rule_packages, entry_packages) = make_rule(
+            "masked/packages",
+            Capabilities::new().syntax(),
+            &[("Packages", "syntax")],
+            |db, ctx| {
+                let view = Packages::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "packages", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_functions, entry_functions) = make_rule(
+            "masked/functions",
+            Capabilities::new().syntax(),
+            &[("Functions", "syntax")],
+            |db, ctx| {
+                let view = Functions::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "functions", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_imports, entry_imports) = make_rule(
+            "masked/imports",
+            Capabilities::new().imports(),
+            &[("Imports", "imports")],
+            |db, ctx| {
+                let view = Imports::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "imports", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_branches, entry_branches) = make_rule(
+            "masked/branches",
+            Capabilities::new().branch_obligations(),
+            &[("BranchObligations", "branch_obligations")],
+            |db, ctx| {
+                let view = BranchObligations::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "branches", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_tests, entry_tests) = make_rule(
+            "masked/go-tests",
+            Capabilities::new().go_tests(),
+            &[("GoTests", "go_tests")],
+            |db, ctx| {
+                let view = GoTests::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "tests", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_go_types, entry_go_types) = make_rule(
+            "masked/go-types",
+            Capabilities::new().syntax(),
+            &[("GoTypeDecls", "syntax")],
+            |db, ctx| {
+                let view = GoTypeDecls::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "go_types", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_ts_components, entry_ts_components) = make_rule(
+            "masked/ts-components",
+            Capabilities::new().ts_components(),
+            &[("TsComponents", "ts_components")],
+            |db, ctx| {
+                let view = TsComponents::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "ts_components", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_ts_classes, entry_ts_classes) = make_rule(
+            "masked/ts-classes",
+            Capabilities::new().ts_classes(),
+            &[("TsClasses", "ts_classes")],
+            |db, ctx| {
+                let view = TsClasses::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "ts_classes", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_literals, entry_literals) = make_rule(
+            "masked/literals",
+            Capabilities::new().string_literals(),
+            &[("StringLiterals", "string_literals")],
+            |db, ctx| {
+                let view = StringLiterals::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "literals", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_jsx, entry_jsx) = make_rule(
+            "masked/jsx",
+            Capabilities::new().jsx_attributes(),
+            &[("JsxAttributes", "jsx_attributes")],
+            |db, ctx| {
+                let view = JsxAttributes::build(db);
+                let first: Vec<_> = view.iter().cloned().collect();
+                let second: Vec<_> = view.iter().cloned().collect();
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "jsx", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_metrics, entry_metrics) = make_rule(
+            "masked/metrics",
+            Capabilities::new()
+                .file_metrics()
+                .function_metrics()
+                .complexity_metrics(),
+            &[
+                ("FileMetrics", "file_metrics"),
+                ("FunctionMetrics", "function_metrics"),
+                ("ComplexityMetrics", "complexity_metrics"),
+            ],
+            |db, ctx| {
+                let fm = FileMetrics::build(db);
+                let fnm = FunctionMetrics::build(db);
+                let cm = ComplexityMetrics::build(db);
+                let first = (
+                    fm.iter().cloned().collect::<Vec<_>>(),
+                    fnm.iter().cloned().collect::<Vec<_>>(),
+                    cm.iter().cloned().collect::<Vec<_>>(),
+                );
+                let second = (
+                    fm.iter().cloned().collect::<Vec<_>>(),
+                    fnm.iter().cloned().collect::<Vec<_>>(),
+                    cm.iter().cloned().collect::<Vec<_>>(),
+                );
+                assert_eq!(json(&first), json(&second));
+                emit_summary(ctx, "metrics", json(&first));
+                Ok(())
+            },
+        );
+        let (rule_broad, entry_broad) = make_rule(
+            "masked/broad",
+            Capabilities::new()
+                .syntax()
+                .imports()
+                .branch_obligations()
+                .go_tests()
+                .ts_components()
+                .ts_classes()
+                .string_literals()
+                .jsx_attributes()
+                .file_metrics()
+                .function_metrics()
+                .complexity_metrics(),
+            &[
+                ("Packages", "syntax"),
+                ("Functions", "syntax"),
+                ("Imports", "imports"),
+                ("BranchObligations", "branch_obligations"),
+                ("GoTests", "go_tests"),
+                ("GoTypeDecls", "syntax"),
+                ("TsComponents", "ts_components"),
+                ("TsClasses", "ts_classes"),
+                ("StringLiterals", "string_literals"),
+                ("JsxAttributes", "jsx_attributes"),
+                ("FileMetrics", "file_metrics"),
+                ("FunctionMetrics", "function_metrics"),
+                ("ComplexityMetrics", "complexity_metrics"),
+            ],
+            |db, ctx| {
+                emit_summary(
+                    ctx,
+                    "broad",
+                    json(&(
+                        Packages::build(db).iter().count(),
+                        Functions::build(db).iter().count(),
+                        Imports::build(db).iter().count(),
+                        BranchObligations::build(db).iter().count(),
+                        GoTests::build(db).iter().count(),
+                        GoTypeDecls::build(db).iter().count(),
+                        TsComponents::build(db).iter().count(),
+                        TsClasses::build(db).iter().count(),
+                        StringLiterals::build(db).iter().count(),
+                        JsxAttributes::build(db).iter().count(),
+                        FileMetrics::build(db).iter().count(),
+                        FunctionMetrics::build(db).iter().count(),
+                        ComplexityMetrics::build(db).iter().count(),
+                    )),
+                );
+                Ok(())
+            },
+        );
+
+        let encode_thin_snapshot =
+            |output: &KernelOutput, entry: &HostRuleEntry, rule_id: &str| -> Vec<u8> {
+                let exact_enabled = std::collections::BTreeSet::from([rule_id.to_string()]);
+                let entries = std::slice::from_ref(entry);
+                let selection = SnapshotFactSelection::from_host_rules(
+                    entries,
+                    &exact_enabled,
+                    &output.runtime_blocked_rules,
+                );
+                let header = SnapshotHeader {
+                    jobs_threads: 1,
+                    parallel: false,
+                    kind: RuleKind::Check,
+                    exact_enabled,
+                    options: std::collections::BTreeMap::new(),
+                    capability_support: output.capability_support.clone(),
+                    completeness: output.completeness.clone(),
+                    runtime_blocked_rules: output.runtime_blocked_rules.clone(),
+                    unavailable_capabilities: output.db.unavailable_capabilities().clone(),
+                    timings_nanos: None,
+                    go_semantic_route_budget_steps: None,
+                    has_source_text: selection.source_text,
+                };
+                let mut bytes = Vec::new();
+                write_snapshot_to_writer(&mut bytes, &header, &output.db, selection)
+                    .expect("encode thin snapshot");
+                bytes
+            };
+
+        let run_embedded = |output: &KernelOutput, rule: &Rule, rule_id: &str| -> Vec<Diagnostic> {
+            let exact_enabled = std::collections::BTreeSet::from([rule_id.to_string()]);
+            let runtime = RuleRuntimeViews::new(
+                &output.capability_support,
+                &output.completeness,
+                &output.runtime_blocked_rules,
+            );
+            let mut all_diags = output.diagnostics.clone();
+            all_diags.extend(
+                run_rules_observed(
+                    &output.db,
+                    std::slice::from_ref(rule),
+                    &empty_options,
+                    Some(&exact_enabled),
+                    false,
+                    &runtime,
+                    None,
+                )
+                .diagnostics,
+            );
+            all_diags
+        };
+
+        // Sequence A (local layer cache): Narrow cold (masked) -> Broad warm (full hit).
+        let local_narrow_first = Cache::new(temp.path().join("local-narrow-first"), true);
+        let imports_plan =
+            AnalysisPlan::from_rules(std::slice::from_ref(&rule_imports), None, &empty_options);
+        let narrow_cold =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &local_narrow_first,
+                config_digest: "cfg",
+                rule_digest: "rules",
+                plan: &imports_plan,
+                parallel: true,
+            })
+            .expect("narrow cold masked run");
+        assert_eq!(
+            narrow_cold.db.syntax_restore_mask(),
+            SyntaxRestoreMask::IMPORTS
+        );
+        assert!(!narrow_cold.db.imports().is_empty());
+        assert!(narrow_cold.db.packages().is_empty());
+        assert!(narrow_cold.db.functions().is_empty());
+        assert!(narrow_cold.db.branches().is_empty());
+        assert!(narrow_cold.db.tests().is_empty());
+        assert!(narrow_cold.db.ts_components().is_empty());
+        assert!(narrow_cold.db.ts_classes().is_empty());
+        assert!(narrow_cold.db.string_literals().is_empty());
+        assert!(narrow_cold.db.jsx_attributes().is_empty());
+        assert!(narrow_cold.db.go_types().is_empty());
+
+        let broad_plan =
+            AnalysisPlan::from_rules(std::slice::from_ref(&rule_broad), None, &empty_options);
+        let broad_after_narrow =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &local_narrow_first,
+                config_digest: "cfg",
+                rule_digest: "rules",
+                plan: &broad_plan,
+                parallel: true,
+            })
+            .expect("broad warm run after narrow cold");
+        let go_hits = broad_after_narrow
+            .run_report
+            .provider_telemetry
+            .iter()
+            .find(|t| t.provider_id == "polint.go.syntax")
+            .unwrap()
+            .cache_stats
+            .hits;
+        let ts_hits = broad_after_narrow
+            .run_report
+            .provider_telemetry
+            .iter()
+            .find(|t| t.provider_id == "polint.ts.syntax")
+            .unwrap()
+            .cache_stats
+            .hits;
+        assert!(
+            go_hits > 0 && ts_hits > 0,
+            "broad run must hit shards cached by narrow cold run"
+        );
+
+        // Sequence B (local layer cache): Broad cold -> Narrow warm across every narrow view,
+        // verifying:
+        //   1. Excluded stores actually have 0 rows (genuinely masked) while requested stores are non-empty.
+        //   2. Real embedded rule execution matches unmasked full restore byte-for-byte.
+        //   3. Real thin-SDK PLSN snapshot bytes match unmasked full restore byte-for-byte.
+        //   4. Active-rule coverage check passes for derived masks and rejects missing required/join bits.
+        let local_broad_first = Cache::new(temp.path().join("local-broad-first"), true);
+        let full_ref_cache = Cache::new(temp.path().join("local-full-ref"), true);
+        let broad_cold =
+            AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                loaded: &loaded,
+                cache: &local_broad_first,
+                config_digest: "cfg",
+                rule_digest: "rules",
+                plan: &broad_plan,
+                parallel: true,
+            })
+            .expect("broad cold run");
+        assert_eq!(
+            json(&run_embedded(
+                &broad_after_narrow,
+                &rule_broad,
+                "masked/broad"
+            )),
+            json(&run_embedded(&broad_cold, &rule_broad, "masked/broad")),
+        );
+        assert_eq!(
+            encode_thin_snapshot(&broad_after_narrow, &entry_broad, "masked/broad"),
+            encode_thin_snapshot(&broad_cold, &entry_broad, "masked/broad"),
+        );
+
+        let narrow_cases: Vec<(&str, &Rule, &HostRuleEntry, SyntaxRestoreMask)> = vec![
+            (
+                "masked/packages",
+                &rule_packages,
+                &entry_packages,
+                SyntaxRestoreMask::PACKAGES,
+            ),
+            (
+                "masked/functions",
+                &rule_functions,
+                &entry_functions,
+                SyntaxRestoreMask::FUNCTIONS,
+            ),
+            (
+                "masked/imports",
+                &rule_imports,
+                &entry_imports,
+                SyntaxRestoreMask::IMPORTS,
+            ),
+            (
+                "masked/branches",
+                &rule_branches,
+                &entry_branches,
+                SyntaxRestoreMask::BRANCHES.with_required_joins(),
+            ),
+            (
+                "masked/go-tests",
+                &rule_tests,
+                &entry_tests,
+                SyntaxRestoreMask::TESTS.with_required_joins(),
+            ),
+            (
+                "masked/go-types",
+                &rule_go_types,
+                &entry_go_types,
+                SyntaxRestoreMask::GO_TYPES,
+            ),
+            (
+                "masked/ts-components",
+                &rule_ts_components,
+                &entry_ts_components,
+                SyntaxRestoreMask::TS_COMPONENTS.with_required_joins(),
+            ),
+            (
+                "masked/ts-classes",
+                &rule_ts_classes,
+                &entry_ts_classes,
+                SyntaxRestoreMask::TS_CLASSES,
+            ),
+            (
+                "masked/literals",
+                &rule_literals,
+                &entry_literals,
+                SyntaxRestoreMask::STRING_LITERALS,
+            ),
+            (
+                "masked/jsx",
+                &rule_jsx,
+                &entry_jsx,
+                SyntaxRestoreMask::JSX_ATTRIBUTES,
+            ),
+            (
+                "masked/metrics",
+                &rule_metrics,
+                &entry_metrics,
+                SyntaxRestoreMask::FUNCTIONS,
+            ),
+        ];
+
+        for (rule_id, rule, entry, expected_mask) in &narrow_cases {
+            let plan = AnalysisPlan::from_rules(std::slice::from_ref(rule), None, &empty_options);
+            assert!(plan.syntax_restore_mask_covers_active_rules(*expected_mask));
+            assert!(
+                !plan.syntax_restore_mask_covers_active_rules(SyntaxRestoreMask::EMPTY),
+                "{rule_id}: empty mask must fail active-rule coverage check"
+            );
+
+            // Genuinely masked warm run (skip_validation_for_test = true).
+            let masked =
+                AnalysisKernel::run_for_rule_check_without_validation_for_test(KernelInput {
+                    loaded: &loaded,
+                    cache: &local_broad_first,
+                    config_digest: "cfg",
+                    rule_digest: "rules",
+                    plan: &plan,
+                    parallel: true,
+                })
+                .expect("masked narrow run");
+            assert_eq!(masked.db.syntax_restore_mask(), *expected_mask);
+            assert!(!masked.db.syntax_restore_mask().is_all());
+
+            // Assert exact store emptiness/population matches expected_mask.
+            assert_eq!(!masked.db.packages().is_empty(), expected_mask.packages());
+            assert_eq!(!masked.db.functions().is_empty(), expected_mask.functions());
+            assert_eq!(!masked.db.imports().is_empty(), expected_mask.imports());
+            assert_eq!(!masked.db.branches().is_empty(), expected_mask.branches());
+            assert_eq!(!masked.db.tests().is_empty(), expected_mask.tests());
+            assert_eq!(
+                !masked.db.ts_components().is_empty(),
+                expected_mask.ts_components()
+            );
+            assert_eq!(
+                !masked.db.ts_classes().is_empty(),
+                expected_mask.ts_classes()
+            );
+            assert_eq!(
+                !masked.db.string_literals().is_empty(),
+                expected_mask.string_literals()
+            );
+            assert_eq!(
+                !masked.db.jsx_attributes().is_empty(),
+                expected_mask.jsx_attributes()
+            );
+            assert_eq!(!masked.db.go_types().is_empty(), expected_mask.go_types());
+
+            // Full unmasked reference run (run_for_rule_check runs with validation -> ALL).
+            let full = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &loaded,
+                cache: &full_ref_cache,
+                config_digest: "cfg",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: true,
+            })
+            .expect("full reference run");
+            assert_eq!(full.db.syntax_restore_mask(), SyntaxRestoreMask::ALL);
+
+            // 1. Embedded host rule execution parity (including parser diagnostics, IDs, joins).
+            let masked_embedded = run_embedded(&masked, rule, rule_id);
+            let full_embedded = run_embedded(&full, rule, rule_id);
+            assert_eq!(
+                json(&masked_embedded),
+                json(&full_embedded),
+                "{rule_id}: masked embedded rule diagnostics must match full restore"
+            );
+
+            // 2. Thin host PLSN wire snapshot byte-for-byte parity.
+            let masked_snapshot = encode_thin_snapshot(&masked, entry, rule_id);
+            let full_snapshot = encode_thin_snapshot(&full, entry, rule_id);
+            assert_eq!(
+                masked_snapshot, full_snapshot,
+                "{rule_id}: masked thin-SDK PLSN snapshot bytes must match full restore"
+            );
+        }
+
+        // Verify join-bit omission is rejected by the active-rule coverage check.
+        for (rule, raw_unjoined_bit) in [
+            (&rule_tests, SyntaxRestoreMask::TESTS),
+            (&rule_branches, SyntaxRestoreMask::BRANCHES),
+            (&rule_ts_components, SyntaxRestoreMask::TS_COMPONENTS),
+        ] {
+            let plan = AnalysisPlan::from_rules(std::slice::from_ref(rule), None, &empty_options);
+            assert!(!plan.syntax_restore_mask_covers_active_rules(raw_unjoined_bit));
+        }
+
+        // Part B: Shared syntax cache mode (`shares_syntax() == true`) through real Go and TS
+        // sharded syntax drivers backed by real on-disk layer+file cache (CI-safe on all OSes).
+        struct SharedSyntaxModeLayerBatch<'a> {
+            inner: Box<dyn LayerCacheBatch + 'a>,
+            cache: &'a CacheAnalysisCache,
+        }
+
+        impl LayerCacheBatch for SharedSyntaxModeLayerBatch<'_> {
+            fn read_layer_json(
+                &self,
+                key: &LayerCacheKeyParts,
+                validate: &mut dyn FnMut(&[u8], LayerCacheEntryDigests<'_>) -> bool,
+            ) -> LayerCacheReadOutcome {
+                self.inner.read_layer_json(key, validate)
+            }
+
+            fn write_layer_json(
+                &self,
+                key: &LayerCacheKeyParts,
+                output_digest: &Digest,
+                _payload_digest: &Digest,
+                precision: LayerCachePrecision,
+                validation: &str,
+                payload_json: &[u8],
+            ) -> Result<LayerCacheWriteStatus, String> {
+                if precision != LayerCachePrecision::Syntax || validation != "native_trusted" {
+                    return Ok(LayerCacheWriteStatus::BypassedDisabled);
+                }
+                let checksum = self.cache.payload_digest_for_json_bytes(payload_json)?;
+                self.inner.write_layer_json(
+                    key,
+                    output_digest,
+                    &checksum,
+                    precision,
+                    validation,
+                    payload_json,
+                )
+            }
+        }
+
+        struct SharedSyntaxModeCache {
+            inner: SharedAnalysisCache,
+        }
+
+        impl AnalysisCache for SharedSyntaxModeCache {
+            fn is_enabled(&self) -> bool {
+                self.inner.is_enabled()
+            }
+
+            fn shares_syntax(&self) -> bool {
+                true
+            }
+
+            fn read_file_json(&self, key: &FileCacheKeyParts) -> FileCacheReadOutcome {
+                self.inner.read_file_json(key)
+            }
+
+            fn write_file_json(
+                &self,
+                key: &FileCacheKeyParts,
+                payload_json: &[u8],
+            ) -> Result<(), String> {
+                self.inner.write_file_json(key, payload_json)
+            }
+
+            fn open_file_cache_batch(&self) -> Box<dyn FileCacheBatch + '_> {
+                self.inner.open_file_cache_batch()
+            }
+
+            fn open_layer_cache_batch(&self) -> Box<dyn LayerCacheBatch + '_> {
+                Box::new(SharedSyntaxModeLayerBatch {
+                    inner: self.inner.open_layer_cache_batch(),
+                    cache: self.inner.as_ref(),
+                })
+            }
+
+            fn payload_digest_for_json_bytes(&self, payload_json: &[u8]) -> Result<Digest, String> {
+                self.inner.payload_digest_for_json_bytes(payload_json)
+            }
+        }
+
+        let shared_mode_cache = SharedSyntaxModeCache {
+            inner: CacheAnalysisCache::local_only(Cache::new(
+                temp.path().join("shared-mode-disk-cache"),
+                true,
+            )),
+        };
+        assert!(shared_mode_cache.shares_syntax());
+
+        let load_fresh_db = || {
+            let mut db = crate::fs::load_analysis_files(&loaded).expect("load source files");
+            db.defer_syntax_fact_metadata();
+            db
+        };
+
+        let run_both_frontends = |mask: SyntaxRestoreMask| {
+            let mut db = load_fresh_db();
+            db.set_syntax_restore_mask(mask);
+            let go_files: Vec<_> = db
+                .files()
+                .iter()
+                .filter(|f| f.language == crate::core::Language::Go)
+                .cloned()
+                .collect();
+            let go_refs: Vec<&_> = go_files.iter().collect();
+            let ts_files: Vec<_> = db
+                .files()
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        f.language,
+                        crate::core::Language::TypeScript
+                            | crate::core::Language::Tsx
+                            | crate::core::Language::JavaScript
+                            | crate::core::Language::Jsx
+                    )
+                })
+                .cloned()
+                .collect();
+            let ts_refs: Vec<&_> = ts_files.iter().collect();
+            let go_res = crate::go::analyze_files_with_plan_options_and_cache_stats(
+                &mut db,
+                &go_refs,
+                &shared_mode_cache,
+                "cfg",
+                "rules",
+                "plan",
+                true,
+            );
+            let ts_res = crate::ts::analyze_files_with_plan_options_and_cache_stats(
+                &mut db,
+                &ts_refs,
+                &shared_mode_cache,
+                "cfg",
+                "rules",
+                "plan",
+                true,
+            );
+            (db, go_res, ts_res)
+        };
+
+        // Shared-mode narrow cold (IMPORTS) writes complete portable shards -> broad warm hits 100%.
+        let (shared_narrow_cold, go_cold, ts_cold) = run_both_frontends(SyntaxRestoreMask::IMPORTS);
+        assert_eq!(go_cold.cache_stats.hits, 0);
+        assert!(go_cold.cache_stats.writes > 0);
+        assert_eq!(ts_cold.cache_stats.hits, 0);
+        assert!(ts_cold.cache_stats.writes > 0);
+        assert!(!shared_narrow_cold.imports().is_empty());
+        assert!(shared_narrow_cold.functions().is_empty());
+        assert!(shared_narrow_cold.string_literals().is_empty());
+
+        let (shared_broad_warm, go_broad, ts_broad) = run_both_frontends(SyntaxRestoreMask::ALL);
+        assert!(go_broad.cache_stats.hits > 0 && go_broad.cache_stats.misses == 0);
+        assert!(ts_broad.cache_stats.hits > 0 && ts_broad.cache_stats.misses == 0);
+        assert_eq!(go_broad.output_digest, go_cold.output_digest);
+        assert_eq!(ts_broad.output_digest, ts_cold.output_digest);
+        assert_eq!(
+            json(shared_broad_warm.imports()),
+            json(shared_narrow_cold.imports())
+        );
+        assert_eq!(
+            json(&go_broad.diagnostics),
+            json(&go_cold.diagnostics),
+            "shared-mode Go parser diagnostics must match between narrow cold and broad warm"
+        );
+        assert_eq!(
+            json(&ts_broad.diagnostics),
+            json(&ts_cold.diagnostics),
+            "shared-mode TS parser diagnostics must match between narrow cold and broad warm"
+        );
+
+        // Shared-mode broad-warm -> disjoint narrow warm (TS_COMPONENTS | TESTS) hits 100% and preserves joins.
+        let (shared_disjoint_warm, go_disjoint, ts_disjoint) =
+            run_both_frontends(SyntaxRestoreMask::TESTS.union(SyntaxRestoreMask::TS_COMPONENTS));
+        assert!(go_disjoint.cache_stats.hits > 0 && go_disjoint.cache_stats.misses == 0);
+        assert!(ts_disjoint.cache_stats.hits > 0 && ts_disjoint.cache_stats.misses == 0);
+        assert_eq!(go_disjoint.output_digest, go_broad.output_digest);
+        assert_eq!(ts_disjoint.output_digest, ts_broad.output_digest);
+        assert!(shared_disjoint_warm.imports().is_empty());
+        assert!(shared_disjoint_warm.string_literals().is_empty());
+        assert_eq!(
+            json(shared_disjoint_warm.tests()),
+            json(shared_broad_warm.tests())
+        );
+        assert_eq!(
+            json(shared_disjoint_warm.ts_components()),
+            json(shared_broad_warm.ts_components())
+        );
+        assert_eq!(
+            json(shared_disjoint_warm.functions()),
+            json(shared_broad_warm.functions())
+        );
     }
 
     #[cfg(not(feature = "lang-go"))]

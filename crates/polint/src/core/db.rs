@@ -4394,17 +4394,13 @@ impl AnalysisDb {
         self.syntax_restore_mask = mask.with_required_joins();
     }
 
+    /// Restores all syntax facts from `facts` into this database.
+    ///
+    /// Direct calls always restore the complete payload regardless of any
+    /// stored syntax restore mask; masked batch projection enters explicitly
+    /// through the crate-internal batch restore path.
     pub fn restore_file_facts(&mut self, file: FileId, facts: CachedFileFacts) {
-        self.restore_file_facts_with_mask(file, facts, self.syntax_restore_mask);
-    }
-
-    pub(crate) fn restore_file_facts_with_mask(
-        &mut self,
-        file: FileId,
-        facts: CachedFileFacts,
-        mask: SyntaxRestoreMask,
-    ) {
-        self.restore_syntax_facts_batch_inner(vec![(file, facts)], mask, false);
+        self.restore_syntax_facts_batch_inner(vec![(file, facts)], SyntaxRestoreMask::ALL, false);
     }
 
     /// Restores a canonical-order batch of syntax facts into this database,
@@ -4469,6 +4465,376 @@ impl AnalysisDb {
             }
         }
 
+        trait SyntaxRestoreWriter {
+            fn begin_file(&mut self, _file: FileId) {}
+            fn push_package(&mut self, fact: PackageFact);
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId;
+            fn push_import(&mut self, fact: ImportFact);
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId;
+            fn push_test(&mut self, fact: TestFact);
+            fn push_coverage(&mut self, fact: CoverageFact);
+            fn push_ts_component(&mut self, fact: TsComponentFact);
+            fn push_ts_class(&mut self, fact: TsClassFact);
+            fn push_string_literal(&mut self, fact: StringLiteralFact);
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact);
+            fn push_go_type(&mut self, fact: GoTypeDeclFact);
+        }
+
+        struct DeferredSyntaxRestoreWriter<'a> {
+            go_store: &'a mut GoSyntaxStore,
+            ts_store: &'a mut TsSyntaxStore,
+            metrics_store: &'a mut MetricsStore,
+            deferred: &'a mut Vec<FactRef>,
+        }
+
+        impl SyntaxRestoreWriter for DeferredSyntaxRestoreWriter<'_> {
+            fn push_package(&mut self, fact: PackageFact) {
+                let id = self.go_store.push_package(fact);
+                self.deferred.push(FactRef::new(FactFamily::Package, id.0));
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                let id = self.go_store.push_function(fact);
+                self.deferred.push(FactRef::new(FactFamily::Function, id.0));
+                id
+            }
+
+            fn push_import(&mut self, fact: ImportFact) {
+                let id = self.go_store.push_import(fact);
+                self.deferred.push(FactRef::new(FactFamily::Import, id.0));
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                let id = self.go_store.push_branch(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::BranchObligation, id.0));
+                id
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                let run_id = self.go_store.push_test(fact);
+                self.deferred.push(FactRef::new(FactFamily::Test, run_id));
+            }
+
+            fn push_coverage(&mut self, fact: CoverageFact) {
+                let run_id = self.metrics_store.push_coverage(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::Coverage, run_id));
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                let run_id = self.ts_store.push_ts_component(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::TsComponent, run_id));
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                let run_id = self.ts_store.push_ts_class(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::TsClass, run_id));
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                let run_id = self.ts_store.push_string_literal(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::StringLiteral, run_id));
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                let run_id = self.ts_store.push_jsx_attribute(fact);
+                self.deferred
+                    .push(FactRef::new(FactFamily::JsxAttribute, run_id));
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.go_store.push_go_type(fact);
+            }
+        }
+
+        struct EagerHoistedSyntaxRestoreWriter<'a> {
+            go_store: &'a mut GoSyntaxStore,
+            ts_store: &'a mut TsSyntaxStore,
+            interner: &'a StableKeyInterner,
+            files: &'a [SourceFile],
+            fact_meta: &'a mut FactMetaStore,
+            current_path: &'a str,
+        }
+
+        impl EagerHoistedSyntaxRestoreWriter<'_> {
+            fn record_meta(&mut self, family: FactFamily, run_id: u64, metadata: FactMeta) {
+                let reference = FactRef::new(family, run_id);
+                let _insert = self.fact_meta.insert(reference, metadata);
+                debug_assert!(self.fact_meta.get(reference).is_some());
+            }
+        }
+
+        impl SyntaxRestoreWriter for EagerHoistedSyntaxRestoreWriter<'_> {
+            fn begin_file(&mut self, file: FileId) {
+                self.current_path = self
+                    .files
+                    .get(file.0 as usize)
+                    .map(|source| source.relative_path.as_str())
+                    .unwrap_or("<unknown>");
+            }
+
+            fn push_package(&mut self, fact: PackageFact) {
+                let metadata = package_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_package(fact);
+                self.record_meta(FactFamily::Package, id.0, metadata);
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                let metadata = function_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_function(fact);
+                self.record_meta(FactFamily::Function, id.0, metadata);
+                id
+            }
+
+            fn push_import(&mut self, fact: ImportFact) {
+                let metadata = import_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_import(fact);
+                self.record_meta(FactFamily::Import, id.0, metadata);
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                let metadata = branch_metadata_for_path(self.interner, self.current_path, &fact);
+                let id = self.go_store.push_branch(fact);
+                self.record_meta(FactFamily::BranchObligation, id.0, metadata);
+                id
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                let metadata = test_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.go_store.push_test(fact);
+                self.record_meta(FactFamily::Test, run_id, metadata);
+            }
+
+            fn push_coverage(&mut self, _fact: CoverageFact) {
+                unreachable!("hoisted eager writer is only used when coverage rows are absent");
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                let metadata =
+                    ts_component_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_ts_component(fact);
+                self.record_meta(FactFamily::TsComponent, run_id, metadata);
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                let metadata = ts_class_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_ts_class(fact);
+                self.record_meta(FactFamily::TsClass, run_id, metadata);
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                let metadata =
+                    string_literal_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_string_literal(fact);
+                self.record_meta(FactFamily::StringLiteral, run_id, metadata);
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                let metadata =
+                    jsx_attribute_metadata_for_path(self.interner, self.current_path, &fact);
+                let run_id = self.ts_store.push_jsx_attribute(fact);
+                self.record_meta(FactFamily::JsxAttribute, run_id, metadata);
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.go_store.push_go_type(fact);
+            }
+        }
+
+        struct EagerDbSyntaxRestoreWriter<'a> {
+            db: &'a mut AnalysisDb,
+        }
+
+        impl SyntaxRestoreWriter for EagerDbSyntaxRestoreWriter<'_> {
+            fn push_package(&mut self, fact: PackageFact) {
+                self.db.push_package(fact);
+            }
+
+            fn push_function(&mut self, fact: FunctionFact) -> FunctionId {
+                self.db.push_function(fact)
+            }
+
+            fn push_import(&mut self, fact: ImportFact) {
+                self.db.push_import(fact);
+            }
+
+            fn push_branch(&mut self, fact: BranchObligation) -> BranchId {
+                self.db.push_branch(fact)
+            }
+
+            fn push_test(&mut self, fact: TestFact) {
+                self.db.push_test(fact);
+            }
+
+            fn push_coverage(&mut self, fact: CoverageFact) {
+                self.db.push_coverage(fact);
+            }
+
+            fn push_ts_component(&mut self, fact: TsComponentFact) {
+                self.db.push_ts_component(fact);
+            }
+
+            fn push_ts_class(&mut self, fact: TsClassFact) {
+                self.db.push_ts_class(fact);
+            }
+
+            fn push_string_literal(&mut self, fact: StringLiteralFact) {
+                self.db.push_string_literal(fact);
+            }
+
+            fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
+                self.db.push_jsx_attribute(fact);
+            }
+
+            fn push_go_type(&mut self, fact: GoTypeDeclFact) {
+                self.db.push_go_type(fact);
+            }
+        }
+
+        fn restore_batch_with_writer<W: SyntaxRestoreWriter>(
+            writer: &mut W,
+            batch: Vec<(FileId, CachedFileFacts)>,
+            mask: SyntaxRestoreMask,
+        ) {
+            for (file, facts) in batch {
+                let CachedFileFacts {
+                    packages,
+                    functions,
+                    imports,
+                    branches,
+                    tests,
+                    coverage,
+                    ts_components,
+                    ts_classes,
+                    string_literals,
+                    jsx_attributes,
+                    go_types,
+                } = facts;
+                writer.begin_file(file);
+
+                let needs_function_ids = mask.functions()
+                    && ((mask.branches() && !branches.is_empty())
+                        || (mask.tests() && !tests.is_empty())
+                        || (mask.ts_components() && !ts_components.is_empty()));
+                let mut function_ids = if needs_function_ids {
+                    FunctionIdRemap::Contiguous { base: 0, len: 0 }
+                } else {
+                    FunctionIdRemap::Unused
+                };
+                let mut branch_ids = (mask.coverage() && !coverage.is_empty()).then(BTreeMap::new);
+
+                if mask.packages() {
+                    for mut package in packages {
+                        package.file = file;
+                        package.span.file = file;
+                        writer.push_package(package);
+                    }
+                }
+
+                if mask.functions() {
+                    for mut function in functions {
+                        let cached_id = function.id;
+                        function.file = file;
+                        function.span.file = file;
+                        let restored_id = writer.push_function(function);
+                        function_ids.insert(cached_id, restored_id);
+                    }
+                }
+
+                if mask.imports() {
+                    for mut import in imports {
+                        import.file = file;
+                        import.span.file = file;
+                        writer.push_import(import);
+                    }
+                }
+
+                if mask.branches() {
+                    for mut branch in branches {
+                        let cached_id = branch.id;
+                        branch.file = file;
+                        branch.function = branch
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        branch.decision_span.file = file;
+                        let restored_id = writer.push_branch(branch);
+                        if let Some(table) = branch_ids.as_mut() {
+                            table.insert(cached_id, restored_id);
+                        }
+                    }
+                }
+
+                if mask.tests() {
+                    for mut test in tests {
+                        test.file = file;
+                        test.function = test
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        test.span.file = file;
+                        writer.push_test(test);
+                    }
+                }
+
+                if mask.coverage()
+                    && let Some(branch_ids) = branch_ids
+                {
+                    for mut item in coverage {
+                        if let Some(branch) = branch_ids.get(&item.branch).copied() {
+                            item.branch = branch;
+                            writer.push_coverage(item);
+                        }
+                    }
+                }
+
+                if mask.ts_components() {
+                    for mut component in ts_components {
+                        component.file = file;
+                        component.function = component
+                            .function
+                            .and_then(|function| function_ids.get(function));
+                        component.span.file = file;
+                        writer.push_ts_component(component);
+                    }
+                }
+
+                if mask.ts_classes() {
+                    for mut class in ts_classes {
+                        class.file = file;
+                        class.span.file = file;
+                        writer.push_ts_class(class);
+                    }
+                }
+
+                if mask.string_literals() {
+                    for mut literal in string_literals {
+                        literal.file = file;
+                        literal.span.file = file;
+                        writer.push_string_literal(literal);
+                    }
+                }
+
+                if mask.jsx_attributes() {
+                    for mut attribute in jsx_attributes {
+                        attribute.file = file;
+                        attribute.span.file = file;
+                        writer.push_jsx_attribute(attribute);
+                    }
+                }
+
+                if mask.go_types() {
+                    for mut go_type in go_types {
+                        go_type.file = file;
+                        go_type.span.file = file;
+                        writer.push_go_type(go_type);
+                    }
+                }
+            }
+        }
+
         let mask = mask.with_required_joins();
         if batch.is_empty() || mask.is_empty() {
             return;
@@ -4491,38 +4857,51 @@ impl AnalysisDb {
         let mut go_types_total = 0usize;
 
         for (_, facts) in &batch {
+            let CachedFileFacts {
+                packages,
+                functions,
+                imports,
+                branches,
+                tests,
+                coverage,
+                ts_components,
+                ts_classes,
+                string_literals,
+                jsx_attributes,
+                go_types,
+            } = facts;
             if mask.packages() {
-                packages_total += facts.packages.len();
+                packages_total += packages.len();
             }
             if mask.functions() {
-                functions_total += facts.functions.len();
+                functions_total += functions.len();
             }
             if mask.imports() {
-                imports_total += facts.imports.len();
+                imports_total += imports.len();
             }
             if mask.branches() {
-                branches_total += facts.branches.len();
+                branches_total += branches.len();
             }
             if mask.tests() {
-                tests_total += facts.tests.len();
+                tests_total += tests.len();
             }
             if mask.coverage() {
-                coverage_total += facts.coverage.len();
+                coverage_total += coverage.len();
             }
             if mask.ts_components() {
-                ts_components_total += facts.ts_components.len();
+                ts_components_total += ts_components.len();
             }
             if mask.ts_classes() {
-                ts_classes_total += facts.ts_classes.len();
+                ts_classes_total += ts_classes.len();
             }
             if mask.string_literals() {
-                string_literals_total += facts.string_literals.len();
+                string_literals_total += string_literals.len();
             }
             if mask.jsx_attributes() {
-                jsx_attributes_total += facts.jsx_attributes.len();
+                jsx_attributes_total += jsx_attributes.len();
             }
             if mask.go_types() {
-                go_types_total += facts.go_types.len();
+                go_types_total += go_types.len();
             }
         }
 
@@ -4542,190 +4921,15 @@ impl AnalysisDb {
 
         self.invalidate_fact_view_indexes();
         let defer = self.defer_syntax_metadata;
-
-        if defer {
-            if metadata_rows_total > 0 {
-                if exact_reserve {
-                    self.deferred_syntax_metadata
-                        .reserve_exact(metadata_rows_total);
-                } else {
-                    self.deferred_syntax_metadata.reserve(metadata_rows_total);
-                }
-            }
-            let (go_store, ts_store, metrics_store) = syntax_stores_mut(&mut self.fact_stores);
+        if defer && metadata_rows_total > 0 {
             if exact_reserve {
-                go_store.reserve_additional_exact(
-                    packages_total,
-                    functions_total,
-                    imports_total,
-                    branches_total,
-                    tests_total,
-                    go_types_total,
-                );
-                ts_store.reserve_additional_exact(
-                    ts_components_total,
-                    ts_classes_total,
-                    string_literals_total,
-                    jsx_attributes_total,
-                );
+                self.deferred_syntax_metadata
+                    .reserve_exact(metadata_rows_total);
             } else {
-                go_store.reserve_additional(
-                    packages_total,
-                    functions_total,
-                    imports_total,
-                    branches_total,
-                    tests_total,
-                    go_types_total,
-                );
-                ts_store.reserve_additional(
-                    ts_components_total,
-                    ts_classes_total,
-                    string_literals_total,
-                    jsx_attributes_total,
-                );
+                self.deferred_syntax_metadata.reserve(metadata_rows_total);
             }
-            if coverage_total > 0 {
-                if exact_reserve {
-                    metrics_store.coverage.reserve_exact(coverage_total);
-                } else {
-                    metrics_store.coverage.reserve(coverage_total);
-                }
-            }
-            let deferred = &mut self.deferred_syntax_metadata;
-
-            for (file, facts) in batch {
-                let needs_function_ids = mask.functions()
-                    && ((mask.branches() && !facts.branches.is_empty())
-                        || (mask.tests() && !facts.tests.is_empty())
-                        || (mask.ts_components() && !facts.ts_components.is_empty()));
-                let mut function_ids = if needs_function_ids {
-                    FunctionIdRemap::Contiguous { base: 0, len: 0 }
-                } else {
-                    FunctionIdRemap::Unused
-                };
-                let mut branch_ids =
-                    (mask.coverage() && !facts.coverage.is_empty()).then(BTreeMap::new);
-
-                if mask.packages() {
-                    for mut package in facts.packages {
-                        package.file = file;
-                        package.span.file = file;
-                        let id = go_store.push_package(package);
-                        deferred.push(FactRef::new(FactFamily::Package, id.0));
-                    }
-                }
-
-                if mask.functions() {
-                    for mut function in facts.functions {
-                        let cached_id = function.id;
-                        function.file = file;
-                        function.span.file = file;
-                        let restored_id = go_store.push_function(function);
-                        deferred.push(FactRef::new(FactFamily::Function, restored_id.0));
-                        function_ids.insert(cached_id, restored_id);
-                    }
-                }
-
-                if mask.imports() {
-                    for mut import in facts.imports {
-                        import.file = file;
-                        import.span.file = file;
-                        let id = go_store.push_import(import);
-                        deferred.push(FactRef::new(FactFamily::Import, id.0));
-                    }
-                }
-
-                if mask.branches() {
-                    for mut branch in facts.branches {
-                        let cached_id = branch.id;
-                        branch.file = file;
-                        branch.function = branch
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        branch.decision_span.file = file;
-                        let restored_id = go_store.push_branch(branch);
-                        deferred.push(FactRef::new(FactFamily::BranchObligation, restored_id.0));
-                        if let Some(table) = branch_ids.as_mut() {
-                            table.insert(cached_id, restored_id);
-                        }
-                    }
-                }
-
-                if mask.tests() {
-                    for mut test in facts.tests {
-                        test.file = file;
-                        test.function = test
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        test.span.file = file;
-                        let run_id = go_store.push_test(test);
-                        deferred.push(FactRef::new(FactFamily::Test, run_id));
-                    }
-                }
-
-                if mask.coverage()
-                    && let Some(branch_ids) = branch_ids
-                {
-                    for mut coverage in facts.coverage {
-                        if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
-                            coverage.branch = branch;
-                            let run_id = metrics_store.push_coverage(coverage);
-                            deferred.push(FactRef::new(FactFamily::Coverage, run_id));
-                        }
-                    }
-                }
-
-                if mask.ts_components() {
-                    for mut component in facts.ts_components {
-                        component.file = file;
-                        component.function = component
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        component.span.file = file;
-                        let run_id = ts_store.push_ts_component(component);
-                        deferred.push(FactRef::new(FactFamily::TsComponent, run_id));
-                    }
-                }
-
-                if mask.ts_classes() {
-                    for mut class in facts.ts_classes {
-                        class.file = file;
-                        class.span.file = file;
-                        let run_id = ts_store.push_ts_class(class);
-                        deferred.push(FactRef::new(FactFamily::TsClass, run_id));
-                    }
-                }
-
-                if mask.string_literals() {
-                    for mut literal in facts.string_literals {
-                        literal.file = file;
-                        literal.span.file = file;
-                        let run_id = ts_store.push_string_literal(literal);
-                        deferred.push(FactRef::new(FactFamily::StringLiteral, run_id));
-                    }
-                }
-
-                if mask.jsx_attributes() {
-                    for mut attribute in facts.jsx_attributes {
-                        attribute.file = file;
-                        attribute.span.file = file;
-                        let run_id = ts_store.push_jsx_attribute(attribute);
-                        deferred.push(FactRef::new(FactFamily::JsxAttribute, run_id));
-                    }
-                }
-
-                if mask.go_types() {
-                    for mut go_type in facts.go_types {
-                        go_type.file = file;
-                        go_type.span.file = file;
-                        go_store.push_go_type(go_type);
-                    }
-                }
-            }
-            return;
         }
 
-        // Eager metadata path: pre-reserve exact capacities once before restoring.
         {
             let (go_store, ts_store, metrics_store) = syntax_stores_mut(&mut self.fact_stores);
             if exact_reserve {
@@ -4768,272 +4972,32 @@ impl AnalysisDb {
             }
         }
 
-        // Coverage rows are absent in normal Go/TS syntax payloads; hoist all
-        // store borrows and metadata writes for the entire batch when absent.
-        if coverage_total == 0 {
+        if defer {
+            let (go_store, ts_store, metrics_store) = syntax_stores_mut(&mut self.fact_stores);
+            let mut writer = DeferredSyntaxRestoreWriter {
+                go_store,
+                ts_store,
+                metrics_store,
+                deferred: &mut self.deferred_syntax_metadata,
+            };
+            restore_batch_with_writer(&mut writer, batch, mask);
+        } else if coverage_total == 0 {
             let interner = self.stable_keys.clone();
             let files = &self.files;
             let fact_meta = &mut self.fact_meta;
             let (go_store, ts_store, _metrics_store) = syntax_stores_mut(&mut self.fact_stores);
-            let record_meta = |fact_meta: &mut FactMetaStore,
-                               family: FactFamily,
-                               run_id: u64,
-                               metadata: FactMeta| {
-                let reference = FactRef::new(family, run_id);
-                let _insert = fact_meta.insert(reference, metadata);
-                debug_assert!(fact_meta.get(reference).is_some());
+            let mut writer = EagerHoistedSyntaxRestoreWriter {
+                go_store,
+                ts_store,
+                interner: &interner,
+                files,
+                fact_meta,
+                current_path: "<unknown>",
             };
-
-            for (file, facts) in batch {
-                let path = files
-                    .get(file.0 as usize)
-                    .map(|source| source.relative_path.as_str())
-                    .unwrap_or("<unknown>");
-                let needs_function_ids = mask.functions()
-                    && ((mask.branches() && !facts.branches.is_empty())
-                        || (mask.tests() && !facts.tests.is_empty())
-                        || (mask.ts_components() && !facts.ts_components.is_empty()));
-                let mut function_ids = if needs_function_ids {
-                    FunctionIdRemap::Contiguous { base: 0, len: 0 }
-                } else {
-                    FunctionIdRemap::Unused
-                };
-
-                if mask.packages() {
-                    for mut package in facts.packages {
-                        package.file = file;
-                        package.span.file = file;
-                        let metadata = package_metadata_for_path(&interner, path, &package);
-                        let id = go_store.push_package(package);
-                        record_meta(fact_meta, FactFamily::Package, id.0, metadata);
-                    }
-                }
-
-                if mask.functions() {
-                    for mut function in facts.functions {
-                        let cached_id = function.id;
-                        function.file = file;
-                        function.span.file = file;
-                        let metadata = function_metadata_for_path(&interner, path, &function);
-                        let restored_id = go_store.push_function(function);
-                        record_meta(fact_meta, FactFamily::Function, restored_id.0, metadata);
-                        function_ids.insert(cached_id, restored_id);
-                    }
-                }
-
-                if mask.imports() {
-                    for mut import in facts.imports {
-                        import.file = file;
-                        import.span.file = file;
-                        let metadata = import_metadata_for_path(&interner, path, &import);
-                        let id = go_store.push_import(import);
-                        record_meta(fact_meta, FactFamily::Import, id.0, metadata);
-                    }
-                }
-
-                if mask.branches() {
-                    for mut branch in facts.branches {
-                        branch.file = file;
-                        branch.function = branch
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        branch.decision_span.file = file;
-                        let metadata = branch_metadata_for_path(&interner, path, &branch);
-                        let restored_id = go_store.push_branch(branch);
-                        record_meta(
-                            fact_meta,
-                            FactFamily::BranchObligation,
-                            restored_id.0,
-                            metadata,
-                        );
-                    }
-                }
-
-                if mask.tests() {
-                    for mut test in facts.tests {
-                        test.file = file;
-                        test.function = test
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        test.span.file = file;
-                        let metadata = test_metadata_for_path(&interner, path, &test);
-                        let run_id = go_store.push_test(test);
-                        record_meta(fact_meta, FactFamily::Test, run_id, metadata);
-                    }
-                }
-
-                if mask.ts_components() {
-                    for mut component in facts.ts_components {
-                        component.file = file;
-                        component.function = component
-                            .function
-                            .and_then(|function| function_ids.get(function));
-                        component.span.file = file;
-                        let metadata = ts_component_metadata_for_path(&interner, path, &component);
-                        let run_id = ts_store.push_ts_component(component);
-                        record_meta(fact_meta, FactFamily::TsComponent, run_id, metadata);
-                    }
-                }
-
-                if mask.ts_classes() {
-                    for mut class in facts.ts_classes {
-                        class.file = file;
-                        class.span.file = file;
-                        let metadata = ts_class_metadata_for_path(&interner, path, &class);
-                        let run_id = ts_store.push_ts_class(class);
-                        record_meta(fact_meta, FactFamily::TsClass, run_id, metadata);
-                    }
-                }
-
-                if mask.string_literals() {
-                    for mut literal in facts.string_literals {
-                        literal.file = file;
-                        literal.span.file = file;
-                        let metadata = string_literal_metadata_for_path(&interner, path, &literal);
-                        let run_id = ts_store.push_string_literal(literal);
-                        record_meta(fact_meta, FactFamily::StringLiteral, run_id, metadata);
-                    }
-                }
-
-                if mask.jsx_attributes() {
-                    for mut attribute in facts.jsx_attributes {
-                        attribute.file = file;
-                        attribute.span.file = file;
-                        let metadata = jsx_attribute_metadata_for_path(&interner, path, &attribute);
-                        let run_id = ts_store.push_jsx_attribute(attribute);
-                        record_meta(fact_meta, FactFamily::JsxAttribute, run_id, metadata);
-                    }
-                }
-
-                if mask.go_types() {
-                    for mut go_type in facts.go_types {
-                        go_type.file = file;
-                        go_type.span.file = file;
-                        go_store.push_go_type(go_type);
-                    }
-                }
-            }
-            return;
-        }
-
-        for (file, facts) in batch {
-            let needs_function_ids = mask.functions()
-                && ((mask.branches() && !facts.branches.is_empty())
-                    || (mask.tests() && !facts.tests.is_empty())
-                    || (mask.ts_components() && !facts.ts_components.is_empty()));
-            let mut function_ids = if needs_function_ids {
-                FunctionIdRemap::Contiguous { base: 0, len: 0 }
-            } else {
-                FunctionIdRemap::Unused
-            };
-            let mut branch_ids =
-                (mask.coverage() && !facts.coverage.is_empty()).then(BTreeMap::new);
-
-            if mask.packages() {
-                for mut package in facts.packages {
-                    package.file = file;
-                    package.span.file = file;
-                    self.push_package(package);
-                }
-            }
-
-            if mask.functions() {
-                for mut function in facts.functions {
-                    let cached_id = function.id;
-                    function.file = file;
-                    function.span.file = file;
-                    let restored_id = self.push_function(function);
-                    function_ids.insert(cached_id, restored_id);
-                }
-            }
-
-            if mask.imports() {
-                for mut import in facts.imports {
-                    import.file = file;
-                    import.span.file = file;
-                    self.push_import(import);
-                }
-            }
-
-            if mask.branches() {
-                for mut branch in facts.branches {
-                    let cached_id = branch.id;
-                    branch.file = file;
-                    branch.function = branch
-                        .function
-                        .and_then(|function| function_ids.get(function));
-                    branch.decision_span.file = file;
-                    let restored_id = self.push_branch(branch);
-                    if let Some(table) = branch_ids.as_mut() {
-                        table.insert(cached_id, restored_id);
-                    }
-                }
-            }
-
-            if mask.tests() {
-                for mut test in facts.tests {
-                    test.file = file;
-                    test.function = test
-                        .function
-                        .and_then(|function| function_ids.get(function));
-                    test.span.file = file;
-                    self.push_test(test);
-                }
-            }
-
-            if mask.coverage()
-                && let Some(branch_ids) = branch_ids
-            {
-                for mut coverage in facts.coverage {
-                    if let Some(branch) = branch_ids.get(&coverage.branch).copied() {
-                        coverage.branch = branch;
-                        self.push_coverage(coverage);
-                    }
-                }
-            }
-
-            if mask.ts_components() {
-                for mut component in facts.ts_components {
-                    component.file = file;
-                    component.function = component
-                        .function
-                        .and_then(|function| function_ids.get(function));
-                    component.span.file = file;
-                    self.push_ts_component(component);
-                }
-            }
-
-            if mask.ts_classes() {
-                for mut class in facts.ts_classes {
-                    class.file = file;
-                    class.span.file = file;
-                    self.push_ts_class(class);
-                }
-            }
-
-            if mask.string_literals() {
-                for mut literal in facts.string_literals {
-                    literal.file = file;
-                    literal.span.file = file;
-                    self.push_string_literal(literal);
-                }
-            }
-
-            if mask.jsx_attributes() {
-                for mut attribute in facts.jsx_attributes {
-                    attribute.file = file;
-                    attribute.span.file = file;
-                    self.push_jsx_attribute(attribute);
-                }
-            }
-
-            if mask.go_types() {
-                for mut go_type in facts.go_types {
-                    go_type.file = file;
-                    go_type.span.file = file;
-                    self.push_go_type(go_type);
-                }
-            }
+            restore_batch_with_writer(&mut writer, batch, mask);
+        } else {
+            let mut writer = EagerDbSyntaxRestoreWriter { db: self };
+            restore_batch_with_writer(&mut writer, batch, mask);
         }
     }
 
@@ -8418,5 +8382,33 @@ mod lazy_index_tests {
             }
             assert!(join_db.missing_fact_metadata().is_empty());
         }
+
+        // Direct single-file restore_file_facts stays unconditionally unmasked
+        // even when a narrow SyntaxRestoreMask is installed on the DB.
+        let (mut direct_db, go_id, ts_id) = make_db_with_files(false);
+        direct_db.set_syntax_restore_mask(SyntaxRestoreMask::IMPORTS);
+        for (file_id, facts) in build_batch(go_id, ts_id) {
+            direct_db.restore_file_facts(file_id, facts);
+        }
+        assert_eq!(direct_db.packages().len(), full_eager.packages().len());
+        assert_eq!(direct_db.functions().len(), full_eager.functions().len());
+        assert_eq!(direct_db.imports().len(), full_eager.imports().len());
+        assert_eq!(direct_db.branches().len(), full_eager.branches().len());
+        assert_eq!(direct_db.tests().len(), full_eager.tests().len());
+        assert_eq!(direct_db.coverage().len(), full_eager.coverage().len());
+        assert_eq!(
+            direct_db.ts_components().len(),
+            full_eager.ts_components().len()
+        );
+        assert_eq!(direct_db.ts_classes().len(), full_eager.ts_classes().len());
+        assert_eq!(
+            direct_db.string_literals().len(),
+            full_eager.string_literals().len()
+        );
+        assert_eq!(
+            direct_db.jsx_attributes().len(),
+            full_eager.jsx_attributes().len()
+        );
+        assert_eq!(direct_db.go_types().len(), full_eager.go_types().len());
     }
 }

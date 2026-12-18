@@ -2995,10 +2995,15 @@ fn main() -> ExitCode {
 "#;
 
 /// Verifies narrow->broad and broad->narrow cache transitions across both thin
-/// and embedded external rule hosts on a multi-shard Go+TS repository, proving
-/// complete shards are cached before masked DB projection and that diagnostics,
-/// parser diagnostics, repeated queries, and consumer-visible IDs match across
-/// cold, warm, validated, thin, and embedded runs.
+/// and embedded external `.polint/rules` packs on a 32-shard Go+TS repository
+/// (exercising both local layer caches and, on Unix, the shared syntax cache).
+///
+/// Note: Debug test binaries enable fact-metadata validation (`cfg!(debug_assertions)`),
+/// which conservatively forces `SyntaxRestoreMask::ALL`. Non-validation masked
+/// execution (proving excluded stores hold 0 rows alongside embedded rule execution
+/// and byte-identical thin-SDK PLSN snapshot output) is covered directly by
+/// `analysis_kernel::tests::masked_syntax_restore_embedded_thin_snapshot_and_shared_cache_parity`
+/// and `analysis_kernel::tests::syntax_restore_mask_cache_transitions_across_bucket_counts_and_fallbacks`.
 #[cfg(all(feature = "lang-go", feature = "lang-typescript"))]
 #[test]
 fn syntax_restore_projection_narrow_broad_cache_and_host_parity() {
@@ -3127,6 +3132,98 @@ paths = [".polint/rules"]
                 "{mode}: expected 1 finding for {rule}"
             );
             runs.insert(rule.to_string(), warm_out);
+        }
+
+        // Sequence C (Unix): real on-disk SharedSyntax cache (git repo, POLINT_CACHE_DIR
+        // unset, isolated HOME/XDG_CACHE_HOME) across narrow-cold -> broad-warm -> narrow-warm.
+        #[cfg(unix)]
+        {
+            if !root.join(".git").exists() {
+                let init = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .arg("init")
+                    .output()
+                    .expect("git init for shared syntax parity");
+                assert!(
+                    init.status.success(),
+                    "git init failed: {}",
+                    String::from_utf8_lossy(&init.stderr)
+                );
+            }
+            let shared_home = temp.path().join(format!("shared-home-{mode}"));
+            let shared_xdg = shared_home.join("cache");
+            let shared_macos_caches = shared_home.join("Library/Caches");
+            std::fs::create_dir_all(&shared_xdg).expect("create isolated XDG cache home");
+            std::fs::create_dir_all(&shared_macos_caches)
+                .expect("create isolated macOS cache home");
+            let shared_cache_root = if cfg!(target_os = "macos") {
+                shared_macos_caches.join("polint/facts/v1")
+            } else {
+                shared_xdg.join("polint/facts/v1")
+            };
+            let parent_home = std::env::var_os("HOME").map(PathBuf::from);
+            let cargo_home = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| parent_home.as_ref().map(|home| home.join(".cargo")));
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(PathBuf::from)
+                .or_else(|| parent_home.as_ref().map(|home| home.join(".rustup")));
+
+            let run_shared = |rule: &str| -> String {
+                let mut cmd = polint_cmd();
+                if let Some(ref cargo_home) = cargo_home {
+                    cmd.env("CARGO_HOME", cargo_home);
+                }
+                if let Some(ref rustup_home) = rustup_home {
+                    cmd.env("RUSTUP_HOME", rustup_home);
+                }
+                cmd.current_dir(&root)
+                    .env("HOME", &shared_home)
+                    .env("XDG_CACHE_HOME", &shared_xdg)
+                    .env_remove("POLINT_CACHE_DIR")
+                    .env_remove("CI")
+                    .env_remove("GITHUB_ACTIONS")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_COMMON_DIR")
+                    .env_remove("GIT_INDEX_FILE")
+                    .env_remove("POLINT_FACT_CACHE")
+                    .args([
+                        "check",
+                        "--format",
+                        "json",
+                        "--fail-on",
+                        "none",
+                        "--only-rule",
+                        rule,
+                    ]);
+                stdout_text(cmd.assert().success())
+            };
+
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_narrow = run_shared("restore/imports");
+            assert_eq!(
+                shared_narrow, narrow_cold,
+                "{mode}: shared-cache narrow cold must match local narrow cold"
+            );
+            assert!(
+                shared_cache_root.exists(),
+                "{mode}: expected shared syntax cache root {} to be populated",
+                shared_cache_root.display()
+            );
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_broad = run_shared("restore/broad");
+            assert_eq!(
+                shared_broad, broad_validated,
+                "{mode}: shared-cache broad warm after narrow cold must match validated broad output"
+            );
+            let _ = std::fs::remove_dir_all(root.join(".polint/cache"));
+            let shared_disjoint = run_shared("restore/ts-components");
+            assert_eq!(
+                shared_disjoint, runs["restore/ts-components"],
+                "{mode}: shared-cache disjoint narrow warm must match validated output"
+            );
         }
     }
 

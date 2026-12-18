@@ -292,6 +292,40 @@ impl SyntaxRestoreMask {
         Self { bits }
     }
 
+    /// Returns whether this mask satisfies every syntax fact family (and
+    /// required join family) reachable by `demand`.
+    pub(crate) const fn covers_demand(self, demand: FactDemand) -> bool {
+        match demand {
+            FactDemand::SourceFiles | FactDemand::ChangedFiles => true,
+            FactDemand::Packages => self.packages(),
+            FactDemand::GoTypeDecls => self.go_types(),
+            FactDemand::GoTests => self.tests() && self.functions(),
+            FactDemand::BranchObligations => self.branches() && self.coverage() && self.functions(),
+            FactDemand::TsComponents => self.ts_components() && self.functions(),
+            FactDemand::TsClasses => self.ts_classes(),
+            FactDemand::JsxAttributes => self.jsx_attributes(),
+            FactDemand::Functions
+            | FactDemand::FileMetrics
+            | FactDemand::FunctionMetrics
+            | FactDemand::ComplexityMetrics => self.functions(),
+            FactDemand::Imports => self.imports(),
+            FactDemand::StringLiterals => self.string_literals(),
+            FactDemand::Events
+            | FactDemand::CoarseSyntax
+            | FactDemand::ResolvedImports
+            | FactDemand::ModuleGraph
+            | FactDemand::Symbols
+            | FactDemand::References
+            | FactDemand::Calls
+            | FactDemand::ControlFlow
+            | FactDemand::CallGraph
+            | FactDemand::GoTypes
+            | FactDemand::Routes
+            | FactDemand::DataFlow
+            | FactDemand::Evidence => self.is_all(),
+        }
+    }
+
     /// Drops syntax fact vectors excluded by this mask after complete payload
     /// validation and cache persistence have already finished.
     pub(crate) fn project_cached_file_facts(
@@ -302,40 +336,66 @@ impl SyntaxRestoreMask {
         if mask.is_all() {
             return;
         }
+        let crate::analysis_api::CachedFileFacts {
+            packages,
+            functions,
+            imports,
+            branches,
+            tests,
+            coverage,
+            ts_components,
+            ts_classes,
+            string_literals,
+            jsx_attributes,
+            go_types,
+        } = facts;
         if !mask.packages() {
-            facts.packages = Vec::new();
+            *packages = Vec::new();
         }
         if !mask.functions() {
-            facts.functions = Vec::new();
+            *functions = Vec::new();
         }
         if !mask.imports() {
-            facts.imports = Vec::new();
+            *imports = Vec::new();
         }
         if !mask.branches() {
-            facts.branches = Vec::new();
+            *branches = Vec::new();
         }
         if !mask.tests() {
-            facts.tests = Vec::new();
+            *tests = Vec::new();
         }
         if !mask.coverage() {
-            facts.coverage = Vec::new();
+            *coverage = Vec::new();
         }
         if !mask.ts_components() {
-            facts.ts_components = Vec::new();
+            *ts_components = Vec::new();
         }
         if !mask.ts_classes() {
-            facts.ts_classes = Vec::new();
+            *ts_classes = Vec::new();
         }
         if !mask.string_literals() {
-            facts.string_literals = Vec::new();
+            *string_literals = Vec::new();
         }
         if !mask.jsx_attributes() {
-            facts.jsx_attributes = Vec::new();
+            *jsx_attributes = Vec::new();
         }
         if !mask.go_types() {
-            facts.go_types = Vec::new();
+            *go_types = Vec::new();
         }
     }
+}
+
+/// Whether `provider_id` is a syntax language provider.
+pub(crate) fn is_syntax_provider(provider_id: &str) -> bool {
+    matches!(provider_id, "polint.go.syntax" | "polint.ts.syntax")
+}
+
+/// Whether `provider_id` belongs to the shallow source/syntax/metrics subset.
+pub(crate) fn is_shallow_provider(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "polint.source" | "polint.go.syntax" | "polint.ts.syntax" | "polint.metrics"
+    )
 }
 
 /// Maps canonical demand and the enabled shallow provider set to the exact
@@ -348,19 +408,11 @@ pub(crate) fn syntax_restore_mask_for_demand(
     demands: &BTreeSet<FactDemand>,
     enabled_providers: &BTreeSet<&'static str>,
 ) -> SyntaxRestoreMask {
-    let only_shallow_providers = enabled_providers.iter().all(|provider_id| {
-        matches!(
-            *provider_id,
-            "polint.source" | "polint.go.syntax" | "polint.ts.syntax" | "polint.metrics"
-        )
-    });
-    if !only_shallow_providers {
+    if !enabled_providers.iter().all(|id| is_shallow_provider(id)) {
         return SyntaxRestoreMask::ALL;
     }
 
-    let syntax_provider_enabled = enabled_providers
-        .iter()
-        .any(|provider_id| matches!(*provider_id, "polint.go.syntax" | "polint.ts.syntax"));
+    let syntax_provider_enabled = enabled_providers.iter().any(|id| is_syntax_provider(id));
     if demands.is_empty() {
         return if syntax_provider_enabled {
             SyntaxRestoreMask::ALL
@@ -811,7 +863,7 @@ impl AnalysisPlan {
             }
             for capability in &rule.requested_capabilities {
                 if capability == "coverage_facts" {
-                    extra = extra.union(SyntaxRestoreMask::COVERAGE);
+                    extra = extra.union(SyntaxRestoreMask::COVERAGE.with_required_joins());
                     continue;
                 }
                 if matches!(capability.as_str(), "cfg" | "test_suite_metrics") {
@@ -821,17 +873,54 @@ impl AnalysisPlan {
                     return SyntaxRestoreMask::ALL;
                 }
             }
+        }
+        syntax_restore_mask_for_demand(active_demand, enabled_providers).union(extra)
+    }
+
+    /// Independently verifies that `mask` covers every syntax family required
+    /// by every active planned rule, including unknown capabilities/views and
+    /// join relationships.
+    pub(crate) fn syntax_restore_mask_covers_active_rules(&self, mask: SyntaxRestoreMask) -> bool {
+        if self.per_point_domain_facts && !mask.is_all() {
+            return false;
+        }
+        let closed = mask.with_required_joins();
+        if closed != mask {
+            return false;
+        }
+        for rule in &self.rules {
+            if !rule.has_supported_hard_requirements(&self.support_view) {
+                continue;
+            }
+            for demand in rule.fact_demands() {
+                if !mask.covers_demand(demand) {
+                    return false;
+                }
+            }
+            for capability in &rule.requested_capabilities {
+                if capability == "coverage_facts" {
+                    if !mask.contains(SyntaxRestoreMask::COVERAGE.with_required_joins()) {
+                        return false;
+                    }
+                    continue;
+                }
+                if matches!(capability.as_str(), "cfg" | "test_suite_metrics") {
+                    continue;
+                }
+                if fact_demand_for_capability_name(capability).is_none() && !mask.is_all() {
+                    return false;
+                }
+            }
             if rule
                 .fact_views
                 .iter()
                 .any(|view| parse_fact_view_type(view).is_none())
+                && !mask.is_all()
             {
-                return SyntaxRestoreMask::ALL;
+                return false;
             }
         }
-        syntax_restore_mask_for_demand(active_demand, enabled_providers)
-            .union(extra)
-            .with_required_joins()
+        true
     }
 
     /// See [`AnalysisPlan::per_point_domain_facts`]: false for every plan built
