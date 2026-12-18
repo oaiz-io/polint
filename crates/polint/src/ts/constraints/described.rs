@@ -3474,6 +3474,15 @@ impl<'a> Solve<'a> {
             for token in tokens {
                 if token != UNKNOWN && token != PRIM {
                     self.inserted.insert(token);
+                    // Borrowed insertions create enumerable properties.
+                    // Preserve the argument alongside explicit numeric
+                    // stores for dynamic reads and shallow copies.
+                    if self.vars[src].is_some() && !self.has_array_elements(token) {
+                        let members = self.member_sources.entry(token).or_default();
+                        if !members.contains(&(true, src)) {
+                            members.push((true, src));
+                        }
+                    }
                     if let Some((file, var)) = self.vars[src]
                         && file != usize::MAX
                     {
@@ -4025,6 +4034,26 @@ impl<'a> Solve<'a> {
         false
     }
 
+    /// Inserted values have no fixed position, but a shallow copy can
+    /// still expose their aliases through any numeric property.
+    fn link_copied_insertions(&mut self, root: Tok, dst: usize) {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !seen.insert(token) {
+                continue;
+            }
+            if token != root && self.inserted.contains(&token) {
+                self.link_numeric_elements(token, dst, true);
+            }
+            for link in [self.snapshot, self.copied] {
+                if let Some(&slot) = self.slots.get(&(token, link)) {
+                    pending.extend(self.sets[slot].iter());
+                }
+            }
+        }
+    }
+
     /// An insertion may supply an object, an imported callback or a
     /// property writer. Resolve the whole value through the normal heap
     /// links after stores through aliases have reached the receiver.
@@ -4042,6 +4071,13 @@ impl<'a> Solve<'a> {
             {
                 self.link_element_sources(dst, entries.clone(), Vec::new(), Some(field));
             }
+            if self.numeric[field]
+                && !self.inserted.is_empty()
+                && (self.slots.contains_key(&(token, self.snapshot))
+                    || self.slots.contains_key(&(token, self.copied)))
+            {
+                self.link_copied_insertions(token, dst);
+            }
             // An append preserves occupied array indices. An array-like
             // object can already have an index at or beyond its length.
             let array = self.has_array_elements(token);
@@ -4056,22 +4092,24 @@ impl<'a> Solve<'a> {
             {
                 continue;
             }
-            let (slot, key) = if collection {
-                (self.numeric_elements, super::NUMERIC_ELEMENTS)
-            } else {
-                (self.elements, "$elements")
-            };
-            if let Some(&elements) = self.slots.get(&(token, slot)) {
-                let open = self.var(0, FlowVar::Open);
-                self.edge(open, dst);
-                self.edge(elements, dst);
-                if (array || inserted || reordered)
-                    && let Some((file, value)) = self.vars[dst]
-                {
-                    self.descriptions[file]
-                        .element_sources
-                        .insert((value, Capture::Field(self.tokens[token as usize], key)));
-                }
+            self.link_numeric_elements(token, dst, array || inserted || reordered);
+        }
+    }
+
+    fn link_numeric_elements(&mut self, token: Tok, dst: usize, capture: bool) {
+        let (slot, key) = if self.collections.contains(&token) {
+            (self.numeric_elements, super::NUMERIC_ELEMENTS)
+        } else {
+            (self.elements, "$elements")
+        };
+        if let Some(&elements) = self.slots.get(&(token, slot)) {
+            let open = self.var(0, FlowVar::Open);
+            self.edge(open, dst);
+            self.edge(elements, dst);
+            if capture && let Some((file, value)) = self.vars[dst] {
+                self.descriptions[file]
+                    .element_sources
+                    .insert((value, Capture::Field(self.tokens[token as usize], key)));
             }
         }
     }

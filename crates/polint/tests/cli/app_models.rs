@@ -5451,7 +5451,15 @@ fn descriptor_getter_arguments_require_a_possible_read() {
         for (read, expected) in [
             ("", &[][..]),
             ("Object.keys(a)", &[][..]),
-            ("JSON.stringify(Object.create(a))", &[][..]),
+            // The unknown key can be toJSON. A known index cannot.
+            (
+                "JSON.stringify(Object.create(a))",
+                if key == "[k]" {
+                    &["visit Violation", "visit flow"][..]
+                } else {
+                    &[][..]
+                },
+            ),
             ("void {...{a}}", &[][..]),
             ("Object.assign(a,{q:1})", &[][..]),
             ("get(other)", &["other Violation", "other flow"][..]),
@@ -5469,7 +5477,7 @@ function run(k){{
     Object.defineProperties(a,{{{key}:{{get:get.bind(null,visit)}}}})
     {read}
 }}
-run(0)"#
+run(0);run("toJSON")"#
             );
             check_callback_arguments(&source, &[(2, expected)]);
         }
@@ -5584,6 +5592,81 @@ export function App(){{return <button onClick={{()=>{{
 }
 
 #[test]
+fn constant_descriptor_aliases_keep_named_data_and_respect_shadowing() {
+    let source = r#"function visit(){}
+class Box{
+    constructor(){
+        const put=Object.defineProperty
+        put(this,"open",{value:visit})
+    }
+    open(){}
+}
+new Box().open()"#;
+    let calls = edges(source, &[]);
+    assert!(
+        calls.iter().any(|row| row == "visit Conservative PointsTo"),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|row| row.starts_with("Box.open Exact")));
+    let shadowed = format!("const Object={{defineProperty(){{}}}}\n{source}");
+    let calls = edges(&shadowed, &[]);
+    assert!(
+        !calls.iter().any(|row| row.starts_with("visit ")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn computed_descriptor_fields_can_supply_an_installed_getter() {
+    for descriptor in ["[key](){return a}", "get [key](){return ()=>a}"] {
+        let source = format!(
+            r#"function first(){{}} function second(){{}}
+export function App(){{return <button onClick={{()=>{{
+    function run(key){{
+        const a=[first,second],rows=[[]],d={{{descriptor}}}
+        const put=Object.defineProperties
+        put(rows,{{0:d}})
+        rows[0].reverse()
+        a[0]()
+    }}
+    run("get")
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "first Conservative PointsTo"),
+            "{descriptor}: {calls:?}"
+        );
+        assert!(!calls.iter().any(|row| row.starts_with("first Exact")));
+    }
+}
+
+#[test]
+fn inherited_computed_getters_can_mutate_the_object_being_serialized() {
+    let calls = edges(
+        r#"function first(){} function second(){}
+export function App(){return <button onClick={()=>{
+    function run(key){
+        const a=[first,second],p={},desc={get(){this.items.reverse()}}
+        const put=Object.defineProperties
+        put(p,{[key]:desc})
+        const x=Object.create(p)
+        x.items=a
+        JSON.stringify(x)
+        a[0]()
+    }
+    run("toJSON")
+}}/>}"#,
+        &[],
+    );
+    assert!(
+        calls.iter().any(|row| row == "first Conservative PointsTo"),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|row| row.starts_with("first Exact")));
+}
+
+#[test]
 fn installed_getters_reach_inherited_serialization_through_aliases_and_dynamic_keys() {
     for (install, outcome) in [
         (
@@ -5594,6 +5677,15 @@ fn installed_getters_reach_inherited_serialization_through_aliases_and_dynamic_k
         (
             "const put=Object.defineProperties;put(p,{toJSON:desc})",
             "visit Unknown",
+        ),
+        (
+            "const put=Object.defineProperties;put(p,{[key]:desc})",
+            "visit Unknown",
+        ),
+        ("Object.defineProperties(p,{[key]:desc})", "visit Unknown"),
+        (
+            "const put=Object.defineProperties;put(p,{name:desc})",
+            "visit Covered",
         ),
         (r#"Object.defineProperty(p,"name",desc)"#, "visit Covered"),
     ] {
@@ -5901,6 +5993,48 @@ a[0](token)"#
         );
         check_callback_arguments(&source, &[(4, &["other Violation", "other flow"])]);
     }
+}
+
+#[test]
+fn copied_collection_properties_retain_inserted_mutable_values() {
+    for (receiver, insert, copy) in [
+        ("new Set()", "push.call(m,a)", "Array.from({...m})"),
+        (
+            "new Map()",
+            "unshift.call(m,a)",
+            "Array.from(Object.assign({},m))",
+        ),
+        ("new Map()", "splice.call(m,0,0,a)", "({...m})"),
+    ] {
+        let source = format!(
+            r#"function first(){{}} function second(){{}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[first,second],m={receiver}
+    Array.prototype.{insert};
+    {copy}[0].reverse()
+    a[0]()
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "first Conservative PointsTo"),
+            "{insert}: {calls:?}"
+        );
+        assert!(!calls.iter().any(|row| row.starts_with("first Exact")));
+    }
+}
+
+#[test]
+fn computed_collection_reads_include_inserted_callback_bindings() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function run(x,k){const token=7;guard(token);const f=x[k];f(token)}
+const m=new Map(),a=new Set([other]),bound=visit.bind(null,0)
+m[0]=visit
+Array.prototype.push.call(a,bound)
+run(m,0);run(a,0)"#,
+        &[(2, &["visit Unknown", "visit flow"])],
+    );
 }
 
 #[test]

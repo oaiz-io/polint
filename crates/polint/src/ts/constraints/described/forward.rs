@@ -193,24 +193,28 @@ impl Solve<'_> {
                 {
                     fields.push((token, slot));
                 }
-                if let Some(&get) = self.fields.get("exact:get")
-                    && let Some(&slot) = self.slots.get(&(token, get))
+                // A computed field may supply either the value or the
+                // installed getter. Reading either can invoke an accessor
+                // on the descriptor before the property is installed.
+                results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+                for field in self
+                    .fields
+                    .get("exact:get")
+                    .copied()
+                    .into_iter()
+                    .chain([self.keyed])
                 {
-                    results.extend(self.getter_results(slot));
-                }
-                // Reading the descriptor's get property can itself
-                // invoke an accessor. The returned function supplies
-                // the installed getter, whose result is the element.
-                if let Some(&get) = self.fields.get("exact:get")
-                    && let Some(&accessor) = self.accessors.get(&get)
-                    && let Some(&slot) = self.slots.get(&(token, accessor))
-                {
-                    for getter in self.getter_results(slot) {
-                        results.extend(self.getter_results(getter));
+                    if let Some(&slot) = self.slots.get(&(token, field)) {
+                        results.extend(self.getter_results(slot));
+                    }
+                    if let Some(&accessor) = self.accessors.get(&field)
+                        && let Some(&slot) = self.slots.get(&(token, accessor))
+                    {
+                        for getter in self.getter_results(slot) {
+                            results.extend(self.getter_results(getter));
+                        }
                     }
                 }
-                // A computed key on the descriptor can be "value" too.
-                results.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 for field in value.into_iter().chain([self.keyed]) {
                     if let Some(&getter) = self.accessors.get(&field)
                         && let Some(&slot) = self.slots.get(&(token, getter))

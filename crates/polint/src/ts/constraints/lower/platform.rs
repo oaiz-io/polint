@@ -163,14 +163,53 @@ impl Lowerer<'_> {
         }
     }
 
+    // A constant alias of a descriptor installer has the same argument
+    // positions as a direct call. Treating it as an outside call would
+    // also activate getters on the target without a property read.
+    fn descriptor_installer(&mut self, callee: &Expression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = callee.get_inner_expression() else {
+            return None;
+        };
+        let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, id)?;
+        let declaration = self.scoping.symbol_declaration(symbol);
+        let oxc_ast::AstKind::VariableDeclarator(decl) = self.nodes.kind(declaration) else {
+            return None;
+        };
+        if !decl.kind.is_const()
+            || !matches!(decl.id, BindingPattern::BindingIdentifier(_))
+            || self.dynamic.reaches(symbol)
+        {
+            return None;
+        }
+        let init = decl.init.as_ref()?.get_inner_expression();
+        let Expression::StaticMemberExpression(member) = init else {
+            return None;
+        };
+        if !matches!(
+            member.property.name.as_str(),
+            "defineProperties" | "defineProperty"
+        ) {
+            return None;
+        }
+        self.global_path(init).filter(|path| {
+            matches!(
+                path.as_str(),
+                "Object.defineProperty" | "Object.defineProperties"
+            )
+        })
+    }
+
     pub(super) fn platform_call(&mut self, call: &CallExpression<'_>) -> Option<FlowVar> {
-        let global = self.global_path(&call.callee).map(|path| {
-            let mut name = path.as_str();
-            while let Some(("globalThis" | "window" | "self", rest)) = name.split_once('.') {
-                name = rest;
-            }
-            format!("global:{name}")
-        });
+        let global = self
+            .global_path(&call.callee)
+            .or_else(|| self.descriptor_installer(&call.callee))
+            .map(|path| {
+                let mut name = path.as_str();
+                while let Some(("globalThis" | "window" | "self", rest)) = name.split_once('.') {
+                    name = rest;
+                }
+                format!("global:{name}")
+            });
         let (member, symbol) = match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(member) => (
                 Some((&member.object, member.property.name.to_string())),
@@ -804,29 +843,7 @@ impl Lowerer<'_> {
                 } else {
                     (arg(0), StoreKind::Possible)
                 };
-                let descriptors = self.known_fields(arg(1));
-                if arg(1) != FlowVar::Prim {
-                    self.flows
-                        .intrinsic_roots
-                        .push((target, Intrinsic::DescriptorMap(arg(1))));
-                    if descriptors.is_empty() {
-                        self.computed_write(target);
-                    }
-                    // A helper, copy or earlier store can supply additional
-                    // entries beyond the literal shape available here.
-                    let descriptor =
-                        self.load(arg(1), crate::ts::constraints::DESCRIPTOR_ENTRIES.into());
-                    // This union includes named getters. Keep it for
-                    // mutation effects, separate from indexed reads.
-                    let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
-                    let getter = self.descriptor_fields(target, descriptor, entries, entries);
-                    self.installed_getter(site, model, target, getter);
-                }
-                for (field, values) in descriptors {
-                    for value in values {
-                        self.define_descriptor(site, model, target, &field, value, kind);
-                    }
-                }
+                self.define_descriptors(site, model, target, arg(1), kind);
             }
             Some(
                 Operation::IteratorValues
@@ -1345,6 +1362,44 @@ impl Lowerer<'_> {
         )
     }
 
+    fn define_descriptors(
+        &mut self,
+        site: FlowSpan,
+        model: &str,
+        target: FlowVar,
+        map: FlowVar,
+        kind: StoreKind,
+    ) {
+        let descriptors = self.known_fields(map);
+        if map != FlowVar::Prim {
+            self.flows
+                .intrinsic_roots
+                .push((target, Intrinsic::DescriptorMap(map)));
+            if descriptors.is_empty() {
+                self.computed_write(target);
+            }
+            // A helper, copy or earlier store can supply additional
+            // entries beyond the literal shape available here.
+            let descriptor = self.load(map, crate::ts::constraints::DESCRIPTOR_ENTRIES.into());
+            // This union includes named getters. Keep it for
+            // mutation effects, separate from indexed reads.
+            let entries = crate::ts::constraints::DESCRIPTOR_ENTRIES;
+            let getter = self.descriptor_fields(target, descriptor, entries, entries);
+            self.installed_getter(site, model, target, getter);
+            // Only computed entries can also define an arbitrary
+            // inherited property such as toJSON. Keep unrelated
+            // named getters out of that lookup.
+            let keyed = self.load(map, KEYED_MEMBER.into());
+            let getter = self.load(keyed, "exact:get".into());
+            self.store(target, accessor_field(true, KEYED_MEMBER), getter);
+        }
+        for (field, values) in descriptors {
+            for value in values {
+                self.define_descriptor(site, model, target, &field, value, kind);
+            }
+        }
+    }
+
     fn define_descriptor(
         &mut self,
         site: FlowSpan,
@@ -1417,23 +1472,13 @@ impl Lowerer<'_> {
                     self.installed_getter(site, "global:Object.defineProperty", target, getter);
                 }
                 (Intrinsic::DefineProperties, [map, ..]) => {
-                    self.flows
-                        .intrinsic_roots
-                        .push((target, Intrinsic::DescriptorMap(*map)));
-                    for (field, values) in self.known_fields(*map) {
-                        if field.starts_with("exact:") {
-                            for descriptor in values {
-                                self.define_descriptor(
-                                    site,
-                                    "global:Object.defineProperties",
-                                    target,
-                                    &field,
-                                    descriptor,
-                                    StoreKind::Possible,
-                                );
-                            }
-                        }
-                    }
+                    self.define_descriptors(
+                        site,
+                        "global:Object.defineProperties",
+                        target,
+                        *map,
+                        StoreKind::Possible,
+                    );
                 }
                 _ => {}
             }

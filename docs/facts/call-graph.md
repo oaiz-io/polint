@@ -520,17 +520,21 @@ borrowed `push` can overwrite an existing property at index zero.
 The graph can include the inserted value at other indices as well.
 Borrowed `push`, `unshift` and `splice` can also create numeric properties
 on a Map or Set. A shallow copy can carry these properties through an
-intermediate object without copying the collection's entries.
+intermediate object without copying the collection's entries. If a
+property holds an array, reversing it through the copy can change
+the target of a later call through the original array.
 For `Array.from`, indexed getters and computed properties can supply
 callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An indexed read or array
 destructuring can also see a descriptor installed by an alias of
-`Object.defineProperties`. A named property read can miss a data
-descriptor when `Object.defineProperty` is aliased or passed through
-`Reflect.apply` and the graph loses its key. An accessor on the descriptor
-can itself return a getter with bound arguments. Installing the getter
-alone does not pass those arguments to it. When a read is possible,
+`Object.defineProperties`. A constant alias of `Object.defineProperty`
+can retain a known property name. Passing the installer through
+`Reflect.apply` can still lose the key and its target. A computed field
+on the descriptor can supply either the value or the getter. An accessor
+on the descriptor can itself return a getter with bound arguments.
+Installing the getter alone does not pass those arguments to it.
+When a read is possible,
 the graph records a conservative callback at the descriptor installation.
 A bare property read has no call site of its own. This edge can expose
 the getter to a reachability query, but does not establish when it ran.
@@ -538,8 +542,10 @@ Object spread, rest and
 `Object.assign` can read getters on the source even if the program
 discards the copy. `JSON.stringify` can also read nested objects and
 look up an inherited `toJSON` getter installed by a property descriptor
-before enumerating own properties. The graph can miss `toJSON` methods
-and getters declared directly in an object literal or class.
+before enumerating own properties. A computed descriptor key can
+represent `toJSON` even when the code uses another key at runtime.
+The graph can miss `toJSON` methods and getters declared directly
+in an object literal or class.
 An unresolved call or an export can expose getters to outside code.
 The graph can include extra callbacks when it cannot distinguish keys,
 enumerability or the properties that outside code reads.
