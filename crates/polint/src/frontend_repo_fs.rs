@@ -1,3 +1,9 @@
+//! Repository-bounded filesystem helpers shared by the Go and TypeScript language frontends.
+//!
+//! Keeps frontend manifest/lockfile reads, path normalization, symlink rejection, and
+//! atomic write helpers in a single crate-private module, separate from the root `repo_fs`
+//! contract used by the analysis kernel and cache layers.
+
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -154,7 +160,7 @@ pub(crate) fn repo_file_exists(root: &Path, relative_path: impl AsRef<Path>) -> 
     repo_file_path(root, relative_path).is_ok()
 }
 
-pub(crate) fn read_repo_file(
+fn read_repo_file(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<Vec<u8>, RepoFileReadError> {
@@ -162,7 +168,7 @@ pub(crate) fn read_repo_file(
     fs::read(target).map_err(|_| RepoFileReadError::Read)
 }
 
-pub(crate) fn read_repo_file_with_limit(
+fn read_repo_file_with_limit(
     root: &Path,
     relative_path: impl AsRef<Path>,
     max_bytes: u64,
@@ -194,7 +200,8 @@ pub(crate) fn read_file_with_limit(
     Ok(bytes)
 }
 
-pub(crate) fn read_file_to_string_with_limit(
+#[allow(dead_code)]
+fn read_file_to_string_with_limit(
     target: &Path,
     max_bytes: u64,
 ) -> Result<String, RepoFileReadError> {
@@ -218,7 +225,8 @@ pub(crate) fn repo_relative_existing_path(root: &Path, path: &Path) -> Option<St
     normalize_repo_relative(relative.to_string_lossy())
 }
 
-pub(crate) fn ensure_repo_dir(
+#[allow(dead_code)]
+fn ensure_repo_dir(
     root: &Path,
     relative_path: impl AsRef<Path>,
 ) -> Result<PathBuf, RepoFileReadError> {
@@ -254,7 +262,8 @@ pub(crate) fn ensure_repo_dir(
     Ok(current)
 }
 
-pub(crate) fn write_repo_file_atomic(
+#[allow(dead_code)]
+fn write_repo_file_atomic(
     root: &Path,
     relative_path: impl AsRef<Path>,
     contents: impl AsRef<[u8]>,
@@ -278,7 +287,8 @@ pub(crate) fn write_repo_file_atomic(
     write_file_atomic_in_existing_dir(&parent, &target, contents)
 }
 
-pub(crate) fn create_dir_all_no_symlink(path: &Path) -> Result<(), RepoFileReadError> {
+#[allow(dead_code)]
+fn create_dir_all_no_symlink(path: &Path) -> Result<(), RepoFileReadError> {
     ensure_no_symlink_ancestors(path)?;
     fs::create_dir_all(path).map_err(|_| RepoFileReadError::CreateDir)?;
     ensure_no_symlink_ancestors(path)?;
@@ -292,6 +302,7 @@ pub(crate) fn create_dir_all_no_symlink(path: &Path) -> Result<(), RepoFileReadE
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_file_atomic_no_symlink(
     path: &Path,
     contents: impl AsRef<[u8]>,
@@ -306,11 +317,8 @@ pub(crate) fn write_file_atomic_no_symlink(
     write_file_atomic_in_existing_dir(parent, path, contents)
 }
 
-pub(crate) fn managed_existing_file(
-    root: &Path,
-    managed_dir: &Path,
-    path: &Path,
-) -> Option<PathBuf> {
+#[allow(dead_code)]
+fn managed_existing_file(root: &Path, managed_dir: &Path, path: &Path) -> Option<PathBuf> {
     ensure_managed_path(root, managed_dir).ok()?;
     ensure_managed_path(root, path).ok()?;
     let metadata = fs::symlink_metadata(path).ok()?;
@@ -329,7 +337,8 @@ pub(crate) fn managed_existing_file(
     }
 }
 
-pub(crate) fn ensure_managed_path(root: &Path, path: &Path) -> Result<PathBuf, RepoFileReadError> {
+#[allow(dead_code)]
+fn ensure_managed_path(root: &Path, path: &Path) -> Result<PathBuf, RepoFileReadError> {
     let root = normalize_path(root).ok_or(RepoFileReadError::EscapesRepo)?;
     let path = normalize_path(path).ok_or(RepoFileReadError::EscapesRepo)?;
     let relative = path
@@ -373,6 +382,7 @@ pub(crate) fn ensure_managed_path(root: &Path, path: &Path) -> Result<PathBuf, R
     Ok(current)
 }
 
+#[allow(dead_code)]
 pub(crate) fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), RepoFileReadError> {
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
@@ -421,6 +431,7 @@ pub(crate) fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), RepoFileRea
     Ok(())
 }
 
+#[allow(dead_code)]
 fn write_file_atomic_in_existing_dir(
     parent: &Path,
     target: &Path,
@@ -536,5 +547,317 @@ mod tests {
         .expect_err("file ancestor should be rejected");
 
         assert!(matches!(error, RepoFileReadError::NotDirectory));
+    }
+
+    #[test]
+    fn read_repo_file_with_limit_accepts_exact_bound_and_rejects_non_utf8() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manifest = "module demo\n";
+        let manifest_path = temp.path().join("go.mod");
+        std::fs::write(&manifest_path, manifest).expect("write go.mod");
+        let exact_len = manifest.len() as u64;
+
+        let exact =
+            read_repo_file_to_string_with_limit(temp.path(), "go.mod", exact_len).expect("exact");
+        assert_eq!(exact, manifest);
+
+        let unbounded =
+            read_repo_file_to_string_with_limit(temp.path(), "go.mod", u64::MAX).expect("max");
+        assert_eq!(unbounded, manifest);
+
+        let direct_exact =
+            read_file_to_string_with_limit(&manifest_path, exact_len).expect("direct exact");
+        assert_eq!(direct_exact, manifest);
+
+        let direct_over =
+            read_file_to_string_with_limit(&manifest_path, exact_len - 1).unwrap_err();
+        assert!(matches!(
+            direct_over,
+            RepoFileReadError::TooLarge { max_bytes } if max_bytes == exact_len - 1
+        ));
+
+        let bad_utf8_path = temp.path().join("invalid.txt");
+        std::fs::write(&bad_utf8_path, [0xff_u8, 0xfe]).expect("write invalid utf8");
+        let err_repo =
+            read_repo_file_to_string_with_limit(temp.path(), "invalid.txt", 16).unwrap_err();
+        assert!(matches!(err_repo, RepoFileReadError::InvalidUtf8));
+        let err_direct = read_file_to_string_with_limit(&bad_utf8_path, 16).unwrap_err();
+        assert!(matches!(err_direct, RepoFileReadError::InvalidUtf8));
+    }
+
+    #[test]
+    fn normalize_and_repo_lookup_enforce_repo_boundaries() {
+        assert_eq!(normalize_repo_relative(""), Some(".".to_string()));
+        assert_eq!(
+            normalize_repo_relative("./a\\b/../c"),
+            Some("a/c".to_string())
+        );
+        assert_eq!(normalize_repo_relative("../escape"), None);
+
+        assert_eq!(
+            normalize_path(Path::new("a/./b/../c")),
+            Some(PathBuf::from("a/c"))
+        );
+        assert_eq!(normalize_path(Path::new("../escape")), None);
+
+        assert_eq!(
+            normalize_repo_relative_input("./pkg/./go.mod"),
+            Some(PathBuf::from("pkg/go.mod"))
+        );
+        assert_eq!(normalize_repo_relative_input("../escape"), None);
+
+        let repo = tempfile::tempdir().expect("repo");
+        let outside = tempfile::tempdir().expect("outside");
+        let sub_dir = repo.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("create sub");
+        let file_path = sub_dir.join("file.txt");
+        std::fs::write(&file_path, "ok").expect("write file");
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "outside").expect("write outside");
+
+        assert!(repo_file_exists(repo.path(), "sub/file.txt"));
+        assert!(!repo_file_exists(repo.path(), "sub"));
+        assert!(!repo_file_exists(repo.path(), "missing.txt"));
+        assert!(!repo_file_exists(repo.path(), "../outside.txt"));
+
+        assert!(repo_file_path(repo.path(), "sub/file.txt").is_ok());
+        assert!(matches!(
+            repo_file_path(repo.path(), "sub").unwrap_err(),
+            RepoFileReadError::NotFile
+        ));
+        assert!(repo_dir_path(repo.path(), "sub").is_ok());
+        assert!(matches!(
+            repo_dir_path(repo.path(), "sub/file.txt").unwrap_err(),
+            RepoFileReadError::NotDirectory
+        ));
+        assert!(matches!(
+            repo_file_path(repo.path(), "missing.txt").unwrap_err(),
+            RepoFileReadError::NotFound
+        ));
+        assert!(matches!(
+            repo_file_path(repo.path(), "../escape").unwrap_err(),
+            RepoFileReadError::AbsolutePath
+        ));
+        assert!(matches!(
+            repo_file_path(&repo.path().join("missing-root"), "sub/file.txt").unwrap_err(),
+            RepoFileReadError::RootUnavailable
+        ));
+
+        assert_eq!(
+            repo_relative_existing_path(repo.path(), &file_path),
+            Some("sub/file.txt".to_string())
+        );
+        assert_eq!(
+            repo_relative_existing_path(repo.path(), &outside_file),
+            None
+        );
+        assert_eq!(
+            normalize_repo_relative_path(repo.path(), &repo.path().join("sub/./file.txt")),
+            Some("sub/file.txt".to_string())
+        );
+        assert_eq!(
+            normalize_repo_relative_path(repo.path(), &outside_file),
+            None
+        );
+    }
+
+    #[test]
+    fn stable_reason_and_is_not_found_cover_every_error_variant() {
+        let cases = [
+            (
+                RepoFileReadError::AbsolutePath,
+                "absolute path",
+                "absolute path",
+                false,
+            ),
+            (
+                RepoFileReadError::EscapesRepo,
+                "path escapes repository root",
+                "path escapes repository root",
+                false,
+            ),
+            (
+                RepoFileReadError::RootUnavailable,
+                "repository root unavailable",
+                "repository root unavailable",
+                false,
+            ),
+            (RepoFileReadError::NotFound, "not found", "not found", true),
+            (
+                RepoFileReadError::NotFile,
+                "not a file",
+                "not a file",
+                false,
+            ),
+            (
+                RepoFileReadError::NotDirectory,
+                "not a directory",
+                "not a directory",
+                false,
+            ),
+            (
+                RepoFileReadError::Metadata,
+                "metadata unavailable",
+                "metadata unavailable",
+                false,
+            ),
+            (
+                RepoFileReadError::TooLarge { max_bytes: 4 },
+                "file exceeds topology input size limit",
+                "file exceeds topology input size limit",
+                false,
+            ),
+            (
+                RepoFileReadError::InvalidUtf8,
+                "invalid utf-8",
+                "invalid utf-8",
+                false,
+            ),
+            (RepoFileReadError::Read, "read failed", "read failed", false),
+            (
+                RepoFileReadError::CreateDir,
+                "directory creation failed",
+                "create directory failed",
+                false,
+            ),
+            (
+                RepoFileReadError::Write,
+                "write failed",
+                "write failed",
+                false,
+            ),
+            (
+                RepoFileReadError::Persist,
+                "atomic persist failed",
+                "atomic persist failed",
+                false,
+            ),
+        ];
+
+        for (error, expected_reason, expected_display, expected_not_found) in cases {
+            assert_eq!(error.stable_reason(), expected_reason);
+            assert_eq!(error.to_string(), expected_display);
+            assert_eq!(error.is_not_found(), expected_not_found);
+        }
+    }
+
+    #[test]
+    fn write_repo_file_atomic_creates_nested_dirs_and_replaces_existing_file() {
+        let repo = tempfile::tempdir().expect("repo");
+
+        write_repo_file_atomic(repo.path(), "nested/dir/state.json", r#"{"v":1}"#)
+            .expect("initial atomic write");
+        assert_eq!(
+            read_repo_file_to_string_with_limit(
+                repo.path(),
+                "nested/dir/state.json",
+                TOPOLOGY_MANIFEST_MAX_BYTES,
+            )
+            .expect("read initial"),
+            r#"{"v":1}"#
+        );
+
+        write_repo_file_atomic(repo.path(), "nested/dir/state.json", r#"{"v":2}"#)
+            .expect("atomic replacement");
+        assert_eq!(
+            read_repo_file_to_string_with_limit(
+                repo.path(),
+                "nested/dir/state.json",
+                TOPOLOGY_MANIFEST_MAX_BYTES,
+            )
+            .expect("read replaced"),
+            r#"{"v":2}"#
+        );
+
+        assert!(matches!(
+            write_repo_file_atomic(repo.path(), ".", "bad").unwrap_err(),
+            RepoFileReadError::NotFile
+        ));
+        assert!(matches!(
+            write_repo_file_atomic(repo.path(), "nested/dir", "bad").unwrap_err(),
+            RepoFileReadError::NotFile
+        ));
+        assert!(matches!(
+            write_repo_file_atomic(repo.path(), "../escape.json", "bad").unwrap_err(),
+            RepoFileReadError::AbsolutePath
+        ));
+    }
+
+    #[test]
+    fn write_file_atomic_no_symlink_writes_replaces_and_rejects_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("cache").join("layer").join("entry.json");
+
+        write_file_atomic_no_symlink(&target, b"first").expect("first write");
+        assert_eq!(
+            read_file_to_string_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES)
+                .expect("read first"),
+            "first"
+        );
+
+        write_file_atomic_no_symlink(&target, b"second").expect("overwrite");
+        assert_eq!(
+            read_file_to_string_with_limit(&target, TOPOLOGY_MANIFEST_MAX_BYTES)
+                .expect("read second"),
+            "second"
+        );
+
+        let dir_target = temp.path().join("cache").join("layer");
+        assert!(matches!(
+            write_file_atomic_no_symlink(&dir_target, b"bad").unwrap_err(),
+            RepoFileReadError::NotFile
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_no_symlink_rejects_symlink_ancestor() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("cache"))
+            .expect("symlink cache");
+
+        let error = write_file_atomic_no_symlink(
+            &root.path().join("cache").join("nested").join("entry.json"),
+            b"blocked",
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, RepoFileReadError::EscapesRepo));
+        assert!(!outside.path().join("nested").join("entry.json").exists());
+    }
+
+    #[test]
+    fn managed_existing_file_accepts_contained_file_and_rejects_escape() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let managed_dir = root.path().join("managed");
+        let blob = managed_dir.join("blob.bin");
+        write_file_atomic_no_symlink(&blob, b"payload").expect("write blob");
+
+        let found = managed_existing_file(root.path(), &managed_dir, &blob);
+        assert_eq!(found, Some(blob.canonicalize().expect("canonical blob")));
+
+        assert_eq!(
+            managed_existing_file(root.path(), &managed_dir, &managed_dir),
+            None
+        );
+
+        let outside_file = outside.path().join("secret.bin");
+        std::fs::write(&outside_file, b"secret").expect("write outside");
+        assert_eq!(
+            managed_existing_file(root.path(), &managed_dir, &outside_file),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let linked = managed_dir.join("link.bin");
+            std::os::unix::fs::symlink(&outside_file, &linked).expect("symlink outside");
+            assert_eq!(
+                managed_existing_file(root.path(), &managed_dir, &linked),
+                None
+            );
+        }
     }
 }

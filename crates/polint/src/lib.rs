@@ -52,6 +52,8 @@ pub(crate) mod frontend;
 #[allow(dead_code, unreachable_pub, unused_imports)]
 pub(crate) mod frontend_api;
 #[cfg(feature = "engine")]
+pub(crate) mod frontend_repo_fs;
+#[cfg(feature = "engine")]
 pub(crate) mod fs;
 #[cfg(feature = "engine")]
 pub(crate) mod git;
