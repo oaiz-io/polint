@@ -457,13 +457,13 @@ impl Solve<'_> {
         let getter = self
             .fields
             .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
-        let mut pending: Vec<_> = lists.iter().map(|&node| (node, false)).collect();
+        let mut pending: Vec<_> = lists.iter().map(|&node| (node, false, true)).collect();
         let mut visited = HashSet::new();
         let mut sources = Vec::new();
         let mut descriptors = Vec::new();
-        while let Some((node, reordered)) = pending.pop() {
+        while let Some((node, reordered, inherited)) = pending.pop() {
             for token in self.sets[node].iter() {
-                if token <= PRIM || !visited.insert((token, reordered)) {
+                if token <= PRIM || !visited.insert((token, reordered, inherited)) {
                     continue;
                 }
                 // A getter supplies its return value, not the function
@@ -518,11 +518,17 @@ impl Solve<'_> {
                 sources.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 // Reordering reads other indices through the receiver's
                 // prototype even if the requested position is an own field.
-                if moved || position.is_none_or(|field| self.may_inherit(token, field)) {
-                    for link in [self.proto, self.copied, self.snapshot] {
-                        if let Some(&next) = self.slots.get(&(token, link)) {
-                            pending.push((next, moved));
-                        }
+                if inherited
+                    && (moved || position.is_none_or(|field| self.may_inherit(token, field)))
+                    && let Some(&next) = self.slots.get(&(token, self.proto))
+                {
+                    pending.push((next, moved, true));
+                }
+                // A copy can overwrite an own index, but cannot supply
+                // properties inherited by the source.
+                for link in [self.copied, self.snapshot] {
+                    if let Some(&next) = self.slots.get(&(token, link)) {
+                        pending.push((next, moved, false));
                     }
                 }
             }

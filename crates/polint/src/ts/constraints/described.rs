@@ -96,9 +96,9 @@ pub(crate) struct BoundInputs {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
-    /// Numeric stores through aliases of collections apply only to the
-    /// other possible receivers, which can still be arrays.
-    pub(crate) numeric_targets: BTreeMap<FlowVar, Vec<Token>>,
+    /// Split property access through a mixed receiver. Collection
+    /// entries and ordinary numeric properties use separate slots.
+    pub(crate) numeric_targets: BTreeMap<FlowVar, Vec<(Token, bool)>>,
     /// Array-like consumers can read getter results and computed data values.
     pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
     /// Receiver reads routed to the function that actually bound them.
@@ -1686,7 +1686,10 @@ impl<'a> Solve<'a> {
             )
     }
 
-    fn load(&mut self, load: Load, token: Tok) {
+    fn load(&mut self, mut load: Load, token: Tok) {
+        if load.field == self.numeric_elements && !self.collections.contains(&token) {
+            load.field = self.elements;
+        }
         if load.field == self.descriptor_entries {
             if token > PRIM {
                 self.descriptor_maps.push((token, load.dst));
@@ -1762,10 +1765,7 @@ impl<'a> Solve<'a> {
     }
 
     fn store(&mut self, mut store: Store, token: Tok) {
-        if store.field == self.numeric_elements {
-            if self.collections.contains(&token) {
-                return;
-            }
+        if store.field == self.numeric_elements && !self.collections.contains(&token) {
             store.field = self.elements;
         }
         if store.field == self.rewritten {
@@ -2761,15 +2761,32 @@ impl<'a> Solve<'a> {
         let before_elements = self.edges.len();
         // A direct a[k]() has its own element load to preserve the
         // receiver. It can select the same callbacks as const f = a[k].
+        // Keep the other possible receivers of the same call. Any of
+        // them can supply a bound callback with a different argument list.
+        let computed_calls = self
+            .indexed_reads
+            .iter()
+            .filter_map(|&(token, field, dst)| {
+                (field == self.callee_elements
+                    && (self.is_array(token) || self.collections.contains(&token)))
+                .then_some(dst)
+            })
+            .collect::<HashSet<_>>();
         computed_arrays.extend(
             self.indexed_reads
                 .iter()
                 .filter_map(|&(token, field, dst)| {
-                    (field == self.callee_elements && self.is_array(token)).then_some((token, dst))
+                    (field == self.callee_elements && computed_calls.contains(&dst))
+                        .then_some((token, dst))
                 }),
         );
+        if !self.collections.is_empty() {
+            computed_arrays.extend(self.indirect_reads.iter().copied().filter(|(token, dst)| {
+                self.collections.contains(token) && !self.enumerated.contains(dst)
+            }));
+        }
         for (array, dst) in computed_arrays {
-            self.link_array_members(array, dst, maps);
+            self.link_array_members(array, dst, maps, computed_calls.contains(&dst));
         }
         for (list, dst, kind) in applied {
             let iteration = matches!(kind, Intrinsic::IterationSource(_));
@@ -3879,9 +3896,10 @@ impl<'a> Solve<'a> {
             .collect::<HashSet<_>>();
         for index in 0..self.indexed_reads.len() {
             let (token, field, dst) = self.indexed_reads[index];
-            if (self.rewritten_objects[token as usize]
-                || computed_receivers.contains(&token)
-                || !self.initial_indices.contains(&(token, field)))
+            if !self.collections.contains(&token)
+                && (self.rewritten_objects[token as usize]
+                    || computed_receivers.contains(&token)
+                    || !self.initial_indices.contains(&(token, field)))
                 && let Some(&elements) = self.slots.get(&(token, self.elements))
             {
                 let open = self.var(0, FlowVar::Open);
@@ -4054,7 +4072,8 @@ impl<'a> Solve<'a> {
         if !self.collections.is_empty() {
             for (file, flows) in self.files.iter().enumerate() {
                 for row in &flows.rows {
-                    if let FlowRow::Store { base, field, .. } = row
+                    if let FlowRow::Store { base, field, .. } | FlowRow::Load { base, field, .. } =
+                        row
                         && field.as_ref() == super::NUMERIC_ELEMENTS
                     {
                         let node = self.index[&(Self::var_file(file, *base), *base)];
@@ -4068,8 +4087,13 @@ impl<'a> Solve<'a> {
                                 .or_insert_with(|| {
                                     self.sets[node]
                                         .iter()
-                                        .filter(|id| *id > PRIM && !self.collections.contains(id))
-                                        .map(|id| self.tokens[id as usize])
+                                        .filter(|id| *id > PRIM)
+                                        .map(|id| {
+                                            (
+                                                self.tokens[id as usize],
+                                                self.collections.contains(&id),
+                                            )
+                                        })
                                         .collect()
                                 });
                         }
@@ -4086,7 +4110,7 @@ impl<'a> Solve<'a> {
                 .into_iter()
                 .filter(|&(_, token)| {
                     let token = self.tok(token);
-                    self.slots
+                    !self.collections.contains(&token) && self.slots
                         .get(&(token, self.elements))
                         .is_some_and(|&slot| !self.sets[slot].contains(UNKNOWN))
                         // A computed write can add a candidate without
@@ -4140,7 +4164,7 @@ impl<'a> Solve<'a> {
                     // The heap projection omits computed descriptor maps.
                     // Keep the installed getter on its implicit call so
                     // captured arguments can reach the returned callback.
-                    if call.site.0 == call.site.1 && self.descriptor_inputs.contains(&callee) {
+                    if self.descriptor_inputs.contains(&callee) {
                         for id in set.iter() {
                             if let Token::Function(origin, span) = self.tokens[id as usize] {
                                 let origin = origin as usize;

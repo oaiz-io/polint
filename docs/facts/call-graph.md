@@ -517,7 +517,11 @@ callbacks or expose objects to mutation. This includes data and getters from
 numeric or computed entries in the descriptor map passed to
 `Object.defineProperties` or `Object.create`. An accessor on the descriptor
 can itself return a getter with bound arguments. Installing the getter
-alone does not pass those arguments to it. Object spread, rest and
+alone does not pass those arguments to it. When a read is possible,
+the graph records a conservative callback at the descriptor installation.
+A bare property read has no call site of its own. This edge can expose
+the getter to a reachability query, but does not establish when it ran.
+Object spread, rest and
 `Object.assign` can read getters on the source even if the program
 discards the copy. `JSON.stringify` can also read nested objects.
 An unresolved call or an export can expose getters to outside code.
@@ -528,14 +532,19 @@ A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
 values include the original elements, computed writes and named properties.
 Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
-Only the first form passes `a` as the receiver.
+Only the first form passes `a` as the receiver. If a direct computed
+call can also receive a plain object, its members can contribute other
+callbacks, including ones with bound arguments.
 Named and computed properties can reach the array through `Object.assign`
 and spread copies. A read can also find a property on the array's prototype.
 Iteration and `values()` can expose computed writes as possible elements
 of an array literal or a result of `map`, `Array.from` or `Array.of`.
 The graph can miss a write to an array created with `new Array()` or a
 computed write followed by a fixed-index read. On a Map or Set, assigning
-a numeric property does not add a collection entry.
+a numeric property does not add a collection entry. Computed reads
+and array-like argument lists can select that property independently
+of the values returned by `values()`. A copy can overwrite an own
+index. It does not copy inherited properties from the source.
 The graph can include extra candidates
 when the key or the length of the array-like object is uncertain.
 This can weaken an indexed target even when the graph cannot identify

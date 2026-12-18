@@ -41,6 +41,15 @@ fn array_effects(field: &str) -> Option<(bool, Option<usize>)> {
         .copied()
 }
 
+impl Intrinsic {
+    fn is_property_writer(self) -> bool {
+        matches!(
+            self,
+            Self::PropertyWrite | Self::Assign | Self::DefineProperty | Self::DefineProperties
+        )
+    }
+}
+
 impl Lowerer<'_> {
     pub(super) fn intrinsic_value(&mut self, kind: Intrinsic) -> FlowVar {
         let value = self.temp();
@@ -129,6 +138,14 @@ impl Lowerer<'_> {
         ) {
             self.flows.intrinsic_roots.push((dst, kind));
         }
+        // Preserve the argument layout of an extracted writer. The
+        // solver still tracks the common property invalidation effect.
+        let kind = match (kind, field) {
+            (Intrinsic::PropertyWrite, "exact:assign") => Intrinsic::Assign,
+            (Intrinsic::PropertyWrite, "exact:defineProperty") => Intrinsic::DefineProperty,
+            (Intrinsic::PropertyWrite, "exact:defineProperties") => Intrinsic::DefineProperties,
+            _ => kind,
+        };
         self.intrinsics.insert(dst, kind);
     }
 
@@ -1296,8 +1313,9 @@ impl Lowerer<'_> {
         getter
     }
 
-    /// Installation does not call the getter. Keep its bound arguments
-    /// available for a later read without emitting a call at this site.
+    /// Only a possible read activates the getter. A bare member read
+    /// has no call site, so retain the installer as its registration
+    /// without claiming the getter ran synchronously at installation.
     fn installed_getter(
         &mut self,
         site: FlowSpan,
@@ -1310,7 +1328,14 @@ impl Lowerer<'_> {
         self.flows
             .intrinsic_roots
             .push((invoked, Intrinsic::DescriptorGetter { target, getter }));
-        self.model_invoke((site.0, site.0), model, invoked, target, Vec::new(), None)
+        self.model_invoke(
+            site,
+            &format!("callback:{model}"),
+            invoked,
+            target,
+            Vec::new(),
+            None,
+        )
     }
 
     fn define_descriptor(
@@ -1362,19 +1387,28 @@ impl Lowerer<'_> {
         }
     }
 
-    fn indirect_property_write(&mut self, arguments: &[FlowVar]) {
+    fn indirect_property_write(&mut self, writer: Intrinsic, arguments: &[FlowVar]) {
         // The property name or descriptor may no longer be available.
         // Leave reads through any alias open, including iterator reads.
         if let Some((&target, values)) = arguments.split_first() {
             self.computed_write(target);
-            if let Some(&descriptor) = arguments.get(2) {
-                // A forwarded defineProperty can install an inherited
-                // getter even when forwarding has lost its property key.
-                self.keyed_descriptor(
-                    target,
-                    descriptor,
-                    crate::ts::constraints::DESCRIPTOR_ENTRIES,
-                );
+            // The installed value can itself be mutated through a
+            // subsequent read, including iteration over a copied index.
+            match (writer, values) {
+                (Intrinsic::Assign, _) => {
+                    for &source in values {
+                        self.copy_fields(target, source);
+                    }
+                }
+                (Intrinsic::DefineProperty, [_, descriptor, ..]) => {
+                    self.keyed_descriptor(target, *descriptor, KEYED_MEMBER);
+                }
+                (Intrinsic::DefineProperties, [map, ..]) => {
+                    self.flows
+                        .intrinsic_roots
+                        .push((target, Intrinsic::DescriptorMap(*map)));
+                }
+                _ => {}
             }
             for &value in values {
                 self.sink(value);
@@ -1417,7 +1451,7 @@ impl Lowerer<'_> {
     }
 
     fn apply_elements(&mut self, list: FlowVar) -> FlowVar {
-        let values = self.load(list, "$elements".into());
+        let values = self.load(list, crate::ts::constraints::NUMERIC_ELEMENTS.into());
         // The element union lacks indexed getter results. Resolve them
         // together with the possible effects of computed properties.
         self.flows
@@ -1467,8 +1501,13 @@ impl Lowerer<'_> {
             }
         }
         let set = self.has_intrinsic(callee, Intrinsic::Set);
-        let writer = self.has_intrinsic(callee, Intrinsic::PropertyWrite);
-        if set || writer {
+        let writers = self
+            .sources(callee)
+            .into_iter()
+            .filter_map(|src| self.intrinsics.get(&src).copied())
+            .filter(|kind| kind.is_property_writer())
+            .collect::<Vec<_>>();
+        if set || !writers.is_empty() {
             // Explicit invocation replaces neither the bound receiver nor
             // the arguments already supplied by bind.
             for source in self.sources(callee) {
@@ -1478,16 +1517,16 @@ impl Lowerer<'_> {
                     if set {
                         self.reflect_write(&args);
                     }
-                    if writer {
-                        self.indirect_property_write(&args);
+                    for &writer in &writers {
+                        self.indirect_property_write(writer, &args);
                     }
                 }
             }
             if set {
                 self.reflect_write(arguments);
             }
-            if writer {
-                self.indirect_property_write(arguments);
+            for writer in writers {
+                self.indirect_property_write(writer, arguments);
             }
         }
     }
@@ -1539,7 +1578,9 @@ impl Lowerer<'_> {
         let mut applies = false;
         for source in &sources {
             match self.intrinsics.get(source) {
-                Some(Intrinsic::PropertyWrite) => self.indirect_property_write(arguments),
+                Some(&writer) if writer.is_property_writer() => {
+                    self.indirect_property_write(writer, arguments)
+                }
                 Some(Intrinsic::Set) => self.reflect_write(arguments),
                 Some(Intrinsic::ReflectApply) => applies = true,
                 _ => {}

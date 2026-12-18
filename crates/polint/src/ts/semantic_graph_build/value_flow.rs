@@ -686,20 +686,32 @@ impl FileProjection<'_, '_> {
             {
                 continue;
             }
-            if let FlowRow::Store {
-                base, field, src, ..
-            } = row
+            if let FlowRow::Store { base, field, .. } | FlowRow::Load { base, field, .. } = row
                 && field.as_ref() == NUMERIC_ELEMENTS
                 && let Some(targets) = described.numeric_targets.get(base)
             {
-                for &target in targets {
+                for &(target, collection) in targets {
                     let base = self.token_value(target);
-                    let src = self.var(*src, false);
-                    self.push(ConstraintKind::FieldStore {
-                        base,
-                        field: "$elements".into(),
-                        src,
-                    });
+                    let field = if collection {
+                        NUMERIC_ELEMENTS
+                    } else {
+                        "$elements"
+                    }
+                    .into();
+                    let kind = match row {
+                        FlowRow::Store { src, .. } => ConstraintKind::FieldStore {
+                            base,
+                            field,
+                            src: self.var(*src, false),
+                        },
+                        FlowRow::Load { dst, .. } => ConstraintKind::FieldLoad {
+                            base,
+                            field,
+                            dst: self.var(*dst, true),
+                        },
+                        _ => unreachable!(),
+                    };
+                    self.push(kind);
                 }
                 continue;
             }
@@ -715,7 +727,11 @@ impl FileProjection<'_, '_> {
                 FlowRow::Load { dst, base, field } => ConstraintKind::FieldLoad {
                     dst: self.var(*dst, true),
                     base: self.var(*base, false),
-                    field: field.to_string(),
+                    field: if field.as_ref() == NUMERIC_ELEMENTS {
+                        "$elements".into()
+                    } else {
+                        field.to_string()
+                    },
                 },
                 FlowRow::Store {
                     base, field, src, ..

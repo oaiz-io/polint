@@ -133,6 +133,8 @@ pub(crate) enum Intrinsic {
     PropertyWrite,
     /// Object.assign can install a symbol method from any source.
     Assign,
+    DefineProperty,
+    DefineProperties,
     Reflect,
     Set,
     /// Position of the optional receiver after binding a prefix of Reflect.set.

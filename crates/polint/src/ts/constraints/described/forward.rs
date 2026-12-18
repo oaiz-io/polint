@@ -300,6 +300,7 @@ impl Solve<'_> {
         token: Tok,
         dst: usize,
         maps: &HashMap<Tok, Vec<usize>>,
+        direct_call: bool,
     ) {
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
@@ -316,9 +317,9 @@ impl Solve<'_> {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            if array {
+            if array || direct_call || self.collections.contains(&root) {
                 for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
-                    if !numeric || token != root {
+                    if !numeric || token != root || !array {
                         results.push(source);
                     }
                 }
@@ -374,17 +375,17 @@ impl Solve<'_> {
         {
             return;
         }
-        let mut pending = vec![list];
+        let mut pending = vec![(list, true)];
         let mut visited = HashSet::new();
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
-        while let Some(node) = pending.pop() {
+        while let Some((node, inherited)) = pending.pop() {
             for token in self.sets[node].iter() {
                 // Copies and prototypes of an array can be plain objects.
                 // Restrict only the original iterable, before following them.
                 if token <= PRIM
                     || (arrays_only && node == list && !self.has_array_elements(token))
-                    || !visited.insert(token)
+                    || !visited.insert((token, inherited))
                 {
                     continue;
                 }
@@ -402,8 +403,13 @@ impl Solve<'_> {
                     descriptors.extend(maps.get(&token).into_iter().flatten());
                 }
                 self.indexed_getter_results(token, maps.is_some(), &mut results);
-                for link in [self.proto, self.copied, self.snapshot] {
-                    pending.extend(self.slots.get(&(token, link)));
+                if inherited && let Some(&next) = self.slots.get(&(token, self.proto)) {
+                    pending.push((next, true));
+                }
+                for link in [self.copied, self.snapshot] {
+                    if let Some(&next) = self.slots.get(&(token, link)) {
+                        pending.push((next, false));
+                    }
                 }
             }
         }

@@ -2207,7 +2207,7 @@ impl Lowerer<'_> {
                 .get(source)
                 .is_some_and(|fields| fields.contains_key("$array"))
         }) {
-            let elements = self.load(base, "$elements".into());
+            let elements = self.load(base, super::NUMERIC_ELEMENTS.into());
             self.copy(value, elements);
             self.flows
                 .intrinsic_roots

@@ -4414,7 +4414,7 @@ fn overridden_array_members_still_forward_intrinsics_and_bound_arguments() {
             r#"function localGuard(){{}} function dangerous(){{}}
 export function App(){{return <button onClick={{()=>{{const a=[]; {call}}}}}/>}}"#
         );
-        assert_jsx_reaches_dangerous(&source, &[]);
+        assert_reaches_dangerous(&source, &[]);
         let calls = edges(&source, &[]);
         assert!(
             !calls.iter().any(|c| c.starts_with("localGuard Exact")),
@@ -5419,6 +5419,141 @@ run()"#
 }
 
 #[test]
+fn aliased_property_writers_keep_nested_arrays_open_in_handlers() {
+    for copy in [
+        "const copy=Object.assign;copy(rows,{0:a})",
+        "const put=Object.defineProperty;put(rows,0,{value:a})",
+        "const put=Object.defineProperties;put(rows,{0:{value:a}})",
+        "const copy=Object.assign.bind(null,rows);copy({0:a})",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function other(x){{}}
+export function App(){{return <button onClick={{()=>{{
+    const a=[guard,other],rows=[[]];{copy}
+    for(const x of rows)x.shift()
+    a[0](7)
+}}}}/>}}"#
+        );
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "guard Conservative PointsTo"),
+            "{copy}: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("guard Exact")),
+            "{copy}: {calls:?}"
+        );
+    }
+}
+
+#[test]
+fn installed_getters_reach_their_callees_on_possible_reads() {
+    for read in ["return o.x", "return {...o}", "return JSON.stringify(o)"] {
+        let source = format!(
+            r#"function dangerous(){{}}
+function read(){{dangerous()}}
+export function App(){{
+    const o={{}}
+    Object.defineProperty(o,"x",{{get:read,enumerable:true}})
+    {read}
+}}"#
+        );
+        assert_reaches_dangerous(&source, &[]);
+    }
+    for copy in ["void {...a}", "Object.assign({},a)"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function get(f){{const token=7;guard(token);f(token)}}
+const a={{}}
+Object.defineProperty(a,"x",{{enumerable:true,get:get.bind(null,visit.bind(null,0))}})
+get(visit);{copy}"#
+        );
+        check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+    }
+}
+
+#[test]
+fn computed_collection_calls_read_properties_separately_from_entries() {
+    for collection in ["new Set();a.add(other)", "new Map([[0,other]])"] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}} function other(x){{}}
+function invoke(f){{const token=7;guard(token);f(token)}}
+function run(k){{
+    const a={collection};a.length=1;a[0]=visit.bind(null,0)
+    const token=7;guard(token)
+    a[k](token)
+    const f=a[k];f(token)
+    invoke.apply(null,a)
+    for(const g of a.values())g(token)
+}}
+run(0)"#
+        );
+        check_callback_arguments(
+            &source,
+            &[
+                (6, &["visit Unknown"]),
+                (7, &["visit Unknown"]),
+                (9, &["other Covered", "other flow"]),
+            ],
+        );
+        // The stored argument list has unknown length. Only the apply
+        // call forwards a heuristic argument into invoke.
+        let calls = edges(&source, &[]);
+        assert!(
+            calls.iter().any(|row| row == "visit Heuristic PointsTo"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row == "other Heuristic PointsTo"),
+            "{calls:?}"
+        );
+    }
+    check_callback_arguments(
+        r#"function visit(x){}
+function run(k){const a=new Map();a[0]=visit;const token=7;a[k](token)}
+run(0)"#,
+        &[(2, &["visit Violation", "visit flow"])],
+    );
+}
+
+#[test]
+fn computed_array_calls_include_alternative_receivers() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){}
+function run(a,k){const token=7;guard(token);a[k](token)}
+const tasks=Array.from([]);tasks.open=visit
+run(tasks,"open");run({open:visit.bind(null,0)},"open")"#,
+        &[(2, &["visit Unknown", "visit flow"])],
+    );
+}
+
+#[test]
+fn forwarded_hooks_follow_overwrites_but_skip_inherited_copy_sources() {
+    for (source, outcome) in [
+        ("{0:visit.bind(null,0)}", "visit Unknown"),
+        ("Object.create({0:visit.bind(null,0)})", "visit Covered"),
+    ] {
+        let code = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}}
+function copy(d,s){{Object.assign(d,s)}}
+const args={{0:visit,1:[],length:2}}
+copy(args,{source})
+const apply=Function.prototype.apply.bind(useCallback)
+const f=apply(null,args),token=7;guard(token)
+f(token)"#
+        );
+        check_callback_arguments(&code, &[(8, &[outcome, "visit flow"])]);
+    }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+const a=Object.assign([visit],Object.create({0:other}))
+for(const f of a){const token=7;guard(token);f(token)}"#,
+        &[(3, &["visit Covered", "visit flow"])],
+    );
+}
+
+#[test]
 fn iteration_can_mutate_arrays_stored_in_platform_results_and_numeric_copies() {
     for setup in [
         "const rows=Array.from([[]]);rows[k]=a",
@@ -6361,7 +6496,7 @@ export const handler=visit.call.bind(visit,null,0);"#,
             r#"import {{handler}} from "./callbacks";import {{useCallback}} from "react";
 export function App(){{{usage}}}"#
         );
-        assert_jsx_reaches_dangerous(&source, &files);
+        assert_reaches_dangerous(&source, &files);
     }
 }
 
@@ -6798,7 +6933,7 @@ export function App(){return <></>}
 // @jsx q
 // @jsxFrag dangerous"#,
     ] {
-        assert_jsx_reaches_dangerous(source, &[]);
+        assert_reaches_dangerous(source, &[]);
     }
 }
 
@@ -6823,16 +6958,16 @@ export function App(){return <div>{dangerous}</div>}"#;
         ]
     );
     assert!(edges(source, &[]).is_empty());
-    assert_jsx_reaches_dangerous(source, &files);
+    assert_reaches_dangerous(source, &files);
 }
 
-fn assert_jsx_reaches_dangerous(source: &str, files: &[(&str, &str)]) {
+fn assert_reaches_dangerous(source: &str, files: &[(&str, &str)]) {
     let hits = check_rule(
         source,
         files,
         r#"use polint::sdk::prelude::*;
 
-#[polint::rule(id = "local/boundary", description = "Trace local JSX calls", severity = "info")]
+#[polint::rule(id = "local/boundary", description = "Trace local calls", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
     let mut query = ReachQuery::new(EventPattern::call("dangerous"));
     query.roots = vec![EventPattern::call("App")];
