@@ -108,6 +108,9 @@ pub(crate) enum Intrinsic {
     ApplySource(FlowVar),
     /// Array.from consumes all values as elements, even at unknown indices.
     ArrayFromSource(FlowVar),
+    /// Object.create and Object.defineProperties take an own descriptor
+    /// map. Its numeric keys can supply values to array-like consumers.
+    DescriptorMap(FlowVar),
     PropertyWrite,
     Reflect,
     Set,

@@ -3,8 +3,8 @@
 //! positions. Keep its effects separate from ordinary call targets.
 
 use super::{
-    BTreeSet, Call, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve,
-    effects::Aliases,
+    BTreeSet, Call, Capture, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve,
+    Tok, effects::Aliases,
 };
 
 #[derive(Clone)]
@@ -130,49 +130,125 @@ impl Call {
 }
 
 impl Solve<'_> {
+    fn indexed_getter_results(&self, token: Tok, computed: bool, results: &mut Vec<usize>) {
+        if self.getter_slots.contains_key(&token) {
+            let keyed = self.accessors.get(&self.keyed).filter(|_| computed);
+            for &field in self.indexed_getters.iter().chain(keyed) {
+                if let Some(&slot) = self.slots.get(&(token, field)) {
+                    results.extend(self.getter_results(slot));
+                }
+            }
+        }
+    }
+
+    /// Only own indices of the map define elements. The descriptor itself,
+    /// however, can inherit its value or supply it through an accessor.
+    fn descriptor_values(
+        &self,
+        mut maps: Vec<usize>,
+        results: &mut Vec<usize>,
+    ) -> Vec<(Tok, usize)> {
+        let mut visited = HashSet::new();
+        let mut descriptors = Vec::new();
+        while let Some(node) = maps.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                for field in [self.elements, self.keyed] {
+                    descriptors.extend(self.slots.get(&(token, field)));
+                }
+                self.indexed_getter_results(token, true, &mut descriptors);
+                for link in [self.copied, self.snapshot] {
+                    maps.extend(self.slots.get(&(token, link)));
+                }
+            }
+        }
+        visited.clear();
+        let mut fields = Vec::new();
+        let Some(&value) = self.fields.get("exact:value") else {
+            return fields;
+        };
+        while let Some(node) = descriptors.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert(token) {
+                    continue;
+                }
+                if let Some(&slot) = self.slots.get(&(token, value)) {
+                    fields.push((token, slot));
+                }
+                // A computed key on the descriptor can be "value" too.
+                results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+                for field in [value, self.keyed] {
+                    if let Some(&getter) = self.accessors.get(&field)
+                        && let Some(&slot) = self.slots.get(&(token, getter))
+                    {
+                        results.extend(self.getter_results(slot));
+                    }
+                }
+                for link in [self.proto, self.copied, self.snapshot] {
+                    descriptors.extend(self.slots.get(&(token, link)));
+                }
+            }
+        }
+        fields
+    }
+
     /// Link the source variables so bound callbacks keep their captured
     /// arguments, whether read through a getter or a computed data property.
-    pub(super) fn link_list_values(&mut self, list: usize, dst: usize, all_elements: bool) {
+    pub(super) fn link_list_values(
+        &mut self,
+        list: usize,
+        dst: usize,
+        maps: Option<&HashMap<Tok, Vec<usize>>>,
+    ) {
         // Array.from visits every element. For an apply spread, propagating
         // a getter of unknown key to every parameter would also pass
         // unrelated named properties into every callee. Keep its effects.
-        let computed = self.accessors.get(&self.keyed).filter(|_| all_elements);
         if self.indexed_getters.is_empty()
-            && computed.is_none()
-            && (!all_elements || self.keyed_sources.is_empty())
+            && maps.is_none_or(|m| {
+                m.is_empty()
+                    && self.keyed_sources.is_empty()
+                    && !self.accessors.contains_key(&self.keyed)
+            })
         {
             return;
         }
         let mut pending = vec![list];
         let mut visited = HashSet::new();
         let mut results = Vec::new();
+        let mut descriptors = Vec::new();
         while let Some(node) = pending.pop() {
             for token in self.sets[node].iter() {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                if all_elements && let Some(sources) = self.keyed_sources.get(&token) {
-                    results.extend_from_slice(sources);
+                if let Some(maps) = maps {
+                    results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+                    descriptors.extend(maps.get(&token).into_iter().flatten());
                 }
-                if self.getter_slots.contains_key(&token) {
-                    for &field in self.indexed_getters.iter().chain(computed) {
-                        if let Some(&slot) = self.slots.get(&(token, field)) {
-                            results.extend(self.getter_results(slot));
-                        }
-                    }
-                }
+                self.indexed_getter_results(token, maps.is_some(), &mut results);
                 for link in [self.proto, self.copied, self.snapshot] {
                     pending.extend(self.slots.get(&(token, link)));
                 }
             }
         }
         let (file, values) = self.vars[dst].expect("element load");
+        if !descriptors.is_empty() {
+            for (token, slot) in self.descriptor_values(descriptors, &mut results) {
+                self.edge(slot, dst);
+                let field = Capture::Field(self.tokens[token as usize], "exact:value");
+                self.descriptions[file]
+                    .element_sources
+                    .insert((values, field));
+            }
+        }
         for src in results {
             let (origin, var) = self.vars[src].expect("element source");
             self.edge(src, dst);
             self.descriptions[file]
                 .element_sources
-                .insert((values, origin, var));
+                .insert((values, Capture::Variable(origin, var)));
             if file != origin && origin != usize::MAX {
                 self.descriptions[origin].capture_sources.insert(var);
             }

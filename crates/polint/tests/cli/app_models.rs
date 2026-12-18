@@ -5208,6 +5208,42 @@ App(1)"#,
 }
 
 #[test]
+fn array_from_reads_index_descriptors_without_treating_named_properties_as_elements() {
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function replaced(f){const token=5;guard(token);f(token)}
+function mixed(f){const token=5;guard(token);f(token)}
+function created(f){const token=5;guard(token);f(token)}
+function named(f){const token=5;guard(token);f(token)}
+function install(list,map){Object.defineProperties(list,map)}
+export function App(k){
+    const a={0:visit,length:1}
+    Object.defineProperties(a,{[k]:{value:visit.bind(null,0)}})
+    Array.from(a,replaced)
+    const b={get 0(){return visit},length:2}
+    const map={[k+1]:{get value(){return visit.bind(null,0)}}}
+    install(b,{...map})
+    Array.from(b,mixed)
+    const c=Object.create({get 0(){return visit},length:2},{[k+1]:{value:other}})
+    Array.from(c,created)
+    const d={get 0(){return visit},length:1}
+    Object.defineProperties(d,{named:{value:visit.bind(null,0)}})
+    Array.from(d,named)
+}
+App(0)"#,
+        &[
+            (2, &["visit Unknown", "visit flow"]),
+            (3, &["visit Unknown", "visit flow"]),
+            (
+                4,
+                &["other Covered", "other flow", "visit Covered", "visit flow"],
+            ),
+            (5, &["visit Covered", "visit flow"]),
+        ],
+    );
+}
+
+#[test]
 fn successive_binds_displace_later_arguments_only_on_the_rebound_path() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){} function other(x){}

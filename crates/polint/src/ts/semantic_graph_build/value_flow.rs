@@ -752,9 +752,9 @@ impl FileProjection<'_, '_> {
             let dst = self.var(FlowVar::This(span), true);
             self.capture(file, var, dst);
         }
-        for &(values, file, var) in &described.element_sources {
+        for &(values, input) in &described.element_sources {
             let dst = self.var(values, true);
-            self.capture(file, var, dst);
+            self.capture_input(input, dst);
         }
         for &var in &described.capture_sources {
             let src = self.var(var, false);
@@ -883,17 +883,7 @@ impl FileProjection<'_, '_> {
         if let Some(captured) = described.captured_identities.get(&index) {
             let dst = self.var(call.result, true);
             for &input in captured {
-                match input {
-                    Capture::Variable(file, var) => self.capture(file, var, dst),
-                    Capture::Field(token, field) => {
-                        let base = self.token_value(token);
-                        self.push(ConstraintKind::FieldLoad {
-                            dst,
-                            base,
-                            field: field.into(),
-                        });
-                    }
-                }
+                self.capture_input(input, dst);
             }
         }
         if described.identities.contains(&index) {
@@ -1081,6 +1071,20 @@ impl FileProjection<'_, '_> {
                     callsite,
                     function: function.node,
                     copy: copy.node,
+                });
+            }
+        }
+    }
+
+    fn capture_input(&mut self, input: Capture, dst: SemanticNodeId) {
+        match input {
+            Capture::Variable(file, var) => self.capture(file, var, dst),
+            Capture::Field(token, field) => {
+                let base = self.token_value(token);
+                self.push(ConstraintKind::FieldLoad {
+                    dst,
+                    base,
+                    field: field.into(),
                 });
             }
         }

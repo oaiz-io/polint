@@ -771,6 +771,9 @@ impl Lowerer<'_> {
                 };
                 let descriptors = self.known_fields(arg(1));
                 if arg(1) != FlowVar::Prim {
+                    self.flows
+                        .intrinsic_roots
+                        .push((target, Intrinsic::DescriptorMap(arg(1))));
                     if descriptors.is_empty() {
                         self.computed_write(target);
                     }

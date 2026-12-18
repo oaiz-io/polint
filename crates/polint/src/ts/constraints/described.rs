@@ -67,8 +67,8 @@ pub(crate) enum ExternalOrigin {
     Invocation,
 }
 
-/// The original source of a hook's identity result. Reading it again
-/// during projection preserves the evidence that brought it to the hook.
+/// Reading the original variable or field during projection preserves
+/// the evidence behind a modeled value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Capture {
     Variable(usize, FlowVar),
@@ -96,7 +96,7 @@ pub(crate) struct BoundInputs {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
     /// Array-like consumers can read getter results and computed data values.
-    pub(crate) element_sources: BTreeSet<(FlowVar, usize, FlowVar)>,
+    pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
     /// Receiver reads routed to the function that actually bound them.
     pub(crate) receiver_reads: BTreeSet<(FlowSpan, usize, FlowVar)>,
     pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
@@ -2647,9 +2647,18 @@ impl<'a> Solve<'a> {
     fn apply_intrinsic_writes(&mut self, state: &mut effects::Projections) -> bool {
         let mut pending = Vec::new();
         let mut applied = Vec::new();
+        let mut maps = HashMap::<Tok, Vec<usize>>::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
+                    Intrinsic::DescriptorMap(map) => {
+                        let target = self.var(file, var);
+                        let map = self.var(file, map);
+                        for token in self.sets[target].iter().filter(|&t| t > PRIM) {
+                            maps.entry(token).or_default().push(map);
+                        }
+                        continue;
+                    }
                     Intrinsic::ApplySource(list) | Intrinsic::ArrayFromSource(list) => {
                         let list = self.var(file, list);
                         let dst = self.index[&(file, var)];
@@ -2691,7 +2700,7 @@ impl<'a> Solve<'a> {
         let effects_before = self.accessor_effects.len();
         let before_elements = self.edges.len();
         for (list, dst, all_elements) in applied {
-            self.link_list_values(list, dst, all_elements);
+            self.link_list_values(list, dst, all_elements.then_some(&maps));
             for src in self.list_sources(list, computed_receivers) {
                 self.accessor_effects.insert((src, dst));
             }
