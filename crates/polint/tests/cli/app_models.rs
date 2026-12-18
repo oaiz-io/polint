@@ -6388,6 +6388,49 @@ run(m,0);run(a,0)"#,
 }
 
 #[test]
+fn numbered_array_writes_keep_unrelated_slots_out_of_fixed_reads() {
+    for read in ["a[0]()", "const f=a[0];f()", "const i=0;const f=a[i];f()"] {
+        let calls = edges(
+            &format!(
+                "function visit(){{}} function other(){{}}
+                 const a=[], alias=a; alias[0]=visit; a[1]=other; {read}"
+            ),
+            &[],
+        );
+        assert!(
+            calls.iter().any(|row| row.starts_with("visit ")),
+            "{read}: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|row| row.starts_with("other ")),
+            "{read}: {calls:?}"
+        );
+    }
+
+    for init in [
+        "const a=[];a.push(other)",
+        "const a=[...[other]]",
+        "const a=[other].slice()",
+    ] {
+        let calls = edges(
+            &format!(
+                "function visit(){{}} function other(){{}}
+                 {init}; if (flag) a[0]=visit; a[0]()"
+            ),
+            &[],
+        );
+        for name in ["visit", "other"] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|row| row.starts_with(&format!("{name} Conservative"))),
+                "{init}: {calls:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sorted_copy_can_move_a_bound_callback_without_mutating_the_source() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){}

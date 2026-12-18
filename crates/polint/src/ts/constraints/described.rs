@@ -720,6 +720,7 @@ struct Solve<'a> {
     /// Numeric stores on the allocating expression itself. A later
     /// assignment through a binding need not precede the read.
     initial_indices: HashSet<(Tok, usize)>,
+    unpositioned: BTreeSet<usize>,
     inserted: HashSet<Tok>,
     /// Reads that may pick a writer from the receiver's element union.
     indexed_reads: Vec<(Tok, usize, usize)>,
@@ -890,6 +891,7 @@ impl<'a> Solve<'a> {
             dynamic_members: Vec::new(),
             accessors: HashMap::new(),
             initial_indices: HashSet::new(),
+            unpositioned: BTreeSet::new(),
             inserted: HashSet::new(),
             indexed_reads: Vec::new(),
             indirect_reads: BTreeSet::new(),
@@ -1505,6 +1507,10 @@ impl<'a> Solve<'a> {
                 read.insert(var);
                 let node = self.var(file, var);
                 match kind {
+                    super::Rewrite::Unpositioned => {
+                        self.unpositioned.insert(node);
+                        continue;
+                    }
                     super::Rewrite::ArraySlots => {
                         self.array_mutations.insert(node);
                     }
@@ -4343,6 +4349,14 @@ impl<'a> Solve<'a> {
     /// links after stores through aliases have reached the receiver.
     /// The union cannot establish which element occupies this position.
     fn link_indexed_reads(&mut self, maps: &HashMap<Tok, Vec<usize>>) {
+        if self.indexed_reads.is_empty() {
+            return;
+        }
+        let unpositioned = self
+            .unpositioned
+            .iter()
+            .flat_map(|&node| self.sets[node].iter())
+            .collect::<HashSet<_>>();
         let computed_receivers = self
             .indexed_reads
             .iter()
@@ -4368,8 +4382,15 @@ impl<'a> Solve<'a> {
             let collection = self.collections.contains(&token);
             let inserted = self.inserted.contains(&token);
             let reordered = !array && self.numeric[field] && self.reordered_indices(token);
+            // A write to a[1] cannot supply a[0] just because both
+            // assignments happened after the literal was allocated.
+            let positioned = array
+                && self.numeric[field]
+                && !inserted
+                && !unpositioned.contains(&token)
+                && self.stored.contains(&(token, field));
             if (collection && !inserted && !reordered)
-                || (self.initial_indices.contains(&(token, field))
+                || ((positioned || self.initial_indices.contains(&(token, field)))
                     && !self.rewritten_objects[token as usize]
                     && !computed_receivers.contains(&token)
                     && (!inserted || array))

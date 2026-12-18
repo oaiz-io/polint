@@ -339,6 +339,9 @@ pub(super) enum Rewrite {
     /// A property write with no known key, possibly through outside code.
     Computed,
     ArraySlots,
+    /// An element is stored without a corresponding numbered property.
+    /// Appends leave the original literal prefix in place.
+    Unpositioned,
     /// A length change invalidates indices without moving inherited properties.
     ArrayLength,
 }

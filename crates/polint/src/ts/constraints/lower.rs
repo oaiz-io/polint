@@ -559,6 +559,11 @@ impl Lowerer<'_> {
     }
 
     fn emit_store(&mut self, base: FlowVar, field: Box<str>, src: FlowVar, kind: StoreKind) {
+        // A numeric property below contributes to the same union but has
+        // its own loadable slot. Only standalone stores need a fallback.
+        if matches!(field.as_ref(), "$elements" | super::NUMERIC_ELEMENTS) {
+            self.flows.rewritten.push((base, Rewrite::Unpositioned));
+        }
         let numeric = field
             .strip_prefix("exact:")
             .is_some_and(|key| key.parse::<usize>().is_ok());
@@ -2019,6 +2024,21 @@ impl Lowerer<'_> {
                 Expression::BooleanLiteral(literal) => Some(literal.value.to_string()),
                 Expression::NullLiteral(_) => Some("null".to_string()),
                 Expression::NumericLiteral(literal) => integral_key(literal.value),
+                Expression::Identifier(reference) => {
+                    let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, reference)?;
+                    let declaration = self.scoping.symbol_declaration(symbol);
+                    if let oxc_ast::AstKind::VariableDeclarator(decl) = self.nodes.kind(declaration)
+                        && decl.kind == VariableDeclarationKind::Const
+                        && matches!(decl.id, BindingPattern::BindingIdentifier(_))
+                        && !self.dynamic.reaches(symbol)
+                        && let Expression::NumericLiteral(literal) =
+                            decl.init.as_ref()?.get_inner_expression()
+                    {
+                        integral_key(literal.value)
+                    } else {
+                        None
+                    }
+                }
                 Expression::TemplateLiteral(literal) => {
                     literal.single_quasi().map(|quasi| quasi.to_string())
                 }
@@ -2862,9 +2882,10 @@ impl Lowerer<'_> {
                         continue;
                     };
                     let value = self.expression(expression);
-                    self.store(instance, "$elements".into(), value);
                     self.store(instance, "$keys".into(), FlowVar::Prim);
-                    if !spread {
+                    if spread {
+                        self.store(instance, "$elements".into(), value);
+                    } else {
                         self.store(instance, format!("exact:{index}").into(), value);
                     }
                 }
