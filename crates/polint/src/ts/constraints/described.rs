@@ -2763,12 +2763,12 @@ impl<'a> Solve<'a> {
         // receiver. It can select the same callbacks as const f = a[k].
         // Keep the other possible receivers of the same call. Any of
         // them can supply a bound callback with a different argument list.
-        let computed_calls = self
+        let array_calls = self
             .indexed_reads
             .iter()
             .filter_map(|&(token, field, dst)| {
                 (field == self.callee_elements
-                    && (self.is_array(token) || self.collections.contains(&token)))
+                    && (self.has_array_elements(token) || self.collections.contains(&token)))
                 .then_some(dst)
             })
             .collect::<HashSet<_>>();
@@ -2776,17 +2776,23 @@ impl<'a> Solve<'a> {
             self.indexed_reads
                 .iter()
                 .filter_map(|&(token, field, dst)| {
-                    (field == self.callee_elements && computed_calls.contains(&dst))
-                        .then_some((token, dst))
+                    (field == self.callee_elements
+                        && (self.is_array(token) || array_calls.contains(&dst)))
+                    .then_some((token, dst))
                 }),
         );
         if !self.collections.is_empty() {
+            // Collection entries never supply an extracted property.
+            // Only recover the missing numeric union for holders on
+            // which an ordinary indexed property was actually stored.
             computed_arrays.extend(self.indirect_reads.iter().copied().filter(|(token, dst)| {
-                self.collections.contains(token) && !self.enumerated.contains(dst)
+                self.collections.contains(token)
+                    && self.stored.contains(&(*token, self.numeric_elements))
+                    && !self.enumerated.contains(dst)
             }));
         }
         for (array, dst) in computed_arrays {
-            self.link_array_members(array, dst, maps, computed_calls.contains(&dst));
+            self.link_array_members(array, dst, maps, array_calls.contains(&dst));
         }
         for (list, dst, kind) in applied {
             let iteration = matches!(kind, Intrinsic::IterationSource(_));

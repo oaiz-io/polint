@@ -346,7 +346,7 @@ impl Solve<'_> {
 
     // An iterator override alone stores an open value in the same slot.
     // Only the primitive marker establishes an array's indexed contents.
-    fn has_array_elements(&self, token: Tok) -> bool {
+    pub(super) fn has_array_elements(&self, token: Tok) -> bool {
         self.fields
             .get("$array")
             .and_then(|&field| self.slots.get(&(token, field)))
