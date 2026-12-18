@@ -234,7 +234,7 @@ impl Lowerer<'_> {
                 ));
             }
             if mutates {
-                self.rewrite_array_slots(receiver, fields);
+                self.rewrite_array_slots(receiver, fields, Rewrite::ArraySlots);
             }
             (receiver, static_length(object))
         } else {
@@ -1128,11 +1128,12 @@ impl Lowerer<'_> {
         &mut self,
         receiver: FlowVar,
         fields: BTreeMap<Box<str>, Vec<FlowVar>>,
+        kind: Rewrite,
     ) {
         // A stored alias can change any numeric slot. Feed the
         // element union into known positions and leave reads open
         // even when we cannot see the array literal here.
-        self.flows.rewritten.push((receiver, Rewrite::ArraySlots));
+        self.flows.rewritten.push((receiver, kind));
         self.sink(receiver);
         // An unknown receiver could refer to unrelated arrays. Avoid
         // synthesizing a numeric store through it. The solver links
@@ -1490,13 +1491,13 @@ impl Lowerer<'_> {
     fn invalidate_receiver(&mut self, callee: FlowVar, receiver: FlowVar, arguments: &[FlowVar]) {
         self.install_accessor(callee, receiver, arguments);
         if self.has_intrinsic(callee, Intrinsic::ArrayMutation) {
-            self.rewrite_array_slots(receiver, self.known_fields(receiver));
+            self.rewrite_array_slots(receiver, self.known_fields(receiver), Rewrite::ArraySlots);
             // An outer call/apply cannot replace the receiver of a
             // bound method. The copy relation includes nested binds.
             for source in self.sources(callee) {
                 if let Some(binding) = self.flows.bound_values.get(&source) {
                     let bound = binding.receiver;
-                    self.rewrite_array_slots(bound, self.known_fields(bound));
+                    self.rewrite_array_slots(bound, self.known_fields(bound), Rewrite::ArraySlots);
                 }
             }
         }

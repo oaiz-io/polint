@@ -481,13 +481,14 @@ impl Solve<'_> {
                 let array = self.is_array(token);
                 // Generic array methods can move the numeric properties
                 // of an ordinary array-like object as well.
+                let reordered_here = self.rewritten_objects[token as usize]
+                    && self
+                        .array_mutations
+                        .iter()
+                        .any(|&node| self.sets[node].contains(token));
                 let moved = reordered
-                    || (self.rewritten_objects[token as usize]
-                        && (array
-                            || self
-                                .array_mutations
-                                .iter()
-                                .any(|&node| self.sets[node].contains(token))));
+                    || reordered_here
+                    || (array && self.rewritten_objects[token as usize]);
                 if moved {
                     self.indexed_getter_results(token, false, &mut sources);
                     if let Some(inputs) = maps.get(&token) {
@@ -507,10 +508,15 @@ impl Solve<'_> {
                     captures.insert(Capture::Field(self.tokens[token as usize], key));
                     sources.push(slot);
                 }
+                let (elements, key) = if self.collections.contains(&token) {
+                    (self.numeric_elements, super::super::NUMERIC_ELEMENTS)
+                } else {
+                    (self.elements, "$elements")
+                };
                 if (moved || (indexed.is_none() && (array || !has_getter)))
-                    && let Some(&slot) = self.slots.get(&(token, self.elements))
+                    && let Some(&slot) = self.slots.get(&(token, elements))
                 {
-                    captures.insert(Capture::Field(self.tokens[token as usize], "$elements"));
+                    captures.insert(Capture::Field(self.tokens[token as usize], key));
                     sources.push(slot);
                 }
                 // Computed stores are absent from the projected field
@@ -518,7 +524,9 @@ impl Solve<'_> {
                 sources.extend(self.keyed_sources.get(&token).into_iter().flatten());
                 // Reordering reads other indices through the receiver's
                 // prototype even if the requested position is an own field.
-                if inherited
+                // Reordering on a copy source can materialize inherited
+                // indices as own properties before they are copied.
+                if (inherited || reordered_here)
                     && (moved || position.is_none_or(|field| self.may_inherit(token, field)))
                     && let Some(&next) = self.slots.get(&(token, self.proto))
                 {

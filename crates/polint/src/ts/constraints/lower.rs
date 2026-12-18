@@ -175,6 +175,7 @@ struct Frame {
     /// Whether the function has a rest parameter.
     rest: bool,
     returned_field: Option<&'static str>,
+    normalized_arrays: BTreeSet<FlowVar>,
 }
 
 /// Where an assignment writes.
@@ -741,6 +742,7 @@ impl Lowerer<'_> {
             span,
             arrow: false,
             params,
+            normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
             rest: false,
             returned_field: if function.generator {
@@ -783,6 +785,7 @@ impl Lowerer<'_> {
             span,
             arrow: true,
             params,
+            normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
             rest: false,
             returned_field: arrow.r#async.then_some("$fulfilled"),
@@ -845,6 +848,7 @@ impl Lowerer<'_> {
             span,
             arrow: false,
             params: 0,
+            normalized_arrays: BTreeSet::new(),
             arguments_opened: false,
             rest: false,
             returned_field: None,
@@ -1090,6 +1094,11 @@ impl Lowerer<'_> {
                 continue;
             }
             self.statement(statement);
+            if let Some(binding) = self.normalized_array(statement)
+                && let Some(frame) = self.frames.last_mut()
+            {
+                frame.normalized_arrays.insert(binding);
+            }
             if let Statement::VariableDeclaration(declaration) = statement
                 && declaration.kind == VariableDeclarationKind::Const
                 && let Some(last) = declaration.declarations.last()
@@ -1118,6 +1127,67 @@ impl Lowerer<'_> {
                 }
             }
         }
+    }
+
+    /// A function can return early or replace the input when it is
+    /// not an array. Keep that refinement only when all assignments to
+    /// the binding also produce arrays.
+    fn normalized_array(&mut self, statement: &Statement<'_>) -> Option<FlowVar> {
+        let Statement::IfStatement(branch) = statement else {
+            return None;
+        };
+        let Expression::UnaryExpression(test) = branch.test.get_inner_expression() else {
+            return None;
+        };
+        let Expression::CallExpression(call) = test.argument.get_inner_expression() else {
+            return None;
+        };
+        if branch.alternate.is_some()
+            || test.operator != UnaryOperator::LogicalNot
+            || self.global_path(&call.callee).as_deref() != Some("Array.isArray")
+        {
+            return None;
+        }
+        let [Argument::Identifier(input)] = call.arguments.as_slice() else {
+            return None;
+        };
+        let body = match &branch.consequent {
+            Statement::BlockStatement(block) if block.body.len() == 1 => &block.body[0],
+            body => body,
+        };
+        let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, input)?;
+        let rejects = match body {
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+            Statement::ExpressionStatement(expr) => {
+                matches!(expr.expression.get_inner_expression(), Expression::AssignmentExpression(assign)
+                    if matches!(&assign.left, AssignmentTarget::AssignmentTargetIdentifier(output)
+                        if crate::ts::reference_symbol(self.scoping, self.nodes, output) == Some(symbol)))
+            }
+            _ => false,
+        };
+        if !rejects || self.dynamic.reaches(symbol) {
+            return None;
+        }
+        for reference in self
+            .scoping
+            .get_resolved_references(symbol)
+            .filter(|r| r.is_write())
+        {
+            let oxc_ast::AstKind::AssignmentExpression(assign) =
+                self.nodes.parent_kind(reference.node_id())
+            else {
+                return None;
+            };
+            if !assign.operator.is_assign()
+                || !matches!(
+                    assign.right.get_inner_expression(),
+                    Expression::ArrayExpression(_)
+                )
+            {
+                return None;
+            }
+        }
+        Some(self.local(symbol))
     }
 
     fn statements(&mut self, statements: &[Statement<'_>]) {
@@ -1777,7 +1847,7 @@ impl Lowerer<'_> {
         // Shrinking an array lets a later push replace a known slot.
         // An ordinary append alone leaves existing positions intact.
         if &*field == "exact:length" {
-            self.rewrite_array_slots(base, self.known_fields(base));
+            self.rewrite_array_slots(base, self.known_fields(base), Rewrite::ArrayLength);
         }
         // A spread inspects the binding's sources, not just the binding
         // that received the assignment. Index the write at shared sources
@@ -2209,9 +2279,13 @@ impl Lowerer<'_> {
         }) {
             let elements = self.load(base, super::NUMERIC_ELEMENTS.into());
             self.copy(value, elements);
+            let arrays_only = self
+                .frames
+                .last()
+                .is_some_and(|frame| frame.normalized_arrays.contains(&base));
             self.flows
                 .intrinsic_roots
-                .push((value, Intrinsic::ComputedArray(base)));
+                .push((value, Intrinsic::ComputedArray { base, arrays_only }));
         }
         self.join(value, FlowVar::Open)
     }

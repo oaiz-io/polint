@@ -800,6 +800,7 @@ struct Solve<'a> {
     consumed: Vec<usize>,
     /// Receivers of methods that can move existing array elements.
     array_mutations: BTreeSet<usize>,
+    array_resizes: BTreeSet<usize>,
     computed_stores: BTreeSet<usize>,
     /// Values supplied by an outside caller, import or unknown call.
     outside_inputs: Vec<usize>,
@@ -929,6 +930,7 @@ impl<'a> Solve<'a> {
             rewritten_objects: Vec::new(),
             consumed: Vec::new(),
             array_mutations: BTreeSet::new(),
+            array_resizes: BTreeSet::new(),
             computed_stores: BTreeSet::new(),
             outside_inputs: Vec::new(),
             constructible: HashSet::new(),
@@ -1470,6 +1472,9 @@ impl<'a> Solve<'a> {
                 match kind {
                     super::Rewrite::ArraySlots => {
                         self.array_mutations.insert(node);
+                    }
+                    super::Rewrite::ArrayLength => {
+                        self.array_resizes.insert(node);
                     }
                     super::Rewrite::Computed => {
                         self.computed_stores.insert(node);
@@ -2598,7 +2603,10 @@ impl<'a> Solve<'a> {
         // indexed read cannot rely on outside code leaving it intact.
         // Named properties and arrays kept local are unaffected.
         let computed = self.mutates_outside(&self.computed_stores, dynamic);
-        if !computed && self.mutates_outside(&self.array_mutations, dynamic) {
+        if !computed
+            && (self.mutates_outside(&self.array_mutations, dynamic)
+                || self.mutates_outside(&self.array_resizes, dynamic))
+        {
             work.extend(
                 self.indexed_reads
                     .iter()
@@ -2693,6 +2701,43 @@ impl<'a> Solve<'a> {
         })
     }
 
+    // A saved value can reach a call through copies, parameters, returns
+    // and heap slots. Revisit these links as the solve discovers aliases.
+    // Reading a data property alone should not import every method of
+    // every other receiver into the array's element flow.
+    fn reaches_callee(&self, value: usize) -> bool {
+        let mut pending = vec![value];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            if !self.calls_by_callee[node].is_empty() {
+                return true;
+            }
+            // A parameter may collect unrelated data from many callers.
+            // For a helper that returns its argument, follow the return
+            // back to the caller without importing unrelated parameter uses.
+            if let Some((file, FlowVar::Param(span, _))) = self.vars[node] {
+                let returned = (file, FlowVar::Return(span));
+                for &binding in &self.successors[node] {
+                    if self.vars[binding] == Some(returned) {
+                        pending.push(binding);
+                    }
+                    pending.extend(
+                        self.successors[binding]
+                            .iter()
+                            .copied()
+                            .filter(|&dst| self.vars[dst] == Some(returned)),
+                    );
+                }
+                continue;
+            }
+            pending.extend(&self.successors[node]);
+        }
+        false
+    }
+
     /// Follow the same heap, parameter and return links as the writer
     /// value. A syntactic alias walk alone misses calls through collections
     /// and helpers. An effect opens reads, never establishes a call target.
@@ -2704,6 +2749,7 @@ impl<'a> Solve<'a> {
         let mut pending = Vec::new();
         let mut applied = Vec::new();
         let mut computed_arrays = Vec::new();
+        let mut array_reads = HashSet::new();
         for (file, flows) in self.files.iter().enumerate() {
             for &(var, kind) in &flows.intrinsic_roots {
                 let kind = match kind {
@@ -2711,9 +2757,17 @@ impl<'a> Solve<'a> {
                     | Intrinsic::ReadProperties
                     | Intrinsic::Collection
                     | Intrinsic::DescriptorGetter { .. } => continue,
-                    Intrinsic::ComputedArray(base) => {
+                    Intrinsic::ComputedArray { base, arrays_only } => {
                         let base = self.var(file, base);
                         let dst = self.index[&(file, var)];
+                        if !arrays_only
+                            && self.sets[base]
+                                .iter()
+                                .any(|token| self.has_array_elements(token))
+                            && self.reaches_callee(dst)
+                        {
+                            array_reads.insert(dst);
+                        }
                         computed_arrays.extend(self.sets[base].iter().map(|token| (token, dst)));
                         continue;
                     }
@@ -2763,21 +2817,21 @@ impl<'a> Solve<'a> {
         // receiver. It can select the same callbacks as const f = a[k].
         // Keep the other possible receivers of the same call. Any of
         // them can supply a bound callback with a different argument list.
-        let array_calls = self
-            .indexed_reads
-            .iter()
-            .filter_map(|&(token, field, dst)| {
-                (field == self.callee_elements
-                    && (self.has_array_elements(token) || self.collections.contains(&token)))
-                .then_some(dst)
-            })
-            .collect::<HashSet<_>>();
+        array_reads.extend(
+            self.indexed_reads
+                .iter()
+                .filter_map(|&(token, field, dst)| {
+                    (field == self.callee_elements
+                        && (self.has_array_elements(token) || self.collections.contains(&token)))
+                    .then_some(dst)
+                }),
+        );
         computed_arrays.extend(
             self.indexed_reads
                 .iter()
                 .filter_map(|&(token, field, dst)| {
                     (field == self.callee_elements
-                        && (self.is_array(token) || array_calls.contains(&dst)))
+                        && (self.is_array(token) || array_reads.contains(&dst)))
                     .then_some((token, dst))
                 }),
         );
@@ -2785,14 +2839,45 @@ impl<'a> Solve<'a> {
             // Collection entries never supply an extracted property.
             // Only recover the missing numeric union for holders on
             // which an ordinary indexed property was actually stored.
-            computed_arrays.extend(self.indirect_reads.iter().copied().filter(|(token, dst)| {
-                self.collections.contains(token)
-                    && self.stored.contains(&(*token, self.numeric_elements))
-                    && !self.enumerated.contains(dst)
-            }));
+            let mut collection_reads = HashSet::new();
+            for &(token, dst) in &self.indirect_reads {
+                if self.collections.contains(&token)
+                    && self.stored.contains(&(token, self.numeric_elements))
+                    && !self.enumerated.contains(&dst)
+                {
+                    computed_arrays.push((token, dst));
+                    collection_reads.insert(dst);
+                }
+            }
+            // These reads need not have an array literal at the read
+            // site. Recover the elements of alternative array receivers
+            // as well as ordinary properties of the collection.
+            if !collection_reads.is_empty() {
+                let mut elements = Vec::new();
+                for &(token, dst) in &self.indirect_reads {
+                    if !collection_reads.contains(&dst) || self.collections.contains(&token) {
+                        continue;
+                    }
+                    computed_arrays.push((token, dst));
+                    array_reads.insert(dst);
+                    if self.has_array_elements(token)
+                        && let Some(&slot) = self.slots.get(&(token, self.elements))
+                    {
+                        elements.push((token, slot, dst));
+                    }
+                }
+                for (token, slot, dst) in elements {
+                    self.edge(slot, dst);
+                    let (file, value) = self.vars[dst].expect("computed property read");
+                    self.descriptions[file].element_sources.insert((
+                        value,
+                        Capture::Field(self.tokens[token as usize], "$elements"),
+                    ));
+                }
+            }
         }
         for (array, dst) in computed_arrays {
-            self.link_array_members(array, dst, maps, array_calls.contains(&dst));
+            self.link_array_members(array, dst, maps, array_reads.contains(&dst));
         }
         for (list, dst, kind) in applied {
             let iteration = matches!(kind, Intrinsic::IterationSource(_));
@@ -3843,7 +3928,10 @@ impl<'a> Solve<'a> {
             if node == self.sink || node == self.export || !seen.insert(node) {
                 continue;
             }
-            if targets.contains(&node) || self.array_mutations.contains(&node) {
+            if targets.contains(&node)
+                || self.array_mutations.contains(&node)
+                || self.array_resizes.contains(&node)
+            {
                 return None;
             }
             for store in &self.stores_by_base[node] {

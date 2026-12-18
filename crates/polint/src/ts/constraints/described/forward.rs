@@ -185,15 +185,16 @@ impl Solve<'_> {
         }
         visited.clear();
         let mut fields = Vec::new();
-        let Some(&value) = self.fields.get("exact:value") else {
-            return fields;
-        };
+        // A program using only accessors may never intern a data key.
+        let value = self.fields.get("exact:value").copied();
         while let Some(node) = descriptors.pop() {
             for token in self.sets[node].iter() {
                 if token <= PRIM || !visited.insert(token) {
                     continue;
                 }
-                if let Some(&slot) = self.slots.get(&(token, value)) {
+                if let Some(value) = value
+                    && let Some(&slot) = self.slots.get(&(token, value))
+                {
                     fields.push((token, slot));
                 }
                 if let Some(&get) = self.fields.get("exact:get")
@@ -214,7 +215,7 @@ impl Solve<'_> {
                 }
                 // A computed key on the descriptor can be "value" too.
                 results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-                for field in [value, self.keyed] {
+                for field in value.into_iter().chain([self.keyed]) {
                     if let Some(&getter) = self.accessors.get(&field)
                         && let Some(&slot) = self.slots.get(&(token, getter))
                     {
@@ -254,27 +255,57 @@ impl Solve<'_> {
         }
         // A descriptor installation can itself mark the holder as
         // rewritten. Require a separate operation that can read it.
-        self.nested_property_reads(&mut read, self.outside_arguments.iter().copied(), true);
-        self.nested_property_reads(&mut read, self.serialized.iter().copied(), false);
+        read.extend(self.nested_property_reads(self.outside_arguments.iter().copied(), true));
+        let serialized = self.nested_property_reads(self.serialized.iter().copied(), false);
+        let to_json = self.inherited_json_getters(&serialized);
+        read.extend(serialized);
         for &node in &self.copy_inputs {
             read.extend(self.sets[node].iter().filter(|&token| token > PRIM));
         }
         for &(target, source, invoked) in getters {
-            if self.sets[target]
-                .iter()
-                .any(|id| read.contains(&id) || self.exported[id as usize])
-            {
+            if self.sets[target].iter().any(|id| {
+                read.contains(&id)
+                    || self.exported[id as usize]
+                    || to_json.get(&id).is_some_and(|&slot| {
+                        self.sets[source]
+                            .iter()
+                            .any(|getter| getter > PRIM && self.sets[slot].contains(getter))
+                    })
+            }) {
                 self.edge(source, invoked);
             }
         }
     }
 
+    // JSON serialization looks up toJSON through the prototype chain
+    // before visiting own enumerable properties. Only that getter is
+    // eligible on an object reached exclusively as a prototype.
+    fn inherited_json_getters(&self, serialized: &HashSet<Tok>) -> HashMap<Tok, usize> {
+        let mut getters = HashMap::new();
+        let Some(&field) = self.fields.get("$get:exact:toJSON") else {
+            return getters;
+        };
+        let mut visited = HashSet::new();
+        let mut pending = serialized.iter().copied().collect::<Vec<_>>();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !visited.insert(token) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&(token, field)) {
+                getters.insert(token, slot);
+            }
+            if let Some(&slot) = self.slots.get(&(token, self.proto)) {
+                pending.extend(self.sets[slot].iter());
+            }
+        }
+        getters
+    }
+
     fn nested_property_reads(
         &self,
-        read: &mut HashSet<Tok>,
         roots: impl Iterator<Item = usize>,
         inherited: bool,
-    ) {
+    ) -> HashSet<Tok> {
         let mut pending = roots.collect::<Vec<_>>();
         let mut inspected = HashSet::new();
         while let Some(node) = pending.pop() {
@@ -290,7 +321,7 @@ impl Solve<'_> {
                 }
             }
         }
-        read.extend(inspected);
+        inspected
     }
 
     /// Dynamic reads of known arrays can select both indexed and named
@@ -300,15 +331,13 @@ impl Solve<'_> {
         token: Tok,
         dst: usize,
         maps: &HashMap<Tok, Vec<usize>>,
-        direct_call: bool,
+        include_alternatives: bool,
     ) {
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
         let root = token;
-        // A variable can hold both an array and a plain object. Only
-        // follow ordinary members from the array and its own copy and
-        // prototype chains. A separate object is not a source of fields
-        // for the array merely because it reached the same variable.
+        // A computed read can also select a named property of another
+        // receiver. Keep its original variable and any bound arguments.
         let array = self.has_array_elements(root);
         let mut pending = vec![(token, true)];
         let mut seen = HashSet::new();
@@ -317,7 +346,7 @@ impl Solve<'_> {
                 continue;
             }
             results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-            if array || direct_call || self.collections.contains(&root) {
+            if array || include_alternatives || self.collections.contains(&root) {
                 for &(numeric, source) in self.member_sources.get(&token).into_iter().flatten() {
                     if !numeric || token != root || !array {
                         results.push(source);

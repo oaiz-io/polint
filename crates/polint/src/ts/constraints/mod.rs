@@ -118,7 +118,10 @@ pub(crate) enum Intrinsic {
     /// Ordinary iteration consults array indices only on an array.
     IterationSource(FlowVar),
     /// A dynamic key on a known array may read a named member as well.
-    ComputedArray(FlowVar),
+    ComputedArray {
+        base: FlowVar,
+        arrays_only: bool,
+    },
     /// Object.create and Object.defineProperties take an own descriptor
     /// map. Its numeric keys can supply values to array-like consumers.
     DescriptorMap(FlowVar),
@@ -307,6 +310,8 @@ pub(super) enum Rewrite {
     /// A property write with no known key, possibly through outside code.
     Computed,
     ArraySlots,
+    /// A length change invalidates indices without moving inherited properties.
+    ArrayLength,
 }
 
 /// Keep the entire positional prefix. A later invocation appends its

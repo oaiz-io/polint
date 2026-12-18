@@ -5313,6 +5313,63 @@ run("open")"#
 }
 
 #[test]
+fn computed_array_reads_keep_saved_callbacks_from_other_receivers() {
+    for setup in [
+        "let x;if(flag)x={open:visit.bind(null,0)};else x=[visit]",
+        "const x=flag?{open:visit.bind(null,0)}:[visit]",
+        "const x=flag?arg:[visit]",
+        "const alias=arg;const x=flag?alias:[visit]",
+        "const x=flag?make():[visit]",
+        "let x=arg;if(!flag)x=[visit]",
+        "let x=arg;if(!Array.isArray(x))x=[visit];if(flag)x=arg",
+        "const Array={isArray(){return true}};let x=arg;if(!Array.isArray(x))x=[visit]",
+    ] {
+        let source = format!(
+            r#"function guard(x){{}} function visit(x){{}}
+function make(){{return {{open:visit.bind(null,0)}}}}
+export function run(flag,k,arg){{
+    {setup}
+    const token=7;guard(token)
+    const saved=x[k];const f=saved;f(token)
+}}
+run(true,"open",make())"#
+        );
+        check_callback_arguments(&source, &[(6, &["visit Unknown", "visit flow"])]);
+    }
+    for read in [
+        "pass(x[k])",
+        "({fn:x[k]}).fn",
+        "get()",
+        "useCallback(x[k],[])",
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}} function pass(f){{return f}}
+function run(flag,k){{
+    const x=flag?{{open:visit.bind(null,0)}}:[visit]
+    function get(){{return x[k]}}
+    const saved={read}
+    const token=7;guard(token);saved(token)
+}}
+run(true,"open");run(false,0)"#
+        );
+        check_callback_arguments(&source, &[(7, &["visit Unknown", "visit flow"])]);
+    }
+    check_callback_arguments(
+        r#"function guard(x){} function visit(x){} function other(x){}
+function run(flag,k){
+    const x=flag?{open:other}:[visit]
+    const token=7;guard(token);const f=x[k];f(token)
+}
+run(true,"open");run(false,0)"#,
+        &[(
+            4,
+            &["other Covered", "other flow", "visit Covered", "visit flow"],
+        )],
+    );
+}
+
+#[test]
 fn computed_array_reads_omit_members_of_an_unrelated_object() {
     let source = r#"function guard(x){} function visit(x){} function other(x){}
 function run(a,k){
@@ -5322,6 +5379,8 @@ function run(a,k){
 }
 run({unrelated:other},0);run([visit],0)"#;
     check_callback_arguments(source, &[(5, &["visit Covered", "visit flow"])]);
+    let early = source.replace("a=[visit]", "{return} if(a.length===0)a=[visit]");
+    check_callback_arguments(&early, &[(5, &["visit Covered", "visit flow"])]);
 }
 
 #[test]
@@ -5424,6 +5483,8 @@ fn aliased_property_writers_keep_nested_arrays_open_in_handlers() {
         "const copy=Object.assign;copy(rows,{0:a})",
         "const put=Object.defineProperty;put(rows,0,{value:a})",
         "const put=Object.defineProperties;put(rows,{0:{value:a}})",
+        "const put=Object.defineProperties;put(rows,{0:{get(){return a}}})",
+        "const put=Object.defineProperties;put(rows,{0:{get(){return a}}});const meta={value:1}",
         "const copy=Object.assign.bind(null,rows);copy({0:a})",
     ] {
         let source = format!(
@@ -5448,6 +5509,21 @@ export function App(){{return <button onClick={{()=>{{
 
 #[test]
 fn installed_getters_reach_their_callees_on_possible_reads() {
+    for read in [
+        "JSON.stringify(Object.create(proto))",
+        "JSON.stringify({child:Object.create(Object.create(proto))})",
+    ] {
+        let source = format!(
+            r#"function dangerous(){{}}
+function format(){{dangerous()}}
+export function App(){{
+    const proto={{}}
+    Object.defineProperty(proto,"toJSON",{{get:format}})
+    {read}
+}}"#
+        );
+        assert_reaches_dangerous(&source, &[]);
+    }
     for read in ["return o.x", "return {...o}", "return JSON.stringify(o)"] {
         let source = format!(
             r#"function dangerous(){{}}
@@ -5517,6 +5593,25 @@ run(0)"#,
 }
 
 #[test]
+fn computed_collection_calls_keep_alternative_receivers_after_extraction() {
+    for collection in ["new Set()", "new Map()"] {
+        for alternative in [
+            "[visit.bind(null,0)]",
+            "Array.from([visit.bind(null,0)])",
+            "{0:visit.bind(null,0)}",
+        ] {
+            let source = format!(
+                r#"function guard(x){{}} function visit(x){{}}
+function run(a,k){{const token=7;guard(token);const f=a[k];f(token)}}
+const m={collection};m[0]=visit
+run(m,0);run({alternative},0)"#
+            );
+            check_callback_arguments(&source, &[(2, &["visit Unknown", "visit flow"])]);
+        }
+    }
+}
+
+#[test]
 fn computed_array_calls_include_alternative_receivers() {
     check_callback_arguments(
         r#"function guard(x){} function visit(x){}
@@ -5551,6 +5646,42 @@ const a=Object.assign([visit],Object.create({0:other}))
 for(const f of a){const token=7;guard(token);f(token)}"#,
         &[(3, &["visit Covered", "visit flow"])],
     );
+}
+
+#[test]
+fn forwarded_hooks_distinguish_moved_indices_from_inherited_fields_and_entries() {
+    for (setup, outcome) in [
+        (
+            "const src=Object.create({0:other});src.length=2",
+            "visit Covered",
+        ),
+        (
+            "const src=Object.create({1:visit.bind(null,0)});src.length=2;Array.prototype.reverse.call(src)",
+            "visit Unknown",
+        ),
+        ("const src=new Map([[0,other]])", "visit Covered"),
+        ("const src=new Set([other])", "visit Covered"),
+        (
+            "const src=new Map([[0,other]]);src[0]=visit.bind(null,0)",
+            "visit Unknown",
+        ),
+        (
+            "const src=new Set([other]);src.length=2;src[1]=visit.bind(null,0);Array.prototype.reverse.call(src)",
+            "visit Unknown",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{useCallback}} from "react"
+function guard(x){{}} function visit(x){{}} function other(x){{}}
+const args={{0:visit,1:[],length:2}}
+{setup}
+Object.assign(args,src)
+const apply=Function.prototype.apply.bind(useCallback)
+const f=apply(null,args),token=7;guard(token)
+f(token)"#
+        );
+        check_callback_arguments(&source, &[(8, &[outcome, "visit flow"])]);
+    }
 }
 
 #[test]
