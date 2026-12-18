@@ -151,11 +151,12 @@ impl Solve<'_> {
             // Walk back to the earliest bind. If the chain branches
             // or cycles, keep every value but leave positions open.
             let mut chain = Vec::new();
+            let mut uncertain_order = false;
             let mut pending = vec![source];
             let mut visited = HashSet::new();
             while let Some(node) = pending.pop() {
                 if !visited.insert(node) {
-                    inputs.spread(0);
+                    uncertain_order = true;
                     continue;
                 }
                 let Some(&binding) = self.bound_results.get(&node) else {
@@ -173,15 +174,18 @@ impl Solve<'_> {
                 }
                 chain.push(binding);
                 if let Some(parents) = previous.get(&(id, node)) {
-                    if parents.len() > 1 {
-                        inputs.spread(0);
-                    }
+                    uncertain_order |= parents.len() > 1;
                     pending.extend(parents.iter().flatten());
                 }
             }
             let mut offset = 0;
             for (file, binding) in chain.into_iter().rev() {
                 offset = inputs.append(offset, file, self, &binding.prefix, binding.spread_from);
+            }
+            // Rebinding just the receiver cannot shift arguments, even
+            // if a wrapper feeds back into the method that created it.
+            if uncertain_order && offset != 0 {
+                inputs.spread(0);
             }
             lengths.insert(offset);
         }
@@ -223,13 +227,42 @@ impl Solve<'_> {
     ) -> Vec<Described> {
         let (files, substitutions) = (self.files, self.substitutions);
         let descriptions = self.finish();
-        // An external call can use positional spread information in the
-        // projected graph, but has no local signature to reconnect. Keep
-        // its inputs without repeating an unchanged whole-program solve.
+        // A binding that only changes an unused receiver cannot affect
+        // propagation. Preserve its evidence for the projected call without
+        // rebuilding all of the local parameter links.
         let reconnect = descriptions.iter().enumerate().any(|(file, description)| {
             description.bound_inputs.iter().any(|(&index, inputs)| {
                 let call = &files[file].calls[index];
                 let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
+                let same_arguments = inputs.open_from.is_none()
+                    && inputs.spread_from == call.spread_from
+                    && inputs.positions.len() == call.arguments.len()
+                    && inputs
+                        .positions
+                        .iter()
+                        .zip(&call.arguments)
+                        .all(|(sources, &arg)| {
+                            sources.len() == 1
+                                && sources.contains(&(Self::var_file(file, arg), arg))
+                        });
+                if same_arguments {
+                    return inputs.receivers.iter().any(|&(target, _, _)| {
+                        let Token::Function(origin, span) = target else {
+                            return true;
+                        };
+                        let Some(&node) = self.index.get(&(origin as usize, FlowVar::This(span)))
+                        else {
+                            return true;
+                        };
+                        !self.successors[node].is_empty()
+                            || !self.loads_by_base[node].is_empty()
+                            || !self.stores_by_base[node].is_empty()
+                            || !self.calls_by_callee[node].is_empty()
+                            || !self.calls_by_callee[callee]
+                                .iter()
+                                .all(|c| c.copies.is_empty())
+                    });
+                }
                 !inputs.receivers.is_empty()
                     || inputs.open_from.is_none()
                     || inputs

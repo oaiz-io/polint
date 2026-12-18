@@ -513,6 +513,16 @@ impl Solve<'_> {
                 if !active.contains(&store.src) {
                     continue;
                 }
+                // An unknown descriptor on an unknown receiver supplies
+                // no evidence that one projected function handles every
+                // assignment. Keep explicit prototype installations.
+                if key == Some(self.keyed)
+                    && self.sets[store.src].contains(super::UNKNOWN)
+                    && self.sets[base].contains(super::UNKNOWN)
+                    && !prototypes.contains(&base)
+                {
+                    continue;
+                }
                 let setter = (key, self.setter_inputs[&store.src]);
                 if prototypes.contains(&base) {
                     implicit.insert(setter);
@@ -709,15 +719,18 @@ impl Solve<'_> {
         visible
     }
 
-    fn single_holder(&self, load: super::Load) -> bool {
-        if load.file == super::OUTSIDE_FIELD {
-            return false;
+    /// Resolve effects of a shared read only on locally identified
+    /// receivers. A parameter supplied from outside can otherwise join
+    /// the fields of every escaped instance at each read.
+    pub(super) fn local_holder(&self, load: super::Load) -> Option<&super::TokenSet> {
+        if load.file == super::OUTSIDE_FIELD || load.outside {
+            return None;
         }
         let super::FlowRow::Load { base, .. } = self.files[load.file].rows[load.row] else {
-            return false;
+            return None;
         };
         let holder = &self.sets[self.index[&(Self::var_file(load.file, base), base)]];
-        !load.outside && !holder.contains(super::UNKNOWN) && !holder.multiple_receivers()
+        (!holder.contains(super::UNKNOWN)).then_some(holder)
     }
 
     pub(super) fn dynamic_sources(&self, state: &mut Projections) {
@@ -751,7 +764,10 @@ impl Solve<'_> {
             for lookup in &self.lookups {
                 let field = lookup.load.field;
                 if keyed[lookup.token as usize]
-                    && (!self.escaped[lookup.token as usize] || self.single_holder(lookup.load))
+                    && (!self.escaped[lookup.token as usize]
+                        || self
+                            .local_holder(lookup.load)
+                            .is_some_and(|holder| !holder.multiple_receivers()))
                     && !self.internal[field]
                     && field != self.proto
                 {

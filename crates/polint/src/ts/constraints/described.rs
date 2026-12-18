@@ -1984,6 +1984,10 @@ impl<'a> Solve<'a> {
             return true;
         }
         if self.internal[field]
+            || matches!(
+                self.tokens[token as usize],
+                Token::Outside(..) | Token::Object(_, Obj::Instance(_))
+            )
             || field == self.proto
             || !self.open_fields.contains(&(token, field))
         {
@@ -2002,6 +2006,18 @@ impl<'a> Solve<'a> {
                 continue;
             }
             if self.stored.contains(&(parent, field)) {
+                // A shared constructor prototype reached through outside
+                // receivers conflates writes from independent instances.
+                // Its escaped chain already keeps the own read open.
+                if self.outside_writes(token)
+                    && self.outside_writes(parent)
+                    && matches!(
+                        self.tokens[parent as usize],
+                        Token::Object(_, Obj::Prototype(_))
+                    )
+                {
+                    continue;
+                }
                 return true;
             }
             for link in [self.proto, self.copied] {
@@ -2321,8 +2337,10 @@ impl<'a> Solve<'a> {
         for (field, require, node, instance) in unmet {
             if self.meets(instance, require) {
                 met = true;
+                self.read_outside(field, NO_REQUIREMENT, node, instance);
+            } else {
+                self.unmet.push((field, require, node, instance));
             }
-            self.read_outside(field, require, node, instance);
         }
         met
     }
@@ -3995,6 +4013,9 @@ impl<'a> Solve<'a> {
             };
             let invoked = !self.calls_by_callee[load.dst].is_empty()
                 || self.descriptor_inputs.contains(&load.dst);
+            if !invoked && self.local_holder(load).is_none() {
+                continue;
+            }
             for getter in self.getters_read(load.file, load.row, base) {
                 if let Token::Function(file, span) = getter {
                     let result = self.var(file as usize, FlowVar::Return(span));
@@ -4072,6 +4093,9 @@ impl<'a> Solve<'a> {
             // A read shared by several snapshots can expose a mutation
             // without making their fields interchangeable in ordinary calls.
             let shared = receivers.len() > 1;
+            if shared && self.local_holder(load).is_none() {
+                continue;
+            }
             // Each receiver's own slot was already linked by load().
             for &receiver in &receivers {
                 visited[receiver as usize] = group;
