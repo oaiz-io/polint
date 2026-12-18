@@ -223,6 +223,7 @@ fn run_thin_sdk_rule_host_inner(
     }
 
     let selection = SnapshotFactSelection::from_host_rules(&entries, &exact_enabled, &blocked);
+    let source_plan = selection.source_plan(&output.db);
     let mut wire_options = BTreeMap::new();
     for (id, opt) in &options {
         wire_options.insert(id.clone(), WireRuleOptions::from_options(opt)?);
@@ -244,7 +245,7 @@ fn run_thin_sdk_rule_host_inner(
         } else {
             None
         },
-        has_source_text: selection.source_text,
+        has_source_text: source_plan.has_source_text,
     };
     let snap_t0 = Instant::now();
     let snapshot_file = SnapshotTempFile::write_streaming(&snapshot_header, &output.db, selection)?;
@@ -265,19 +266,13 @@ fn run_thin_sdk_rule_host_inner(
         let snapshot_bytes = fs::metadata(snapshot_file.path())
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let source_files = output.db.files().len();
-        let source_bytes: usize = if selection.source_text {
-            output.db.files().iter().map(|file| file.source.len()).sum()
-        } else {
-            0
-        };
         tracing::debug!(
             target: "polint::thin_host",
             snapshot_write_ms = snap_ms,
             child_exec_ms = child_ms,
             snapshot_bytes,
-            source_files,
-            source_bytes,
+            source_files = source_plan.streamed_source_files,
+            source_bytes = source_plan.streamed_source_bytes,
             "thin-SDK snapshot round-trip complete"
         );
     }

@@ -9,6 +9,8 @@
 //! synchronously against the engine's `AnalysisDb` over framed stdin/stdout
 //! RPC only when a rule calls them.
 
+#[cfg(feature = "engine")]
+use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -562,13 +564,24 @@ pub(crate) fn write_snapshot_to_writer<W: Write>(
     db: &crate::core::AnalysisDb,
     selection: SnapshotFactSelection,
 ) -> Result<()> {
-    let header_bytes = crate::bin_codec::to_vec_with_capacity(header, 4096)
+    let source_plan = selection.source_plan(db);
+    let adjusted_header;
+    let effective_header = if header.has_source_text == source_plan.has_source_text {
+        header
+    } else {
+        adjusted_header = SnapshotHeader {
+            has_source_text: source_plan.has_source_text,
+            ..header.clone()
+        };
+        &adjusted_header
+    };
+    let header_bytes = crate::bin_codec::to_vec_with_capacity(effective_header, 4096)
         .map_err(|error| anyhow::anyhow!("failed to encode snapshot header: {error}"))?;
     let header_len = u32::try_from(header_bytes.len())
         .map_err(|_| anyhow::anyhow!("snapshot header exceeds u32 length"))?;
 
     let mut active_sections: Vec<u8> = Vec::with_capacity(32);
-    if !db.files().is_empty() {
+    if source_plan.emit_files_meta {
         active_sections.push(SEC_FILES_META);
     }
     if db.path_contexts.is_some() {
@@ -670,10 +683,10 @@ pub(crate) fn write_snapshot_to_writer<W: Write>(
 
     let encoded_sections: Vec<(u8, Vec<u8>)> = active_sections
         .into_par_iter()
-        .map(|sec_id| encode_section(sec_id, db, selection.source_text))
+        .map(|sec_id| encode_section(sec_id, db, &source_plan))
         .collect::<Result<Vec<_>>>()?;
 
-    let stream_source_blob = selection.source_text && !db.files().is_empty();
+    let stream_source_blob = source_plan.stream_source_blob;
     let total_sections = encoded_sections.len() + usize::from(stream_source_blob);
     let total_sections_u32 = u32::try_from(total_sections)
         .map_err(|_| anyhow::anyhow!("snapshot section count overflow"))?;
@@ -691,11 +704,12 @@ pub(crate) fn write_snapshot_to_writer<W: Write>(
     }
 
     if stream_source_blob {
-        let total_source_bytes: u64 = db.files().iter().map(|file| file.source.len() as u64).sum();
         writer.write_all(&[SEC_SOURCE_BLOB])?;
-        writer.write_all(&total_source_bytes.to_le_bytes())?;
+        writer.write_all(&source_plan.streamed_source_bytes.to_le_bytes())?;
         for file in db.files() {
-            writer.write_all(file.source.as_bytes())?;
+            if source_plan.streams_file_text(file) {
+                writer.write_all(file.source.as_bytes())?;
+            }
         }
     }
 
@@ -707,7 +721,7 @@ pub(crate) fn write_snapshot_to_writer<W: Write>(
 fn encode_section(
     sec_id: u8,
     db: &crate::core::AnalysisDb,
-    include_source_text: bool,
+    source_plan: &SnapshotSourcePlan<'_>,
 ) -> Result<(u8, Vec<u8>)> {
     use crate::bin_codec::{fast_to_vec_with_capacity, to_vec_with_capacity};
     let payload = match sec_id {
@@ -715,13 +729,14 @@ fn encode_section(
             let meta: Vec<SnapshotFileMetaRef<'_>> = db
                 .files()
                 .iter()
+                .filter(|file| source_plan.includes_file_meta(file))
                 .map(|file| SnapshotFileMetaRef {
                     id: file.id,
                     path: file.path.as_path(),
                     relative_path: file.relative_path.as_str(),
                     language: file.language,
                     content_hash: file.content_hash.as_str(),
-                    source_len: if include_source_text {
+                    source_len: if source_plan.streams_file_text(file) {
                         file.source.len() as u64
                     } else {
                         0
@@ -1303,6 +1318,7 @@ fn hydrate_snapshot_files(
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SnapshotFactSelection {
     pub(crate) source_text: bool,
+    pub(crate) changed_source_text: bool,
     pub(crate) packages: bool,
     pub(crate) functions: bool,
     pub(crate) file_metrics: bool,
@@ -1325,6 +1341,55 @@ pub(crate) struct SnapshotFactSelection {
     pub(crate) call_graph: bool,
     pub(crate) go_types: bool,
     pub(crate) routes: bool,
+}
+
+#[cfg(feature = "engine")]
+enum SnapshotSourceMode<'a> {
+    AllFiles,
+    ChangedFilesOnly(HashSet<&'a str>),
+    ChangedTextWithAllMeta(HashSet<&'a str>),
+    NoSourceText,
+}
+
+/// Resolved source-table and source-blob streaming plan for a snapshot.
+///
+/// Keeps full-source selection, changed-only source selection (avoiding
+/// streaming unchanged file bytes even on fallback runs where `db.files()`
+/// holds the full workspace), and no-source selection aligned between
+/// `SnapshotHeader::has_source_text`, `SEC_FILES_META`, and `SEC_SOURCE_BLOB`.
+#[cfg(feature = "engine")]
+pub(crate) struct SnapshotSourcePlan<'a> {
+    mode: SnapshotSourceMode<'a>,
+    pub(crate) has_source_text: bool,
+    pub(crate) stream_source_blob: bool,
+    pub(crate) emit_files_meta: bool,
+    pub(crate) streamed_source_files: usize,
+    pub(crate) streamed_source_bytes: u64,
+}
+
+#[cfg(feature = "engine")]
+impl SnapshotSourcePlan<'_> {
+    fn includes_file_meta(&self, file: &crate::core::SourceFile) -> bool {
+        match &self.mode {
+            SnapshotSourceMode::AllFiles
+            | SnapshotSourceMode::ChangedTextWithAllMeta(_)
+            | SnapshotSourceMode::NoSourceText => true,
+            SnapshotSourceMode::ChangedFilesOnly(changed) => {
+                changed.contains(file.relative_path.as_str())
+            }
+        }
+    }
+
+    fn streams_file_text(&self, file: &crate::core::SourceFile) -> bool {
+        match &self.mode {
+            SnapshotSourceMode::AllFiles => true,
+            SnapshotSourceMode::ChangedFilesOnly(changed)
+            | SnapshotSourceMode::ChangedTextWithAllMeta(changed) => {
+                changed.contains(file.relative_path.as_str())
+            }
+            SnapshotSourceMode::NoSourceText => false,
+        }
+    }
 }
 
 #[cfg(feature = "engine")]
@@ -1354,9 +1419,10 @@ impl SnapshotFactSelection {
                     FactDemand::SourceFiles => selection.source_text = true,
                     FactDemand::ChangedFiles => {
                         selection.changeset = true;
-                        // `ChangedFiles::source()` and `ChangedFileRef::source()` borrow
-                        // eligible changed-file text from the snapshot's source table.
-                        selection.source_text = true;
+                        // `ChangedFiles::source()` and `ChangedFileRef::source()` only
+                        // ever borrow non-deleted changeset paths, never unrelated
+                        // workspace files.
+                        selection.changed_source_text = true;
                     }
                     FactDemand::Packages => selection.packages = true,
                     FactDemand::GoTypeDecls => selection.go_type_decls = true,
@@ -1423,6 +1489,96 @@ impl SnapshotFactSelection {
 
     pub(crate) fn needs_stable_keys(self) -> bool {
         self.symbols || self.references || self.go_types || self.routes
+    }
+
+    pub(crate) fn has_file_id_sections(self) -> bool {
+        self.packages
+            || self.functions
+            || self.file_metrics
+            || self.function_metrics
+            || self.complexity_metrics
+            || self.imports
+            || self.resolved_imports
+            || self.module_graph
+            || self.symbols
+            || self.references
+            || self.branches
+            || self.tests
+            || self.go_type_decls
+            || self.ts_components
+            || self.ts_classes
+            || self.string_literals
+            || self.jsx_attributes
+            || self.coverage
+            || self.call_graph
+            || self.go_types
+            || self.routes
+    }
+
+    pub(crate) fn source_plan<'a>(self, db: &'a crate::core::AnalysisDb) -> SnapshotSourcePlan<'a> {
+        if self.source_text {
+            let streamed_source_bytes =
+                db.files().iter().map(|file| file.source.len() as u64).sum();
+            let has_files = !db.files().is_empty();
+            return SnapshotSourcePlan {
+                mode: SnapshotSourceMode::AllFiles,
+                has_source_text: true,
+                stream_source_blob: has_files,
+                emit_files_meta: has_files,
+                streamed_source_files: db.files().len(),
+                streamed_source_bytes,
+            };
+        }
+
+        if self.changed_source_text {
+            let changed_paths: HashSet<&'a str> = db
+                .changeset()
+                .map(|cs| {
+                    cs.files
+                        .iter()
+                        .filter(|entry| entry.status != crate::core::ChangeStatus::Deleted)
+                        .map(|entry| entry.path.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut matched_files = 0usize;
+            let mut matched_bytes = 0u64;
+            if !changed_paths.is_empty() {
+                for file in db.files() {
+                    if changed_paths.contains(file.relative_path.as_str()) {
+                        matched_files += 1;
+                        matched_bytes += file.source.len() as u64;
+                    }
+                }
+            }
+            let keep_all_meta = self.has_file_id_sections();
+            let mode = if keep_all_meta {
+                SnapshotSourceMode::ChangedTextWithAllMeta(changed_paths)
+            } else {
+                SnapshotSourceMode::ChangedFilesOnly(changed_paths)
+            };
+            return SnapshotSourcePlan {
+                mode,
+                has_source_text: matched_files > 0,
+                stream_source_blob: matched_files > 0,
+                emit_files_meta: if keep_all_meta {
+                    !db.files().is_empty()
+                } else {
+                    matched_files > 0
+                },
+                streamed_source_files: matched_files,
+                streamed_source_bytes: matched_bytes,
+            };
+        }
+
+        SnapshotSourcePlan {
+            mode: SnapshotSourceMode::NoSourceText,
+            has_source_text: false,
+            stream_source_blob: false,
+            emit_files_meta: !db.files().is_empty(),
+            streamed_source_files: 0,
+            streamed_source_bytes: 0,
+        }
     }
 }
 
@@ -2848,7 +3004,9 @@ mod host_environment_tests {
             &[("ChangedFiles", "changeset")],
         );
         assert!(changed_only.changeset);
-        assert!(changed_only.source_text);
+        assert!(!changed_only.source_text);
+        assert!(changed_only.changed_source_text);
+        assert!(!changed_only.has_file_id_sections());
         assert!(!changed_only.packages);
         assert!(!changed_only.functions);
 
@@ -2926,5 +3084,213 @@ mod host_environment_tests {
         assert!(unknown_view.packages);
         assert!(unknown_view.functions);
         assert!(unknown_view.go_type_decls);
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn changed_source_selection_streams_zero_unrelated_bytes_across_fallback_and_mixed_packs() {
+        use super::{
+            SEC_CHANGESET, SEC_FILES_META, SEC_FUNCTIONS, SEC_SOURCE_BLOB, SnapshotFactSelection,
+            SnapshotHeader, snapshot_layout, write_snapshot_to_writer,
+        };
+        use crate::core::{AnalysisDb, ChangeStatus, ChangedFile, ReviewChangeset};
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct FileMeta {
+            #[allow(dead_code)]
+            id: crate::core::FileId,
+            #[allow(dead_code)]
+            #[serde(deserialize_with = "super::wire_path::deserialize")]
+            path: std::path::PathBuf,
+            relative_path: String,
+            #[allow(dead_code)]
+            language: crate::core::Language,
+            #[allow(dead_code)]
+            content_hash: String,
+            source_len: u64,
+        }
+
+        let encode = |db: &AnalysisDb, selection: SnapshotFactSelection| {
+            let plan = selection.source_plan(db);
+            let header = snapshot_layout::header(plan.has_source_text);
+            let mut bytes = Vec::new();
+            write_snapshot_to_writer(&mut bytes, &header, db, selection).expect("encode snapshot");
+            let layout = snapshot_layout::parse(&bytes);
+            let decoded_header: SnapshotHeader =
+                crate::bin_codec::from_slice(&layout.header).expect("header");
+            (
+                plan.streamed_source_files,
+                plan.streamed_source_bytes,
+                decoded_header,
+                layout,
+            )
+        };
+
+        let make_db = |changeset: Option<ReviewChangeset>| {
+            let mut db = AnalysisDb::new();
+            db.add_file(
+                "/repo/src/changed.go".into(),
+                "src/changed.go".to_string(),
+                "package changed\n".to_string(),
+            );
+            db.add_file(
+                "/repo/src/empty.ts".into(),
+                "src/empty.ts".to_string(),
+                String::new(),
+            );
+            db.add_file(
+                "/repo/src/unchanged_large.go".into(),
+                "src/unchanged_large.go".to_string(),
+                "package big\n".repeat(4096),
+            );
+            if let Some(cs) = changeset {
+                db.set_changeset(cs);
+            }
+            db
+        };
+
+        let changed_only_sel = SnapshotFactSelection {
+            changeset: true,
+            changed_source_text: true,
+            ..SnapshotFactSelection::default()
+        };
+        let mixed_functions_sel = SnapshotFactSelection {
+            changeset: true,
+            changed_source_text: true,
+            functions: true,
+            ..SnapshotFactSelection::default()
+        };
+
+        // 1. Pure ChangedFiles fallback with full DB: emits only the 2 non-deleted
+        //    changed files in SEC_FILES_META and zero bytes of `src/unchanged_large.go`.
+        let cs = ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "src/changed.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "src/deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: Vec::new(),
+                },
+                ChangedFile {
+                    path: "src/empty.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: Vec::new(),
+                },
+            ],
+        };
+        let db = make_db(Some(cs));
+        let (streamed_files, streamed_bytes, header, layout) = encode(&db, changed_only_sel);
+        assert!(header.has_source_text);
+        assert_eq!(streamed_files, 2);
+        assert_eq!(streamed_bytes, "package changed\n".len() as u64);
+        let ids: Vec<u8> = layout.sections.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![SEC_FILES_META, SEC_CHANGESET, SEC_SOURCE_BLOB]);
+        let metas: Vec<FileMeta> =
+            crate::bin_codec::fast_from_slice(&layout.sections[0].1).expect("metas");
+        let meta_paths: Vec<(&str, u64)> = metas
+            .iter()
+            .map(|m| (m.relative_path.as_str(), m.source_len))
+            .collect();
+        assert_eq!(
+            meta_paths,
+            vec![
+                ("src/changed.go", "package changed\n".len() as u64),
+                ("src/empty.ts", 0),
+            ]
+        );
+        assert_eq!(layout.sections[2].1.as_slice(), b"package changed\n");
+
+        // 2. Pure ChangedFiles with `None` changeset (`polint check`) or empty diff:
+        //    zero SEC_FILES_META, zero SEC_SOURCE_BLOB, `has_source_text = false`.
+        for empty_db in [
+            make_db(None),
+            make_db(Some(ReviewChangeset::default())),
+            make_db(Some(ReviewChangeset {
+                files: vec![ChangedFile {
+                    path: "src/deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: Vec::new(),
+                }],
+            })),
+        ] {
+            let (streamed_files, streamed_bytes, header, layout) =
+                encode(&empty_db, changed_only_sel);
+            assert!(!header.has_source_text);
+            assert_eq!(streamed_files, 0);
+            assert_eq!(streamed_bytes, 0);
+            assert!(
+                layout
+                    .sections
+                    .iter()
+                    .all(|(id, _)| *id != SEC_FILES_META && *id != SEC_SOURCE_BLOB)
+            );
+        }
+
+        // 3. Pure ChangedFiles where the ONLY matching changed file is empty `""`:
+        //    emits 1 SEC_FILES_META row + 0-byte SEC_SOURCE_BLOB + `has_source_text = true`.
+        let empty_file_db = make_db(Some(ReviewChangeset {
+            files: vec![ChangedFile {
+                path: "src/empty.ts".to_string(),
+                status: ChangeStatus::Added,
+                new_line_ranges: Vec::new(),
+            }],
+        }));
+        let (streamed_files, streamed_bytes, header, layout) =
+            encode(&empty_file_db, changed_only_sel);
+        assert!(header.has_source_text);
+        assert_eq!(streamed_files, 1);
+        assert_eq!(streamed_bytes, 0);
+        let ids: Vec<u8> = layout.sections.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![SEC_FILES_META, SEC_CHANGESET, SEC_SOURCE_BLOB]);
+        assert!(layout.sections[2].1.is_empty());
+
+        // 4. Mixed `ChangedFiles` + `Functions`: keeps all 3 rows in SEC_FILES_META
+        //    for FileId resolution, sets `source_len = 0` on unchanged files, and
+        //    streams ONLY the changed files' bytes into SEC_SOURCE_BLOB.
+        let (streamed_files, streamed_bytes, header, layout) = encode(&db, mixed_functions_sel);
+        assert!(header.has_source_text);
+        assert_eq!(streamed_files, 2);
+        assert_eq!(streamed_bytes, "package changed\n".len() as u64);
+        assert!(layout.sections.iter().all(|(id, _)| *id != SEC_FUNCTIONS));
+        let metas: Vec<FileMeta> =
+            crate::bin_codec::fast_from_slice(&layout.sections[0].1).expect("metas");
+        let meta_paths: Vec<(&str, u64)> = metas
+            .iter()
+            .map(|m| (m.relative_path.as_str(), m.source_len))
+            .collect();
+        assert_eq!(
+            meta_paths,
+            vec![
+                ("src/changed.go", "package changed\n".len() as u64),
+                ("src/empty.ts", 0),
+                ("src/unchanged_large.go", 0),
+            ]
+        );
+        let blob = layout
+            .sections
+            .iter()
+            .find(|(id, _)| *id == SEC_SOURCE_BLOB)
+            .map(|(_, bytes)| bytes.as_slice());
+        assert_eq!(blob, Some(b"package changed\n".as_slice()));
+
+        // 5. Mixed `ChangedFiles` + `Functions` with `None` changeset (`polint check`):
+        //    keeps all 3 SEC_FILES_META rows with `source_len = 0`, omits SEC_SOURCE_BLOB,
+        //    and sets `has_source_text = false`.
+        let check_db = make_db(None);
+        let (streamed_files, streamed_bytes, header, layout) =
+            encode(&check_db, mixed_functions_sel);
+        assert!(!header.has_source_text);
+        assert_eq!(streamed_files, 0);
+        assert_eq!(streamed_bytes, 0);
+        assert!(layout.sections.iter().all(|(id, _)| *id != SEC_SOURCE_BLOB));
+        let metas: Vec<FileMeta> =
+            crate::bin_codec::fast_from_slice(&layout.sections[0].1).expect("metas");
+        assert_eq!(metas.len(), 3);
+        assert!(metas.iter().all(|m| m.source_len == 0));
     }
 }

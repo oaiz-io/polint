@@ -16,7 +16,9 @@ For `polint review` runs where active rules request exclusively
 `ChangedFiles<'_>` (and reporting, diff-gating, and config allow it), polint
 validates and loads only eligible non-deleted changed files instead of walking
 the repository, exposing their captured text via `ChangedFileRef::source()` and
-`ChangedFiles::source(path)`.
+`ChangedFiles::source(path)` (in this mode, unrelated directories outside
+changed paths are not walked and `summary.rules[].files_in_scope` reflects the
+loaded changed-only set; see [Changed files](changed-files.md)).
 
 Indexed lookup helpers on fact views (such as `SourceFiles::by_path`, per-file
 queries, specifier and import-ID lookups on `ResolvedImports<'_>`,

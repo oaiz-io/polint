@@ -1152,11 +1152,18 @@ impl<'a> ChangedFiles<'a> {
     /// Borrows the eligible new-side worktree source text captured for the
     /// exact normalized repo-relative changed `path`.
     ///
-    /// Equivalent to calling [`ChangedFileRef::source`] on the matching changed
-    /// entry. Returns `None` when `path` is not in the changeset, was deleted,
-    /// is out of scope, excluded, unsupported, unreadable, or unavailable in
-    /// the current run. An existing eligible empty file returns `Some("")`.
-    /// Performs no filesystem I/O.
+    /// Equivalent to calling [`ChangedFileRef::source`] on the first matching
+    /// entry (matching [`Self::lines_for`] when duplicate paths exist). Returns
+    /// `None` when `path` is not in the changeset, was deleted, is absent from
+    /// the worktree, is a symlink (including in-repo symlinks) or non-regular
+    /// file, lies outside the run's discovery scope (the union of active rules'
+    /// `files` scopes and CLI target paths), is excluded or gitignored, has an
+    /// unsupported extension, was skipped by the file-size limit (with a
+    /// `polint/capability` load diagnostic), or when source text was omitted on
+    /// the wire (for example, an older engine). Unreadable or invalid-UTF-8
+    /// eligible files fail the run with a read error rather than returning
+    /// `None`. An existing eligible empty file returns `Some("")`. Performs no
+    /// filesystem I/O.
     pub fn source(&self, path: &str) -> Option<&'a str> {
         let file = self.db.changed_file_by_path(path)?;
         ChangedFileRef { file, db: self.db }.source()
@@ -1191,10 +1198,16 @@ impl<'a> ChangedFileRef<'a> {
     /// Borrows the eligible new-side worktree source text captured for this
     /// changed file in the current run.
     ///
-    /// Returns `None` for deleted, absent, out-of-scope, excluded, unsupported,
-    /// unreadable, or unavailable text. Returns `Some("")` for an existing
-    /// eligible empty file. For renamed files this borrows the new-side path's
-    /// text. Performs no filesystem I/O.
+    /// Returns `None` for deleted files, paths absent from the worktree,
+    /// symlinks (including in-repo symlinks) or non-regular files, paths
+    /// outside the run's discovery scope (the union of active rules' `files`
+    /// scopes and CLI target paths), excluded or gitignored paths, unsupported
+    /// extensions, oversized files skipped with a `polint/capability` load
+    /// diagnostic, or runs where source text was omitted on the wire (such as
+    /// an older engine). Unreadable or invalid-UTF-8 eligible files fail the
+    /// run with a read error rather than returning `None`. Returns `Some("")`
+    /// for an existing eligible empty file. For renamed files this borrows the
+    /// new-side path's text. Performs no filesystem I/O.
     pub fn source(&self) -> Option<&'a str> {
         if self.is_deleted() {
             return None;

@@ -1158,32 +1158,10 @@ fn load_git_exclude_matcher(dir: &Path, reject_symlink_ignore_files: bool) -> Op
             reject_symlink_ignore_files,
         );
     }
-    if !metadata.is_file() {
-        return Some(Gitignore::empty());
-    }
-    // Mirror `ignore::WalkBuilder`'s worktree common-dir lookup when `.git` is
-    // a regular file (`gitdir: ...`) containing a `commondir` pointer.
-    let dot_git_contents = fs::read_to_string(&dot_git).ok()?;
-    let Some(first_line) = dot_git_contents.lines().next() else {
-        return Some(Gitignore::empty());
-    };
-    let Some(gitdir_raw) = first_line.strip_prefix("gitdir: ") else {
-        return Some(Gitignore::empty());
-    };
-    let real_git_dir = PathBuf::from(gitdir_raw);
-    let commondir_path = real_git_dir.join("commondir");
-    let Ok(commondir_contents) = fs::read_to_string(&commondir_path) else {
-        return Some(Gitignore::empty());
-    };
-    let Some(commondir_line) = commondir_contents.lines().next() else {
-        return Some(Gitignore::empty());
-    };
-    let commondir_abs = if commondir_line.starts_with('.') {
-        real_git_dir.join(commondir_line)
-    } else {
-        PathBuf::from(commondir_line)
-    };
-    load_single_ignore_file(dir, &commondir_abs.join("info").join("exclude"), false)
+    // Full discovery configures `WalkBuilder::require_git(false)`, so `ignore`
+    // never follows a `.git` regular file (`gitdir:`/`commondir`) in a git
+    // worktree and applies no common-dir `info/exclude` rules there.
+    Some(Gitignore::empty())
 }
 
 fn load_single_ignore_file(
@@ -1301,7 +1279,13 @@ fn validate_changed_regular_file(
     let Ok(resolved) = current_canonical.canonicalize() else {
         return ChangedPathValidation::Fallback;
     };
-    if !resolved.starts_with(canonical_root) {
+    let Ok(resolved_rel) = resolved.strip_prefix(canonical_root) else {
+        return ChangedPathValidation::Skip;
+    };
+    // Verify exact on-disk casing (in addition to root containment) so a
+    // mismatched-case changeset path on a case-insensitive filesystem (e.g.
+    // macOS APFS or Windows) is skipped just as full directory walking skips it.
+    if resolved_rel.to_string_lossy().replace('\\', "/") != relative_path {
         return ChangedPathValidation::Skip;
     }
 
@@ -2899,6 +2883,11 @@ exclude = ["src/excluded/**", "**/*.gen.ts"]
                     new_line_ranges: vec![(1, 1)],
                 },
                 crate::core::ChangedFile {
+                    path: "src/A.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
                     path: "../outside.go".to_string(),
                     status: ChangeStatus::Added,
                     new_line_ranges: vec![(1, 1)],
@@ -2973,6 +2962,68 @@ exclude = ["src/excluded/**", "**/*.gen.ts"]
                 ]
             );
         }
+
+        // Git worktree parity: `.git` is a regular file pointing to a common
+        // git dir whose `info/exclude` ignores `*.go`. Because full discovery
+        // runs `WalkBuilder` with `.require_git(false)`, it ignores the `.git`
+        // file pointer and keeps `src/tracked.go`; changed-only must match
+        // identically without falling back.
+        let wt_outer = tempfile::tempdir().unwrap();
+        let common_git = wt_outer.path().join("common.git");
+        let worktree_git_dir = common_git.join("worktrees/wt");
+        let worktree_root = wt_outer.path().join("wt");
+        write_file(common_git.join("info/exclude"), "*.go\n");
+        write_file(worktree_git_dir.join("commondir"), "../..\n");
+        write_file(
+            worktree_root.join(".git"),
+            &format!("gitdir: {}\n", worktree_git_dir.display()),
+        );
+        write_file(worktree_root.join("src/tracked.go"), "package wt\n");
+
+        let wt_config = load_config(&worktree_root).unwrap();
+        let (wt_full_db, wt_full_diags) = load_analysis_files_scoped(&wt_config, None).unwrap();
+        assert!(wt_full_diags.is_empty());
+        assert_eq!(
+            wt_full_db
+                .files()
+                .iter()
+                .map(|file| file.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/tracked.go"]
+        );
+
+        let wt_cs = ReviewChangeset {
+            files: vec![
+                crate::core::ChangedFile {
+                    path: "src/tracked.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                crate::core::ChangedFile {
+                    path: "src/TRACKED.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+            ],
+        };
+        let ChangedOnlyLoadResult::Loaded {
+            db: wt_changed_db,
+            diagnostics: wt_changed_diags,
+            stats: wt_stats,
+        } = load_changed_analysis_files_with_jobs(&wt_config, &wt_cs, None, true, 2).unwrap()
+        else {
+            panic!("git worktree changed-only load must not fall back");
+        };
+        assert!(wt_changed_diags.is_empty());
+        assert_eq!(wt_stats.source_reads, 1);
+        assert_eq!(
+            wt_changed_db
+                .files()
+                .iter()
+                .map(|file| file.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/tracked.go"]
+        );
     }
 
     #[test]

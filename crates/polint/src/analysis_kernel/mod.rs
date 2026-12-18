@@ -7261,7 +7261,7 @@ function setup() {
                     unavailable_capabilities: output.db.unavailable_capabilities().clone(),
                     timings_nanos: None,
                     go_semantic_route_budget_steps: None,
-                    has_source_text: selection.source_text,
+                    has_source_text: selection.source_plan(&output.db).has_source_text,
                 };
                 let mut bytes = Vec::new();
                 write_snapshot_to_writer(&mut bytes, &header, &output.db, selection)
