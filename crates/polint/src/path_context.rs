@@ -2,16 +2,20 @@
 
 #[cfg(feature = "engine")]
 use crate::config::PathContextsConfig;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(any(feature = "engine", test))]
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 pub(crate) struct PathContextIndex {
     /// Pair name → context key → left and right relative path buckets.
     inner: BTreeMap<String, BTreeMap<String, ContextBuckets>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(Serialize))]
 struct ContextBuckets {
     left: Vec<String>,
     right: Vec<String>,

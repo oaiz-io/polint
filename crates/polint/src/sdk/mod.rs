@@ -78,8 +78,10 @@ pub mod __private {
     pub use crate::core::{AnalysisDb, Capabilities, RuleKind, RuleMeta};
     pub use crate::sdk::facts::FactView;
 
+    use crate::core::rule::{RuleCapabilitiesFn, RuleMetaFn, RuleRunFn};
     use crate::core::{Rule, RuleCtx};
     use crate::rule_error::RuleResult;
+    use std::sync::Arc;
 
     /// Hidden generated-code carrier for fact-view manifest metadata.
     #[doc(hidden)]
@@ -108,6 +110,31 @@ pub mod __private {
         }
     }
 
+    fn make_static_rule(
+        meta: Arc<RuleMetaFn>,
+        capabilities: Arc<RuleCapabilitiesFn>,
+        fact_views: Vec<FactViewRequirement>,
+        run: Arc<RuleRunFn>,
+    ) -> Rule {
+        let fact_views: Vec<crate::rule_manifest::FactViewRequirement> = fact_views
+            .into_iter()
+            .map(|view| {
+                crate::rule_manifest::FactViewRequirement::generated(
+                    view.view_type,
+                    view.canonical_path,
+                    view.capability,
+                    view.parameter_name,
+                )
+            })
+            .collect();
+        Rule::from_erased_parts(
+            meta,
+            capabilities,
+            Arc::from(fact_views.into_boxed_slice()),
+            run,
+        )
+    }
+
     /// Constructs an opaque rule for generated `#[polint::rule]` code.
     #[doc(hidden)]
     pub fn make_rule<M, C, R>(meta: M, capabilities: C, run: R) -> Rule
@@ -116,7 +143,12 @@ pub mod __private {
         C: Fn() -> Capabilities + Send + Sync + 'static,
         R: Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync + 'static,
     {
-        Rule::from_parts(meta, capabilities, run)
+        make_static_rule(
+            Arc::new(meta),
+            Arc::new(capabilities),
+            Vec::new(),
+            Arc::new(run),
+        )
     }
 
     /// Constructs an opaque rule with manifest metadata for generated `#[polint::rule]` code.
@@ -132,18 +164,12 @@ pub mod __private {
         C: Fn() -> Capabilities + Send + Sync + 'static,
         R: Fn(&AnalysisDb, &mut RuleCtx<'_>) -> RuleResult + Send + Sync + 'static,
     {
-        let fact_views = fact_views
-            .into_iter()
-            .map(|view| {
-                crate::rule_manifest::FactViewRequirement::generated(
-                    view.view_type,
-                    view.canonical_path,
-                    view.capability,
-                    view.parameter_name,
-                )
-            })
-            .collect();
-        Rule::from_parts_with_fact_views(meta, capabilities, fact_views, run)
+        make_static_rule(
+            Arc::new(meta),
+            Arc::new(capabilities),
+            fact_views,
+            Arc::new(run),
+        )
     }
 }
 
@@ -343,5 +369,84 @@ mod tests {
                 "matching_globs: src/allow.ts",
             ]
         );
+    }
+
+    #[polint::rule(
+        id = "examples/db-named-param",
+        description = "Allows a fact-view parameter named db",
+        severity = "info"
+    )]
+    fn db_named_param_rule(
+        ctx: &mut RuleCtx<'_>,
+        db: SourceFiles<'_>,
+        graph: Option<CallGraph<'_>>,
+    ) -> RuleResult {
+        let _ = graph;
+        for file in db.iter() {
+            ctx.warn(&Span::point(file.id, 1, 1), file.relative_path.clone());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_rule_bridges_accept_both_legacy_closures_and_fn_pointers() {
+        use crate::sdk::__private::{
+            Capabilities, FactViewRequirement, RuleKind, RuleMeta, make_rule,
+            make_rule_with_manifest,
+        };
+
+        let label = String::from("legacy-closure");
+        let legacy_plain = make_rule(
+            move || RuleMeta {
+                id: format!("examples/{label}"),
+                description: "Legacy closure bridge".to_string(),
+                severity: Severity::Warn,
+                kind: RuleKind::Check,
+            },
+            || Capabilities::new().syntax(),
+            |_db, ctx| {
+                ctx.warn(&Span::point(FileId::from_raw(0), 1, 1), "from legacy");
+                Ok(())
+            },
+        );
+        assert_eq!(legacy_plain.meta().id, "examples/legacy-closure");
+        assert!(legacy_plain.capabilities().syntax);
+        assert!(legacy_plain.fact_views().is_empty());
+
+        let legacy_manifest = make_rule_with_manifest(
+            || RuleMeta {
+                id: "examples/legacy-manifest".to_string(),
+                description: "Legacy manifest bridge".to_string(),
+                severity: Severity::Error,
+                kind: RuleKind::Review,
+            },
+            || Capabilities::new().imports(),
+            vec![FactViewRequirement::generated(
+                "Imports",
+                "polint::sdk::facts::Imports<'_>",
+                "imports",
+                "imports",
+            )],
+            |_db, ctx| {
+                ctx.error(&Span::point(FileId::from_raw(0), 1, 1), "manifest err");
+                Ok(())
+            },
+        );
+        assert_eq!(legacy_manifest.meta().id, "examples/legacy-manifest");
+        assert_eq!(legacy_manifest.meta().kind, RuleKind::Review);
+        assert!(legacy_manifest.capabilities().imports);
+        assert_eq!(legacy_manifest.fact_views().len(), 1);
+        assert_eq!(legacy_manifest.manifest(None).fact_views.len(), 1);
+
+        let macro_rule = db_named_param_rule();
+        assert_eq!(macro_rule.meta().id, "examples/db-named-param");
+        assert!(macro_rule.capabilities().syntax);
+        assert!(macro_rule.capabilities().call_graph_optional);
+        assert_eq!(macro_rule.fact_views().len(), 2);
+
+        let db = AnalysisDb::new();
+        let mut ctx = RuleCtx::new(&db, legacy_manifest.meta(), RuleOptions::default());
+        legacy_manifest.run(&db, &mut ctx).expect("legacy runs");
+        assert_eq!(ctx.into_diagnostics().len(), 1);
     }
 }

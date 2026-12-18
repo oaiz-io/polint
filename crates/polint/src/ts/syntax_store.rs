@@ -55,6 +55,44 @@ impl TsSyntaxStore {
         self.jsx_attributes.push(fact);
         run_id
     }
+
+    pub(crate) fn reserve_additional(
+        &mut self,
+        ts_components: usize,
+        ts_classes: usize,
+        string_literals: usize,
+        jsx_attributes: usize,
+    ) {
+        reserve_vec(&mut self.ts_components, ts_components, false);
+        reserve_vec(&mut self.ts_classes, ts_classes, false);
+        reserve_vec(&mut self.string_literals, string_literals, false);
+        reserve_vec(&mut self.jsx_attributes, jsx_attributes, false);
+    }
+
+    pub(crate) fn reserve_additional_exact(
+        &mut self,
+        ts_components: usize,
+        ts_classes: usize,
+        string_literals: usize,
+        jsx_attributes: usize,
+    ) {
+        reserve_vec(&mut self.ts_components, ts_components, true);
+        reserve_vec(&mut self.ts_classes, ts_classes, true);
+        reserve_vec(&mut self.string_literals, string_literals, true);
+        reserve_vec(&mut self.jsx_attributes, jsx_attributes, true);
+    }
+}
+
+#[inline]
+fn reserve_vec<T>(vec: &mut Vec<T>, additional: usize, exact: bool) {
+    if additional == 0 {
+        return;
+    }
+    if exact {
+        vec.reserve_exact(additional);
+    } else {
+        vec.reserve(additional);
+    }
 }
 
 impl FactStore for TsSyntaxStore {

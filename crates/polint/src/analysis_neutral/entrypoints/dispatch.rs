@@ -49,7 +49,12 @@ pub fn derive_dispatch_edges(
         });
     }
 
-    edges.sort_by_key(|edge| interner.resolve(edge.stable_key));
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
+        &mut edges,
+        |row| row.stable_key,
+        |_, _| std::cmp::Ordering::Equal,
+    );
     edges
 }
 

@@ -882,7 +882,7 @@ func (svc *Service) Enabled() bool {
 
 #[test]
 fn go_import_facts_feed_import_graph() {
-    // ImportGraph lives in the polint facade; this asserts the Go import facts it consumes.
+    // Asserts that Go import facts record the imported path and owning file path.
     let mut db = db_with_go_file(
         "payment.go",
         r#"package payment

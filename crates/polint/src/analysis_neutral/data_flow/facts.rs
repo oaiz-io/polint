@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::analysis_neutral::cfg::ids::CfgNodeId;
@@ -79,7 +78,7 @@ pub struct DataFlowBudgetFact {
     pub stable_key: StableKeyId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowNodeKind {
     Place,
     Value,
@@ -95,7 +94,7 @@ pub enum DataFlowNodeKind {
     Synthetic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowEdgeKind {
     LocalBinding,
     LocalAssignment,
@@ -122,7 +121,7 @@ pub enum DataFlowEdgeKind {
     Model,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowAlgorithm {
     LocalMir,
     DirectCall,
@@ -131,7 +130,7 @@ pub enum DataFlowAlgorithm {
     QuerySearch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowStatus {
     Present,
     Unknown,
@@ -141,7 +140,7 @@ pub enum DataFlowStatus {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowPrecision {
     Exact,
     SetupAware,
@@ -151,7 +150,7 @@ pub enum DataFlowPrecision {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowValidation {
     Native,
     ReferentiallyValidated,
@@ -160,14 +159,14 @@ pub enum DataFlowValidation {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowConfidence {
     High,
     Medium,
     Low,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowProvenance {
     Native,
     Summary,
@@ -176,7 +175,7 @@ pub enum DataFlowProvenance {
     Query,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowModelKind {
     Source,
     Sink,
@@ -185,7 +184,7 @@ pub enum DataFlowModelKind {
     Tito,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataFlowBudgetReason {
     NodeLimit,
     EdgeLimit,

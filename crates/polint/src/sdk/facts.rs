@@ -48,14 +48,11 @@ impl<'a> SourceFiles<'a> {
     /// non-path values (such as literal allowlists) should use
     /// [`Self::matching_globs`] instead.
     pub fn in_scope(self, options: &RuleOptions) -> impl Iterator<Item = &'a SourceFile> + use<'a> {
-        let files = options.files.clone();
-        let allow_files = options.allow_files.clone();
-        let allow = options.allow.clone();
-        self.db.files().iter().filter(move |file| {
-            let path = file.relative_path.as_str();
-            crate::sdk::scope::path_matches_globs(&files, &allow_files, path)
-                && !allow.iter().any(|allowed| allowed == path)
-        })
+        let scope = crate::sdk::scope::CompiledRuleScope::from_options(options);
+        self.db
+            .files()
+            .iter()
+            .filter(move |file| scope.in_scope(file.relative_path.as_str()))
     }
 
     /// Iterates analyzed source files matching `options`'s `files` and
@@ -71,11 +68,11 @@ impl<'a> SourceFiles<'a> {
         self,
         options: &RuleOptions,
     ) -> impl Iterator<Item = &'a SourceFile> + use<'a> {
-        let files = options.files.clone();
-        let allow_files = options.allow_files.clone();
-        self.db.files().iter().filter(move |file| {
-            crate::sdk::scope::path_matches_globs(&files, &allow_files, file.relative_path.as_str())
-        })
+        let scope = crate::sdk::scope::CompiledRuleScope::globs_from_options(options);
+        self.db
+            .files()
+            .iter()
+            .filter(move |file| scope.matches_globs(file.relative_path.as_str()))
     }
 
     /// Returns the source file for a stable file ID.
@@ -343,13 +340,7 @@ impl<'a> ResolvedImports<'a> {
 
     /// Returns resolved import facts whose syntactic import path exactly matches `specifier`.
     pub fn by_specifier(self, specifier: &str) -> impl Iterator<Item = &'a ResolvedImportFact> {
-        self.db.resolved_imports().iter().filter(move |resolved| {
-            self.db
-                .imports()
-                .iter()
-                .find(|import| import.id == resolved.import)
-                .is_some_and(|import| import.path == specifier)
-        })
+        self.db.resolved_imports_by_specifier(specifier)
     }
 
     /// Returns imports that could not be resolved to a target.
@@ -391,10 +382,7 @@ impl<'a> ResolvedImports<'a> {
 
     /// Returns the resolved import record for a syntactic import ID.
     pub fn for_import(self, import: ImportId) -> Option<&'a ResolvedImportFact> {
-        self.db
-            .resolved_imports()
-            .iter()
-            .find(|resolved| resolved.import == import)
+        self.db.resolved_import_for_import(import)
     }
 }
 
@@ -423,53 +411,36 @@ impl<'a> ModuleGraphFacts<'a> {
 
     /// Returns graph nodes attached to a package name or label.
     pub fn nodes_for_package(self, package_name: &str) -> impl Iterator<Item = &'a ModuleNode> {
-        self.db.module_nodes().iter().filter(move |node| {
-            node.label == package_name
-                || node
-                    .package
-                    .and_then(|package| {
-                        self.db
-                            .packages()
-                            .iter()
-                            .find(|candidate| candidate.id == package)
-                    })
-                    .is_some_and(|package| package.name == package_name)
-        })
+        self.db.module_nodes_for_package(package_name)
     }
 
     /// Returns outgoing graph edges from the first file node for a source file.
     pub fn edges_from_file(self, file: FileId) -> impl Iterator<Item = &'a ModuleEdge> {
-        let node = self.node_for_file(file);
-        self.db
-            .module_edges()
-            .iter()
-            .filter(move |edge| node.is_some_and(|node| edge.from == node))
+        match self.node_for_file(file) {
+            Some(node) => self.db.module_edges_outgoing(node),
+            None => IndexedFactIter::Empty,
+        }
     }
 
     /// Returns graph edges from one file node to another, if both files are present in the graph.
     pub fn imports_between(self, from: FileId, to: FileId) -> impl Iterator<Item = &'a ModuleEdge> {
         let from_node = self.node_for_file(from);
         let to_node = self.node_for_file(to);
-        self.db.module_edges().iter().filter(move |edge| {
-            from_node.is_some_and(|from_node| edge.from == from_node)
-                && to_node.is_some_and(|to_node| edge.to == to_node)
-        })
+        let outgoing = match (from_node, to_node) {
+            (Some(from_node), Some(_)) => self.db.module_edges_outgoing(from_node),
+            _ => IndexedFactIter::Empty,
+        };
+        outgoing.filter(move |edge| to_node.is_some_and(|target| edge.to == target))
     }
 
     /// Returns outgoing graph edges for a node without cloning facts.
     pub fn outgoing(self, node: ModuleNodeId) -> impl Iterator<Item = &'a ModuleEdge> {
-        self.db
-            .module_edges()
-            .iter()
-            .filter(move |edge| edge.from == node)
+        self.db.module_edges_outgoing(node)
     }
 
     /// Returns incoming graph edges for a node without cloning facts.
     pub fn incoming(self, node: ModuleNodeId) -> impl Iterator<Item = &'a ModuleEdge> {
-        self.db
-            .module_edges()
-            .iter()
-            .filter(move |edge| edge.to == node)
+        self.db.module_edges_incoming(node)
     }
 
     /// Returns the resolution status attached to a dependency edge.
@@ -479,7 +450,50 @@ impl<'a> ModuleGraphFacts<'a> {
 
     /// Computes deterministic breadth-first reachability over resolved or external edges.
     pub fn reachable_from(self, node: ModuleNodeId) -> Vec<ModuleNodeId> {
-        let mut seen = std::collections::BTreeSet::new();
+        let edges = self.db.module_edges();
+        if edges.is_empty() {
+            return Vec::new();
+        }
+        let outgoing = self.db.module_edges_outgoing_index();
+        if let Some(domain_len) = outgoing.dense_endpoint_len() {
+            let Ok(start_idx) = usize::try_from(node.raw()) else {
+                return Vec::new();
+            };
+            if start_idx >= domain_len {
+                return Vec::new();
+            }
+            let mut visited = vec![0u64; domain_len.div_ceil(64)];
+            let mut queue = std::collections::VecDeque::new();
+            let mut reachable = Vec::new();
+
+            visited[start_idx >> 6] |= 1u64 << (start_idx & 63);
+            queue.push_back(node);
+
+            while let Some(current) = queue.pop_front() {
+                for &edge_idx in outgoing.edge_indices_for(current) {
+                    let Some(edge) = edges.get(edge_idx) else {
+                        continue;
+                    };
+                    if !matches!(
+                        edge.status,
+                        ResolutionStatus::Resolved | ResolutionStatus::External
+                    ) {
+                        continue;
+                    }
+                    let to_idx = edge.to.raw() as usize;
+                    let word = to_idx >> 6;
+                    let mask = 1u64 << (to_idx & 63);
+                    if visited[word] & mask == 0 {
+                        visited[word] |= mask;
+                        reachable.push(edge.to);
+                        queue.push_back(edge.to);
+                    }
+                }
+            }
+            return reachable;
+        }
+
+        let mut seen: foldhash::HashSet<ModuleNodeId> = Default::default();
         let mut queue = std::collections::VecDeque::new();
         let mut reachable = Vec::new();
 
@@ -487,14 +501,16 @@ impl<'a> ModuleGraphFacts<'a> {
         queue.push_back(node);
 
         while let Some(current) = queue.pop_front() {
-            for edge in self.outgoing(current) {
+            for &edge_idx in outgoing.edge_indices_for(current) {
+                let Some(edge) = edges.get(edge_idx) else {
+                    continue;
+                };
                 if !matches!(
                     edge.status,
                     ResolutionStatus::Resolved | ResolutionStatus::External
                 ) {
                     continue;
                 }
-
                 if seen.insert(edge.to) {
                     reachable.push(edge.to);
                     queue.push_back(edge.to);
@@ -1106,7 +1122,7 @@ impl<'a> ChangedFiles<'a> {
 
     /// Returns true when `path` (exact repo-relative, `/`-normalized) changed.
     pub fn contains_path(self, path: &str) -> bool {
-        self.iter().any(|file| file.path() == path)
+        self.db.changed_file_by_path(path).is_some()
     }
 
     /// Returns true when any changed path matches the glob pattern.
@@ -1119,8 +1135,8 @@ impl<'a> ChangedFiles<'a> {
     /// Ranges are inclusive and 1-based. Returns `&[]` when the path did not
     /// change or was deleted (deleted files carry no new-side lines).
     pub fn lines_for(self, path: &str) -> &'a [(u32, u32)] {
-        self.facts()
-            .and_then(|facts| facts.files.iter().find(|file| file.path == path))
+        self.db
+            .changed_file_by_path(path)
             .map(|file| file.new_line_ranges.as_slice())
             .unwrap_or(&[])
     }
@@ -1262,6 +1278,386 @@ impl_fact_view!(Calls);
 impl_fact_view!(ControlFlow);
 impl_fact_view!(DataFlow);
 impl_fact_view!(TestSuiteMetrics, _db);
+
+/// Minimum dense-table capacity used by bounded dense ID and adjacency indexes
+/// so small sparse IDs stay in a compact flat table while extreme outliers route
+/// to the overflow map.
+const MIN_SPARSE_DENSE_CAP: usize = 64;
+
+/// Checked ID-to-row index shared by full and thin databases.
+///
+/// When every row `i` in `0..facts.len()` carries ID `i`, stores [`Self::Identity`]
+/// with zero heap allocation and resolves lookups with a single bounds check.
+/// Otherwise builds a bounded dense table plus an overflow map preserving exact
+/// first-match semantics for sparse, out-of-order, or duplicate IDs.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum CheckedDenseIdIndex {
+    #[default]
+    Identity,
+    Table {
+        by_id: Box<[usize]>,
+        overflow: foldhash::HashMap<u64, usize>,
+    },
+}
+
+impl CheckedDenseIdIndex {
+    pub(crate) fn build<T>(
+        base_id_count: usize,
+        facts: &[T],
+        raw_id_for: impl Fn(&T) -> u64,
+    ) -> Self {
+        if facts.is_empty()
+            || facts
+                .iter()
+                .enumerate()
+                .all(|(index, fact)| raw_id_for(fact) == index as u64)
+        {
+            return Self::Identity;
+        }
+
+        let dense_cap = base_id_count
+            .max(facts.len().saturating_mul(2))
+            .max(MIN_SPARSE_DENSE_CAP);
+        let mut dense_len = 0usize;
+        for fact in facts {
+            if let Ok(index) = usize::try_from(raw_id_for(fact))
+                && let Some(needed) = index.checked_add(1)
+                && needed <= dense_cap
+            {
+                dense_len = dense_len.max(needed);
+            }
+        }
+
+        let mut by_id = if dense_len == 0 {
+            Box::default()
+        } else {
+            vec![usize::MAX; dense_len].into_boxed_slice()
+        };
+        let mut overflow: foldhash::HashMap<u64, usize> = Default::default();
+        for (fact_index, fact) in facts.iter().enumerate() {
+            let raw_id = raw_id_for(fact);
+            if let Ok(index) = usize::try_from(raw_id)
+                && let Some(slot) = by_id.get_mut(index)
+            {
+                if *slot == usize::MAX {
+                    *slot = fact_index;
+                }
+            } else {
+                overflow.entry(raw_id).or_insert(fact_index);
+            }
+        }
+        Self::Table { by_id, overflow }
+    }
+
+    pub(crate) fn get<'a, T>(&self, raw_id: u64, facts: &'a [T]) -> Option<&'a T> {
+        match self {
+            Self::Identity => usize::try_from(raw_id).ok().and_then(|i| facts.get(i)),
+            Self::Table { by_id, overflow } => {
+                if let Ok(index) = usize::try_from(raw_id)
+                    && let Some(&fact_index) = by_id.get(index)
+                {
+                    return (fact_index != usize::MAX)
+                        .then(|| facts.get(fact_index))
+                        .flatten();
+                }
+                if overflow.is_empty() {
+                    return None;
+                }
+                overflow
+                    .get(&raw_id)
+                    .and_then(|&fact_index| facts.get(fact_index))
+            }
+        }
+    }
+}
+
+/// Iterator over borrowed fact rows selected by a lazy SDK index in exact
+/// database storage order.
+pub(crate) enum IndexedFactIter<'a, T> {
+    Empty,
+    One(Option<&'a T>),
+    Many {
+        facts: &'a [T],
+        indices: std::slice::Iter<'a, usize>,
+    },
+}
+
+impl<'a, T> Iterator for IndexedFactIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(item) => item.take(),
+            Self::Many { facts, indices } => indices.by_ref().find_map(|&index| facts.get(index)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(Some(_)) => (1, Some(1)),
+            Self::One(None) => (0, Some(0)),
+            Self::Many { indices, .. } => (0, indices.size_hint().1),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum IndexedRows {
+    One(usize),
+    Many(Box<[usize]>),
+}
+
+enum BuilderRows {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl BuilderRows {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, index]);
+            }
+            Self::Many(indices) => indices.push(index),
+        }
+    }
+
+    fn freeze(self) -> IndexedRows {
+        match self {
+            Self::One(index) => IndexedRows::One(index),
+            Self::Many(indices) => IndexedRows::Many(indices.into_boxed_slice()),
+        }
+    }
+}
+
+/// Reusable string-keyed index mapping exact keys to database row positions in
+/// exact ascending storage order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StringRowIndex {
+    by_key: foldhash::HashMap<Box<str>, IndexedRows>,
+}
+
+impl StringRowIndex {
+    pub(crate) fn build_resolved_imports_by_specifier(db: &AnalysisDb) -> Self {
+        let resolved_imports = db.resolved_imports();
+        if resolved_imports.is_empty() || db.imports().is_empty() {
+            return Self::default();
+        }
+        let mut map: foldhash::HashMap<&str, BuilderRows> =
+            foldhash::HashMap::with_capacity_and_hasher(
+                resolved_imports.len().min(64),
+                Default::default(),
+            );
+        for (index, resolved) in resolved_imports.iter().enumerate() {
+            let Some(import) = db.import_by_id(resolved.import) else {
+                continue;
+            };
+            match map.get_mut(import.path.as_str()) {
+                Some(rows) => rows.push(index),
+                None => {
+                    map.insert(import.path.as_str(), BuilderRows::One(index));
+                }
+            }
+        }
+        Self::from_builder_map(map)
+    }
+
+    pub(crate) fn build_module_nodes_by_package(db: &AnalysisDb) -> Self {
+        let nodes = db.module_nodes();
+        if nodes.is_empty() {
+            return Self::default();
+        }
+        let mut map: foldhash::HashMap<&str, BuilderRows> =
+            foldhash::HashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        for (index, node) in nodes.iter().enumerate() {
+            let label = node.label.as_str();
+            match map.get_mut(label) {
+                Some(rows) => rows.push(index),
+                None => {
+                    map.insert(label, BuilderRows::One(index));
+                }
+            }
+            if let Some(package_id) = node.package
+                && let Some(package) = db.package_by_id(package_id)
+                && package.name.as_str() != label
+            {
+                let package_name = package.name.as_str();
+                match map.get_mut(package_name) {
+                    Some(rows) => rows.push(index),
+                    None => {
+                        map.insert(package_name, BuilderRows::One(index));
+                    }
+                }
+            }
+        }
+        Self::from_builder_map(map)
+    }
+
+    fn from_builder_map(map: foldhash::HashMap<&str, BuilderRows>) -> Self {
+        let mut by_key = foldhash::HashMap::with_capacity_and_hasher(map.len(), Default::default());
+        for (key, rows) in map {
+            by_key.insert(Box::<str>::from(key), rows.freeze());
+        }
+        Self { by_key }
+    }
+
+    pub(crate) fn rows<'a, T>(&'a self, key: &str, facts: &'a [T]) -> IndexedFactIter<'a, T> {
+        match self.by_key.get(key) {
+            None => IndexedFactIter::Empty,
+            Some(IndexedRows::One(index)) => IndexedFactIter::One(facts.get(*index)),
+            Some(IndexedRows::Many(indices)) => IndexedFactIter::Many {
+                facts,
+                indices: indices.iter(),
+            },
+        }
+    }
+}
+
+/// Ordered CSR adjacency index over [`ModuleEdge`] rows, with bounded dense
+/// storage plus an overflow map for sparse or out-of-range [`ModuleNodeId`]s.
+///
+/// Retains exact database edge order per node and records whether every edge
+/// endpoint lies inside a bounded dense domain so BFS reachability can safely
+/// use a visited bitmap when dense and fall back to a hash set otherwise.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleEdgeAdjacencyIndex {
+    offsets: Box<[usize]>,
+    edge_indices: Box<[usize]>,
+    overflow: foldhash::HashMap<ModuleNodeId, Box<[usize]>>,
+    dense_endpoint_len: Option<usize>,
+}
+
+impl ModuleEdgeAdjacencyIndex {
+    pub(crate) fn build(
+        node_count: usize,
+        edges: &[ModuleEdge],
+        key_for: impl Fn(&ModuleEdge) -> ModuleNodeId,
+    ) -> Self {
+        if edges.is_empty() {
+            return Self {
+                offsets: Box::default(),
+                edge_indices: Box::default(),
+                overflow: Default::default(),
+                dense_endpoint_len: Some(0),
+            };
+        }
+
+        let dense_cap = node_count
+            .max(edges.len().saturating_mul(2))
+            .max(MIN_SPARSE_DENSE_CAP);
+        let mut dense_key_len = 0usize;
+        let mut all_endpoints_dense = true;
+        let mut dense_endpoint_len = 0usize;
+        for edge in edges {
+            if let Ok(key_idx) = usize::try_from(key_for(edge).raw())
+                && let Some(needed) = key_idx.checked_add(1)
+                && needed <= dense_cap
+            {
+                dense_key_len = dense_key_len.max(needed);
+            }
+            if all_endpoints_dense {
+                let max_ep = edge.from.raw().max(edge.to.raw());
+                if let Ok(ep_idx) = usize::try_from(max_ep)
+                    && let Some(needed) = ep_idx.checked_add(1)
+                    && needed <= dense_cap
+                {
+                    dense_endpoint_len = dense_endpoint_len.max(needed);
+                } else {
+                    all_endpoints_dense = false;
+                }
+            }
+        }
+
+        let mut offsets = if dense_key_len > 0 {
+            vec![0usize; dense_key_len + 1]
+        } else {
+            Vec::new()
+        };
+        let mut overflow_vecs: foldhash::HashMap<ModuleNodeId, Vec<usize>> = Default::default();
+        for (edge_idx, edge) in edges.iter().enumerate() {
+            let key_id = key_for(edge);
+            if let Ok(key_idx) = usize::try_from(key_id.raw())
+                && key_idx < dense_key_len
+            {
+                offsets[key_idx + 1] += 1;
+            } else {
+                overflow_vecs.entry(key_id).or_default().push(edge_idx);
+            }
+        }
+
+        let edge_indices = if dense_key_len > 0 {
+            for i in 0..dense_key_len {
+                offsets[i + 1] += offsets[i];
+            }
+            let total_dense = offsets[dense_key_len];
+            let mut edge_indices = vec![0usize; total_dense];
+            let mut cursor = offsets[..dense_key_len].to_vec();
+            for (edge_idx, edge) in edges.iter().enumerate() {
+                if let Ok(key_idx) = usize::try_from(key_for(edge).raw())
+                    && key_idx < dense_key_len
+                {
+                    let slot = cursor[key_idx];
+                    edge_indices[slot] = edge_idx;
+                    cursor[key_idx] = slot + 1;
+                }
+            }
+            edge_indices.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+
+        let overflow = overflow_vecs
+            .into_iter()
+            .map(|(node, indices)| (node, indices.into_boxed_slice()))
+            .collect();
+
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            edge_indices,
+            overflow,
+            dense_endpoint_len: all_endpoints_dense.then_some(dense_endpoint_len),
+        }
+    }
+
+    pub(crate) fn dense_endpoint_len(&self) -> Option<usize> {
+        self.dense_endpoint_len
+    }
+
+    pub(crate) fn edge_indices_for(&self, node: ModuleNodeId) -> &[usize] {
+        let dense_key_len = self.offsets.len().saturating_sub(1);
+        if let Ok(index) = usize::try_from(node.raw())
+            && index < dense_key_len
+        {
+            let start = self.offsets[index];
+            let end = self.offsets[index + 1];
+            return &self.edge_indices[start..end];
+        }
+        if self.overflow.is_empty() {
+            return &[];
+        }
+        self.overflow.get(&node).map(Box::as_ref).unwrap_or(&[])
+    }
+
+    pub(crate) fn edges<'a>(
+        &'a self,
+        node: ModuleNodeId,
+        edges: &'a [ModuleEdge],
+    ) -> IndexedFactIter<'a, ModuleEdge> {
+        let indices = self.edge_indices_for(node);
+        if indices.is_empty() {
+            IndexedFactIter::Empty
+        } else {
+            IndexedFactIter::Many {
+                facts: edges,
+                indices: indices.iter(),
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2737,7 +3133,14 @@ mod tests {
             2,
             Vec::new(),
         ));
-        db.push_import(ImportFact::new(
+        let go_pkg = db.push_package(PackageFact::new(
+            crate::core::PackageId::from_raw(0),
+            go_file,
+            "payments".to_string(),
+            go_span.clone(),
+            Language::Go,
+        ));
+        let go_import = db.push_import(ImportFact::new(
             crate::core::ImportId::from_raw(0),
             go_file,
             None,
@@ -2745,6 +3148,58 @@ mod tests {
             go_span.clone(),
             Language::Go,
         ));
+        db.replace_module_graph_facts(
+            vec![ResolvedImportFact::new(
+                ResolvedImportId::from_raw(0),
+                go_import,
+                go_file,
+                Some(ModuleNodeId::from_raw(1)),
+                ResolutionStatus::External,
+                ResolutionPrecision::ExternalPackage,
+                None,
+            )],
+            vec![
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(0),
+                    ModuleNodeKind::File,
+                    "src/payments/payment.go".to_string(),
+                    Some(go_file),
+                    Some(go_pkg),
+                    Some(Language::Go),
+                ),
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(1),
+                    ModuleNodeKind::External,
+                    "fmt".to_string(),
+                    None,
+                    None,
+                    Some(Language::Go),
+                ),
+            ],
+            vec![ModuleEdge::new(
+                ModuleEdgeId::from_raw(0),
+                ModuleNodeId::from_raw(0),
+                ModuleNodeId::from_raw(1),
+                Some(go_import),
+                Some(ResolvedImportId::from_raw(0)),
+                ModuleEdgeKind::DependsOn,
+                ResolutionStatus::External,
+            )],
+        );
+        db.set_changeset(ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "src/web/app.tsx".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "src/payments/payment.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 2)],
+                },
+            ],
+        });
         db.push_branch(BranchObligation::new(
             crate::core::BranchId::from_raw(0),
             Some(go_fn),
@@ -2950,6 +3405,42 @@ mod tests {
                     assert_eq!(TsClasses::build(db_ref).for_file(ts_file).count(), 1);
                     assert_eq!(StringLiterals::build(db_ref).for_file(ts_file).count(), 1);
                     assert_eq!(JsxAttributes::build(db_ref).for_file(ts_file).count(), 1);
+                    assert_eq!(
+                        ResolvedImports::build(db_ref).by_specifier("fmt").count(),
+                        1
+                    );
+                    assert!(
+                        ResolvedImports::build(db_ref)
+                            .for_import(go_import)
+                            .is_some()
+                    );
+                    assert_eq!(
+                        ModuleGraphFacts::build(db_ref)
+                            .nodes_for_package("payments")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        ModuleGraphFacts::build(db_ref)
+                            .outgoing(ModuleNodeId::from_raw(0))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        ModuleGraphFacts::build(db_ref)
+                            .incoming(ModuleNodeId::from_raw(1))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        ModuleGraphFacts::build(db_ref).reachable_from(ModuleNodeId::from_raw(0)),
+                        vec![ModuleNodeId::from_raw(1)]
+                    );
+                    assert!(ChangedFiles::build(db_ref).contains_path("src/payments/payment.go"));
+                    assert_eq!(
+                        ChangedFiles::build(db_ref).lines_for("src/payments/payment.go"),
+                        &[(1, 2)]
+                    );
                 });
             }
         });
@@ -3033,5 +3524,560 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["TestB1"]
         );
+    }
+
+    fn naive_by_specifier<'a>(db: &'a AnalysisDb, specifier: &str) -> Vec<&'a ResolvedImportFact> {
+        db.resolved_imports()
+            .iter()
+            .filter(|resolved| {
+                db.imports()
+                    .iter()
+                    .find(|import| import.id == resolved.import)
+                    .is_some_and(|import| import.path == specifier)
+            })
+            .collect()
+    }
+
+    fn naive_for_import(db: &AnalysisDb, import: ImportId) -> Option<&ResolvedImportFact> {
+        db.resolved_imports()
+            .iter()
+            .find(|resolved| resolved.import == import)
+    }
+
+    fn naive_nodes_for_package<'a>(db: &'a AnalysisDb, package_name: &str) -> Vec<&'a ModuleNode> {
+        db.module_nodes()
+            .iter()
+            .filter(|node| {
+                node.label == package_name
+                    || node
+                        .package
+                        .and_then(|pkg| db.packages().iter().find(|cand| cand.id == pkg))
+                        .is_some_and(|pkg| pkg.name == package_name)
+            })
+            .collect()
+    }
+
+    fn naive_outgoing(db: &AnalysisDb, node: ModuleNodeId) -> Vec<&ModuleEdge> {
+        db.module_edges()
+            .iter()
+            .filter(|edge| edge.from == node)
+            .collect()
+    }
+
+    fn naive_incoming(db: &AnalysisDb, node: ModuleNodeId) -> Vec<&ModuleEdge> {
+        db.module_edges()
+            .iter()
+            .filter(|edge| edge.to == node)
+            .collect()
+    }
+
+    fn naive_edges_from_file(db: &AnalysisDb, file: FileId) -> Vec<&ModuleEdge> {
+        let node = db.module_node_for_file(file).map(|n| n.id);
+        db.module_edges()
+            .iter()
+            .filter(|edge| node.is_some_and(|id| edge.from == id))
+            .collect()
+    }
+
+    fn naive_imports_between(db: &AnalysisDb, from: FileId, to: FileId) -> Vec<&ModuleEdge> {
+        let from_node = db.module_node_for_file(from).map(|n| n.id);
+        let to_node = db.module_node_for_file(to).map(|n| n.id);
+        db.module_edges()
+            .iter()
+            .filter(|edge| {
+                from_node.is_some_and(|id| edge.from == id)
+                    && to_node.is_some_and(|id| edge.to == id)
+            })
+            .collect()
+    }
+
+    fn naive_reachable_from(db: &AnalysisDb, node: ModuleNodeId) -> Vec<ModuleNodeId> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut reachable = Vec::new();
+        seen.insert(node);
+        queue.push_back(node);
+        while let Some(current) = queue.pop_front() {
+            for edge in naive_outgoing(db, current) {
+                if !matches!(
+                    edge.status,
+                    ResolutionStatus::Resolved | ResolutionStatus::External
+                ) {
+                    continue;
+                }
+                if seen.insert(edge.to) {
+                    reachable.push(edge.to);
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        reachable
+    }
+
+    fn assert_ptrs_eq<T>(actual: Vec<&T>, expected: Vec<&T>) {
+        assert_eq!(actual.len(), expected.len());
+        for (left, right) in actual.into_iter().zip(expected) {
+            assert!(std::ptr::eq(left, right));
+        }
+    }
+
+    #[test]
+    fn checked_dense_id_index_handles_identity_out_of_order_duplicates_and_outliers() {
+        let dense = [0u64, 1, 2, 3, 4];
+        let dense_idx = CheckedDenseIdIndex::build(dense.len(), &dense, |&v| v);
+        assert!(matches!(dense_idx, CheckedDenseIdIndex::Identity));
+        for (i, &val) in dense.iter().enumerate() {
+            assert_eq!(dense_idx.get(val, &dense), Some(&dense[i]));
+        }
+        assert_eq!(dense_idx.get(5, &dense), None);
+        assert_eq!(dense_idx.get(u64::MAX, &dense), None);
+
+        let huge = 1u64 << 40;
+        let tricky = [
+            (2u64, "first-two"),
+            (0u64, "zero"),
+            (2u64, "second-two"),
+            (huge, "first-huge"),
+            (huge, "second-huge"),
+            (u64::MAX - 1, "near-max"),
+        ];
+        let tricky_idx = CheckedDenseIdIndex::build(3, &tricky, |row| row.0);
+        assert!(matches!(tricky_idx, CheckedDenseIdIndex::Table { .. }));
+        assert_eq!(tricky_idx.get(2, &tricky), Some(&(2, "first-two")));
+        assert_eq!(tricky_idx.get(0, &tricky), Some(&(0, "zero")));
+        assert_eq!(tricky_idx.get(huge, &tricky), Some(&(huge, "first-huge")));
+        assert_eq!(
+            tricky_idx.get(u64::MAX - 1, &tricky),
+            Some(&(u64::MAX - 1, "near-max"))
+        );
+        assert_eq!(tricky_idx.get(1, &tricky), None);
+        assert_eq!(tricky_idx.get(u64::MAX, &tricky), None);
+    }
+
+    #[test]
+    fn module_graph_and_resolved_import_indexes_match_naive_scans_on_complex_graphs() {
+        let statuses = [
+            ResolutionStatus::Resolved,
+            ResolutionStatus::External,
+            ResolutionStatus::Unresolved,
+            ResolutionStatus::Dynamic,
+            ResolutionStatus::Unsupported,
+            ResolutionStatus::SetupMissing,
+        ];
+        let specifiers = ["react", "./shared", "./cycle", "./dup", "missing/pkg"];
+
+        let mut seed = 0x5EED_CAFE_1234_5678_u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for case in 0..16 {
+            let mut db = AnalysisDb::new();
+            let file_count = 6 + (case % 5);
+            let mut files = Vec::with_capacity(file_count);
+            for i in 0..file_count {
+                let path = format!("src/mod_{i}.go");
+                files.push(db.add_file(PathBuf::from(&path), path, "package app\n".to_string()));
+            }
+
+            let mut pkg_ids = Vec::new();
+            for i in 0..4 {
+                let name = if i % 2 == 0 {
+                    format!("pkg_{}", i / 2)
+                } else {
+                    format!("src/mod_{i}.go")
+                };
+                pkg_ids.push(db.push_package(PackageFact::new(
+                    crate::core::PackageId::from_raw(99),
+                    files[i % file_count],
+                    name,
+                    Span::point(files[i % file_count], 1, 1),
+                    Language::Go,
+                )));
+            }
+
+            let import_count = 14 + (case % 9);
+            let mut import_ids = Vec::with_capacity(import_count);
+            for i in 0..import_count {
+                let file = files[(next_u64() as usize) % file_count];
+                let spec = specifiers[(next_u64() as usize) % (specifiers.len() - 1)];
+                import_ids.push(db.push_import(ImportFact::new(
+                    ImportId::from_raw(999),
+                    file,
+                    None,
+                    spec.to_string(),
+                    Span::point(file, (i as u32) + 1, 1),
+                    Language::Go,
+                )));
+            }
+
+            let node_count = file_count + 4;
+            let mut nodes = Vec::with_capacity(node_count);
+            for i in 0..node_count {
+                let file = (i < file_count).then(|| files[i]);
+                let package = match i % 4 {
+                    0 => Some(pkg_ids[i % pkg_ids.len()]),
+                    1 => Some(crate::core::PackageId::from_raw(99_999)), // missing package ID
+                    _ => None,
+                };
+                let label = if let Some(f) = file {
+                    db.path_for(f)
+                } else if i == file_count {
+                    "pkg_0".to_string() // label equals package name
+                } else {
+                    format!("ext_{i}")
+                };
+                nodes.push(ModuleNode::new(
+                    ModuleNodeId::from_raw(i as u64),
+                    if file.is_some() {
+                        ModuleNodeKind::File
+                    } else {
+                        ModuleNodeKind::External
+                    },
+                    label,
+                    file,
+                    package,
+                    Some(Language::Go),
+                ));
+            }
+
+            // Include normal, duplicate, missing-import, and out-of-order resolved rows.
+            let mut resolved_rows = Vec::new();
+            for i in 0..(import_count + 3) {
+                let import = if i < import_count {
+                    import_ids[(import_count - 1 - i) % import_count]
+                } else if i == import_count {
+                    import_ids[0] // duplicate ImportId
+                } else if i == import_count + 1 {
+                    ImportId::from_raw(888_888) // missing ImportId
+                } else {
+                    ImportId::from_raw(u64::MAX) // extreme missing ImportId
+                };
+                let from_file = files[i % file_count];
+                let status = statuses[(next_u64() as usize) % statuses.len()];
+                let target_node = matches!(
+                    status,
+                    ResolutionStatus::Resolved | ResolutionStatus::External
+                )
+                .then(|| ModuleNodeId::from_raw((next_u64() as usize % node_count) as u64));
+                resolved_rows.push(ResolvedImportFact::new(
+                    ResolvedImportId::from_raw(i as u64),
+                    import,
+                    from_file,
+                    target_node,
+                    status,
+                    ResolutionPrecision::ExactFile,
+                    None,
+                ));
+            }
+
+            // Build edges with cycles, self-edges, duplicates, disconnected nodes, and mixed statuses.
+            let mut edges = Vec::new();
+            let edge_count = 32 + (case % 17);
+            for i in 0..edge_count {
+                let from = if i == 0 {
+                    ModuleNodeId::from_raw(0)
+                } else if i == 1 {
+                    ModuleNodeId::from_raw(1)
+                } else {
+                    ModuleNodeId::from_raw((next_u64() as usize % (node_count - 1)) as u64)
+                };
+                let to = if i == 0 {
+                    // Self-edge on node 0
+                    ModuleNodeId::from_raw(0)
+                } else if i == 1 {
+                    // Back-edge creating cycle 0 <-> 1
+                    ModuleNodeId::from_raw(0)
+                } else {
+                    ModuleNodeId::from_raw((next_u64() as usize % (node_count - 1)) as u64)
+                };
+                let status = if i < 2 {
+                    ResolutionStatus::Resolved
+                } else {
+                    statuses[(next_u64() as usize) % statuses.len()]
+                };
+                edges.push(ModuleEdge::new(
+                    ModuleEdgeId::from_raw(i as u64),
+                    from,
+                    to,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    status,
+                ));
+            }
+            // Add parallel edges between 0 -> 2 with Unresolved followed by Resolved.
+            edges.push(ModuleEdge::new(
+                ModuleEdgeId::from_raw(edges.len() as u64),
+                ModuleNodeId::from_raw(0),
+                ModuleNodeId::from_raw(2),
+                None,
+                None,
+                ModuleEdgeKind::Imports,
+                ResolutionStatus::Unresolved,
+            ));
+            edges.push(ModuleEdge::new(
+                ModuleEdgeId::from_raw(edges.len() as u64),
+                ModuleNodeId::from_raw(0),
+                ModuleNodeId::from_raw(2),
+                None,
+                None,
+                ModuleEdgeKind::Imports,
+                ResolutionStatus::Resolved,
+            ));
+
+            db.replace_module_graph_facts(resolved_rows, nodes, edges);
+
+            let resolved = ResolvedImports::build(&db);
+            let graph = ModuleGraphFacts::build(&db);
+
+            for spec in specifiers {
+                assert_ptrs_eq(
+                    resolved.by_specifier(spec).collect(),
+                    naive_by_specifier(&db, spec),
+                );
+            }
+            for &id in &import_ids {
+                let actual = resolved.for_import(id);
+                let expected = naive_for_import(&db, id);
+                assert_eq!(actual.is_some(), expected.is_some());
+                if let (Some(a), Some(e)) = (actual, expected) {
+                    assert!(std::ptr::eq(a, e));
+                }
+            }
+            assert!(resolved.for_import(ImportId::from_raw(777_777)).is_none());
+            assert!(
+                resolved
+                    .for_import(ImportId::from_raw(u64::MAX - 3))
+                    .is_none()
+            );
+
+            for name in ["pkg_0", "pkg_1", "src/mod_1.go", "ext_7", "does-not-exist"] {
+                assert_ptrs_eq(
+                    graph.nodes_for_package(name).collect(),
+                    naive_nodes_for_package(&db, name),
+                );
+            }
+            for &f in &files {
+                assert_ptrs_eq(
+                    graph.edges_from_file(f).collect(),
+                    naive_edges_from_file(&db, f),
+                );
+                for &g in &files {
+                    assert_ptrs_eq(
+                        graph.imports_between(f, g).collect(),
+                        naive_imports_between(&db, f, g),
+                    );
+                }
+            }
+            assert_eq!(graph.edges_from_file(FileId::from_raw(999)).count(), 0);
+            assert_eq!(
+                graph
+                    .imports_between(files[0], FileId::from_raw(999))
+                    .count(),
+                0
+            );
+
+            for raw in 0..(node_count as u64 + 2) {
+                let node = ModuleNodeId::from_raw(raw);
+                assert_ptrs_eq(graph.outgoing(node).collect(), naive_outgoing(&db, node));
+                assert_ptrs_eq(graph.incoming(node).collect(), naive_incoming(&db, node));
+                assert_eq!(graph.reachable_from(node), naive_reachable_from(&db, node));
+            }
+            let absent = ModuleNodeId::from_raw(u64::MAX);
+            assert_eq!(graph.outgoing(absent).count(), 0);
+            assert_eq!(graph.incoming(absent).count(), 0);
+            assert!(graph.reachable_from(absent).is_empty());
+        }
+    }
+
+    #[test]
+    fn module_graph_sparse_and_outlier_node_ids_fall_back_safely_without_bitmap_oom() {
+        let mut db = AnalysisDb::new();
+        let huge_a = ModuleNodeId::from_raw(1u64 << 42);
+        let huge_b = ModuleNodeId::from_raw(u64::MAX - 1);
+        let huge_c = ModuleNodeId::from_raw(u64::MAX);
+        // Directly populate edges referencing huge IDs not in module_nodes (not remapped).
+        db.replace_module_graph_facts(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                ModuleEdge::new(
+                    ModuleEdgeId::from_raw(0),
+                    huge_a,
+                    huge_a,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    ResolutionStatus::Resolved,
+                ),
+                ModuleEdge::new(
+                    ModuleEdgeId::from_raw(1),
+                    huge_a,
+                    huge_b,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    ResolutionStatus::Unresolved,
+                ),
+                ModuleEdge::new(
+                    ModuleEdgeId::from_raw(2),
+                    huge_a,
+                    huge_b,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    ResolutionStatus::External,
+                ),
+                ModuleEdge::new(
+                    ModuleEdgeId::from_raw(3),
+                    huge_b,
+                    huge_c,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    ResolutionStatus::Resolved,
+                ),
+                ModuleEdge::new(
+                    ModuleEdgeId::from_raw(4),
+                    huge_c,
+                    huge_a,
+                    None,
+                    None,
+                    ModuleEdgeKind::Imports,
+                    ResolutionStatus::Resolved,
+                ),
+            ],
+        );
+
+        let graph = ModuleGraphFacts::build(&db);
+        assert!(
+            db.module_edges_outgoing_index()
+                .dense_endpoint_len()
+                .is_none()
+        );
+        assert_eq!(graph.outgoing(huge_a).count(), 3);
+        assert_eq!(graph.incoming(huge_b).count(), 2);
+        assert_eq!(graph.reachable_from(huge_a), vec![huge_b, huge_c]);
+        assert_eq!(graph.reachable_from(huge_b), vec![huge_c, huge_a]);
+        assert_eq!(graph.reachable_from(huge_c), vec![huge_a, huge_b]);
+        assert!(graph.reachable_from(ModuleNodeId::from_raw(7)).is_empty());
+    }
+
+    #[test]
+    fn changed_files_lookup_preserves_unsorted_iteration_and_first_match_semantics() {
+        let mut db = AnalysisDb::new();
+        let unsorted = ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "z/file.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(3, 4)],
+                },
+                ChangedFile {
+                    path: "a/file.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 1)],
+                },
+                ChangedFile {
+                    path: "z/file.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(99, 100)],
+                },
+                ChangedFile {
+                    path: "m/deleted.ts".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: vec![],
+                },
+            ],
+        };
+        db.set_changeset(unsorted);
+
+        let changes = ChangedFiles::build(&db);
+        // Iteration MUST stay in stored order.
+        let iter_paths = changes.iter().map(|entry| entry.path()).collect::<Vec<_>>();
+        assert_eq!(
+            iter_paths,
+            vec!["z/file.ts", "a/file.ts", "z/file.ts", "m/deleted.ts"]
+        );
+        assert!(changes.contains_path("z/file.ts"));
+        assert!(changes.contains_path("a/file.ts"));
+        assert!(changes.contains_path("m/deleted.ts"));
+        assert!(!changes.contains_path("missing.ts"));
+        assert_eq!(changes.lines_for("z/file.ts"), &[(3, 4)]);
+        assert_eq!(changes.lines_for("a/file.ts"), &[(1, 1)]);
+        assert!(changes.lines_for("m/deleted.ts").is_empty());
+        assert!(changes.lines_for("missing.ts").is_empty());
+
+        // Replacing the changeset atomically updates lookup state.
+        db.set_changeset(ReviewChangeset {
+            files: vec![ChangedFile {
+                path: "only/new.go".to_string(),
+                status: ChangeStatus::Added,
+                new_line_ranges: vec![(7, 9)],
+            }],
+        });
+        let updated = ChangedFiles::build(&db);
+        assert!(!updated.contains_path("z/file.ts"));
+        assert!(updated.contains_path("only/new.go"));
+        assert_eq!(updated.lines_for("only/new.go"), &[(7, 9)]);
+    }
+
+    #[test]
+    fn source_files_in_scope_and_matching_globs_match_free_functions_with_large_allow_set() {
+        let mut db = AnalysisDb::new();
+        for i in 0..20 {
+            let path = format!("src/file_{i}.ts");
+            db.add_file(
+                PathBuf::from(&path),
+                path,
+                "export const x = 1;\n".to_string(),
+            );
+        }
+        db.add_file(
+            PathBuf::from("src/generated/out.ts"),
+            "src/generated/out.ts".to_string(),
+            "export const g = 1;\n".to_string(),
+        );
+        db.add_file(
+            PathBuf::from("other/file.ts"),
+            "other/file.ts".to_string(),
+            "export const o = 1;\n".to_string(),
+        );
+
+        let options = RuleOptions {
+            files: vec!["./src/**/*.ts".to_string()],
+            allow_files: vec!["**/generated/**".to_string()],
+            // > 8 entries exercises the hashed ExactAllowSet branch.
+            allow: (0..12).map(|i| format!("src/file_{i}.ts")).collect(),
+            ..RuleOptions::default()
+        };
+
+        let files = SourceFiles::build(&db);
+        let in_scope = files
+            .in_scope(&options)
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        let expected_in_scope = files
+            .iter()
+            .filter(|file| crate::sdk::scope::file_in_scope(&options, &file.relative_path))
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(in_scope, expected_in_scope);
+
+        let matching = files
+            .matching_globs(&options)
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        let expected_matching = files
+            .iter()
+            .filter(|file| crate::sdk::scope::file_matches_globs(&options, &file.relative_path))
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(matching, expected_matching);
+        assert!(matching.len() > in_scope.len());
     }
 }

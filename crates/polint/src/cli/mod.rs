@@ -11,7 +11,7 @@ use crate::cache::{
     CacheCleanReport, CacheCleanSelection, CacheLayout, CacheManagedCategory, CachePruneOptions,
     CachePruneReport, CacheStatus, POLINT_CACHE_DIR_ENV,
 };
-use crate::config::{LoadedConfig, default_config_toml, load_config};
+use crate::config::{DiscoveryScope, LoadedConfig, default_config_toml, load_config};
 use crate::core::{
     AnalysisDb, Language, ResolutionStatus, Rule, RuleOptions, SymbolPrecision,
     SymbolResolutionStatus, rule_id_matches, run_rules,
@@ -22,8 +22,10 @@ use crate::diagnostics::{
     diagnostics_and_rule_execution_from_public_json_report, limit_report_diagnostics,
     render_ai_friendly_stdout, render_rule_timings, render_with_sarif_help,
 };
-use crate::fs::load_analysis_files_scoped;
-use crate::ignores::{apply_ignores, filter_report, render_ignore_report_human};
+use crate::fs::load_analysis_files_with_scope;
+use crate::ignores::{
+    apply_ignores, apply_ignores_diagnostics, filter_report, render_ignore_report_human,
+};
 use crate::rule_manifest::InspectRuleReport;
 use crate::rule_test::{RuleTestOptions, render_rule_test_human, run_rule_tests};
 use anyhow::{Context, Result};
@@ -3626,9 +3628,13 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
     let (mut diagnostics, db, loaded, baseline_summary) = analyze_and_run(&root, args, true)?;
     let mut ignore_report = None;
     if args.ignore_comments {
-        let ignore_application = apply_ignores(&db, diagnostics, &loaded.config.ignores);
-        diagnostics = ignore_application.diagnostics;
-        ignore_report = Some(ignore_application.report);
+        if should_render_check_stats(args) {
+            let ignore_application = apply_ignores(&db, diagnostics, &loaded.config.ignores);
+            diagnostics = ignore_application.diagnostics;
+            ignore_report = Some(ignore_application.report);
+        } else {
+            diagnostics = apply_ignores_diagnostics(&db, diagnostics, &loaded.config.ignores);
+        }
     }
     let source_map = match args.format {
         FormatArg::Human => db.sources_by_relative_path(),
@@ -3653,12 +3659,6 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
     )?;
     diagnostics = baseline.diagnostics;
     let rendered_diagnostics = limit_report_diagnostics(diagnostics.clone(), args.max_diagnostics);
-    let stats = check_stats(
-        &db,
-        &diagnostics,
-        rendered_diagnostics.len(),
-        ignore_report.as_ref(),
-    );
     let sources = match args.format {
         FormatArg::Human => Some(&source_map),
         _ => None,
@@ -3691,6 +3691,12 @@ fn check(root: PathBuf, args: &CheckArgs) -> Result<u8> {
         println!("Config not found. Run `polint init` to create .polint.toml.");
     }
     if should_render_check_stats(args) {
+        let stats = check_stats(
+            &db,
+            &diagnostics,
+            rendered_diagnostics.len(),
+            ignore_report.as_ref(),
+        );
         print!("{}", render_check_stats(&stats, args.stat, args.shortstat));
     }
     if args.timings && matches!(args.format, FormatArg::Human | FormatArg::AiFriendly) {
@@ -3748,16 +3754,32 @@ fn collect_ignore_report(root: &Path, args: &IgnoresArgs) -> Result<crate::ignor
 
     let config = load_config_for_check(root, &args.paths)?;
     let enabled = selected_rule_patterns(&config, args.profile.as_deref())?;
+    let rule_scope = config_rule_scope(&config, enabled.as_ref());
+    let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
+    let reuse_request = (local_rule_hosts.len() == 1).then_some(HostReuseRequest {
+        mode: HostReuseMode::IgnoreReportOnly,
+        expected_scope: expected_scope.as_ref(),
+    });
     let mut diagnostics = Vec::new();
+    let mut reused_report = None;
     for manifest in &local_rule_hosts {
-        let (host_diagnostics, _) = run_local_rule_host(root, manifest, &check_args, false)?;
-        diagnostics.extend(host_diagnostics);
+        let host_output = run_local_rule_host(
+            root,
+            manifest,
+            HostRunOptions::check(&check_args, false, false, reuse_request),
+        )?;
+        diagnostics.extend(host_output.diagnostics);
+        if let Some(HostReuseData::IgnoreReport(report)) = host_output.reuse {
+            reused_report = Some(report);
+        }
+    }
+    if let Some(report) = reused_report {
+        return Ok(report);
     }
     // Same scope narrowing as `check_local_rule_hosts`: the db only feeds
     // ignore-directive scanning, which is limited to the configured rule scopes
     // plus any files diagnostics actually landed in.
-    let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
-    let (mut db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
+    let (mut db, _) = load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
     backfill_diagnostic_files(&mut db, &diagnostics, root);
     Ok(apply_ignores(&db, diagnostics, &config.config.ignores).report)
 }
@@ -3788,24 +3810,109 @@ struct CheckStats {
     suppressed_diagnostics: usize,
 }
 
+#[derive(Clone, Copy)]
+enum HostReuseMode {
+    /// Compute discovered file counts without applying comment ignores.
+    FileCountsOnly,
+    /// Apply comment ignores without constructing a full ignore report.
+    ApplyIgnoresOnly,
+    /// Apply comment ignores and return the full [`crate::ignores::IgnoreReport`].
+    IgnoreReportOnly,
+    /// Compute discovered file counts, apply comment ignores, and return the full report.
+    FileCountsAndIgnoreReport,
+}
+
+#[derive(Clone, Copy)]
+struct HostReuseRequest<'a> {
+    mode: HostReuseMode,
+    expected_scope: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct HostRunOptions<'a> {
+    args: &'a CheckArgs,
+    apply_ignore_comments: bool,
+    need_run_summary: bool,
+    reuse_request: Option<HostReuseRequest<'a>>,
+    kind: &'a str,
+    changed_files: Option<&'a Path>,
+}
+
+impl<'a> HostRunOptions<'a> {
+    fn check(
+        args: &'a CheckArgs,
+        apply_ignore_comments: bool,
+        need_run_summary: bool,
+        reuse_request: Option<HostReuseRequest<'a>>,
+    ) -> Self {
+        Self {
+            args,
+            apply_ignore_comments,
+            need_run_summary,
+            reuse_request,
+            kind: "check",
+            changed_files: None,
+        }
+    }
+}
+
+struct HostFileCounts {
+    scanned_files: usize,
+    by_language: BTreeMap<&'static str, usize>,
+}
+
+enum HostReuseData {
+    FileCountsOnly(HostFileCounts),
+    IgnoresApplied,
+    IgnoreReport(crate::ignores::IgnoreReport),
+    FileCountsAndIgnoreReport {
+        file_counts: HostFileCounts,
+        ignore_report: crate::ignores::IgnoreReport,
+    },
+}
+
+struct LocalRuleHostOutput {
+    diagnostics: Vec<Diagnostic>,
+    run_summary: crate::diagnostics::RunSummary,
+    reuse: Option<HostReuseData>,
+}
+
+fn file_counts_from_db(db: &AnalysisDb) -> HostFileCounts {
+    let mut by_language = BTreeMap::new();
+    for file in db.files() {
+        *by_language
+            .entry(language_label(file.language))
+            .or_default() += 1;
+    }
+    HostFileCounts {
+        scanned_files: db.files().len(),
+        by_language,
+    }
+}
+
 fn check_stats(
     db: &AnalysisDb,
     diagnostics: &[Diagnostic],
     emitted_diagnostics: usize,
     ignore_report: Option<&crate::ignores::IgnoreReport>,
 ) -> CheckStats {
+    let counts = file_counts_from_db(db);
+    check_stats_from_counts(&counts, diagnostics, emitted_diagnostics, ignore_report)
+}
+
+fn check_stats_from_counts(
+    counts: &HostFileCounts,
+    diagnostics: &[Diagnostic],
+    emitted_diagnostics: usize,
+    ignore_report: Option<&crate::ignores::IgnoreReport>,
+) -> CheckStats {
     let mut stats = CheckStats {
-        scanned_files: db.files().len(),
+        scanned_files: counts.scanned_files,
+        by_language: counts.by_language.clone(),
         diagnostics: diagnostics.len(),
         emitted_diagnostics,
         ..CheckStats::default()
     };
-    for file in db.files() {
-        *stats
-            .by_language
-            .entry(language_label(file.language))
-            .or_default() += 1;
-    }
     for diagnostic in diagnostics {
         *stats
             .by_severity
@@ -4002,28 +4109,45 @@ fn collect_diagnostics_for_baseline(
     let (mut diagnostics, loaded, enabled, run_summary) = if local_rule_hosts.is_empty() {
         let (diagnostics, db, loaded, summary) = analyze_and_run(root, &check_args, true)?;
         let enabled = selected_rule_patterns(&loaded, profile)?;
-        let diagnostics = apply_ignores(&db, diagnostics, &loaded.config.ignores).diagnostics;
+        let diagnostics = apply_ignores_diagnostics(&db, diagnostics, &loaded.config.ignores);
         (diagnostics, loaded, enabled, summary)
     } else {
         let config = load_config_for_check(root, paths)?;
         let enabled = selected_rule_patterns(&config, profile)?;
+        let rule_scope = config_rule_scope(&config, enabled.as_ref());
+        let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
+        let reuse_request = (local_rule_hosts.len() == 1).then_some(HostReuseRequest {
+            mode: HostReuseMode::ApplyIgnoresOnly,
+            expected_scope: expected_scope.as_ref(),
+        });
         let mut diagnostics = Vec::new();
         let mut run_summary = crate::diagnostics::RunSummary::default();
+        let mut ignores_applied = false;
         for manifest in &local_rule_hosts {
-            let (host_diagnostics, host_summary) =
-                run_local_rule_host(root, manifest, &check_args, false)?;
-            diagnostics.extend(host_diagnostics);
-            run_summary.rules.extend(host_summary.rules);
-            run_summary.providers.extend(host_summary.providers);
-            run_summary.budgets.extend(host_summary.budgets);
+            let host_output = run_local_rule_host(
+                root,
+                manifest,
+                HostRunOptions::check(&check_args, false, true, reuse_request),
+            )?;
+            diagnostics.extend(host_output.diagnostics);
+            run_summary.rules.extend(host_output.run_summary.rules);
+            run_summary
+                .providers
+                .extend(host_output.run_summary.providers);
+            run_summary.budgets.extend(host_output.run_summary.budgets);
+            if matches!(host_output.reuse, Some(HostReuseData::IgnoresApplied)) {
+                ignores_applied = true;
+            }
         }
         merge_run_summary(&mut run_summary);
-        // Same scope narrowing as `check_local_rule_hosts`.
-        let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
-        let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
-        backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-        let diagnostics =
-            apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics;
+        let diagnostics = if ignores_applied {
+            diagnostics
+        } else {
+            // Same scope narrowing as `check_local_rule_hosts`.
+            let (mut loaded_db, _) = load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
+            backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
+            apply_ignores_diagnostics(&loaded_db, diagnostics, &config.config.ignores)
+        };
         (diagnostics, config, enabled, run_summary)
     };
     diagnostics = apply_report_filters(diagnostics, only_rule);
@@ -4156,17 +4280,17 @@ fn discover_local_rule_hosts(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Union of the configured rules' `files` scopes (optionally filtered to the
-/// enabled profile patterns) as a glob set, or `None` when narrowing is unsafe:
-/// no configured rules, or any enabled rule entry without a `files` scope (which
-/// matches every file). `None` falls back to full workspace loading.
+/// enabled profile patterns) as a [`DiscoveryScope`], or `None` when narrowing
+/// is unsafe: no configured rules, or any enabled rule entry without a `files`
+/// scope (which matches every file). `None` falls back to full workspace loading.
 ///
-/// This mirrors `AnalysisKernel::rule_scope_globset`, but reads scopes from
+/// This mirrors `AnalysisKernel::rule_discovery_scope`, but reads scopes from
 /// `.polint.toml` instead of the in-process plan, because the outer CLI never
 /// registers the repo-local rules itself — they live in the rule-host subprocess.
-fn config_rule_scope_globset(
+fn config_rule_scope(
     config: &LoadedConfig,
     enabled: Option<&BTreeSet<String>>,
-) -> Option<globset::GlobSet> {
+) -> Option<DiscoveryScope> {
     let entries = config
         .config
         .rules
@@ -4190,7 +4314,11 @@ fn config_rule_scope_globset(
         }
         patterns.extend(entry.files.iter().cloned());
     }
-    crate::config::build_glob_set(&patterns).ok()
+    DiscoveryScope::from_patterns(patterns).ok()
+}
+
+fn rule_scope_pattern_set(scope: Option<&DiscoveryScope>) -> Option<BTreeSet<String>> {
+    scope.map(DiscoveryScope::pattern_set)
 }
 
 /// Ensures every diagnostic's file is present in `db` so ignore-comment
@@ -4202,15 +4330,23 @@ fn backfill_diagnostic_files(
     diagnostics: &[crate::diagnostics::Diagnostic],
     root: &Path,
 ) {
-    let known = db
-        .files()
+    let mut missing: std::collections::HashSet<&str> = diagnostics
         .iter()
-        .map(|file| file.relative_path.clone())
-        .collect::<BTreeSet<_>>();
-    let missing = diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic.file.clone())
-        .filter(|file| !file.is_empty() && !known.contains(file))
+        .map(|diagnostic| diagnostic.file.as_str())
+        .filter(|file| !file.is_empty())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    for file in db.files() {
+        missing.remove(file.relative_path.as_str());
+        if missing.is_empty() {
+            return;
+        }
+    }
+    let missing = missing
+        .into_iter()
+        .map(ToString::to_string)
         .collect::<BTreeSet<_>>();
     for relative_path in missing {
         let path = root.join(&relative_path);
@@ -4220,44 +4356,102 @@ fn backfill_diagnostic_files(
     }
 }
 
+fn need_run_summary_for_check(args: &CheckArgs) -> bool {
+    matches!(args.format, FormatArg::Json | FormatArg::AiFriendly) || args.timings || args.baseline
+}
+
 fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) -> Result<u8> {
     let config = load_config_for_check(root, &args.paths)?;
     let enabled = selected_rule_patterns(&config, args.profile.as_deref())?;
+    let render_stats = should_render_check_stats(args);
+    let need_run_summary = need_run_summary_for_check(args);
+    let child_applies_ignores = args.ignore_comments && manifests.len() == 1 && !render_stats;
+    let rule_scope = config_rule_scope(&config, enabled.as_ref());
+    let expected_scope = rule_scope_pattern_set(rule_scope.as_ref());
+    let reuse_request = (manifests.len() == 1 && render_stats).then_some(HostReuseRequest {
+        mode: if args.ignore_comments {
+            HostReuseMode::FileCountsAndIgnoreReport
+        } else {
+            HostReuseMode::FileCountsOnly
+        },
+        expected_scope: expected_scope.as_ref(),
+    });
 
-    let child_applies_ignores =
-        args.ignore_comments && manifests.len() == 1 && !should_render_check_stats(args);
     let mut diagnostics = Vec::new();
     let mut run_summary = crate::diagnostics::RunSummary::default();
+    let mut reused = None;
     for manifest in manifests {
-        let (host_diagnostics, host_summary) =
-            run_local_rule_host(root, manifest, args, child_applies_ignores)?;
-        diagnostics.extend(host_diagnostics);
-        run_summary.rules.extend(host_summary.rules);
-        run_summary.providers.extend(host_summary.providers);
-        run_summary.budgets.extend(host_summary.budgets);
+        let host_output = run_local_rule_host(
+            root,
+            manifest,
+            HostRunOptions::check(args, child_applies_ignores, need_run_summary, reuse_request),
+        )?;
+        diagnostics.extend(host_output.diagnostics);
+        run_summary.rules.extend(host_output.run_summary.rules);
+        run_summary
+            .providers
+            .extend(host_output.run_summary.providers);
+        run_summary.budgets.extend(host_output.run_summary.budgets);
+        if manifests.len() == 1 {
+            reused = host_output.reuse;
+        }
     }
     merge_run_summary(&mut run_summary);
 
-    let mut db = None;
+    let mut file_counts = None;
     let mut ignore_report = None;
     // The outer db only feeds ignore-comment application and `--stat`
-    // rendering, so load just the configured rule scopes instead of the whole
-    // workspace — on large monorepos this is the difference between reading
-    // a few thousand in-scope files and every file in the repo. Any diagnostic
-    // outside those scopes gets its file backfilled so its ignore directives
-    // still apply.
-    let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
+    // rendering. Reuse counts and ignore results from a single thin-SDK host
+    // only when its analyzed scope and backfilled population match identically;
+    // retain the full scoped-load fallback otherwise.
     if args.ignore_comments && !child_applies_ignores {
-        let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
-        backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-        let ignore_application = apply_ignores(&loaded_db, diagnostics, &config.config.ignores);
-        diagnostics = ignore_application.diagnostics;
-        ignore_report = Some(ignore_application.report);
-        db = Some(loaded_db);
-    } else if should_render_check_stats(args) {
-        let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
-        backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
-        db = Some(loaded_db);
+        match reused {
+            Some(HostReuseData::FileCountsAndIgnoreReport {
+                file_counts: counts,
+                ignore_report: report,
+            }) => {
+                file_counts = Some(counts);
+                ignore_report = Some(report);
+            }
+            Some(HostReuseData::IgnoresApplied) => {
+                debug_assert!(!render_stats);
+            }
+            Some(HostReuseData::IgnoreReport(report)) => {
+                debug_assert!(!render_stats);
+                ignore_report = Some(report);
+            }
+            Some(HostReuseData::FileCountsOnly(_)) | None => {
+                let (mut loaded_db, _) =
+                    load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
+                backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
+                if render_stats {
+                    let ignore_application =
+                        apply_ignores(&loaded_db, diagnostics, &config.config.ignores);
+                    diagnostics = ignore_application.diagnostics;
+                    ignore_report = Some(ignore_application.report);
+                    file_counts = Some(file_counts_from_db(&loaded_db));
+                } else {
+                    diagnostics =
+                        apply_ignores_diagnostics(&loaded_db, diagnostics, &config.config.ignores);
+                }
+            }
+        }
+    } else if render_stats {
+        match reused {
+            Some(HostReuseData::FileCountsOnly(counts))
+            | Some(HostReuseData::FileCountsAndIgnoreReport {
+                file_counts: counts,
+                ..
+            }) => {
+                file_counts = Some(counts);
+            }
+            Some(HostReuseData::IgnoresApplied | HostReuseData::IgnoreReport(_)) | None => {
+                let (mut loaded_db, _) =
+                    load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
+                backfill_diagnostic_files(&mut loaded_db, &diagnostics, root);
+                file_counts = Some(file_counts_from_db(&loaded_db));
+            }
+        }
     }
     diagnostics = apply_report_filters(diagnostics, args.only_rule.as_deref());
     let baseline = apply_baseline(
@@ -4309,11 +4503,9 @@ fn check_local_rule_hosts(root: &Path, args: &CheckArgs, manifests: &[PathBuf]) 
             )
         );
     }
-    if should_render_check_stats(args)
-        && let Some(db) = &db
-    {
-        let stats = check_stats(
-            db,
+    if render_stats && let Some(counts) = &file_counts {
+        let stats = check_stats_from_counts(
+            counts,
             &diagnostics,
             rendered_diagnostics.len(),
             ignore_report.as_ref(),
@@ -4376,23 +4568,29 @@ fn review(root: PathBuf, args: &ReviewArgs) -> Result<u8> {
     let config = load_config_for_check(&root, &check_args.paths)?;
     let enabled = selected_rule_patterns(&config, check_args.profile.as_deref())?;
     let child_applies_ignores = check_args.ignore_comments && manifests.len() == 1;
+    let need_run_summary = need_run_summary_for_check(&check_args);
     let (mut diagnostics, run_summary) =
         run_review_manifests_with(&root, &manifests, &changeset, |manifest, changeset_path| {
-            run_local_rule_host_kind(
+            let output = run_local_rule_host_kind(
                 &root,
                 manifest,
-                &check_args,
-                child_applies_ignores,
-                "review",
-                Some(changeset_path),
-            )
+                HostRunOptions {
+                    args: &check_args,
+                    apply_ignore_comments: child_applies_ignores,
+                    need_run_summary,
+                    reuse_request: None,
+                    kind: "review",
+                    changed_files: Some(changeset_path),
+                },
+            )?;
+            Ok((output.diagnostics, output.run_summary))
         })?;
 
     if check_args.ignore_comments && !child_applies_ignores {
-        let rule_scope = config_rule_scope_globset(&config, enabled.as_ref());
-        let (mut loaded_db, _) = load_analysis_files_scoped(&config, rule_scope.as_ref())?;
+        let rule_scope = config_rule_scope(&config, enabled.as_ref());
+        let (mut loaded_db, _) = load_analysis_files_with_scope(&config, rule_scope.as_ref())?;
         backfill_diagnostic_files(&mut loaded_db, &diagnostics, &root);
-        diagnostics = apply_ignores(&loaded_db, diagnostics, &config.config.ignores).diagnostics;
+        diagnostics = apply_ignores_diagnostics(&loaded_db, diagnostics, &config.config.ignores);
     }
 
     // Default finding-level diff gate: keep only diagnostics that intersect the
@@ -4618,14 +4816,14 @@ fn gate_to_changeset(
     changeset: &crate::core::ReviewChangeset,
     whole_file: bool,
 ) -> Vec<Diagnostic> {
+    if diagnostics.is_empty() || changeset.files.is_empty() {
+        return Vec::new();
+    }
+    let lookup = changeset.path_lookup();
     diagnostics
         .into_iter()
         .filter(|diagnostic| {
-            let Some(file) = changeset
-                .files
-                .iter()
-                .find(|file| file.path == diagnostic.file)
-            else {
+            let Some(file) = lookup.find(&diagnostic.file) else {
                 return false;
             };
             if whole_file {
@@ -4643,11 +4841,10 @@ fn gate_to_changeset(
 fn run_local_rule_host(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
+    options: HostRunOptions<'_>,
+) -> Result<LocalRuleHostOutput> {
     // The outer `check` path always runs Check-kind rules and injects no diff.
-    run_local_rule_host_kind(root, manifest, args, apply_ignore_comments, "check", None)
+    run_local_rule_host_kind(root, manifest, options)
 }
 
 /// Run a repo-local rule host, selecting the rule `kind` and optionally
@@ -4670,24 +4867,22 @@ fn run_local_rule_host(
 fn run_local_rule_host_kind(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    kind: &str,
-    changed_files: Option<&Path>,
-) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
+    options: HostRunOptions<'_>,
+) -> Result<LocalRuleHostOutput> {
     if delegated_host_binary().as_deref() == Some(manifest) {
         let cache_layout = CacheLayout::for_repo(root);
-        let host_args =
-            local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+        let host_args = local_rule_host_arguments(
+            options.args,
+            options.apply_ignore_comments,
+            options.kind,
+            options.changed_files,
+        )?;
         if let Some(result) = execute_compiled_rule_host(
             root,
             manifest,
             manifest,
             &cache_layout,
-            args,
-            apply_ignore_comments,
-            kind,
-            changed_files,
+            options,
             &host_args,
             false,
         ) {
@@ -4700,14 +4895,7 @@ fn run_local_rule_host_kind(
     }
     let rules_target_dir = CacheLayout::for_repo(root).rules_target_dir();
     let lease = rules_budget::HostLease::acquire(&rules_target_dir, manifest);
-    let result = run_leased_local_rule_host(
-        root,
-        manifest,
-        args,
-        apply_ignore_comments,
-        kind,
-        changed_files,
-    );
+    let result = run_leased_local_rule_host(root, manifest, options);
     if lease.is_some()
         && let Some(budget) = rules_budget::rules_target_budget()
     {
@@ -4850,14 +5038,16 @@ pub(crate) fn resolve_local_rule_host(
 fn run_leased_local_rule_host(
     root: &Path,
     manifest: &Path,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    kind: &str,
-    changed_files: Option<&Path>,
-) -> Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)> {
+    options: HostRunOptions<'_>,
+) -> Result<LocalRuleHostOutput> {
     let cache_layout = CacheLayout::for_repo(root);
     let rules_target_dir = cache_layout.rules_target_dir();
-    let host_args = local_rule_host_arguments(args, apply_ignore_comments, kind, changed_files)?;
+    let host_args = local_rule_host_arguments(
+        options.args,
+        options.apply_ignore_comments,
+        options.kind,
+        options.changed_files,
+    )?;
     let resolved = resolve_local_rule_host(root, manifest, &cache_layout, true);
 
     if let Some(binary) = resolved.binary.as_deref()
@@ -4866,10 +5056,7 @@ fn run_leased_local_rule_host(
             manifest,
             binary,
             &cache_layout,
-            args,
-            apply_ignore_comments,
-            kind,
-            changed_files,
+            options,
             &host_args,
             resolved.through_cargo,
         )
@@ -4878,29 +5065,30 @@ fn run_leased_local_rule_host(
     }
 
     let _mutation = rules_budget::begin_rules_target_mutation(&rules_target_dir);
-    run_local_rule_host_through_cargo(
+    let (diagnostics, run_summary) = run_local_rule_host_through_cargo(
         root,
         manifest,
         &resolved.cargo,
         &cache_layout,
         &host_args,
-        args.timings,
-    )
+        options.args.timings,
+    )?;
+    Ok(LocalRuleHostOutput {
+        diagnostics,
+        run_summary,
+        reuse: None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_compiled_rule_host(
     root: &Path,
     manifest: &Path,
     binary: &Path,
     cache_layout: &CacheLayout,
-    args: &CheckArgs,
-    apply_ignore_comments: bool,
-    kind: &str,
-    changed_files: Option<&Path>,
+    options: HostRunOptions<'_>,
     host_args: &[OsString],
     through_cargo: bool,
-) -> Option<Result<(Vec<Diagnostic>, crate::diagnostics::RunSummary)>> {
+) -> Option<Result<LocalRuleHostOutput>> {
     // A host that cannot report cargo's environment (an older SDK) runs through
     // `cargo run`, as the caller's fallback does.
     let cargo_env = match through_cargo {
@@ -4919,10 +5107,7 @@ fn execute_compiled_rule_host(
             binary,
             cache_layout,
             &host_info,
-            args,
-            apply_ignore_comments,
-            kind,
-            changed_files,
+            options,
             cargo_env.as_deref(),
         ));
     }
@@ -4937,8 +5122,15 @@ fn execute_compiled_rule_host(
         binary,
         cache_layout,
         host_args,
-        args.timings,
+        options.args.timings,
     )
+    .map(|result| {
+        result.map(|(diagnostics, run_summary)| LocalRuleHostOutput {
+            diagnostics,
+            run_summary,
+            reuse: None,
+        })
+    })
 }
 
 /// The environment `cargo run` gives the rule host, as the host reports it.
@@ -6480,5 +6672,176 @@ mod tests {
         // Unrelated failure must not trigger fallback.
         let other_stderr = b"polint-local-rules: failed to read config\n";
         assert!(!embedded_host_rejected_timings(&with_timings, other_stderr));
+    }
+
+    #[test]
+    fn need_run_summary_for_check_preserves_every_summary_consumer() {
+        use super::{CheckArgs, ColorArg, FailOn, FormatArg, need_run_summary_for_check};
+
+        let base = CheckArgs {
+            paths: Vec::new(),
+            profile: None,
+            format: FormatArg::Human,
+            color: ColorArg::Never,
+            no_cache: false,
+            fail_on: FailOn::Error,
+            only_rule: None,
+            max_diagnostics: None,
+            stat: false,
+            shortstat: false,
+            timings: false,
+            baseline: false,
+            new_only: false,
+            ignore_comments: true,
+        };
+
+        for format in [FormatArg::Human, FormatArg::Github, FormatArg::Sarif] {
+            let mut args = base.clone();
+            args.format = format;
+            assert!(!need_run_summary_for_check(&args));
+
+            let mut with_timings = args.clone();
+            with_timings.timings = true;
+            assert!(need_run_summary_for_check(&with_timings));
+
+            let mut with_baseline = args.clone();
+            with_baseline.baseline = true;
+            assert!(need_run_summary_for_check(&with_baseline));
+        }
+
+        for format in [FormatArg::Json, FormatArg::AiFriendly] {
+            let mut args = base.clone();
+            args.format = format;
+            assert!(need_run_summary_for_check(&args));
+        }
+    }
+
+    #[test]
+    fn backfill_diagnostic_files_loads_only_missing_files_deterministically() {
+        use super::backfill_diagnostic_files;
+        use crate::core::AnalysisDb;
+        use crate::diagnostics::{Diagnostic, TextRange};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("src")).expect("create src");
+        std::fs::write(temp.path().join("src/existing.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(temp.path().join("src/extra_b.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(temp.path().join("src/extra_a.ts"), "export const c = 3;\n").unwrap();
+
+        let mut db = AnalysisDb::new();
+        db.add_file(
+            temp.path().join("src/existing.ts"),
+            "src/existing.ts".to_string(),
+            "export const a = 1;\n".to_string(),
+        );
+
+        let diagnostics = vec![
+            Diagnostic::warning("local/r", "src/existing.ts", TextRange::point(1, 1), "ok"),
+            Diagnostic::warning("local/r", "src/extra_b.ts", TextRange::point(1, 1), "b"),
+            Diagnostic::warning("local/r", "src/extra_a.ts", TextRange::point(1, 1), "a"),
+            Diagnostic::warning("local/r", "", TextRange::point(1, 1), "workspace"),
+        ];
+
+        backfill_diagnostic_files(&mut db, &diagnostics, temp.path());
+        let paths: Vec<&str> = db
+            .files()
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["src/existing.ts", "src/extra_a.ts", "src/extra_b.ts"]
+        );
+    }
+
+    #[test]
+    fn gate_to_changeset_matches_linear_scan_for_sorted_unsorted_and_duplicate_changesets() {
+        use super::gate_to_changeset;
+        use crate::core::{ChangeStatus, ChangedFile, ReviewChangeset};
+        use crate::diagnostics::{Diagnostic, TextRange};
+
+        fn naive_gate(
+            diagnostics: &[Diagnostic],
+            changeset: &ReviewChangeset,
+            whole_file: bool,
+        ) -> Vec<Diagnostic> {
+            diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    let Some(file) = changeset
+                        .files
+                        .iter()
+                        .find(|file| file.path == diagnostic.file)
+                    else {
+                        return false;
+                    };
+                    if whole_file {
+                        return true;
+                    }
+                    let start = diagnostic.range.start_line;
+                    let end = diagnostic.range.end_line;
+                    file.new_line_ranges
+                        .iter()
+                        .any(|&(lo, hi)| start <= hi && lo <= end)
+                })
+                .cloned()
+                .collect()
+        }
+
+        let sorted = ReviewChangeset {
+            files: vec![
+                ChangedFile {
+                    path: "a.go".to_string(),
+                    status: ChangeStatus::Added,
+                    new_line_ranges: vec![(1, 5)],
+                },
+                ChangedFile {
+                    path: "b.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(10, 12), (20, 22)],
+                },
+                ChangedFile {
+                    path: "b.go".to_string(),
+                    status: ChangeStatus::Modified,
+                    new_line_ranges: vec![(50, 60)],
+                },
+                ChangedFile {
+                    path: "deleted.go".to_string(),
+                    status: ChangeStatus::Deleted,
+                    new_line_ranges: vec![],
+                },
+            ],
+        };
+        let mut unsorted = sorted.clone();
+        unsorted.files.swap(0, 1);
+        unsorted.files.swap(2, 3);
+
+        let diagnostics = vec![
+            Diagnostic::warning("review/r", "a.go", TextRange::new(3, 1, 3, 2), "in"),
+            Diagnostic::warning("review/r", "a.go", TextRange::new(8, 1, 8, 2), "out"),
+            Diagnostic::warning(
+                "review/r",
+                "b.go",
+                TextRange::new(11, 1, 13, 1),
+                "first-dup",
+            ),
+            Diagnostic::warning(
+                "review/r",
+                "b.go",
+                TextRange::new(55, 1, 55, 2),
+                "second-dup",
+            ),
+            Diagnostic::warning("review/r", "deleted.go", TextRange::point(1, 1), "deleted"),
+            Diagnostic::warning("review/r", "other.go", TextRange::point(1, 1), "unchanged"),
+        ];
+
+        for changeset in [sorted, unsorted, ReviewChangeset::default()] {
+            for whole_file in [false, true] {
+                assert_eq!(
+                    gate_to_changeset(diagnostics.clone(), &changeset, whole_file),
+                    naive_gate(&diagnostics, &changeset, whole_file)
+                );
+            }
+        }
     }
 }

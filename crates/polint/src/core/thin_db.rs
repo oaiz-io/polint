@@ -15,16 +15,20 @@ use super::go_semantic_facts::{
     GoSemanticInstantiationFact, GoSemanticMethodSetFact, GoSemanticParamFact, GoSemanticRouteFact,
     GoSemanticRouteServeFact,
 };
+use super::review::{ChangedFile, IndexedChangeset};
 use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
 use super::{
     BranchObligation, ComplexityMetricFact, CoverageFact, DefinitionFact, FileId, FileMetricFact,
-    FunctionFact, FunctionId, FunctionMetricFact, GoTypeDeclFact, ImportFact, JsxAttributeFact,
-    ModuleEdge, ModuleNode, PackageFact, ReferenceFact, ResolvedImportFact, ReviewChangeset,
-    SourceFile, StableKeyId, StableKeyInterner, StringLiteralFact, SymbolFact, SymbolId, TestFact,
-    TsClassFact, TsComponentFact,
+    FunctionFact, FunctionId, FunctionMetricFact, GoTypeDeclFact, ImportFact, ImportId,
+    JsxAttributeFact, ModuleEdge, ModuleNode, ModuleNodeId, PackageFact, PackageId, ReferenceFact,
+    ResolvedImportFact, ReviewChangeset, SourceFile, StableKeyId, StableKeyInterner,
+    StringLiteralFact, SymbolFact, SymbolId, TestFact, TsClassFact, TsComponentFact,
 };
 use crate::path_context::PathContextIndex;
-use crate::sdk::facts::{FlowAnswer, FlowSpec};
+use crate::sdk::facts::{
+    CheckedDenseIdIndex, FlowAnswer, FlowSpec, IndexedFactIter, ModuleEdgeAdjacencyIndex,
+    StringRowIndex,
+};
 use crate::sdk::policy::{
     EventPattern, FlowQuery, GuardQuery, LifecycleQuery, PolicyResult, PolicyViolation, ReachQuery,
 };
@@ -36,9 +40,16 @@ use crate::snapshot_protocol::{
 #[derive(Debug, Default)]
 struct ThinIndexes {
     functions_by_file: OnceLock<DenseFileIndex>,
+    package_by_id: OnceLock<CheckedDenseIdIndex>,
     imports_by_file: OnceLock<DenseFileIndex>,
+    import_by_id: OnceLock<CheckedDenseIdIndex>,
     resolved_imports_by_file: OnceLock<DenseFileIndex>,
+    resolved_import_by_import: OnceLock<CheckedDenseIdIndex>,
+    resolved_imports_by_specifier: OnceLock<StringRowIndex>,
     module_node_by_file: OnceLock<DenseIdIndex>,
+    module_nodes_by_package: OnceLock<StringRowIndex>,
+    module_edges_outgoing: OnceLock<ModuleEdgeAdjacencyIndex>,
+    module_edges_incoming: OnceLock<ModuleEdgeAdjacencyIndex>,
     symbols_by_file: OnceLock<DenseFileIndex>,
     symbol_by_id: OnceLock<HashMap<SymbolId, usize>>,
     definitions_by_file: OnceLock<DenseFileIndex>,
@@ -65,7 +76,7 @@ struct ThinIndexes {
 pub struct AnalysisDb {
     files: Vec<SourceFile>,
     path_contexts: Option<PathContextIndex>,
-    changeset: Option<ReviewChangeset>,
+    changeset: Option<IndexedChangeset>,
     unavailable_capabilities: BTreeSet<String>,
     packages: Vec<PackageFact>,
     functions: Vec<FunctionFact>,
@@ -98,7 +109,7 @@ pub struct AnalysisDb {
     go_semantic_routes: Vec<GoSemanticRouteFact>,
     go_semantic_route_serves: Vec<GoSemanticRouteServeFact>,
     go_semantic_route_budget_steps: Option<u64>,
-    indexes: ThinIndexes,
+    indexes: OnceLock<Box<ThinIndexes>>,
     rpc: Option<Arc<SnapshotRpcClient>>,
 }
 
@@ -155,7 +166,7 @@ impl AnalysisDb {
             go_semantic_routes: Vec::new(),
             go_semantic_route_serves: Vec::new(),
             go_semantic_route_budget_steps: None,
-            indexes: ThinIndexes::default(),
+            indexes: OnceLock::new(),
             rpc: None,
         }
     }
@@ -173,7 +184,7 @@ impl AnalysisDb {
         Self {
             files: data.files,
             path_contexts: data.path_contexts,
-            changeset: data.changeset,
+            changeset: data.changeset.map(IndexedChangeset::new),
             unavailable_capabilities: header.unavailable_capabilities.clone(),
             packages: data.packages,
             functions: data.functions,
@@ -206,9 +217,18 @@ impl AnalysisDb {
             go_semantic_routes: data.go_semantic_routes,
             go_semantic_route_serves: data.go_semantic_route_serves,
             go_semantic_route_budget_steps: header.go_semantic_route_budget_steps,
-            indexes: ThinIndexes::default(),
+            indexes: OnceLock::new(),
             rpc,
         }
+    }
+
+    fn indexes(&self) -> &ThinIndexes {
+        self.indexes.get_or_init(Box::default)
+    }
+
+    #[cfg(test)]
+    fn invalidate_indexes(&mut self) {
+        let _ = self.indexes.take();
     }
 
     pub(crate) fn files(&self) -> &[SourceFile] {
@@ -233,7 +253,13 @@ impl AnalysisDb {
     }
 
     pub(crate) fn changeset(&self) -> Option<&ReviewChangeset> {
-        self.changeset.as_ref()
+        self.changeset.as_ref().map(IndexedChangeset::changeset)
+    }
+
+    pub(crate) fn changed_file_by_path(&self, path: &str) -> Option<&ChangedFile> {
+        self.changeset
+            .as_ref()
+            .and_then(|indexed| indexed.find(path))
     }
 
     pub(crate) fn capability_available(&self, capability: &str) -> bool {
@@ -244,6 +270,20 @@ impl AnalysisDb {
         &self.packages
     }
 
+    pub(crate) fn package_by_id(&self, id: PackageId) -> Option<&PackageFact> {
+        if self.packages.is_empty() {
+            return None;
+        }
+        self.indexes()
+            .package_by_id
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(self.packages.len(), &self.packages, |fact| {
+                    fact.id.raw()
+                })
+            })
+            .get(id.raw(), &self.packages)
+    }
+
     pub(crate) fn functions(&self) -> &[FunctionFact] {
         &self.functions
     }
@@ -252,7 +292,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &FunctionFact> + '_ {
-        self.indexes
+        self.indexes()
             .functions_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.functions, |fact| Some(fact.file))
@@ -265,7 +305,7 @@ impl AnalysisDb {
     }
 
     pub(crate) fn file_metric_for_file(&self, file: FileId) -> Option<&FileMetricFact> {
-        self.indexes
+        self.indexes()
             .file_metric_by_file
             .get_or_init(|| {
                 DenseIdIndex::build(self.files.len(), &self.file_metrics, |metric| {
@@ -283,7 +323,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &FunctionMetricFact> + '_ {
-        self.indexes
+        self.indexes()
             .function_metrics_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.function_metrics, |metric| {
@@ -297,7 +337,7 @@ impl AnalysisDb {
         &self,
         function: FunctionId,
     ) -> Option<&FunctionMetricFact> {
-        self.indexes
+        self.indexes()
             .function_metric_by_function
             .get_or_init(|| {
                 DenseIdIndex::build_sparse(self.functions.len(), &self.function_metrics, |metric| {
@@ -315,7 +355,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ComplexityMetricFact> + '_ {
-        self.indexes
+        self.indexes()
             .complexity_metrics_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.complexity_metrics, |metric| {
@@ -329,7 +369,7 @@ impl AnalysisDb {
         &self,
         function: FunctionId,
     ) -> Option<&ComplexityMetricFact> {
-        self.indexes
+        self.indexes()
             .complexity_metric_by_function
             .get_or_init(|| {
                 DenseIdIndex::build_sparse(
@@ -345,8 +385,20 @@ impl AnalysisDb {
         &self.imports
     }
 
+    pub(crate) fn import_by_id(&self, id: ImportId) -> Option<&ImportFact> {
+        if self.imports.is_empty() {
+            return None;
+        }
+        self.indexes()
+            .import_by_id
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(self.imports.len(), &self.imports, |fact| fact.id.raw())
+            })
+            .get(id.raw(), &self.imports)
+    }
+
     pub(crate) fn imports_for_file(&self, file: FileId) -> impl Iterator<Item = &ImportFact> + '_ {
-        self.indexes
+        self.indexes()
             .imports_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.imports, |fact| Some(fact.file))
@@ -362,7 +414,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ResolvedImportFact> + '_ {
-        self.indexes
+        self.indexes()
             .resolved_imports_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.resolved_imports, |fact| {
@@ -372,12 +424,44 @@ impl AnalysisDb {
             .facts(file, &self.resolved_imports)
     }
 
+    pub(crate) fn resolved_import_for_import(
+        &self,
+        import: ImportId,
+    ) -> Option<&ResolvedImportFact> {
+        if self.resolved_imports.is_empty() {
+            return None;
+        }
+        self.indexes()
+            .resolved_import_by_import
+            .get_or_init(|| {
+                CheckedDenseIdIndex::build(
+                    self.imports.len().max(self.resolved_imports.len()),
+                    &self.resolved_imports,
+                    |fact| fact.import.raw(),
+                )
+            })
+            .get(import.raw(), &self.resolved_imports)
+    }
+
+    pub(crate) fn resolved_imports_by_specifier(
+        &self,
+        specifier: &str,
+    ) -> IndexedFactIter<'_, ResolvedImportFact> {
+        if self.resolved_imports.is_empty() || self.imports.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.indexes()
+            .resolved_imports_by_specifier
+            .get_or_init(|| StringRowIndex::build_resolved_imports_by_specifier(self))
+            .rows(specifier, &self.resolved_imports)
+    }
+
     pub(crate) fn module_nodes(&self) -> &[ModuleNode] {
         &self.module_nodes
     }
 
     pub(crate) fn module_node_for_file(&self, file: FileId) -> Option<&ModuleNode> {
-        self.indexes
+        self.indexes()
             .module_node_by_file
             .get_or_init(|| {
                 DenseIdIndex::build(self.files.len(), &self.module_nodes, |node| {
@@ -387,8 +471,59 @@ impl AnalysisDb {
             .get(u64::from(file.raw()), &self.module_nodes)
     }
 
+    pub(crate) fn module_nodes_for_package(
+        &self,
+        package_name: &str,
+    ) -> IndexedFactIter<'_, ModuleNode> {
+        if self.module_nodes.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.indexes()
+            .module_nodes_by_package
+            .get_or_init(|| StringRowIndex::build_module_nodes_by_package(self))
+            .rows(package_name, &self.module_nodes)
+    }
+
     pub(crate) fn module_edges(&self) -> &[ModuleEdge] {
         &self.module_edges
+    }
+
+    pub(crate) fn module_edges_outgoing_index(&self) -> &ModuleEdgeAdjacencyIndex {
+        self.indexes().module_edges_outgoing.get_or_init(|| {
+            ModuleEdgeAdjacencyIndex::build(self.module_nodes.len(), &self.module_edges, |edge| {
+                edge.from
+            })
+        })
+    }
+
+    pub(crate) fn module_edges_outgoing(
+        &self,
+        node: ModuleNodeId,
+    ) -> IndexedFactIter<'_, ModuleEdge> {
+        if self.module_edges.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.module_edges_outgoing_index()
+            .edges(node, &self.module_edges)
+    }
+
+    pub(crate) fn module_edges_incoming(
+        &self,
+        node: ModuleNodeId,
+    ) -> IndexedFactIter<'_, ModuleEdge> {
+        if self.module_edges.is_empty() {
+            return IndexedFactIter::Empty;
+        }
+        self.indexes()
+            .module_edges_incoming
+            .get_or_init(|| {
+                ModuleEdgeAdjacencyIndex::build(
+                    self.module_nodes.len(),
+                    &self.module_edges,
+                    |edge| edge.to,
+                )
+            })
+            .edges(node, &self.module_edges)
     }
 
     pub(crate) fn stable_key_interner(&self) -> StableKeyInterner {
@@ -404,7 +539,7 @@ impl AnalysisDb {
     }
 
     pub(crate) fn symbol_by_id(&self, id: SymbolId) -> Option<&SymbolFact> {
-        let map = self.indexes.symbol_by_id.get_or_init(|| {
+        let map = self.indexes().symbol_by_id.get_or_init(|| {
             let mut map = HashMap::with_capacity(self.symbols.len());
             for (index, symbol) in self.symbols.iter().enumerate() {
                 map.entry(symbol.id).or_insert(index);
@@ -415,7 +550,7 @@ impl AnalysisDb {
     }
 
     pub(crate) fn symbols_for_file(&self, file: FileId) -> impl Iterator<Item = &SymbolFact> + '_ {
-        self.indexes
+        self.indexes()
             .symbols_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.symbols, |symbol| symbol.file)
@@ -427,7 +562,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &DefinitionFact> + '_ {
-        self.indexes
+        self.indexes()
             .definitions_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.definitions, |definition| {
@@ -450,7 +585,7 @@ impl AnalysisDb {
         &self,
         symbol: SymbolId,
     ) -> impl Iterator<Item = &DefinitionFact> + '_ {
-        let map = self.indexes.definitions_by_symbol.get_or_init(|| {
+        let map = self.indexes().definitions_by_symbol.get_or_init(|| {
             let mut map = HashMap::<SymbolId, Vec<usize>>::new();
             for (index, definition) in self.definitions.iter().enumerate() {
                 map.entry(definition.symbol).or_default().push(index);
@@ -472,7 +607,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &ReferenceFact> + '_ {
-        self.indexes
+        self.indexes()
             .references_by_file
             .get_or_init(|| {
                 let interner = &self.stable_keys;
@@ -494,7 +629,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &BranchObligation> + '_ {
-        self.indexes
+        self.indexes()
             .branches_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.branches, |branch| Some(branch.file))
@@ -507,7 +642,7 @@ impl AnalysisDb {
     }
 
     pub(crate) fn tests_for_file(&self, file: FileId) -> impl Iterator<Item = &TestFact> + '_ {
-        self.indexes
+        self.indexes()
             .tests_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.tests, |test| Some(test.file))
@@ -526,7 +661,7 @@ impl AnalysisDb {
         if is_go_test_file_path(source_path) {
             return self.tests_for_file(file).collect();
         }
-        self.indexes
+        self.indexes()
             .related_go_tests
             .get_or_init(|| GoRelatedTestsIndex::build(self))
             .related_for_source_file(file, source_path.parent(), &self.tests)
@@ -540,7 +675,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &GoTypeDeclFact> + '_ {
-        self.indexes
+        self.indexes()
             .go_types_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.go_types, |fact| Some(fact.file))
@@ -556,7 +691,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &TsComponentFact> + '_ {
-        self.indexes
+        self.indexes()
             .ts_components_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.ts_components, |fact| {
@@ -574,7 +709,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &TsClassFact> + '_ {
-        self.indexes
+        self.indexes()
             .ts_classes_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.ts_classes, |fact| Some(fact.file))
@@ -590,7 +725,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &StringLiteralFact> + '_ {
-        self.indexes
+        self.indexes()
             .string_literals_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.string_literals, |fact| {
@@ -608,7 +743,7 @@ impl AnalysisDb {
         &self,
         file: FileId,
     ) -> impl Iterator<Item = &JsxAttributeFact> + '_ {
-        self.indexes
+        self.indexes()
             .jsx_attributes_by_file
             .get_or_init(|| {
                 DenseFileIndex::build(self.files.len(), &self.jsx_attributes, |fact| {
@@ -627,13 +762,13 @@ impl AnalysisDb {
     }
 
     pub(crate) fn call_graph_index(&self) -> &CallGraphIndex {
-        self.indexes
+        self.indexes()
             .call_graph
             .get_or_init(|| CallGraphIndex::build(self))
     }
 
     pub(crate) fn go_types_index(&self) -> &GoTypesIndex {
-        self.indexes
+        self.indexes()
             .go_types
             .get_or_init(|| GoTypesIndex::build(self))
     }
@@ -759,7 +894,15 @@ impl AnalysisDb {
             Arc::from(source),
             content_hash,
         ));
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
+        id
+    }
+
+    pub(crate) fn push_package(&mut self, mut fact: PackageFact) -> PackageId {
+        let id = PackageId::from_raw(self.packages.len() as u64);
+        fact.id = id;
+        self.packages.push(fact);
+        self.invalidate_indexes();
         id
     }
 
@@ -767,7 +910,7 @@ impl AnalysisDb {
         let id = FunctionId::from_raw(self.functions.len() as u64);
         fact.id = id;
         self.functions.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
         id
     }
 
@@ -775,7 +918,7 @@ impl AnalysisDb {
         let id = super::ImportId::from_raw(self.imports.len() as u64);
         fact.id = id;
         self.imports.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
         id
     }
 
@@ -783,33 +926,33 @@ impl AnalysisDb {
         let id = super::BranchId::from_raw(self.branches.len() as u64);
         fact.id = id;
         self.branches.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
         id
     }
 
     pub(crate) fn push_test(&mut self, fact: TestFact) {
         self.tests.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn push_ts_component(&mut self, fact: TsComponentFact) {
         self.ts_components.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn push_ts_class(&mut self, fact: TsClassFact) {
         self.ts_classes.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn push_string_literal(&mut self, fact: StringLiteralFact) {
         self.string_literals.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn push_jsx_attribute(&mut self, fact: JsxAttributeFact) {
         self.jsx_attributes.push(fact);
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn replace_metric_facts(
@@ -821,7 +964,7 @@ impl AnalysisDb {
         self.file_metrics = file_metrics;
         self.function_metrics = function_metrics;
         self.complexity_metrics = complexity_metrics;
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn replace_module_graph_facts(
@@ -868,7 +1011,7 @@ impl AnalysisDb {
         self.resolved_imports = resolved_imports;
         self.module_nodes = module_nodes;
         self.module_edges = module_edges;
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn replace_symbol_graph_facts(
@@ -880,11 +1023,11 @@ impl AnalysisDb {
         self.symbols = symbols;
         self.definitions = definitions;
         self.references = references;
-        self.indexes = ThinIndexes::default();
+        self.invalidate_indexes();
     }
 
     pub(crate) fn set_changeset(&mut self, changeset: ReviewChangeset) {
-        self.changeset = Some(changeset);
+        self.changeset = Some(IndexedChangeset::new(changeset));
     }
 
     pub(crate) fn finish_all_fact_meta_insertions(&mut self) {}
@@ -930,8 +1073,7 @@ mod lazy_index_tests {
             db.related_go_tests_for_file(FileId::from_raw(999))
                 .is_empty()
         );
-        assert!(db.indexes.related_go_tests.get().is_none());
-        assert!(db.indexes.tests_by_file.get().is_none());
+        assert!(db.indexes.get().is_none());
 
         assert_eq!(
             db.related_go_tests_for_file(go_file)
@@ -940,9 +1082,20 @@ mod lazy_index_tests {
                 .collect::<Vec<_>>(),
             vec!["TestInitial"]
         );
-        assert!(db.indexes.related_go_tests.get().is_some());
-        assert!(db.indexes.tests_by_file.get().is_none());
-        assert!(db.indexes.functions_by_file.get().is_none());
+        let indexes = db
+            .indexes
+            .get()
+            .expect("index container allocated on first indexed query");
+        assert!(indexes.related_go_tests.get().is_some());
+        assert!(indexes.tests_by_file.get().is_none());
+        assert!(indexes.functions_by_file.get().is_none());
+        assert!(indexes.package_by_id.get().is_none());
+        assert!(indexes.import_by_id.get().is_none());
+        assert!(indexes.resolved_import_by_import.get().is_none());
+        assert!(indexes.resolved_imports_by_specifier.get().is_none());
+        assert!(indexes.module_nodes_by_package.get().is_none());
+        assert!(indexes.module_edges_outgoing.get().is_none());
+        assert!(indexes.module_edges_incoming.get().is_none());
 
         assert_eq!(
             db.related_go_tests_for_file(go_test)
@@ -951,7 +1104,7 @@ mod lazy_index_tests {
                 .collect::<Vec<_>>(),
             vec!["TestInitial"]
         );
-        assert!(db.indexes.tests_by_file.get().is_some());
+        assert!(indexes.tests_by_file.get().is_some());
 
         db.push_test(TestFact::new(
             go_test,
@@ -964,8 +1117,7 @@ mod lazy_index_tests {
             Vec::new(),
             0,
         ));
-        assert!(db.indexes.related_go_tests.get().is_none());
-        assert!(db.indexes.tests_by_file.get().is_none());
+        assert!(db.indexes.get().is_none());
         assert_eq!(
             db.related_go_tests_for_file(go_file)
                 .into_iter()
@@ -973,5 +1125,103 @@ mod lazy_index_tests {
                 .collect::<Vec<_>>(),
             vec!["TestInitial", "TestAdded"]
         );
+    }
+
+    #[test]
+    fn module_graph_and_specifier_indexes_build_lazily_and_reset_on_mutation() {
+        let mut db = AnalysisDb::new();
+        let file = db.add_file(
+            PathBuf::from("src/app.go"),
+            "src/app.go".to_string(),
+            "package payments\n".to_string(),
+        );
+        let span = super::super::Span::point(file, 1, 1);
+        let pkg = db.push_package(PackageFact::new(
+            PackageId::from_raw(0),
+            file,
+            "payments".to_string(),
+            span.clone(),
+            super::super::Language::Go,
+        ));
+        let imp = db.push_import(ImportFact::new(
+            ImportId::from_raw(0),
+            file,
+            None,
+            "fmt".to_string(),
+            span,
+            super::super::Language::Go,
+        ));
+        db.replace_module_graph_facts(
+            vec![ResolvedImportFact::new(
+                super::super::ResolvedImportId::from_raw(0),
+                imp,
+                file,
+                Some(ModuleNodeId::from_raw(1)),
+                super::super::ResolutionStatus::External,
+                super::super::ResolutionPrecision::ExternalPackage,
+                None,
+            )],
+            vec![
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(0),
+                    super::super::ModuleNodeKind::File,
+                    "src/app.go".to_string(),
+                    Some(file),
+                    Some(pkg),
+                    Some(super::super::Language::Go),
+                ),
+                ModuleNode::new(
+                    ModuleNodeId::from_raw(1),
+                    super::super::ModuleNodeKind::External,
+                    "fmt".to_string(),
+                    None,
+                    None,
+                    Some(super::super::Language::Go),
+                ),
+            ],
+            vec![ModuleEdge::new(
+                super::super::ModuleEdgeId::from_raw(0),
+                ModuleNodeId::from_raw(0),
+                ModuleNodeId::from_raw(1),
+                Some(imp),
+                Some(super::super::ResolvedImportId::from_raw(0)),
+                super::super::ModuleEdgeKind::DependsOn,
+                super::super::ResolutionStatus::External,
+            )],
+        );
+        assert!(db.indexes.get().is_none());
+
+        assert_eq!(db.resolved_imports_by_specifier("fmt").count(), 1);
+        let indexes = db.indexes.get().expect("indexes initialized");
+        assert!(indexes.resolved_imports_by_specifier.get().is_some());
+        assert!(indexes.import_by_id.get().is_some());
+        assert!(indexes.module_edges_outgoing.get().is_none());
+        assert!(indexes.module_edges_incoming.get().is_none());
+        assert!(indexes.module_nodes_by_package.get().is_none());
+
+        assert_eq!(db.module_nodes_for_package("payments").count(), 1);
+        assert_eq!(
+            db.module_edges_outgoing(ModuleNodeId::from_raw(0)).count(),
+            1
+        );
+        assert!(indexes.module_edges_incoming.get().is_none());
+        assert_eq!(
+            db.module_edges_incoming(ModuleNodeId::from_raw(1)).count(),
+            1
+        );
+
+        db.replace_module_graph_facts(Vec::new(), Vec::new(), Vec::new());
+        assert!(db.indexes.get().is_none());
+        assert_eq!(db.resolved_imports_by_specifier("fmt").count(), 0);
+        assert_eq!(db.module_nodes_for_package("payments").count(), 0);
+        assert_eq!(
+            db.module_edges_outgoing(ModuleNodeId::from_raw(0)).count(),
+            0
+        );
+        assert_eq!(
+            db.module_edges_incoming(ModuleNodeId::from_raw(1)).count(),
+            0
+        );
+        assert!(db.indexes.get().is_none());
     }
 }

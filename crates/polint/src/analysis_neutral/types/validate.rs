@@ -420,18 +420,21 @@ impl ExtensionRefMaps {
             .collect::<Vec<_>>();
         // Local IDs are ordinals over text-sorted stable keys so relation payloads
         // stay deterministic even when interning order differs from lexical order.
-        facts.sort_by(|left, right| {
-            (
-                left.extension_id.as_str(),
-                left.provider_id.as_str(),
-                interner.resolve(left.stable_key),
-            )
-                .cmp(&(
-                    right.extension_id.as_str(),
-                    right.provider_id.as_str(),
-                    interner.resolve(right.stable_key),
-                ))
-        });
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_dyn(&mut facts, |left, right| {
+                (
+                    left.extension_id.as_str(),
+                    left.provider_id.as_str(),
+                    keys.text(left.stable_key),
+                )
+                    .cmp(&(
+                        right.extension_id.as_str(),
+                        right.provider_id.as_str(),
+                        keys.text(right.stable_key),
+                    ))
+            });
+        }
 
         for fact in facts {
             let count = local_counts

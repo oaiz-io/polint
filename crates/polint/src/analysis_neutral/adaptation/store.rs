@@ -19,7 +19,12 @@ impl AdaptationModelStore {
         universe: &ValidationUniverse,
         budget: AdaptationModelBudget,
     ) -> Self {
-        loaded.sort_by(|left, right| left.sort_key(interner).cmp(&right.sort_key(interner)));
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_dyn(&mut loaded, |left, right| {
+                left.sort_key(&keys).cmp(&right.sort_key(&keys))
+            });
+        }
 
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
@@ -50,16 +55,15 @@ impl AdaptationModelStore {
             }
         }
 
-        accepted.sort_by(|left, right| {
-            left.fact
-                .sort_key(interner)
-                .cmp(&right.fact.sort_key(interner))
-        });
-        rejected.sort_by(|left, right| {
-            left.fact
-                .sort_key(interner)
-                .cmp(&right.fact.sort_key(interner))
-        });
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_dyn(&mut accepted, |left, right| {
+                left.fact.sort_key(&keys).cmp(&right.fact.sort_key(&keys))
+            });
+            crate::internal_core::sort_by_dyn(&mut rejected, |left, right| {
+                left.fact.sort_key(&keys).cmp(&right.fact.sort_key(&keys))
+            });
+        }
         Self {
             loaded,
             accepted,
@@ -161,6 +165,31 @@ mod tests {
         assert_eq!(store.accepted().len(), 1);
         assert_eq!(store.rejected().len(), 1);
         assert_eq!(store.rejected()[0].reason, RejectionReason::BudgetExceeded);
+    }
+
+    #[test]
+    fn store_digest_parts_and_rows_are_order_independent() {
+        let forward = vec![
+            fact("call:a", "function:a"),
+            fact("call:b", "function:missing"),
+            fact("call:c", "function:c"),
+        ];
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let universe =
+            ValidationUniverse::new(["call:a", "call:b", "call:c"], ["function:a", "function:c"]);
+        let interner = crate::internal_core::test_stable_key_interner();
+        let budget = AdaptationModelBudget {
+            max_model_facts: 10,
+            ..AdaptationModelBudget::default()
+        };
+        let first = AdaptationModelStore::build(&interner, forward, &universe, budget);
+        let second = AdaptationModelStore::build(&interner, reversed, &universe, budget);
+        assert_eq!(first, second);
+        assert_eq!(
+            first.digest_parts(&interner),
+            second.digest_parts(&interner)
+        );
     }
 
     fn fact(source: &str, target: &str) -> LoadedModelFact {

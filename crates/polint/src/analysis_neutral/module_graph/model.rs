@@ -551,7 +551,7 @@ pub fn sort_packages<'a>(
     db: &(impl FactDatabase + ?Sized),
 ) -> Vec<&'a PackageFact> {
     let mut packages = packages.iter().collect::<Vec<_>>();
-    packages.sort_by(|left, right| {
+    crate::internal_core::sort_by_dyn(&mut packages, |left, right| {
         (
             db.path_for(left.file),
             left.language,

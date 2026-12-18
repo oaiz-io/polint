@@ -11,7 +11,12 @@ pub struct AccessPathOutput {
 
 impl AccessPathOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        interner.sort_by_key_text(&mut self.access_paths, |row| row.stable_key, |row| row.id);
+        crate::internal_core::sort_by_stable_key_dyn(
+            interner,
+            &mut self.access_paths,
+            |row| row.stable_key,
+            |left, right| left.id.cmp(&right.id),
+        );
         for (index, row) in self.access_paths.iter_mut().enumerate() {
             row.id = AccessPathId(index as u64);
         }

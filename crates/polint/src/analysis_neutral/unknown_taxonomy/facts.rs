@@ -114,7 +114,9 @@ pub struct UnknownRowInput {
 }
 
 pub fn normalize_rows(mut rows: Vec<UnknownRow>) -> Vec<UnknownRow> {
-    rows.sort_by(|left, right| left.stable_sort_key.cmp(&right.stable_sort_key));
+    crate::internal_core::sort_by_dyn(&mut rows, |left, right| {
+        left.stable_sort_key.cmp(&right.stable_sort_key)
+    });
     rows.dedup_by(|left, right| left.stable_sort_key == right.stable_sort_key);
     rows
 }

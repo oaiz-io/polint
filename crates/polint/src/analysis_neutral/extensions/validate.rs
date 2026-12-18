@@ -104,10 +104,13 @@ fn sorted_candidates(
         .into_iter()
         .map(ExtensionFactCandidate::normalized)
         .collect();
-    candidates.sort_by(|left, right| {
-        left.output_sort_key(&interner)
-            .cmp(&right.output_sort_key(&interner))
-    });
+    {
+        let keys = interner.read_view();
+        crate::internal_core::sort_by_dyn(&mut candidates, |left, right| {
+            left.output_sort_key(&keys)
+                .cmp(&right.output_sort_key(&keys))
+        });
+    }
     candidates
 }
 

@@ -2304,6 +2304,29 @@ const PROVIDER_MANIFESTS: &[ProviderManifest] = &[
     },
 ];
 
+/// Maps a provider manifest input label to the syntax restore mask bit(s) it
+/// requires, or `None` when the label names a non-syntax input.
+pub(crate) fn syntax_restore_mask_for_manifest_input(
+    input: &str,
+) -> Option<crate::analysis_plan::SyntaxRestoreMask> {
+    use crate::analysis_plan::SyntaxRestoreMask;
+
+    match input {
+        "packages" => Some(SyntaxRestoreMask::PACKAGES),
+        "functions" => Some(SyntaxRestoreMask::FUNCTIONS),
+        "imports" => Some(SyntaxRestoreMask::IMPORTS),
+        "branch_obligations" => Some(SyntaxRestoreMask::BRANCHES),
+        "go_tests" => Some(SyntaxRestoreMask::TESTS),
+        "coverage" => Some(SyntaxRestoreMask::COVERAGE),
+        "ts_components" => Some(SyntaxRestoreMask::TS_COMPONENTS),
+        "ts_classes" => Some(SyntaxRestoreMask::TS_CLASSES),
+        "string_literals" => Some(SyntaxRestoreMask::STRING_LITERALS),
+        "jsx_attributes" => Some(SyntaxRestoreMask::JSX_ATTRIBUTES),
+        "go_type_decls" => Some(SyntaxRestoreMask::GO_TYPES),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3694,5 +3717,182 @@ mod tests {
                 "summary_events",
             ]
         );
+    }
+
+    #[test]
+    fn syntax_restore_mask_satisfies_every_enabled_provider_manifest_input() {
+        use crate::analysis_api::FactFamily;
+        use crate::analysis_plan::{
+            SyntaxRestoreMask, is_shallow_provider, is_syntax_provider,
+            syntax_restore_mask_for_demand,
+        };
+
+        // Exhaustive classification over every FactFamily so any newly added
+        // syntax family fails to compile here until mapped in SyntaxRestoreMask.
+        let mut family_syntax_bits = SyntaxRestoreMask::EMPTY;
+        for &family in FactFamily::ALL {
+            let bit = match family {
+                FactFamily::Package => Some(SyntaxRestoreMask::PACKAGES),
+                FactFamily::Function => Some(SyntaxRestoreMask::FUNCTIONS),
+                FactFamily::Import => Some(SyntaxRestoreMask::IMPORTS),
+                FactFamily::BranchObligation => Some(SyntaxRestoreMask::BRANCHES),
+                FactFamily::Test => Some(SyntaxRestoreMask::TESTS),
+                FactFamily::Coverage => Some(SyntaxRestoreMask::COVERAGE),
+                FactFamily::TsComponent => Some(SyntaxRestoreMask::TS_COMPONENTS),
+                FactFamily::TsClass => Some(SyntaxRestoreMask::TS_CLASSES),
+                FactFamily::StringLiteral => Some(SyntaxRestoreMask::STRING_LITERALS),
+                FactFamily::JsxAttribute => Some(SyntaxRestoreMask::JSX_ATTRIBUTES),
+                FactFamily::SourceFile
+                | FactFamily::ResolvedImport
+                | FactFamily::ModuleNode
+                | FactFamily::ModuleEdge
+                | FactFamily::WorkspaceRoot
+                | FactFamily::TopologyPackage
+                | FactFamily::SourceSet
+                | FactFamily::DependencyRequirement
+                | FactFamily::ResolvedDependencyEdge
+                | FactFamily::ImportToPackage
+                | FactFamily::RepoTopologyOverlay
+                | FactFamily::Scope
+                | FactFamily::SemanticImport
+                | FactFamily::Export
+                | FactFamily::Alias
+                | FactFamily::Resolution
+                | FactFamily::GeneratedSymbol
+                | FactFamily::StableExport
+                | FactFamily::Symbol
+                | FactFamily::Definition
+                | FactFamily::Reference
+                | FactFamily::FileMetric
+                | FactFamily::FunctionMetric
+                | FactFamily::ComplexityMetric
+                | FactFamily::Place
+                | FactFamily::MirBody
+                | FactFamily::MirOperation
+                | FactFamily::CfgFunction
+                | FactFamily::CfgNode
+                | FactFamily::BasicBlock
+                | FactFamily::CfgEdge
+                | FactFamily::CfgReachability
+                | FactFamily::CfgDominator
+                | FactFamily::CfgPostDominator
+                | FactFamily::CfgControlDependence
+                | FactFamily::UnsupportedControlFlow
+                | FactFamily::CallSite
+                | FactFamily::CallTarget
+                | FactFamily::UnresolvedCall
+                | FactFamily::RefinedCallEdge
+                | FactFamily::DataFlowNode
+                | FactFamily::DataFlowEdge
+                | FactFamily::DataFlowModel
+                | FactFamily::DataFlowBudget
+                | FactFamily::EvidenceNode
+                | FactFamily::EvidenceEdge
+                | FactFamily::EvidenceBundle
+                | FactFamily::EvidencePath
+                | FactFamily::EvidenceSlice
+                | FactFamily::EvidenceUnknown
+                | FactFamily::EvidenceOmittedRegion
+                | FactFamily::EvidenceReplayKey
+                | FactFamily::DomainObservation
+                | FactFamily::DomainEvent
+                | FactFamily::SummaryControl
+                | FactFamily::SummaryCall
+                | FactFamily::SummaryMemory
+                | FactFamily::SummaryTito
+                | FactFamily::SummaryEvent
+                | FactFamily::ExtensionFact
+                | FactFamily::Entrypoint
+                | FactFamily::TrustBoundary
+                | FactFamily::DispatchEdge
+                | FactFamily::UnresolvedFramework
+                | FactFamily::Type
+                | FactFamily::NarrowedType
+                | FactFamily::Value
+                | FactFamily::AllocationToken
+                | FactFamily::AccessPath
+                | FactFamily::PointsToConstraint
+                | FactFamily::PointsToSet
+                | FactFamily::AliasAnswer
+                | FactFamily::AdaptationModel
+                | FactFamily::SolverDerivedEdge
+                | FactFamily::TypeValueAliasEvent
+                | FactFamily::MirStatement
+                | FactFamily::MirTerminator
+                | FactFamily::UnsupportedSemantic
+                | FactFamily::GoSemantic
+                | FactFamily::TsObjectModel
+                | FactFamily::TsTypes
+                | FactFamily::Identity
+                | FactFamily::Reachability
+                | FactFamily::SemanticGraph => None,
+            };
+            if let Some(bit) = bit {
+                family_syntax_bits = family_syntax_bits.union(bit);
+            }
+        }
+        assert_eq!(
+            family_syntax_bits.union(SyntaxRestoreMask::GO_TYPES),
+            SyntaxRestoreMask::ALL,
+            "exhaustive FactFamily syntax bits plus GO_TYPES must equal SyntaxRestoreMask::ALL"
+        );
+
+        let manifests_by_id: BTreeMap<&str, &ProviderManifest> = provider_manifests()
+            .iter()
+            .map(|manifest| (manifest.id, manifest))
+            .collect();
+
+        // Every declared output of a syntax provider must map to a syntax restore bit.
+        let mut syntax_outputs = BTreeSet::new();
+        for manifest in provider_manifests() {
+            if is_syntax_provider(manifest.id) {
+                for &output in manifest.outputs {
+                    assert!(
+                        syntax_restore_mask_for_manifest_input(output).is_some(),
+                        "syntax provider {} declares unmapped output {output}",
+                        manifest.id
+                    );
+                    syntax_outputs.insert(output);
+                }
+            }
+        }
+
+        for &demand in &FactDemand::ALL {
+            let demands = BTreeSet::from([demand]);
+            let enabled = providers_enabled_by_demand(&demands);
+            let mask = syntax_restore_mask_for_demand(&demands, &enabled);
+
+            for &provider_id in &enabled {
+                let manifest = manifests_by_id[provider_id];
+                if !is_shallow_provider(provider_id) {
+                    assert_eq!(
+                        mask,
+                        SyntaxRestoreMask::ALL,
+                        "demand {} enables non-shallow provider {provider_id} without full restore mask",
+                        demand.label()
+                    );
+                    continue;
+                }
+                for &input in manifest.inputs {
+                    match input {
+                        "workspace_config" | "file_discovery" | "source_files" => {}
+                        syntax_input => {
+                            let required = syntax_restore_mask_for_manifest_input(syntax_input)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "shallow provider {provider_id} declares unrecognized input {syntax_input}"
+                                    )
+                                });
+                            assert!(
+                                mask.contains(required),
+                                "demand {} enables {provider_id} requiring syntax input {syntax_input}",
+                                demand.label()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!syntax_outputs.is_empty());
     }
 }

@@ -517,9 +517,13 @@ fn run(rules: Vec<Rule>) -> Result<u8> {
         }
         Command::HostEnv => {
             use std::io::Write as _;
-            std::io::stdout().write_all(&crate::snapshot_protocol::encode_host_environment(
-                std::env::vars_os(),
-            ))?;
+            #[cfg(feature = "engine")]
+            let encoded = crate::snapshot_protocol::encode_host_environment(std::env::vars_os());
+            #[cfg(not(feature = "engine"))]
+            let encoded = crate::snapshot_protocol::encode_host_environment(
+                host_environment_entries().into_iter(),
+            );
+            std::io::stdout().write_all(&encoded)?;
             Ok(0)
         }
         Command::HostInfo => {
@@ -563,7 +567,7 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read snapshot {}", path.display()))?;
     release_inherited_snapshot_descriptor(path);
-    let (header, data) = decode_snapshot_bytes(&bytes, |header| {
+    let (mut header, data) = decode_snapshot_bytes(&bytes, |header| {
         crate::jobs::install(
             own_jobs.unwrap_or(crate::jobs::JobsSpec::Count(header.jobs_threads.max(1))),
         );
@@ -578,7 +582,7 @@ fn run_snapshot(path: &std::path::Path, reply: Option<i64>, rules: &[Rule]) -> R
     let timings = header.timings_nanos.as_ref().map(timings_from_nanos);
 
     let mut options = std::collections::BTreeMap::new();
-    for (id, wire) in header.options.clone() {
+    for (id, wire) in std::mem::take(&mut header.options) {
         options.insert(id, wire.into_options()?);
     }
 
@@ -630,6 +634,68 @@ fn own_jobs_spec() -> Result<Option<crate::jobs::JobsSpec>> {
     match std::env::var_os(crate::jobs::JOBS_ENV) {
         Some(_) => crate::jobs::spec_from_env().map(Some),
         None => Ok(None),
+    }
+}
+
+/// Captures the thin host's environment for `__polint-host-env`.
+///
+/// Thin hosts do not link Rayon: `polint`'s thin host executes rules on 64 MiB
+/// worker stacks, whereas any rule pack invoking its own `rayon::par_iter`
+/// creates Rayon's default pool (whose threads use Rayon's default 2 MiB stack,
+/// bounded in thread count by `RAYON_NUM_THREADS`). When `POLINT_JOBS` is
+/// present (for example forced through a cargo `[env]` table), keep
+/// `RAYON_NUM_THREADS` aligned with the resolved job count so consumer
+/// parallelism matches an embedded host.
+#[cfg(not(feature = "engine"))]
+fn host_environment_entries() -> Vec<(OsString, OsString)> {
+    reconcile_host_environment(std::env::vars_os(), crate::jobs::available_cpus())
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+fn reconcile_host_environment(
+    entries: impl Iterator<Item = (OsString, OsString)>,
+    available_cpus: usize,
+) -> Vec<(OsString, OsString)> {
+    reconcile_host_environment_with_case_sensitivity(entries, available_cpus, cfg!(windows))
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+fn reconcile_host_environment_with_case_sensitivity(
+    entries: impl Iterator<Item = (OsString, OsString)>,
+    available_cpus: usize,
+    case_insensitive: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut out: Vec<(OsString, OsString)> = entries.collect();
+    let jobs_raw = out
+        .iter()
+        .find(|(key, _)| env_key_matches(key, crate::jobs::JOBS_ENV, case_insensitive))
+        .and_then(|(_, value)| value.to_str());
+    let spec = match jobs_raw {
+        Some(raw) if raw.trim().is_empty() => Some(crate::jobs::JobsSpec::Auto),
+        Some(raw) => crate::jobs::parse_jobs_spec(raw).ok(),
+        None => None,
+    };
+    if let Some(spec) = spec {
+        let resolved =
+            OsString::from(crate::jobs::resolve_job_count(spec, available_cpus).to_string());
+        if let Some((_, value)) = out
+            .iter_mut()
+            .find(|(key, _)| env_key_matches(key, "RAYON_NUM_THREADS", case_insensitive))
+        {
+            *value = resolved;
+        } else {
+            out.push((OsString::from("RAYON_NUM_THREADS"), resolved));
+        }
+    }
+    out
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+fn env_key_matches(key: &std::ffi::OsStr, expected: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        key.eq_ignore_ascii_case(expected)
+    } else {
+        key == expected
     }
 }
 
@@ -1325,5 +1391,87 @@ mod parse_cli_tests {
         assert!(error(&["check", "--fail-on", "info"]).contains("invalid `--fail-on`"));
         assert!(error(&["check", "--max-diagnostics=many"]).contains("--max-diagnostics"));
         assert!(error(&["inspect", "rule", "--rule"]).contains("missing value for `--rule`"));
+    }
+
+    #[test]
+    fn reconcile_host_environment_aligns_rayon_threads_when_polint_jobs_is_valid() {
+        let env = |pairs: &[(&str, &str)]| {
+            super::reconcile_host_environment(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+                8,
+            )
+        };
+        let aligned = env(&[("POLINT_JOBS", "3"), ("RAYON_NUM_THREADS", "6")]);
+        assert!(aligned.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("3"))));
+
+        let pct = env(&[("POLINT_JOBS", "50%")]);
+        assert!(pct.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("4"))));
+
+        // Invalid POLINT_JOBS leaves RAYON_NUM_THREADS untouched so the host
+        // reports the invalid POLINT_JOBS error on execution.
+        let invalid = env(&[("POLINT_JOBS", "nope"), ("RAYON_NUM_THREADS", "6")]);
+        assert!(invalid.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("6"))));
+
+        let absent = env(&[("RAYON_NUM_THREADS", "6")]);
+        assert!(absent.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("6"))));
+    }
+
+    #[test]
+    fn reconcile_host_environment_respects_case_sensitivity() {
+        let env_with = |pairs: &[(&str, &str)], case_insensitive: bool| {
+            super::reconcile_host_environment_with_case_sensitivity(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+                8,
+                case_insensitive,
+            )
+        };
+
+        // Windows-style case-insensitive lookup matches mixed/lower-case
+        // POLINT_JOBS and updates an existing mixed-case RAYON_NUM_THREADS in
+        // place without introducing a duplicate entry.
+        let windows_updated = env_with(&[("polint_jobs", "3"), ("rayon_num_threads", "6")], true);
+        assert_eq!(windows_updated.len(), 2);
+        assert!(
+            windows_updated.contains(&(OsString::from("rayon_num_threads"), OsString::from("3")))
+        );
+
+        let windows_inserted = env_with(&[("Polint_Jobs", "50%")], true);
+        assert!(
+            windows_inserted.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("4")))
+        );
+
+        // POSIX case-sensitive lookup ignores lowercase polint_jobs and does
+        // not treat lowercase rayon_num_threads as RAYON_NUM_THREADS.
+        let posix_ignored = env_with(&[("polint_jobs", "3"), ("RAYON_NUM_THREADS", "6")], false);
+        assert!(
+            posix_ignored.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("6")))
+        );
+
+        let posix_distinct = env_with(&[("POLINT_JOBS", "3"), ("rayon_num_threads", "6")], false);
+        assert!(
+            posix_distinct.contains(&(OsString::from("rayon_num_threads"), OsString::from("6")))
+        );
+        assert!(
+            posix_distinct.contains(&(OsString::from("RAYON_NUM_THREADS"), OsString::from("3")))
+        );
+
+        // Default wrapper follows the active platform's environment semantics.
+        let platform = super::reconcile_host_environment(
+            [
+                (OsString::from("polint_jobs"), OsString::from("3")),
+                (OsString::from("RAYON_NUM_THREADS"), OsString::from("6")),
+            ]
+            .into_iter(),
+            8,
+        );
+        let expected_rayon = if cfg!(windows) { "3" } else { "6" };
+        assert!(platform.contains(&(
+            OsString::from("RAYON_NUM_THREADS"),
+            OsString::from(expected_rayon),
+        )));
     }
 }

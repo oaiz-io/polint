@@ -37,8 +37,21 @@ pub struct TypeOutput {
 
 impl TypeOutput {
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        interner.sort_by_key_text(&mut self.types, |row| row.stable_key, |row| row.id);
-        interner.sort_by_key_text(&mut self.narrowed, |row| row.stable_key, |row| row.id);
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.types,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.narrowed,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+        }
         let mut type_set_remap = BTreeMap::new();
         for (index, row) in self.types.iter().enumerate() {
             type_set_remap

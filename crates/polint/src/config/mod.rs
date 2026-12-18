@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -253,6 +253,36 @@ impl LoadedConfig {
 
     pub(crate) fn exclude_set(&self) -> Result<GlobSet> {
         build_glob_set(&self.config.workspace.exclude)
+    }
+
+    /// Effective raw workspace include patterns, or `None` when empty
+    /// (which defaults to the unconstrained `**/*` workspace include).
+    pub(crate) fn effective_include_patterns(&self) -> Option<&[String]> {
+        if self.config.workspace.include.is_empty() {
+            None
+        } else {
+            Some(&self.config.workspace.include)
+        }
+    }
+}
+
+/// Compiled glob scope paired with its source patterns so file discovery can
+/// derive conservative directory-pruning prefixes without losing exact glob
+/// matching semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveryScope {
+    pub(crate) glob_set: GlobSet,
+    pub(crate) patterns: Vec<String>,
+}
+
+impl DiscoveryScope {
+    pub(crate) fn from_patterns(patterns: Vec<String>) -> Result<Self> {
+        let glob_set = build_glob_set(&patterns)?;
+        Ok(Self { glob_set, patterns })
+    }
+
+    pub(crate) fn pattern_set(&self) -> BTreeSet<String> {
+        self.patterns.iter().cloned().collect()
     }
 }
 

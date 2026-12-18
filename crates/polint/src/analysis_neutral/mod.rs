@@ -18,7 +18,6 @@ pub mod error;
 pub mod evidence;
 pub mod extensions;
 pub mod fact_store;
-pub mod graph;
 pub mod hash;
 pub mod host;
 pub mod identity;

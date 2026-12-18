@@ -26,22 +26,15 @@ type DedupKey = (
 
 /// Comparable projection used for deterministic output ordering: the locked
 /// six-field sort key (`record_sort_key`).
-type SortKey = (
-    LanguageTag,
-    Arc<str>,
-    Arc<str>,
-    FileId,
-    SpanKey,
-    IdentityKind,
-);
+type SortKey<'a> = (LanguageTag, &'a str, &'a str, FileId, SpanKey, IdentityKind);
 
 /// Literal total-order projection: `SortKey` extended with the remaining record
 /// fields (`originating_call_site_id`, `originating_call_target_id`,
-/// `signature_digest`) so the comparison never ties on distinct records (CR-03).
-type TotalOrderKey = (
+/// `signature_digest`) so the comparison never ties on distinct records.
+type TotalOrderKey<'a> = (
     LanguageTag,
-    Arc<str>,
-    Arc<str>,
+    &'a str,
+    &'a str,
     FileId,
     SpanKey,
     IdentityKind,
@@ -66,11 +59,11 @@ fn span_key(span: &Span) -> SpanKey {
 /// ordering: `(language, package_or_module, container_path, file_id, span,
 /// kind)` per the CONTEXT.md established determinism pattern and the locked
 /// IdentityStore sort key.
-pub fn record_sort_key(record: &IdentityRecord) -> SortKey {
+pub fn record_sort_key(record: &IdentityRecord) -> SortKey<'_> {
     (
         record.language,
-        Arc::clone(&record.package_or_module),
-        Arc::clone(&record.container_path),
+        record.package_or_module.as_ref(),
+        record.container_path.as_ref(),
         record.file_id,
         span_key(&record.span),
         record.kind,
@@ -90,7 +83,7 @@ pub fn record_sort_key(record: &IdentityRecord) -> SortKey {
 ///
 /// `CallSiteId` / `CallTargetId` are `Ord`; `Option<T: Ord>` is `Ord`;
 /// `SignatureDigest` is `Ord` — so the whole tuple is `Ord`.
-pub fn record_total_order_key(record: &IdentityRecord) -> TotalOrderKey {
+pub fn record_total_order_key(record: &IdentityRecord) -> TotalOrderKey<'_> {
     let (language, package_or_module, container_path, file_id, span, kind) =
         record_sort_key(record);
     (
@@ -139,9 +132,11 @@ pub fn dedup_identity_records(records: Vec<IdentityRecord>) -> Vec<IdentityRecor
     }
 
     let mut output = collapsed.into_values().collect::<Vec<_>>();
-    // Final ordering uses the same TOTAL-ORDER key as canonical selection so the
-    // retained record and the output order agree and stay byte-stable (CR-03).
-    output.sort_by_key(record_total_order_key);
+    // Final ordering uses the same total-order key as canonical selection so the
+    // retained record and the output order agree and stay byte-stable.
+    crate::internal_core::sort_by_dyn(&mut output, |left, right| {
+        record_total_order_key(left).cmp(&record_total_order_key(right))
+    });
     output
 }
 

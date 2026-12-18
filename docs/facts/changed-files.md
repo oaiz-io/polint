@@ -41,6 +41,23 @@ Rust instead of TOML.
 | `Deleted` | Removed on the working side. Carries no new-side line ranges. |
 | `Renamed` | Renamed; the carried `path()` is the **new-side** path. |
 
+## Lookup Behavior
+
+- `iter()` yields changed files in their stored order (`polint review` injects
+  entries sorted by normalized repo-relative path) and never reorders entries.
+- Path ordering is validated once when the changeset is injected or hydrated.
+  For path-sorted changesets, `contains_path(path)` and `lines_for(path)` use a
+  lower-bound binary search (`O(log N)` comparisons for `N` changed files, with
+  no extra heap allocation) and return the first matching entry when duplicates
+  exist.
+- If an unsorted changeset is supplied directly, a fallback index is built
+  lazily on the first path lookup to preserve first-match semantics without
+  reordering `iter()`.
+- `matches_glob(glob)` scans the stored entries against the compiled glob
+  matcher (`O(N)` entries per call).
+- `polint review`'s finding-level diff gate shares the same validated path
+  lookup when matching diagnostics against changed files.
+
 ## Limits
 
 - **Line ranges are new-side, 1-based, inclusive.** A pure-deletion hunk

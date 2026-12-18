@@ -1,4 +1,4 @@
-//! Parallel job cap for Rayon workers and polint-spawned child processes.
+//! Parallel job cap for worker pools and polint-spawned child processes.
 //!
 //! Unset, polint uses 80% of [`std::thread::available_parallelism`]. `--jobs`
 //! and `POLINT_JOBS` accept a core count, a percentage such as `80%`, or `0`
@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::OnceLock;
+#[cfg(any(not(feature = "engine"), test))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Environment override, same grammar as `--jobs`.
 pub(crate) const JOBS_ENV: &str = "POLINT_JOBS";
@@ -140,7 +142,8 @@ fn percent_of(available: usize, percent: u32) -> usize {
         .min(available)
 }
 
-/// Resolves `--jobs` / `POLINT_JOBS` / the 80% default and installs the Rayon pool.
+/// Resolves `--jobs` / `POLINT_JOBS` / the 80% default and records the worker
+/// budget (installing the Rayon pool when the engine feature is enabled).
 pub(crate) fn install_from_cli_flag(cli_jobs: Option<&str>) -> Result<usize> {
     let spec = match cli_jobs {
         Some(raw) => {
@@ -154,14 +157,14 @@ pub(crate) fn install_from_cli_flag(cli_jobs: Option<&str>) -> Result<usize> {
 pub(crate) fn install(spec: JobsSpec) -> usize {
     let count = resolve_job_count(spec, available_cpus());
     let count = *RESOLVED.get_or_init(|| count);
-    if let Err(_error) = rayon::ThreadPoolBuilder::new()
+    #[cfg(feature = "engine")]
+    if let Err(error) = rayon::ThreadPoolBuilder::new()
         .num_threads(count)
         .stack_size(WORKER_STACK_BYTES)
         .build_global()
     {
-        #[cfg(feature = "engine")]
         tracing::debug!(
-            error = %_error,
+            error = %error,
             jobs = count,
             "rayon global pool already initialized"
         );
@@ -188,9 +191,149 @@ pub(crate) fn on_worker_stack<T: Send + 'static>(
     }
 }
 
-#[cfg(feature = "engine")]
 pub(crate) fn resolved_job_count() -> usize {
     *RESOLVED.get_or_init(|| resolve_job_count(JobsSpec::Auto, available_cpus()))
+}
+
+/// Runs `item_count` indexed work items across at most `max_workers` threads
+/// (including the calling thread), using [`WORKER_STACK_BYTES`] stacks for
+/// spawned workers, and returns results in `0..item_count` order.
+#[cfg(any(not(feature = "engine"), test))]
+pub(crate) fn run_bounded_indexed<R, F>(item_count: usize, max_workers: usize, work: F) -> Vec<R>
+where
+    R: Send + Sync,
+    F: Fn(usize) -> R + Sync,
+{
+    run_bounded_with_spawner(item_count, max_workers, None, &work, spawn_worker_thread)
+}
+
+/// Runs indexed work items in the dispatch sequence given by `order` (a
+/// permutation of `0..order.len()`) across at most `max_workers` threads
+/// (including the calling thread), using [`WORKER_STACK_BYTES`] stacks for
+/// spawned workers, and returns results in `0..order.len()` slot order.
+#[cfg(any(not(feature = "engine"), test))]
+pub(crate) fn run_bounded_in_order<R, F>(order: &[usize], max_workers: usize, work: F) -> Vec<R>
+where
+    R: Send + Sync,
+    F: Fn(usize) -> R + Sync,
+{
+    run_bounded_with_spawner(
+        order.len(),
+        max_workers,
+        Some(order),
+        &work,
+        spawn_worker_thread,
+    )
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+fn spawn_worker_thread<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    worker_id: usize,
+    body: Box<dyn FnOnce() + Send + 'env>,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, ()>> {
+    std::thread::Builder::new()
+        .name(format!("polint-worker-{worker_id}"))
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn_scoped(scope, body)
+}
+
+/// Bounded scoped scheduler shared by thin-SDK execution paths.
+///
+/// Serial work (`workers <= 1`) executes directly on the calling thread's
+/// command stack without spawning. Parallel work spawns at most `workers - 1`
+/// helper threads (each with [`WORKER_STACK_BYTES`]) and lets the calling
+/// thread participate as worker 0. If spawning a helper fails, remaining
+/// unclaimed items are drained by the calling thread and any already-spawned
+/// helpers so work is never dropped or duplicated.
+#[cfg(any(not(feature = "engine"), test))]
+fn run_bounded_with_spawner<R, F, S>(
+    item_count: usize,
+    max_workers: usize,
+    order: Option<&[usize]>,
+    work: &F,
+    mut spawn_worker: S,
+) -> Vec<R>
+where
+    R: Send + Sync,
+    F: Fn(usize) -> R + Sync,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'env>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, ()>>,
+{
+    if item_count == 0 {
+        return Vec::new();
+    }
+    debug_assert!(order.is_none_or(|ord| ord.len() == item_count));
+
+    let workers = max_workers.max(1).min(item_count);
+    if workers <= 1 {
+        return match order {
+            None => (0..item_count).map(work).collect(),
+            Some(ord) => {
+                let mut slots: Vec<Option<R>> = (0..item_count).map(|_| None).collect();
+                for &index in ord {
+                    slots[index] = Some(work(index));
+                }
+                slots.into_iter().flatten().collect()
+            }
+        };
+    }
+
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<R>> = (0..item_count).map(|_| OnceLock::new()).collect();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for worker_id in 1..workers {
+            let next = &next;
+            let slots = &slots;
+            let body: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                while let Some(step) = claim_next(next, item_count) {
+                    let index = match order {
+                        Some(ord) => ord[step],
+                        None => step,
+                    };
+                    let _ = slots[index].set(work(index));
+                }
+            });
+            match spawn_worker(scope, worker_id, body) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+
+        while let Some(step) = claim_next(&next, item_count) {
+            let index = match order {
+                Some(ord) => ord[step],
+                None => step,
+            };
+            let _ = slots[index].set(work(index));
+        }
+
+        let mut first_panic = None;
+        for handle in handles {
+            if let Err(payload) = handle.join()
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+    });
+
+    slots.into_iter().filter_map(OnceLock::into_inner).collect()
+}
+
+#[cfg(any(not(feature = "engine"), test))]
+#[inline]
+fn claim_next(next: &AtomicUsize, limit: usize) -> Option<usize> {
+    let step = next.fetch_add(1, Ordering::Relaxed);
+    (step < limit).then_some(step)
 }
 
 /// Caps Cargo, Go, Rayon, and nested polint processes at the resolved job count.
@@ -279,5 +422,146 @@ mod tests {
     fn resolve_job_count_should_keep_at_least_one_worker() {
         assert_eq!(resolve_job_count(JobsSpec::Percent(1), 1), 1);
         assert_eq!(resolve_job_count(JobsSpec::Auto, 0), 1);
+    }
+
+    #[test]
+    fn run_bounded_handles_empty_and_tiny_lists_across_job_budgets() {
+        let auto_jobs = resolve_job_count(JobsSpec::Auto, available_cpus());
+        for budget in [1, 2, auto_jobs] {
+            assert!(run_bounded_indexed(0, budget, |index| index).is_empty());
+            assert!(run_bounded_in_order(&[], budget, |index| index).is_empty());
+            for len in [1usize, 2, 3] {
+                let expected: Vec<usize> = (0..len).map(|i| i * 10 + 1).collect();
+                assert_eq!(run_bounded_indexed(len, budget, |i| i * 10 + 1), expected);
+                let reversed: Vec<usize> = (0..len).rev().collect();
+                assert_eq!(
+                    run_bounded_in_order(&reversed, budget, |i| i * 10 + 1),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_bounded_caps_spawned_workers_at_work_items_and_budget() {
+        let spawn_attempts = AtomicUsize::new(0);
+        let result = run_bounded_with_spawner(2, 8, None, &|i| i + 5, |scope, worker_id, body| {
+            spawn_attempts.fetch_add(1, Ordering::Relaxed);
+            spawn_worker_thread(scope, worker_id, body)
+        });
+        assert_eq!(result, vec![5, 6]);
+        // At most min(items=2, budget=8) - 1 = 1 helper thread is spawned.
+        assert_eq!(spawn_attempts.load(Ordering::Relaxed), 1);
+
+        let serial_spawns = AtomicUsize::new(0);
+        let serial = run_bounded_with_spawner(5, 1, None, &|i| i * 2, |scope, worker_id, body| {
+            serial_spawns.fetch_add(1, Ordering::Relaxed);
+            spawn_worker_thread(scope, worker_id, body)
+        });
+        assert_eq!(serial, vec![0, 2, 4, 6, 8]);
+        assert_eq!(serial_spawns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn run_bounded_preserves_order_and_drains_on_total_and_partial_spawn_failure() {
+        let order = [3usize, 1, 4, 0, 2];
+
+        // Total spawn failure: every helper spawn fails, calling thread drains all.
+        let calls: Vec<AtomicUsize> = (0..order.len()).map(|_| AtomicUsize::new(0)).collect();
+        let all_fail = run_bounded_with_spawner(
+            order.len(),
+            4,
+            Some(&order),
+            &|index| {
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                index * 3
+            },
+            |_scope, _worker_id, _body| {
+                Err(std::io::Error::other("simulated thread spawn failure"))
+            },
+        );
+        assert_eq!(all_fail, vec![0, 3, 6, 9, 12]);
+        assert!(
+            calls.iter().all(|c| c.load(Ordering::Relaxed) == 1),
+            "every task runs exactly once on total spawn failure"
+        );
+
+        // Partial spawn failure: worker 1 spawns, worker 2+ fails.
+        let partial_calls: Vec<AtomicUsize> =
+            (0..order.len()).map(|_| AtomicUsize::new(0)).collect();
+        let partial = run_bounded_with_spawner(
+            order.len(),
+            4,
+            Some(&order),
+            &|index| {
+                partial_calls[index].fetch_add(1, Ordering::Relaxed);
+                index * 7
+            },
+            |scope, worker_id, body| {
+                if worker_id == 1 {
+                    spawn_worker_thread(scope, worker_id, body)
+                } else {
+                    Err(std::io::Error::other("simulated partial spawn failure"))
+                }
+            },
+        );
+        assert_eq!(partial, vec![0, 7, 14, 21, 28]);
+        assert!(
+            partial_calls.iter().all(|c| c.load(Ordering::Relaxed) == 1),
+            "every task runs exactly once on partial spawn failure"
+        );
+    }
+
+    #[test]
+    fn run_bounded_provides_large_stack_on_serial_and_spawned_workers() {
+        #[inline(never)]
+        fn recurse_stack(depth: usize, seed: u8) -> u64 {
+            let buf = std::hint::black_box([seed; 4096]);
+            if depth == 0 {
+                u64::from(buf[0])
+            } else {
+                u64::from(buf[depth & 4095]) + recurse_stack(depth - 1, seed.wrapping_add(1))
+            }
+        }
+
+        // 512 frames x 4 KiB > 2 MiB: exceeds default OS child-thread stack sizes
+        // (e.g. 512 KiB on macOS) and proves both command and spawned workers get
+        // WORKER_STACK_BYTES.
+        const DEPTH: usize = 512;
+        let expected = on_worker_stack(|| recurse_stack(DEPTH, 1)).expect("command thread");
+
+        for jobs in [1usize, 2] {
+            let results = on_worker_stack(move || {
+                run_bounded_indexed(4, jobs, |i| recurse_stack(DEPTH, (i as u8) + 1))
+            })
+            .expect("command thread");
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0], expected);
+        }
+    }
+
+    #[test]
+    fn run_bounded_joins_workers_before_propagating_panic() {
+        use std::sync::Barrier;
+
+        let barrier = Barrier::new(2);
+        let finished_other = AtomicUsize::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_bounded_indexed(2, 2, |index| {
+                barrier.wait();
+                if index == 1 {
+                    panic!("deliberate worker panic");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                finished_other.fetch_add(1, Ordering::SeqCst);
+                index
+            })
+        }));
+        assert!(caught.is_err(), "worker panic must propagate");
+        assert_eq!(
+            finished_other.load(Ordering::SeqCst),
+            1,
+            "sibling worker completed and joined before unwind escaped"
+        );
     }
 }

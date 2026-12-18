@@ -51,7 +51,12 @@ pub fn derive_trust_boundaries(
         }
     }
 
-    boundaries.sort_by_key(|boundary| interner.resolve(boundary.stable_key));
+    crate::internal_core::sort_by_stable_key_dyn(
+        interner,
+        &mut boundaries,
+        |row| row.stable_key,
+        |_, _| std::cmp::Ordering::Equal,
+    );
     boundaries
 }
 

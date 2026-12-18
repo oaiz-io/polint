@@ -17,8 +17,21 @@ impl SummaryOutput {
     }
 
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
-        interner.sort_by_key_text(&mut self.summaries, |row| row.stable_key, |row| row.id);
-        interner.sort_by_key_text(&mut self.events, |row| row.stable_key, |row| row.id);
+        {
+            let keys = interner.read_view();
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.summaries,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+            crate::internal_core::sort_by_stable_key_view_dyn(
+                &keys,
+                &mut self.events,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
+        }
         for (index, fact) in self.summaries.iter_mut().enumerate() {
             fact.id = SummaryId(index as u64);
         }
@@ -100,7 +113,12 @@ impl SummaryStore {
 
         if !events.is_empty() {
             self.output.events.extend(events.iter().cloned());
-            interner.sort_by_key_text(&mut self.output.events, |row| row.stable_key, |row| row.id);
+            crate::internal_core::sort_by_stable_key_dyn(
+                interner,
+                &mut self.output.events,
+                |row| row.stable_key,
+                |left, right| left.id.cmp(&right.id),
+            );
             for (index, fact) in self.output.events.iter_mut().enumerate() {
                 fact.id = SummaryEventId(index as u64);
             }

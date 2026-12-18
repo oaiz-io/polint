@@ -144,8 +144,12 @@ impl CfgOutput {
             .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
         self.control_dependence
             .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
-        self.unsupported
-            .sort_by(|left, right| keys.text(left.stable_key).cmp(keys.text(right.stable_key)));
+        crate::internal_core::sort_by_stable_key_view_dyn(
+            &keys,
+            &mut self.unsupported,
+            |row| row.stable_key,
+            |_, _| std::cmp::Ordering::Equal,
+        );
         self
     }
 }
