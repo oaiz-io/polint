@@ -7214,7 +7214,7 @@ export function loop(target, index, items, map) {
             .collect::<Vec<_>>();
         // Each of the five JSX nodes has both a lookup and an invocation.
         // Lowering may also emit intervening steps for the component names.
-        assert!(effects.len() < 11, "{effects:?}");
+        assert!(effects.len() < 11, "{}", effects.join(", "));
         effects.dedup();
         assert_eq!(effects, ["write", "read", "write"]);
     }
