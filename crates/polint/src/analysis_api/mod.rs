@@ -50,6 +50,8 @@ pub use digest::{
 };
 #[cfg(feature = "engine")]
 pub use fact_store::{FactStore, FactStoreEntry};
+#[cfg(feature = "lang-typescript")]
+pub(crate) use metadata::frontend_key_text;
 #[cfg(feature = "engine")]
 pub use metadata::{
     FactConfidence, FactFamily, FactMeta, FactMetaInsert, FactMetaStore, FactPrecision, FactRef,

@@ -1,5 +1,8 @@
 #![cfg(feature = "engine")]
 
+#[cfg(feature = "lang-typescript")]
+#[path = "cli/app_models.rs"]
+mod app_models;
 mod common;
 
 #[cfg(all(unix, feature = "lang-go", feature = "lang-typescript"))]
@@ -11234,6 +11237,75 @@ pub(crate) fn list_functions(ctx: &mut RuleCtx<'_>, functions: Functions<'_>) ->
             "rule",
             "local/request-to-sql"
         ));
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn ts_flows_report_no_program_and_scope_the_dominance_budget_to_control_flow() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_file(
+            &root.join(".polint.toml"),
+            "[workspace]\ninclude = [\"src/**\"]\n[rules]\npaths = [\".polint/rules\"]\n",
+        );
+        write_file(
+            &root.join("src/app.ts"),
+            "export function run(url: string) { if (url) return fetch(url); }\n",
+        );
+        write_phase41_rule_pack(
+            root,
+            r#"mod rule;
+fn main() -> std::process::ExitCode {
+    polint::runner::run_cli(vec![rule::coverage()])
+}
+"#,
+            r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/coverage", description = "Report query coverage", severity = "warn")]
+pub(crate) fn coverage(
+    ctx: &mut RuleCtx<'_>,
+    flow: DataFlow<'_>,
+    _graph: CallGraph<'_>,
+    _control: ControlFlow<'_>,
+) -> RuleResult {
+    let spec = FlowSpec::new()
+        .source(FlowSource::call_result("fetch"))
+        .sink(FlowSink::call("eval"));
+    let answer = flow.flows(&spec);
+    let scope = ctx.completeness();
+    let bounded = ["call_graph", "dataflow", "control_flow"]
+        .into_iter()
+        .filter(|cap| scope.status_for(cap) == CapabilityCompletenessStatus::BudgetExceeded)
+        .collect::<Vec<_>>().join(",");
+    ctx.report(Diagnostic::warning(
+        ctx.rule_id(), "<workspace>", DiagnosticRange::point(1, 1),
+        format!("flows={} complete={} unknowns={:?} bounded={bounded}",
+            answer.flows.len(), answer.is_complete(), answer.unknowns),
+    ));
+    Ok(())
+}
+"#,
+        );
+        let json = stdout_json(
+            polint_cmd()
+                .current_dir(root)
+                .env("POLINT_CFG_MAX_DOMINANCE_PAIRS", "1")
+                .args(["check", "--format", "json", "--fail-on", "none"])
+                .assert()
+                .success(),
+        );
+        let reports = diagnostics_for_rule(&json, "local/coverage");
+        assert_eq!(reports.len(), 1, "{json:#?}");
+        assert_eq!(
+            reports[0]["message"],
+            "flows=0 complete=false unknowns=[NoProgram] bounded=control_flow"
+        );
+        assert!(
+            diagnostics_for_rule(&json, "polint/resource-budget")
+                .iter()
+                .any(|d| diagnostic_has_evidence(d, "budget", "cfg_dominance_pairs")),
+            "{json:#?}"
+        );
     }
 
     #[test]

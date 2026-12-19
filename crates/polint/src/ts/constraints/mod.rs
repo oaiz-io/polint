@@ -21,19 +21,36 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// The field a call reads its callee `o[k]` through when the rows cannot
-/// fold `k`. It stands for the elements of `o` when `o` is an array the
-/// package alone holds and writes by name; it reads nothing otherwise.
+/// fold `k`. Known array elements remain candidates even if their order
+/// can change. The call stays open.
 pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 
-/// The field of an object that holds the functions installed on it under a
-/// key the rows cannot fold (`o[k] = function () {}`). No read names it: it
-/// makes them methods of the object, which receive its receivers as `this`.
+/// A computed value read used only to follow possible mutation effects.
+/// It must not connect every property of an object to the result.
+pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
+
+/// An own value copied into an Object.values or Object.entries result.
+/// Like a computed read, it carries effects without naming a target.
+pub(crate) const ENUMERATED_VALUE: &str = "$enumerated_value";
+
+/// Own entries read by Object.create and Object.defineProperties after
+/// the descriptor map reaches the call through ordinary value flow.
+pub(super) const DESCRIPTOR_ENTRIES: &str = "$descriptor_entries";
+
+/// Values installed under keys the rows cannot fold. These supply
+/// possible mutation aliases and method receivers, never exact targets.
 pub(crate) const KEYED_MEMBER: &str = "$keyed";
+
+/// A numeric property contributes to array-like elements, but never
+/// to the internal entries of a Map or Set.
+pub(crate) const NUMERIC_ELEMENTS: &str = "$numeric_elements";
 
 /// The prefixes of the fields that hold the getter and the setter of a
 /// field: `$get:exact:size` holds the getter of `size`.
 pub(crate) const GETTER_PREFIX: &str = "$get:";
 pub(crate) const SETTER_PREFIX: &str = "$set:";
+pub(super) const ANY_GETTER: &str = "$any_getter";
+pub(super) const ANY_SETTER: &str = "$any_setter";
 pub(crate) mod platform;
 
 use crate::analysis_api::ImportSyntax;
@@ -71,10 +88,163 @@ pub(crate) enum FlowVar {
     Rest(FlowSpan),
     /// A value the rows do not describe.
     Open,
+    /// An open value supplied by other code, which can return an escaped
+    /// object. Widening a model signature alone does not imply this.
+    Outside,
     /// Values that reach code the rows do not describe: they escape.
     Sink,
     /// Primitive values only: no object, no function.
     Prim,
+}
+
+/// The implicit prototype a literal can inherit a property from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PrototypeFamily {
+    Any,
+    Array,
+    Function,
+}
+
+/// Possible built-in effects survive binding copies and destructuring.
+/// These labels describe possible writes. They cannot establish a callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Intrinsic {
+    Global,
+    Object,
+    ImplicitPrototype(PrototypeFamily),
+    /// Unlike Array.prototype itself, a prototype reached through an
+    /// instance can be the object providing an array iterator's next.
+    InstancePrototype,
+    /// A built-in constructor or an inherited constructor property can
+    /// expose the prototype of a literal. This tracks effects only.
+    ImplicitConstructor(PrototypeFamily),
+    GetPrototype,
+    /// The indexed properties of an array-like argument to apply.
+    ApplySource(FlowVar),
+    /// An indexed consumer can read computed keys and getter results.
+    IndexedSource(FlowVar),
+    /// Ordinary iteration consults array indices only on an array.
+    IterationSource(FlowVar),
+    /// A dynamic key on a known array may read a named member as well.
+    ComputedArray {
+        base: FlowVar,
+        arrays_only: bool,
+    },
+    /// Object.create and Object.defineProperties take an own descriptor
+    /// map. Its numeric keys can supply values to array-like consumers.
+    DescriptorMap(FlowVar),
+    /// A single property descriptor can supply either data or a getter.
+    DescriptorValue(FlowVar),
+    /// Serialization can invoke getters on nested values.
+    ReadProperties {
+        method: FlowVar,
+    },
+    /// Activate a possible installed getter only when its holder is read.
+    DescriptorGetter {
+        target: FlowVar,
+        getter: FlowVar,
+    },
+    Collection,
+    PropertyWrite,
+    /// Object.assign can install a symbol method from any source.
+    Assign,
+    DefineProperty,
+    DefineProperties,
+    Reflect,
+    Set,
+    /// Position of the optional receiver after binding a prefix of Reflect.set.
+    SetReceiver(usize),
+    ReflectApply,
+    ReflectGet,
+    GetDescriptor,
+    GetDescriptors,
+    /// The lowering records the source binding. The solver follows the
+    /// corresponding node so an extracted accessor retains its own body.
+    DescriptorSource {
+        target: FlowVar,
+        plural: bool,
+    },
+    /// The map (plural) and its entries have different fields. Once a
+    /// computed read supplies the descriptor, only its effects propagate.
+    Descriptor {
+        source: usize,
+        plural: bool,
+        projected: bool,
+    },
+    /// A possible accessor from a computed read of a descriptor or its fields.
+    ComputedAccessor(usize),
+    LookupGetter,
+    LookupSetter,
+    DefineGetter,
+    DefineSetter,
+    /// Node supplying the target or receiver captured by Reflect.get.bind.
+    BoundGet(usize),
+    Call,
+    Apply,
+    Bind,
+    /// Binding bind to a forwarding method creates a function that can
+    /// bind the method supplied to its next call.
+    BoundBind(usize),
+    /// A bound call or apply can capture the method and its receiver.
+    BoundForward {
+        method: usize,
+        apply: bool,
+        receiver: Option<usize>,
+    },
+    ArrayMutation,
+    ArrayInsert(usize),
+}
+
+impl Intrinsic {
+    fn member(field: &str, has: impl Fn(Self) -> bool) -> Option<Self> {
+        Some(match field {
+            "exact:Reflect" if has(Intrinsic::Global) => Intrinsic::Reflect,
+            "exact:Object" if has(Intrinsic::Global) => Intrinsic::Object,
+            "exact:Array" if has(Self::Global) => Self::ImplicitConstructor(PrototypeFamily::Array),
+            "exact:Function" if has(Self::Global) => {
+                Self::ImplicitConstructor(PrototypeFamily::Function)
+            }
+            "exact:prototype" => {
+                let constructor = |family| has(Self::ImplicitConstructor(family));
+                let family = if has(Self::Object) || constructor(PrototypeFamily::Any) {
+                    PrototypeFamily::Any
+                } else {
+                    match (
+                        constructor(PrototypeFamily::Array),
+                        constructor(PrototypeFamily::Function),
+                    ) {
+                        (true, false) => PrototypeFamily::Array,
+                        (false, true) => PrototypeFamily::Function,
+                        (true, true) => PrototypeFamily::Any,
+                        (false, false) => return None,
+                    }
+                };
+                Self::ImplicitPrototype(family)
+            }
+            "exact:getPrototypeOf" if has(Self::Object) || has(Self::Reflect) => Self::GetPrototype,
+            "exact:getOwnPropertyDescriptors" if has(Intrinsic::Object) => {
+                Intrinsic::GetDescriptors
+            }
+            "exact:getOwnPropertyDescriptor"
+                if has(Intrinsic::Object) || has(Intrinsic::Reflect) =>
+            {
+                Intrinsic::GetDescriptor
+            }
+            "exact:assign" | "exact:defineProperties" if has(Intrinsic::Object) => {
+                Intrinsic::PropertyWrite
+            }
+            "exact:defineProperty" | "exact:setPrototypeOf"
+                if has(Intrinsic::Object) || has(Intrinsic::Reflect) =>
+            {
+                Intrinsic::PropertyWrite
+            }
+            "exact:deleteProperty" if has(Intrinsic::Reflect) => Intrinsic::PropertyWrite,
+            "exact:get" if has(Intrinsic::Reflect) => Intrinsic::ReflectGet,
+            "exact:set" if has(Intrinsic::Reflect) => Intrinsic::Set,
+            "exact:apply" if has(Intrinsic::Reflect) => Intrinsic::ReflectApply,
+            _ => return None,
+        })
+    }
 }
 
 /// An object allocated by a file's rows.
@@ -101,6 +271,9 @@ pub(crate) enum FlowRow {
     },
     /// `field` of the objects of `base` holds every value of `src`.
     Store {
+        /// A later write can leave an inherited property visible at
+        /// an earlier read. An initializer establishes an own property.
+        possible: bool,
         base: FlowVar,
         field: Box<str>,
         src: FlowVar,
@@ -129,6 +302,18 @@ pub(crate) struct FlowCall {
     pub(crate) model: Option<Box<str>>,
 }
 
+impl FlowCall {
+    /// A leading spread can be empty, so any later argument may occupy
+    /// the first position in the flow-insensitive argument representation.
+    pub(in crate::ts) fn first_argument_candidates(&self) -> &[FlowVar] {
+        if self.spread_from == Some(0) {
+            &self.arguments
+        } else {
+            &self.arguments[..self.arguments.len().min(1)]
+        }
+    }
+}
+
 /// A function whose body was lowered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LoweredFunction {
@@ -145,12 +330,39 @@ pub(crate) struct FlowRequest {
     pub(crate) syntax: ImportSyntax,
 }
 
+/// Scope of a write whose individual destinations are not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rewrite {
+    Object,
+    /// An implicit consumer may mutate the value or its reachable fields.
+    Consumer,
+    /// A property write with no known key, possibly through outside code.
+    Computed,
+    ArraySlots,
+    /// An element is stored without a corresponding numbered property.
+    /// Appends leave the original literal prefix in place.
+    Unpositioned,
+    /// A length change invalidates indices without moving inherited properties.
+    ArrayLength,
+}
+
+/// Keep the entire positional prefix. A later invocation appends its
+/// written arguments after every captured value, including literals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundValue {
+    target: FlowVar,
+    receiver: FlowVar,
+    prefix: Vec<FlowVar>,
+    spread_from: Option<usize>,
+}
+
 /// The lowered value flow of one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TsValueFlows {
     /// False when the file was not lowered; it then has no rows.
     pub(crate) lowered: bool,
     pub(crate) requests: Vec<FlowRequest>,
+    pub(crate) globals: Vec<(FlowVar, Box<str>)>,
     pub(crate) esm: bool,
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,
@@ -159,7 +371,15 @@ pub(crate) struct TsValueFlows {
     pub(crate) rests: Vec<FlowSpan>,
     /// The variables whose objects the package writes in a way the rows
     /// cannot name; the rows let them escape as well.
-    pub(crate) rewritten: Vec<FlowVar>,
+    pub(super) rewritten: Vec<(FlowVar, Rewrite)>,
+    /// The normal iterator's positional values for a fixed spread tail,
+    /// keyed by its first temporary. The width counts lowered slots,
+    /// including any padding used by a platform operation.
+    spread_positions: BTreeMap<FlowVar, (usize, Vec<FlowVar>)>,
+    /// Bound functions keyed by the temporary allocated for each bind.
+    bound_values: BTreeMap<FlowVar, BoundValue>,
+    /// Builtins whose possible writes follow value-flow links.
+    pub(crate) intrinsic_roots: Vec<(FlowVar, Intrinsic)>,
     /// The binding of a parameter, with the methods its function calls on
     /// it unconditionally. An outside instance without each of them is not
     /// read through it.
@@ -190,6 +410,7 @@ pub(crate) struct FunctionExtent {
     pub(crate) rests: Range<usize>,
     pub(crate) required: Range<usize>,
     pub(crate) rewritten: Range<usize>,
+    pub(crate) intrinsic_roots: Range<usize>,
     pub(crate) temps: Range<u32>,
     /// The bindings declared in the function, by symbol, ascending. Nothing
     /// outside the extent reads or writes them.

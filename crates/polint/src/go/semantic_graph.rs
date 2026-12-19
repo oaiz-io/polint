@@ -8,9 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::analysis_api::FunctionFact;
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::calls::facts::CallSiteFact;
-use crate::analysis_neutral::semantic_graph::build::{
-    SemanticGraphBuilder, node_key_from_identity,
-};
+use crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder;
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 use crate::internal_core::{FileId, Language};
 
@@ -31,7 +29,7 @@ pub fn project_go_semantic(
         .iter()
         .filter_map(|semantic_function| {
             let function = index.function(semantic_function)?;
-            let node = builder.function_node(interner, db, function)?;
+            let node = builder.function_node(function.id)?;
             Some((semantic_function.qualified.as_str(), node))
         })
         .collect::<BTreeMap<_, _>>();
@@ -40,9 +38,7 @@ pub fn project_go_semantic(
         let Some(core_callsite) = index.callsite(callsite) else {
             continue;
         };
-        let site_key =
-            node_key_from_identity("callsite", &interner.resolve(core_callsite.stable_key));
-        let Some(callsite_node) = builder.node_for_key(interner, &site_key) else {
+        let Some(callsite_node) = builder.callsite_node(core_callsite.id) else {
             continue;
         };
         builder.push_constraint(

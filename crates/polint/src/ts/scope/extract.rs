@@ -14,7 +14,7 @@ use oxc_semantic::{
 };
 use oxc_span::GetSpan;
 
-use crate::analysis_api::SourceFile;
+use crate::analysis_api::{SourceFile, frontend_key_text as stable_key};
 use crate::internal_core::{FileId, Span, StableKeyInterner};
 use crate::ts::ids::{TsBindingId, TsScopeId};
 use crate::ts::parse::{PARTIAL_AST_REASON, parse_ts_file};
@@ -1438,27 +1438,6 @@ fn binding_stable_key(
             ("end", span.end_byte.to_string()),
         ],
     )
-}
-
-fn stable_key(prefix: &str, parts: &[(&str, String)]) -> String {
-    let mut normalized = parts
-        .iter()
-        .map(|(label, value)| (*label, value.replace('\\', "/")))
-        .collect::<Vec<_>>();
-    normalized.sort_by(|left, right| left.0.cmp(right.0));
-
-    let mut key = length_prefixed(prefix);
-    for (label, value) in normalized {
-        key.push('|');
-        key.push_str(&length_prefixed(label));
-        key.push('=');
-        key.push_str(&length_prefixed(&value));
-    }
-    key
-}
-
-fn length_prefixed(value: &str) -> String {
-    format!("{}:{}", value.len(), value)
 }
 
 fn span_from_oxc(file: &SourceFile, span: oxc_span::Span) -> Span {

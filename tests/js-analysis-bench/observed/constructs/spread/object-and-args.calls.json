@@ -1,0 +1,36 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "main.js"
+  ],
+  "instrumented_functions": 2,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "main.js@12..50",
+      "name": "send"
+    },
+    {
+      "function": "main.js@63..100",
+      "name": "payload"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "main.js@186..195",
+      "syntax": "identifier",
+      "callee": "main.js@63..100",
+      "callee_name": "payload"
+    },
+    {
+      "kind": "call",
+      "site": "main.js@219..237",
+      "syntax": "member",
+      "callee": "main.js@12..50",
+      "callee_name": "send"
+    }
+  ]
+}

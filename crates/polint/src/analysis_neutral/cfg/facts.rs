@@ -207,6 +207,9 @@ pub enum CfgEdgeKind {
     Unknown,
     Synthetic,
     Extension,
+    /// Alternative evaluation orders selected consistently by the compiler.
+    SourceOrder,
+    DeferredOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

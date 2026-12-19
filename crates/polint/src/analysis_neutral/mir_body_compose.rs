@@ -299,6 +299,7 @@ fn remap_terminator_call_sites(
 ) {
     match kind {
         MirTerminatorKind::Goto { .. }
+        | MirTerminatorKind::Jump { .. }
         | MirTerminatorKind::Branch { .. }
         | MirTerminatorKind::Unreachable
         | MirTerminatorKind::Unsupported { .. } => {}
@@ -389,6 +390,7 @@ fn remap_place_call_sites(
     match &mut place.root {
         PlaceRoot::CallReturn { call } => remap(call),
         PlaceRoot::Local { .. }
+        | PlaceRoot::ScopedLocal { .. }
         | PlaceRoot::Parameter { .. }
         | PlaceRoot::Global { .. }
         | PlaceRoot::Temporary { .. }
@@ -409,6 +411,16 @@ fn offset_terminator_kind_refs(
     unsupported_offset: u64,
 ) {
     match kind {
+        MirTerminatorKind::Jump {
+            target,
+            fallthrough,
+            ..
+        } => {
+            *target = offset_block_id(*target, block_offset);
+            if let Some(next) = fallthrough {
+                *next = offset_block_id(*next, block_offset);
+            }
+        }
         MirTerminatorKind::Goto { target } => {
             *target = offset_block_id(*target, block_offset);
         }

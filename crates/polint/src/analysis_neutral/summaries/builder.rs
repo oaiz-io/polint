@@ -736,7 +736,10 @@ fn track_access(
             let entry = params.entry(idx).or_insert(AccessKind::None);
             *entry = entry.join(access);
         }
-        PlaceRoot::Local { .. } | PlaceRoot::Temporary { .. } | PlaceRoot::CallReturn { .. } => {
+        PlaceRoot::Local { .. }
+        | PlaceRoot::ScopedLocal { .. }
+        | PlaceRoot::Temporary { .. }
+        | PlaceRoot::CallReturn { .. } => {
             *local = local.join(access);
         }
         PlaceRoot::Global { .. } => {

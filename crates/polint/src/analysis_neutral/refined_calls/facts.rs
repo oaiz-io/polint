@@ -75,6 +75,37 @@ impl RefinedCallConfidence {
 }
 
 impl RefinedCallEdgeFact {
+    /// A registration can reach a callback, but does not invoke it with
+    /// the registration's arguments, return value or control order.
+    pub(crate) fn is_scheduled_callback(&self) -> bool {
+        self.language.is_ts_family()
+            && self
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("platform:callback:"))
+    }
+
+    /// Callbacks and forwarded invocations can use a different argument
+    /// list from the one recorded at the enclosing source call.
+    pub(crate) fn has_remapped_arguments(&self) -> bool {
+        self.is_scheduled_callback()
+            || (self.language.is_ts_family()
+                && self
+                    .evidence
+                    .iter()
+                    .any(|e| e.starts_with("platform:invocation:")))
+    }
+
+    /// Identity needs all paths to use the written argument positions.
+    pub(crate) fn may_remap_arguments(&self) -> bool {
+        self.has_remapped_arguments()
+            || (self.language.is_ts_family()
+                && self
+                    .evidence
+                    .iter()
+                    .any(|e| e.starts_with("platform:ambiguous:")))
+    }
+
     pub fn normalized(mut self) -> Self {
         self.evidence.sort();
         self.evidence.dedup();

@@ -286,6 +286,14 @@ fn place_root_fragment(root: &PlaceRoot) -> String {
         PlaceRoot::Local { function, name } => {
             format!("local:{function:?}:{name}")
         }
+        PlaceRoot::ScopedLocal {
+            name,
+            declaration_start,
+            ..
+        } => {
+            // The place's stable key already identifies the enclosing function.
+            format!("scoped_local:{declaration_start}:{name}")
+        }
         PlaceRoot::Parameter {
             function,
             index,

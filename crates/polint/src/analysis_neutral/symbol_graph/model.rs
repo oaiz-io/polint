@@ -1,7 +1,6 @@
 use super::stable_id::{
     StableDefinitionKey, StableKeyHash, StableReferenceKey, StableSymbolKey,
-    default_stable_key_hash, definition_id_from_key_with_hash, reference_id_from_key_with_hash,
-    symbol_id_from_key_with_hash,
+    default_stable_key_hash, id_from_stable_key_with_hash,
 };
 use crate::analysis_api::{
     DefinitionFact, DefinitionKind, ReferenceFact, ReferenceKind, SymbolFact, SymbolKind,
@@ -131,8 +130,8 @@ impl SymbolGraphBuilder {
 
     pub fn add_symbol(&mut self, draft: SymbolDraft) -> SymbolId {
         let stable_key_input = draft.stable_key_input();
-        let id = symbol_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
+        let id = SymbolId::from_raw(id_from_stable_key_with_hash(&stable_key_text, self.hash));
         let stable_key = self.interner.intern(stable_key_text.as_str());
         let fact = draft.into_fact(id, stable_key);
 
@@ -153,8 +152,8 @@ impl SymbolGraphBuilder {
             .clone()
             .unwrap_or_else(|| fallback_span(draft.file));
         let stable_key_input = StableDefinitionKey::new(symbol_key, draft.file_key.clone(), span);
-        let id = definition_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
+        let id = DefinitionId::from_raw(id_from_stable_key_with_hash(&stable_key_text, self.hash));
         let stable_key = self.interner.intern(stable_key_text.as_str());
         let fact = draft.into_fact(id, symbol, stable_key);
 
@@ -353,8 +352,8 @@ impl SymbolGraphBuilder {
                     StableReferenceKey::resolved(target_key, draft.file_key.clone(), span.clone())
                 },
             );
-        let id = reference_id_from_key_with_hash(&stable_key_input, self.hash);
         let stable_key_text = stable_key_input.stable_key();
+        let id = ReferenceId::from_raw(id_from_stable_key_with_hash(&stable_key_text, self.hash));
         let stable_key = self.interner.intern(stable_key_text.as_str());
         let fact = draft.into_fact(id, target, candidates, stable_key, status);
 

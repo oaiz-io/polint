@@ -1,0 +1,4 @@
+construct = "jsx"
+held_out = false
+description = "An inline JSX handler calls a second function when the test runtime clicks."
+runtime = "jsx-click.mjs"

@@ -86,15 +86,15 @@ impl StableSymbolKey {
         encode_tagged_parts(
             "symbol",
             [
-                ("language", language_key(self.language).to_string()),
+                ("language", language_key(self.language)),
                 ("module", optional_part(self.module_key.as_deref())),
                 ("package", optional_part(self.package_key.as_deref())),
                 ("file", optional_part(self.file_key.as_deref())),
-                ("owner", encode_repeated_parts(&self.owner_chain)),
-                ("namespace", namespace_key(self.namespace).to_string()),
-                ("kind", kind_key(self.kind).to_string()),
-                ("name", self.name.clone()),
-                ("span", optional_span_part(self.primary_span.as_ref())),
+                ("owner", &encode_repeated_parts(&self.owner_chain)),
+                ("namespace", namespace_key(self.namespace)),
+                ("kind", kind_key(self.kind)),
+                ("name", &self.name),
+                ("span", &optional_span_part(self.primary_span.as_ref())),
             ],
         )
     }
@@ -113,9 +113,9 @@ impl StableDefinitionKey {
         encode_tagged_parts(
             "definition",
             [
-                ("symbol", self.symbol.stable_key()),
-                ("file", self.file_key.clone()),
-                ("span", span_part(&self.span)),
+                ("symbol", &self.symbol.stable_key()),
+                ("file", &self.file_key),
+                ("span", &span_part(&self.span)),
             ],
         )
     }
@@ -150,20 +150,35 @@ impl StableReferenceKey {
     }
 
     pub fn stable_key(&self) -> String {
-        encode_tagged_parts(
-            "reference",
-            [
-                ("target", optional_part(self.target_stable_key().as_deref())),
-                ("language", language_key(self.language).to_string()),
-                ("file", self.file_key.clone()),
-                ("name", self.name.clone()),
-                ("span", span_part(&self.span)),
-            ],
+        let target = self.target.as_ref().map(StableSymbolKey::stable_key);
+        Self::encode(
+            target.as_deref(),
+            self.language,
+            &self.file_key,
+            &self.name,
+            &self.span,
         )
     }
 
-    fn target_stable_key(&self) -> Option<String> {
-        self.target.as_ref().map(StableSymbolKey::stable_key)
+    /// Write a reference from an already encoded symbol. A file can
+    /// contain many references to the same declaration.
+    pub(crate) fn encode(
+        target: Option<&str>,
+        language: Language,
+        file: &str,
+        name: &str,
+        span: &Span,
+    ) -> String {
+        encode_tagged_parts(
+            "reference",
+            [
+                ("target", optional_part(target)),
+                ("language", language_key(language)),
+                ("file", file),
+                ("name", name),
+                ("span", &span_part(span)),
+            ],
+        )
     }
 }
 
@@ -175,38 +190,29 @@ pub fn default_stable_key_hash(stable_key: &str) -> String {
 
 #[cfg(test)]
 pub fn symbol_id_from_key(key: &StableSymbolKey) -> SymbolId {
-    symbol_id_from_key_with_hash(key, default_stable_key_hash)
+    SymbolId::from_raw(id_from_stable_key_with_hash(
+        &key.stable_key(),
+        default_stable_key_hash,
+    ))
 }
 
 #[cfg(test)]
 pub fn definition_id_from_key(key: &StableDefinitionKey) -> DefinitionId {
-    definition_id_from_key_with_hash(key, default_stable_key_hash)
+    DefinitionId::from_raw(id_from_stable_key_with_hash(
+        &key.stable_key(),
+        default_stable_key_hash,
+    ))
 }
 
 #[cfg(test)]
 pub fn reference_id_from_key(key: &StableReferenceKey) -> ReferenceId {
-    reference_id_from_key_with_hash(key, default_stable_key_hash)
+    ReferenceId::from_raw(id_from_stable_key_with_hash(
+        &key.stable_key(),
+        default_stable_key_hash,
+    ))
 }
 
-pub fn symbol_id_from_key_with_hash(key: &StableSymbolKey, hash: StableKeyHash) -> SymbolId {
-    SymbolId::from_raw(id_from_stable_key_with_hash(&key.stable_key(), hash))
-}
-
-pub fn definition_id_from_key_with_hash(
-    key: &StableDefinitionKey,
-    hash: StableKeyHash,
-) -> DefinitionId {
-    DefinitionId::from_raw(id_from_stable_key_with_hash(&key.stable_key(), hash))
-}
-
-pub fn reference_id_from_key_with_hash(
-    key: &StableReferenceKey,
-    hash: StableKeyHash,
-) -> ReferenceId {
-    ReferenceId::from_raw(id_from_stable_key_with_hash(&key.stable_key(), hash))
-}
-
-fn id_from_stable_key_with_hash(stable_key: &str, hash: StableKeyHash) -> u64 {
+pub(super) fn id_from_stable_key_with_hash(stable_key: &str, hash: StableKeyHash) -> u64 {
     digest_to_u64(&hash(stable_key))
 }
 
@@ -232,19 +238,37 @@ fn deterministic_bytes_to_u64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn encode_tagged_parts<const N: usize>(kind: &str, parts: [(&str, String); N]) -> String {
-    let mut encoded = length_prefixed(kind);
+fn encode_tagged_parts<const N: usize>(kind: &str, parts: [(&str, &str); N]) -> String {
+    let capacity = kind.len()
+        + 4
+        + parts
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 6)
+            .sum::<usize>();
+    let mut encoded = String::with_capacity(capacity);
+    push_part(&mut encoded, kind);
     for (label, value) in parts {
         encoded.push('|');
         encoded.push_str(label);
         encoded.push('=');
-        encoded.push_str(&length_prefixed(&normalize_key_part(&value)));
+        push_part(&mut encoded, value);
     }
     encoded
 }
 
-fn length_prefixed(part: &str) -> String {
-    format!("{}:{part}", part.len())
+/// Lengths describe normalized UTF-8 bytes. Most parts are already
+/// normalized and can be copied straight into the enclosing key.
+fn push_part(encoded: &mut String, part: &str) {
+    use std::fmt::Write as _;
+    let normalized;
+    let value = if part.contains('\\') || part.contains('\n') {
+        normalized = part.replace('\\', "/").replace('\n', "\\n");
+        normalized.as_str()
+    } else {
+        part
+    };
+    write!(encoded, "{}:", value.len()).expect("write to string");
+    encoded.push_str(value);
 }
 
 fn encode_repeated_parts(parts: &[String]) -> String {
@@ -253,17 +277,13 @@ fn encode_repeated_parts(parts: &[String]) -> String {
         if !encoded.is_empty() {
             encoded.push('/');
         }
-        encoded.push_str(&length_prefixed(&normalize_key_part(part)));
+        push_part(&mut encoded, part);
     }
     encoded
 }
 
-fn normalize_key_part(part: &str) -> String {
-    part.replace('\\', "/").replace('\n', "\\n")
-}
-
-fn optional_part(part: Option<&str>) -> String {
-    part.unwrap_or("<none>").to_string()
+fn optional_part(part: Option<&str>) -> &str {
+    part.unwrap_or("<none>")
 }
 
 fn optional_span_part(span: Option<&Span>) -> String {
@@ -364,6 +384,20 @@ mod symbol_graph_stable_ids {
             "render".to_string(),
             Some(span(10, 16)),
         )
+    }
+
+    #[test]
+    fn nested_keys_preserve_normalized_byte_lengths() {
+        let parts = [("name", "é\\a\nb"), ("file", "")];
+        assert_eq!(
+            super::encode_tagged_parts("key", parts),
+            "3:key|name=7:é/a\\nb|file=0:"
+        );
+        let owner = super::encode_repeated_parts(&["x\ny".into(), "α".into()]);
+        assert_eq!(
+            super::encode_tagged_parts("key", [("owner", &owner)]),
+            "3:key|owner=11:4:x/ny/2:α"
+        );
     }
 
     #[test]

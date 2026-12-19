@@ -56,6 +56,72 @@ until the recorder runs it without network. The lockfile is written with
 `python3 tests/js-analysis-bench/bench.py lock-test-modules --only <package>`
 when the manifest changes.
 
+## Vite + React + TypeScript apps
+
+```sh
+python3 tests/js-analysis-bench/bench.py apps
+python3 tests/js-analysis-bench/bench.py apps --polint target/release/polint
+python3 tests/js-analysis-bench/bench.py apps --polint target/release/polint --private "$APP_ONE" "$APP_TWO"
+```
+
+The first command verifies the public source archives in `apps.toml`, then
+compares the no-types `CallGraph` against the merge-base with `origin/main`
+(or `--base REF`). It uses the same scorer, tier tables and alternating cost
+runs as the package comparison below. Results go under
+`target/js-app-compare/out/` or `--out DIR`. The inputs are MIT-licensed
+applications pinned by Git commit, SHA-256 and SHA-512. The tune set contains
+`pomodoro-timer`, `attribution-intelligence-studio` and `TreeForge`.
+`esp-partition-toolbox` is held out. The authorship guard also covers its
+recording.
+
+The second command uses the specified release CLI and an SDK rule pack on
+each public app. Compare its JSON on the two CLI builds. The `package_exports`
+count covers named import edges. The broader `external` count also includes
+modeled targets such as client methods and global fetch. Divide `symbols` by
+`edges` for the share of edges targeting a symbol. Unresolved rows are
+absent from `CallGraph::edges()`, so a zero share does not imply that
+all call sites are closed. The `exact_sites / calls` ratio is approximate
+because `Functions` counts calls inside functions and the graph can contain
+module-level and synthetic sites. The census includes cold and warm time
+after a rule-host build on a stub, plus counts of complete flow answers and
+`NoProgram` answers. Use `--graph-only` for cost runs without flow queries.
+
+The third command accepts local checkout directories. It runs only the SDK
+census, stages source copies in temporary directories, and prints one JSON
+object of totals. It never fetches app dependencies, runs third-party tests,
+records calls or writes a report on this path. Keep checkout paths and data
+out of the repository.
+
+### Refreshing public observations
+
+```sh
+python3 tests/js-analysis-bench/bench.py apps --record
+```
+
+This separate Docker command installs modules from each upstream
+`package-lock.json` with `npm ci --ignore-scripts`. The pinned image runs the
+app's own Vitest/jsdom tests under `src/` and `tests/` twice without network.
+Only `src/**/*.ts` and `src/**/*.tsx` are analysed and instrumented, excluding
+test files, test directories and `src/setupTests.ts`. Build scripts and
+dependency bodies are outside that set. Vite compiles a temporary copy with
+the recorder's function-entry probes. The recorder uses the worker's Vite
+source maps and undoes probe insertions to report original UTF-8 byte spans.
+It unions observations across isolated forks and refuses failures, missing
+workers and differences between the two runs. Comparison checks each
+recording's source digest against its app pin.
+
+The recall denominator contains calls and callbacks observed **between app
+functions**. Precision is a lower bound at executed sites. An external
+package body is never instrumented. A handler that runs later with no app
+caller on its stack contributes an entered function only. The census counts
+external targets separately. The pinned app recordings contain no JSX call
+sites. Their scores cannot establish the accuracy of framework scheduling
+or package-export labels. The external-rule tests check those models and
+their tiers. TSX constructs exercise event registration with
+an explicit, synchronous click driver so that the JSX site stays on the
+stack. They use the pinned TypeScript transpiler and source maps in the same
+sandbox. The constructs make no claim about browser timing.
+
 ## Reporting a correctness change
 
 `make js-bench-compare` is the standard way to report what a change to the
@@ -64,6 +130,7 @@ the pull request body, unedited.
 
 ```sh
 make js-bench-compare                          # against the merge-base of HEAD and origin/main
+make js-bench-compare JS_BENCH_ARGS="--dump-timeout 2400"  # allow longer library dumps, including Zod
 make js-bench-compare BASE=<revision>          # against another revision
 POLINT_TS_TYPESCRIPT=<typescript package dir> make js-bench-compare   # adds the typed table
 make js-bench-compare JS_BENCH_ARGS="--only zod,axios --runs 1"       # a quick look; not the report

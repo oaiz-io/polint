@@ -125,7 +125,9 @@ impl Icfg {
         }
 
         for refined in refined_calls.iter().filter(|edge| {
-            edge.status == CallTargetStatus::Resolved && edge.target_function.is_some()
+            edge.status == CallTargetStatus::Resolved
+                && edge.target_function.is_some()
+                && !edge.has_remapped_arguments()
         }) {
             graph
                 .calls
@@ -585,6 +587,15 @@ mod tests {
             }]),
             "the shadowed node keeps a plain intraprocedural edge"
         );
+    }
+
+    #[test]
+    fn scheduled_callbacks_are_not_interprocedural_calls_at_registration() {
+        let mut edge = refined_edge(1);
+        edge.evidence
+            .push("platform:callback:react#useEffect".into());
+        let graph = Icfg::from_facts(&[], &[], &[], &[call_site(1)], &[edge]);
+        assert!(!graph.has_resolved_call(CallSiteId(1)));
     }
 
     #[test]

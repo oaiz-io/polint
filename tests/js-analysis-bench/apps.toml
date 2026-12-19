@@ -1,0 +1,26 @@
+# Public MIT-licensed Vite + React + TypeScript apps. Tune only on entries
+# that are outside the held-out set.
+[[app]]
+repo = "Jack-Li-Npu/pomodoro-timer"
+version = "612038c1f2fdb60740ab74812079a957b015df2f"
+integrity = "sha512-1khs0MpSVKQ2o4+H6ZhOl1qQMIFwVOWjhURjO2A3moeIecS7rsBCf+lWETNtZVX2KbvAk/xJLJVbPnECeW80JQ=="
+sha256 = "6a8772f3fc4b38aa66f2c475804907f46fd63e55a51fce93d4f7e178fe3da3bb"
+
+[[app]]
+repo = "mizcausevic-dev/attribution-intelligence-studio"
+version = "f9eb5416e63e50f03c54c9e201f1b47a9c71ae54"
+integrity = "sha512-s0UI9IgRQVSlmu4tlyZlesfPiqvLLMYgVy+LQvNPV8J8ZlHDTnybXl6U5zFHqqTYe9I/f+ZiuAv6cqwvpBzOkw=="
+sha256 = "ccfe56d2eb363347d79a2c0db1649268c06f93430e20e217a7b4f92d6f81e8f5"
+
+[[app]]
+repo = "MohamedBakrr/TreeForge"
+version = "96010900c8c11d4c56defc1664dee32b7f2b6485"
+integrity = "sha512-MfQPITIcWgXcnf7tlkJbA/xLAYrBFj+i9ZyVquOfY7v3EpLYjIADXmtpTOjwnXmbMSIewQmOtNPVOGukpOV8vw=="
+sha256 = "dd94c8255c3a9ec0286bd94d500a66a39df31ee17cb8db3a37975d97e11c6298"
+
+[[app]]
+repo = "inowio/esp-partition-toolbox"
+version = "faf5fba2a1e4d01473884c8441a48da0f8715e2b"
+integrity = "sha512-Q+lkNpic2sPcaU1zK9xRc1svuHmx7EB1XXkJqMC2wq0oo090c4nDMkiOYsq4AR/AVrb2Fzc+1SqVtRfRoj+0rA=="
+sha256 = "2722d906b3b43b38d126841352752657397642b2ed1a2eba80d9b1dfba11efa7"
+held_out = true

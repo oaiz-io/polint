@@ -233,19 +233,25 @@ pub(crate) fn derive_requested_symbols_with_cache_stats(
     );
     let interner = db.stable_key_interner();
     let mut cache_stats = CacheStats::default();
-    let read = store
-        .read_json_validated::<SymbolGraphLayerPayload, _>(&layer_key, |payload, manifest| {
-            validate_symbol_graph_layer_payload(&interner, payload, manifest)
-        });
+    let mut validated = None;
+    let read = store.read_payload_bytes_validated(&layer_key, |bytes, manifest| {
+        let Ok(mut payload) = crate::bin_codec::from_slice::<SymbolGraphLayerPayload>(bytes) else {
+            return false;
+        };
+        let Some(semantic) = validate_symbol_graph_layer_payload(&interner, &mut payload, manifest)
+        else {
+            return false;
+        };
+        validated = Some((payload, semantic));
+        true
+    });
 
     match read.status {
         LayerCacheReadStatus::Hit => {
             cache_stats.record_hit();
             cache_stats.record_verified_reuse();
-            let payload = read
-                .value
-                .expect("layer cache hit should include symbol graph payload");
-            restore_symbol_graph_layer_payload(db, &payload);
+            let (mut payload, semantic) = validated.expect("cache hit validated the symbol graph");
+            restore_symbol_graph_layer_payload(db, &mut payload, semantic);
             SymbolGraphDerivation {
                 diagnostics: payload.diagnostics,
                 capability_support: payload.capability_support,
@@ -696,23 +702,21 @@ fn symbol_graph_layer_payload(
     }
 }
 
-fn restore_symbol_graph_layer_payload(db: &mut AnalysisDb, payload: &SymbolGraphLayerPayload) {
+fn restore_symbol_graph_layer_payload(
+    db: &mut AnalysisDb,
+    payload: &mut SymbolGraphLayerPayload,
+    semantic: SemanticIndexOutput,
+) {
     let interner = db.stable_key_interner();
-    let mut symbols = payload
-        .symbols
-        .clone()
+    let mut symbols = std::mem::take(&mut payload.symbols)
         .into_iter()
         .map(|fact| fact.into_fact(&interner))
         .collect::<Vec<_>>();
-    let mut definitions = payload
-        .definitions
-        .clone()
+    let mut definitions = std::mem::take(&mut payload.definitions)
         .into_iter()
         .map(|fact| fact.into_fact(&interner))
         .collect::<Vec<_>>();
-    let mut references = payload
-        .references
-        .clone()
+    let mut references = std::mem::take(&mut payload.references)
         .into_iter()
         .map(|fact| fact.into_fact(&interner))
         .collect::<Vec<_>>();
@@ -720,7 +724,6 @@ fn restore_symbol_graph_layer_payload(db: &mut AnalysisDb, payload: &SymbolGraph
     sort_definition_facts(&interner, &mut definitions);
     sort_reference_facts(&interner, &mut references);
     db.replace_symbol_graph_facts(symbols, definitions, references);
-    let semantic = payload.semantic_index.clone().into_output(&interner);
     db.replace_semantic_index_facts(
         semantic.scopes,
         semantic.semantic_imports,
@@ -735,14 +738,19 @@ fn restore_symbol_graph_layer_payload(db: &mut AnalysisDb, payload: &SymbolGraph
 
 fn validate_symbol_graph_layer_payload(
     interner: &crate::core::StableKeyInterner,
-    payload: &SymbolGraphLayerPayload,
+    payload: &mut SymbolGraphLayerPayload,
     manifest: &LayerCacheManifest,
-) -> bool {
-    let semantic = payload.semantic_index.clone().into_output(interner);
-    payload.schema == SYMBOL_GRAPH_LAYER_SCHEMA
-        && semantic_payload_rows_are_valid(interner, &semantic)
-        && manifest.output_digest
-            == symbol_graph_output_digest_for_payload(payload, Some(&manifest.key))
+) -> Option<SemanticIndexOutput> {
+    // The store verifies the digest against the raw bytes before this
+    // callback. Reuse it and keep the validated rows for restoration.
+    if payload.schema != SYMBOL_GRAPH_LAYER_SCHEMA
+        || manifest.output_digest
+            != symbol_graph_output_digest(&manifest.key, &manifest.payload_digest)
+    {
+        return None;
+    }
+    let semantic = std::mem::take(&mut payload.semantic_index).into_output(interner);
+    semantic_payload_rows_are_valid(interner, &semantic).then_some(semantic)
 }
 
 fn semantic_index_payload(db: &AnalysisDb) -> SemanticIndexOutput {
@@ -2399,7 +2407,9 @@ export function answer() {
             },
         );
 
-        restore_symbol_graph_layer_payload(&mut db, &payload);
+        let mut payload = payload;
+        let semantic = std::mem::take(&mut payload.semantic_index).into_output(&interner);
+        restore_symbol_graph_layer_payload(&mut db, &mut payload, semantic);
 
         assert_eq!(db.scopes().len(), 1);
         assert_eq!(db.exports().len(), 1);
@@ -2434,30 +2444,39 @@ export function answer() {
             },
         );
         let valid_manifest = cache_manifest_for(&valid_payload);
-        assert!(validate_symbol_graph_layer_payload(
-            &interner,
-            &valid_payload,
-            &valid_manifest
-        ));
+        assert!(
+            validate_symbol_graph_layer_payload(
+                &interner,
+                &mut valid_payload.clone(),
+                &valid_manifest
+            )
+            .is_some()
+        );
 
         let mut empty_key_payload = valid_payload.clone();
         empty_key_payload.semantic_index.scopes[0]
             .stable_key_text
             .clear();
-        assert!(!validate_symbol_graph_layer_payload(
-            &interner,
-            &empty_key_payload,
-            &cache_manifest_for(&empty_key_payload)
-        ));
+        assert!(
+            validate_symbol_graph_layer_payload(
+                &interner,
+                &mut empty_key_payload.clone(),
+                &cache_manifest_for(&empty_key_payload)
+            )
+            .is_none()
+        );
 
         let mut absolute_path_payload = valid_payload.clone();
         absolute_path_payload.semantic_index.stable_exports[0].module_key =
             Some("/tmp/repo/src/app.ts".to_string());
-        assert!(!validate_symbol_graph_layer_payload(
-            &interner,
-            &absolute_path_payload,
-            &cache_manifest_for(&absolute_path_payload)
-        ));
+        assert!(
+            validate_symbol_graph_layer_payload(
+                &interner,
+                &mut absolute_path_payload.clone(),
+                &cache_manifest_for(&absolute_path_payload)
+            )
+            .is_none()
+        );
 
         let mut conflict_payload = valid_payload;
         let mut conflicting_row = conflict_payload.semantic_index.stable_exports[0].clone();
@@ -2468,11 +2487,14 @@ export function answer() {
             .semantic_index
             .stable_exports
             .push(conflicting_row);
-        assert!(!validate_symbol_graph_layer_payload(
-            &interner,
-            &conflict_payload,
-            &cache_manifest_for(&conflict_payload)
-        ));
+        assert!(
+            validate_symbol_graph_layer_payload(
+                &interner,
+                &mut conflict_payload.clone(),
+                &cache_manifest_for(&conflict_payload)
+            )
+            .is_none()
+        );
     }
 }
 

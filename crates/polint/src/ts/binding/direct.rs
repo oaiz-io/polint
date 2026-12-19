@@ -65,38 +65,49 @@ pub fn resolve_direct_bindings_with_modules(
     scope: &TsScopeOutput,
     module_input: &TsDirectBindingModuleInput<'_>,
 ) -> TsDirectBindingOutput {
-    crate::ts::with_frontend_stable_keys(interner, || {
-        let index = DirectBindingIndex::new(inventory, scope, module_input);
-        let mut rows = Vec::new();
+    ModuleBindingIndex::new(module_input).resolve(interner, inventory, scope)
+}
 
-        for callsite in &inventory.callsites {
-            let callsite_scope = index.scope_key_for_callsite(callsite);
-            if let Some(reason) = intrinsic_unresolved_reason_for_callsite(callsite) {
-                rows.push(unresolved_row(callsite, reason));
-                continue;
+impl ModuleBindingIndex<'_> {
+    pub(in crate::ts) fn resolve(
+        &self,
+        interner: &StableKeyInterner,
+        inventory: &TsInventoryOutput,
+        scope: &TsScopeOutput,
+    ) -> TsDirectBindingOutput {
+        crate::ts::with_frontend_stable_keys(interner, || {
+            let index = DirectBindingIndex::new(inventory, scope, self);
+            let mut rows = Vec::new();
+
+            for callsite in &inventory.callsites {
+                let callsite_scope = index.scope_key_for_callsite(callsite);
+                if let Some(reason) = intrinsic_unresolved_reason_for_callsite(callsite) {
+                    rows.push(unresolved_row(callsite, reason));
+                    continue;
+                }
+
+                let Some(display_name) = callsite.display_name.as_deref() else {
+                    rows.push(unresolved_row(
+                        callsite,
+                        TsDirectBindingReason::LocalBindingMissing,
+                    ));
+                    continue;
+                };
+                let lookup = CalleeLookup::new(display_name);
+                let Some(visible) = index.visible_binding_for_lookup(callsite_scope, lookup) else {
+                    rows.push(unresolved_row(
+                        callsite,
+                        TsDirectBindingReason::LocalBindingMissing,
+                    ));
+                    continue;
+                };
+
+                rows.push(index.row_for_visible_binding(callsite, visible.binding, lookup));
             }
 
-            let Some(display_name) = callsite.display_name.as_deref() else {
-                rows.push(unresolved_row(
-                    callsite,
-                    TsDirectBindingReason::LocalBindingMissing,
-                ));
-                continue;
-            };
-            let lookup = CalleeLookup::new(display_name);
-            let Some(visible) = index.visible_binding_for_lookup(callsite_scope, lookup) else {
-                rows.push(unresolved_row(
-                    callsite,
-                    TsDirectBindingReason::LocalBindingMissing,
-                ));
-                continue;
-            };
-
-            rows.push(index.row_for_visible_binding(callsite, visible.binding, lookup));
-        }
-
-        TsDirectBindingOutput { bindings: rows }.normalized(interner)
-    })
+            TsDirectBindingOutput { bindings: rows }.normalized(interner)
+        })
+    }
 }
 
 struct DirectBindingIndex<'a> {
@@ -108,14 +119,14 @@ struct DirectBindingIndex<'a> {
     scope_parent_by_key: BTreeMap<StableKeyId, Option<StableKeyId>>,
     scopes_by_file: BTreeMap<FileId, Vec<&'a TsScopeFact>>,
     module_scope_by_file: BTreeMap<FileId, StableKeyId>,
-    module_index: ModuleBindingIndex<'a>,
+    module_index: &'a ModuleBindingIndex<'a>,
 }
 
 impl<'a> DirectBindingIndex<'a> {
     fn new(
         inventory: &'a TsInventoryOutput,
         scope: &'a TsScopeOutput,
-        module_input: &'a TsDirectBindingModuleInput<'a>,
+        module_index: &'a ModuleBindingIndex<'a>,
     ) -> Self {
         let mut function_by_name: BTreeMap<&str, Vec<&TsInventoryFunctionFact>> = BTreeMap::new();
         for function in &inventory.functions {
@@ -196,7 +207,7 @@ impl<'a> DirectBindingIndex<'a> {
                 .collect(),
             scopes_by_file,
             module_scope_by_file,
-            module_index: ModuleBindingIndex::new(module_input),
+            module_index,
         }
     }
 
@@ -488,14 +499,14 @@ fn choose_visible_binding<'a>(
     }
 }
 
-struct ModuleBindingIndex<'a> {
-    resolved_by_file_source: BTreeMap<(FileId, String), &'a ResolvedImportFact>,
+pub(in crate::ts) struct ModuleBindingIndex<'a> {
+    resolved_by_file_source: BTreeMap<(FileId, &'a str), &'a ResolvedImportFact>,
     module_kind_by_id: BTreeMap<ModuleNodeId, ModuleNodeKind>,
     module_file_by_node: BTreeMap<ModuleNodeId, &'a TsDirectBindingModuleFile<'a>>,
 }
 
 impl<'a> ModuleBindingIndex<'a> {
-    fn new(input: &'a TsDirectBindingModuleInput<'a>) -> Self {
+    pub(in crate::ts) fn new(input: &'a TsDirectBindingModuleInput<'a>) -> Self {
         let import_path_by_id = input
             .imports
             .iter()
@@ -506,7 +517,7 @@ impl<'a> ModuleBindingIndex<'a> {
             .iter()
             .filter_map(|resolved| {
                 let (file, path) = import_path_by_id.get(&resolved.import)?;
-                Some(((*file, (*path).to_string()), resolved))
+                Some(((*file, *path), resolved))
             })
             .collect();
 
@@ -528,7 +539,7 @@ impl<'a> ModuleBindingIndex<'a> {
     fn resolved_import(&self, binding: &TsBindingFact) -> Option<&'a ResolvedImportFact> {
         let module_source = binding.module_source.as_ref()?;
         self.resolved_by_file_source
-            .get(&(binding.file, module_source.clone()))
+            .get(&(binding.file, module_source.as_str()))
             .copied()
     }
 
@@ -658,7 +669,7 @@ impl<'a> ModuleBindingIndex<'a> {
         let source = binding.module_source.as_ref()?;
         let reexport = self
             .resolved_by_file_source
-            .get(&(binding.file, source.clone()))?;
+            .get(&(binding.file, source.as_str()))?;
         if reexport.status != ResolutionStatus::Resolved {
             return None;
         }

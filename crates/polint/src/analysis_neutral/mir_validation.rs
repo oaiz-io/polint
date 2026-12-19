@@ -277,7 +277,7 @@ fn validate_place_root(
     stable_key: &str,
 ) {
     match root {
-        PlaceRoot::Local { function, name } => {
+        PlaceRoot::Local { function, name } | PlaceRoot::ScopedLocal { function, name, .. } => {
             check_ref(
                 diagnostics,
                 &ids.functions,

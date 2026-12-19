@@ -227,7 +227,7 @@ fn type_shape_for_place(place: &PlaceFact, ty: Option<&TypeShape>) -> TypeShape 
                     .unwrap_or_default()
             ),
         },
-        PlaceRoot::Local { name, .. } => TypeShape::Unknown {
+        PlaceRoot::Local { name, .. } | PlaceRoot::ScopedLocal { name, .. } => TypeShape::Unknown {
             reason: format!("go local:{name}"),
         },
         PlaceRoot::Global { name, .. } => TypeShape::Nominal {

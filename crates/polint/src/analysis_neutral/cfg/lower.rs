@@ -11,7 +11,7 @@ use crate::analysis_neutral::ids::{
     MirBodyId, MirOpId, MirStatementId, MirTerminatorId, UnsupportedId,
 };
 use crate::analysis_neutral::mir_body::{
-    MirBlock, MirBlockId, MirStatement, MirStatus, MirTerminator, MirTerminatorKind,
+    JumpKind, MirBlock, MirBlockId, MirStatement, MirStatus, MirTerminator, MirTerminatorKind,
 };
 use crate::analysis_neutral::mir_op::{
     ConservativeAction, MirOperation, MirOperationKind, UnsupportedDomain, UnsupportedPrecision,
@@ -162,9 +162,18 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
         body: &crate::analysis_neutral::mir_body::MirBody,
     ) {
         let has_exceptional_control = self.inputs.terminators_for_body(body.id).any(|terminator| {
+            if body.language.is_ts_family()
+                && matches!(terminator.kind, MirTerminatorKind::Call { .. })
+            {
+                return true;
+            }
             matches!(
                 terminator.kind,
                 MirTerminatorKind::Throw { .. }
+                    | MirTerminatorKind::Jump {
+                        kind: JumpKind::ImplicitThrow,
+                        ..
+                    }
                     | MirTerminatorKind::Call {
                         unwind: Some(_),
                         ..
@@ -172,14 +181,19 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             )
         }) || self
             .unsupported_for_body(body.id)
-            .any(|row| matches!(row.construct.as_str(), "try" | "parser recovery" | "ERROR"));
+            .any(|row| matches!(row.construct.as_str(), "parser recovery" | "ERROR"));
         self.builder
             .start_function(interner, body, has_exceptional_control);
-        self.lower_body(interner, body.id);
+        self.lower_body(interner, body.id, body.language);
         self.builder.finish_function();
     }
 
-    fn lower_body(&mut self, interner: &crate::internal_core::StableKeyInterner, body: MirBodyId) {
+    fn lower_body(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        body: MirBodyId,
+        language: Language,
+    ) {
         let mut blocks = self
             .inputs
             .blocks_by_body
@@ -194,7 +208,12 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             .terminators_for_body(body)
             .filter_map(|terminator| match terminator.kind {
                 MirTerminatorKind::Throw { unwind, .. } => Some((unwind, CfgEdgeKind::Throw)),
-                MirTerminatorKind::Call {
+                MirTerminatorKind::Jump {
+                    kind: JumpKind::ImplicitThrow,
+                    target: unwind,
+                    ..
+                }
+                | MirTerminatorKind::Call {
                     unwind: Some(unwind),
                     ..
                 } => Some((unwind, CfgEdgeKind::ImplicitThrow)),
@@ -219,9 +238,12 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                 .copied()
                 .expect("MIR block terminator must exist");
             let kind = match terminator.kind {
-                MirTerminatorKind::Branch { .. } | MirTerminatorKind::Switch { .. } => {
-                    BasicBlockKind::Branch
-                }
+                MirTerminatorKind::Branch { .. }
+                | MirTerminatorKind::Switch { .. }
+                | MirTerminatorKind::Jump {
+                    fallthrough: Some(_),
+                    ..
+                } => BasicBlockKind::Branch,
                 MirTerminatorKind::Unreachable if !unwind_targets.contains_key(&block.id) => {
                     BasicBlockKind::Unreachable
                 }
@@ -274,6 +296,14 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
             }
             if block.statements.is_empty() {
                 let node_kind = match terminator.kind {
+                    MirTerminatorKind::Jump { kind, .. } => match kind {
+                        JumpKind::Break => CfgNodeKind::Break,
+                        JumpKind::Continue => CfgNodeKind::Continue,
+                        JumpKind::Finally => CfgNodeKind::FinallyEnter,
+                        JumpKind::Cleanup => CfgNodeKind::FinallyExit,
+                        JumpKind::OptionalChain | JumpKind::DeferredOrder => CfgNodeKind::Condition,
+                        JumpKind::ImplicitThrow => CfgNodeKind::Synthetic,
+                    },
                     MirTerminatorKind::Throw { .. } => CfgNodeKind::Throw,
                     MirTerminatorKind::Suspend {
                         kind: crate::analysis_neutral::mir_body::SuspendKind::Await,
@@ -354,6 +384,37 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                 .copied()
                 .expect("MIR block terminator must exist");
             match &terminator.kind {
+                MirTerminatorKind::Jump {
+                    kind,
+                    target,
+                    fallthrough,
+                } => {
+                    let edge = match kind {
+                        JumpKind::ImplicitThrow => CfgEdgeKind::ImplicitThrow,
+                        JumpKind::Break => CfgEdgeKind::Break,
+                        JumpKind::Continue => CfgEdgeKind::Continue,
+                        JumpKind::Finally => CfgEdgeKind::Finally,
+                        JumpKind::Cleanup => CfgEdgeKind::Cleanup,
+                        JumpKind::OptionalChain => CfgEdgeKind::OptionalChain,
+                        JumpKind::DeferredOrder => CfgEdgeKind::DeferredOrder,
+                    };
+                    if let Some(next) = fallthrough {
+                        self.builder
+                            .add_possible_edge(interner, from, cfg_blocks[target], edge);
+                        self.builder.add_possible_edge(
+                            interner,
+                            from,
+                            cfg_blocks[next],
+                            if edge == CfgEdgeKind::DeferredOrder {
+                                CfgEdgeKind::SourceOrder
+                            } else {
+                                CfgEdgeKind::Normal
+                            },
+                        );
+                    } else {
+                        self.add_mir_edge(interner, from, *target, &cfg_blocks, edge);
+                    }
+                }
                 MirTerminatorKind::Goto { target } => {
                     self.add_mir_edge(interner, from, *target, &cfg_blocks, CfgEdgeKind::Normal);
                 }
@@ -410,6 +471,17 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                             from,
                             *unwind,
                             &cfg_blocks,
+                            CfgEdgeKind::ImplicitThrow,
+                        );
+                    } else if language.is_ts_family()
+                        && let Some(exit) = self.builder.exceptional_exit_block()
+                    {
+                        // An uncaught exception skips later calls, even when
+                        // this function has no local exception handler.
+                        self.builder.add_possible_edge(
+                            interner,
+                            from,
+                            exit,
                             CfgEdgeKind::ImplicitThrow,
                         );
                     }
@@ -514,47 +586,13 @@ impl<'a, 'db, H: AnalysisHost + ?Sized> CfgLowering<'a, 'db, H> {
                 to_exceptional_exit: false,
                 stop_lowering: false,
             },
-            Some("break") => UnsupportedShape {
-                node_kind: CfgNodeKind::Break,
-                boundary_edges: vec![CfgEdgeKind::Break],
-                to_exceptional_exit: false,
-                stop_lowering: false,
-            },
-            Some("continue") => UnsupportedShape {
-                node_kind: CfgNodeKind::Continue,
-                boundary_edges: vec![CfgEdgeKind::Continue],
-                to_exceptional_exit: false,
-                stop_lowering: false,
-            },
-            Some("optional chaining") => UnsupportedShape {
-                node_kind: CfgNodeKind::Condition,
-                boundary_edges: vec![CfgEdgeKind::OptionalChain],
-                to_exceptional_exit: false,
-                stop_lowering: false,
-            },
-            Some("try") => UnsupportedShape {
-                node_kind: CfgNodeKind::FinallyEnter,
-                boundary_edges: vec![CfgEdgeKind::Finally, CfgEdgeKind::Cleanup],
-                to_exceptional_exit: false,
-                stop_lowering: false,
-            },
-            Some("switch") => UnsupportedShape {
-                node_kind: CfgNodeKind::Condition,
-                boundary_edges: vec![CfgEdgeKind::SwitchCase, CfgEdgeKind::DefaultCase],
-                to_exceptional_exit: false,
-                stop_lowering: false,
-            },
             Some("parser recovery") => UnsupportedShape {
                 node_kind: CfgNodeKind::Unsupported,
                 boundary_edges: vec![CfgEdgeKind::Unknown],
                 to_exceptional_exit: false,
                 stop_lowering: true,
             },
-            Some("dynamic import")
-            | Some("eval")
-            | Some("Proxy")
-            | Some("getter")
-            | Some("setter") => UnsupportedShape {
+            Some("eval") | Some("Proxy") | Some("getter") | Some("setter") => UnsupportedShape {
                 node_kind: CfgNodeKind::Unsupported,
                 boundary_edges: vec![CfgEdgeKind::Unknown],
                 to_exceptional_exit: false,

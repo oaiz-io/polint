@@ -4,6 +4,8 @@
 
 #[cfg(feature = "lang-typescript")]
 mod adapter;
+#[cfg(feature = "lang-typescript")]
+mod assignment;
 #[cfg(not(feature = "lang-typescript"))]
 mod unavailable;
 #[cfg(not(feature = "lang-typescript"))]
@@ -15,6 +17,8 @@ mod frontend;
 mod hash;
 pub mod ids;
 pub mod inventory;
+#[cfg(feature = "lang-typescript")]
+mod jsx;
 mod local_db;
 #[cfg(feature = "lang-typescript")]
 mod mir;
@@ -125,6 +129,125 @@ pub use adapter::{
 pub(crate) use adapter::{analyze, analyze_with_cache};
 #[cfg(feature = "lang-typescript")]
 pub(crate) use adapter::{class_method_function_span, object_method_function_span};
+
+/// Enum member expressions run in declaration order, including in an
+/// exported enum. Ambient declarations have no runtime initialization.
+#[cfg(feature = "lang-typescript")]
+fn runtime_enum_members<'a, 'ast>(
+    statement: &'a oxc_ast::ast::Statement<'ast>,
+) -> Option<impl Iterator<Item = &'a oxc_ast::ast::TSEnumMember<'ast>>> {
+    use oxc_ast::ast::{Declaration, Statement};
+
+    let declaration = match statement {
+        Statement::TSEnumDeclaration(declaration) => declaration,
+        Statement::ExportNamedDeclaration(export) => match &export.declaration {
+            Some(Declaration::TSEnumDeclaration(declaration)) => declaration,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(
+        declaration
+            .body
+            .members
+            .iter()
+            .filter(move |_| !declaration.declare),
+    )
+}
+
+/// Legacy TypeScript evaluates parameter decorators when defining the class,
+/// including decorators on rest parameters. Defaults run at invocation.
+#[cfg(feature = "lang-typescript")]
+fn parameter_decorators<'a, 'ast>(
+    params: &'a oxc_ast::ast::FormalParameters<'ast>,
+) -> impl Iterator<Item = &'a oxc_ast::ast::Decorator<'ast>> {
+    params
+        .items
+        .iter()
+        .flat_map(|param| &param.decorators)
+        .chain(params.rest.iter().flat_map(|rest| &rest.decorators))
+}
+
+#[cfg(feature = "lang-typescript")]
+fn erased_class_member(member: &oxc_ast::ast::ClassElement<'_>) -> bool {
+    member.is_abstract()
+        || member.is_ts_empty_body_function()
+        || matches!(member, oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.declare)
+}
+
+/// Keep the frontend and MIR walks aligned for closures evaluated while
+/// defining a class. Member bodies and field initializers have their own walk.
+#[cfg(feature = "lang-typescript")]
+fn visit_class_definition_expressions<'a, 'ast>(
+    class: &'a oxc_ast::ast::Class<'ast>,
+    mut visit: impl FnMut(&'a oxc_ast::ast::Expression<'ast>),
+) {
+    for decorator in &class.decorators {
+        visit(&decorator.expression);
+    }
+    if let Some(parent) = &class.super_class {
+        visit(parent);
+    }
+    for member in &class.body.body {
+        visit_member_definition_expressions(member, &mut visit);
+    }
+}
+
+/// Legacy emit can retain decorators and the key used to apply them
+/// even if the corresponding member has no runtime definition.
+#[cfg(feature = "lang-typescript")]
+fn visit_member_definition_expressions<'a, 'ast>(
+    member: &'a oxc_ast::ast::ClassElement<'ast>,
+    mut visit: impl FnMut(&'a oxc_ast::ast::Expression<'ast>),
+) {
+    use oxc_ast::ast::ClassElement;
+    if erased_class_member(member) && !member.has_decorator() {
+        return;
+    }
+    let (key, computed, decorators) = match member {
+        ClassElement::MethodDefinition(m) => (&m.key, m.computed, &m.decorators),
+        ClassElement::PropertyDefinition(p) => (&p.key, p.computed, &p.decorators),
+        ClassElement::AccessorProperty(p) => (&p.key, p.computed, &p.decorators),
+        _ => return,
+    };
+    for d in decorators {
+        visit(&d.expression);
+    }
+    if computed && let Some(expr) = key.as_expression() {
+        visit(expr);
+    }
+    if let ClassElement::MethodDefinition(method) = member {
+        for d in parameter_decorators(&method.value.params) {
+            visit(&d.expression);
+        }
+    }
+}
+
+#[cfg(feature = "lang-typescript")]
+fn in_parameter_decorator(function: &oxc_ast::ast::Function<'_>, span: oxc_span::Span) -> bool {
+    function.params.span.contains_inclusive(span)
+        && parameter_decorators(&function.params).any(|d| d.span.contains_inclusive(span))
+}
+
+/// Parameter decorators run outside the decorated method. Skip its bindings
+/// when the syntax scope resolves a decorator reference to a method local.
+#[cfg(feature = "lang-typescript")]
+fn reference_symbol(
+    scoping: &oxc_semantic::Scoping,
+    nodes: &oxc_semantic::AstNodes<'_>,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+) -> Option<oxc_semantic::SymbolId> {
+    let mut symbol = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+    loop {
+        let scope = scoping.symbol_scope_id(symbol);
+        if !matches!(nodes.kind(scoping.get_node_id(scope)), oxc_ast::AstKind::Function(f)
+            if in_parameter_decorator(f, id.span))
+        {
+            return Some(symbol);
+        }
+        symbol = scoping.find_binding(scoping.scope_parent_id(scope)?, id.name)?;
+    }
+}
 
 pub use frontend::{FAMILY_TYPESCRIPT_JAVASCRIPT, TS_FRONTEND_PROFILE, TsJsFrontend};
 pub use syntax_store::{TS_SYNTAX_STORE_FAMILY, TsSyntaxStore};

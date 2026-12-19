@@ -11,11 +11,11 @@ use crate::core::{AnalysisDb, FileId, FunctionId, Span, SymbolId};
 /// Call-graph fact view. Requesting this view maps to the `call_graph`
 /// capability.
 ///
-/// Every edge is one callee one call site may reach, with the strongest claim
-/// the engine makes for it: the direct calls the language frontends resolve,
-/// and the edges the refinement stages add on top (value-flow analysis of the
-/// function values that reach a call, function summaries, the declared types of
-/// receivers and package models). For Go, the typed frontend resolves static
+/// Each edge names a callee a site may reach. Direct calls and scheduled
+/// callbacks keep separate edges even if they name the same callee. Each
+/// keeps the strongest claim from the language frontend, value-flow analysis,
+/// function summaries, receiver types and package models.
+/// For Go, the typed frontend resolves static
 /// calls exactly and narrows dynamic calls (interface methods, function values)
 /// by variable-type analysis, falling back to the class hierarchy; a call whose
 /// candidates the hierarchy cannot list names its abstract callee instead.
@@ -42,10 +42,13 @@ pub enum CallGraphCallee<'a> {
     Function(FunctionId),
     /// A symbol the call resolves to when no function fact backs it.
     Symbol(SymbolId),
-    /// A callee outside the scanned sources, by label: a dependency's function
-    /// or method (`go:func:fmt.Println`), a builtin (`go:builtin:panic`), or the
-    /// abstract callee a type-hierarchy edge names (`go:interface-method:...`,
-    /// `go:func-value:...`).
+    /// A callee outside the scanned sources, by label. TS/JS bare imports
+    /// use `package#export` (for example `react#useEffect`). Models also name
+    /// platform functions and client methods such as `platform#fetch` and
+    /// `@oaiz/sdk#client.from`. These edges are conservative.
+    /// Go labels include dependency functions (`go:func:fmt.Println`), builtins
+    /// (`go:builtin:panic`) and abstract callees from type hierarchy edges
+    /// (`go:interface-method:...`, `go:func-value:...`).
     External(&'a str),
 }
 

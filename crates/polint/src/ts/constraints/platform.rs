@@ -11,7 +11,41 @@ pub(crate) use crate::analysis_neutral::adaptation::platform::{SOURCE, digest};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Platform {
     schema_version: u32,
+    #[serde(default)]
+    pub(super) array_prototype: BTreeSet<String>,
     pub(crate) methods: Vec<Method>,
+    pub(crate) app: Option<App>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct App {
+    pub(crate) globals: Vec<String>,
+    pub(crate) jsx_event_prefix: String,
+    pub(crate) jsx_component: String,
+    pub(crate) jsx_event: String,
+    pub(crate) jsx_factory: String,
+    pub(crate) jsx_runtime: Vec<String>,
+    pub(crate) factories: Vec<Factory>,
+    pub(crate) callbacks: Vec<Callback>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Factory {
+    pub(crate) name: String,
+    pub(crate) result: String,
+    pub(crate) methods: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Callback {
+    pub(crate) names: Vec<String>,
+    pub(crate) paths: Vec<String>,
+    pub(crate) descend: Option<String>,
+    #[serde(default)]
+    pub(crate) identity: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,11 +60,14 @@ pub(crate) struct Method {
     pub(crate) stores: Vec<Store>,
     pub(crate) allocate: Option<String>,
     pub(crate) operation: Option<Operation>,
+    pub(crate) elements_from: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Invocation {
+    #[serde(default)]
+    pub(crate) scheduled: bool,
     pub(crate) param: usize,
     #[serde(default)]
     pub(crate) args: Vec<String>,
@@ -55,16 +92,29 @@ pub(crate) enum Operation {
     Reduce,
     Assign,
     DefineProperty,
+    OwnDescriptor,
+    OwnDescriptors,
+    GetProperty,
+    SetProperty,
+    SetPrototype,
     DefineProperties,
     Create,
     EventRegister,
     EventEmit,
     Executor,
     ArrayFrom,
+    ArrayCopy,
+    ArrayMutation,
     Concat,
+    Stringify,
     Values,
     Entries,
+    FromEntries,
+    IteratorEntries,
+    IteratorValues,
+    IteratorValuesOrEntries,
     Collection,
+    PromiseRace,
     PromiseAll,
     PromiseAllSettled,
     Flatten,
@@ -109,6 +159,33 @@ fn parse(source: &str) -> Result<Platform, String> {
     if model.schema_version != 1 || model.methods.is_empty() || model.methods.len() > 256 {
         return Err("unsupported platform schema or method count".into());
     }
+    if let Some(app) = &model.app {
+        let mut selectors = BTreeSet::new();
+        if app.jsx_event_prefix.is_empty()
+            || app.jsx_component == app.jsx_event
+            || app.jsx_factory == app.jsx_component
+            || app.jsx_factory == app.jsx_event
+            || !app.jsx_factory.contains('#')
+            || app.jsx_runtime.iter().any(|name| !name.contains('#'))
+            || !app.jsx_component.contains('#')
+            || !app.jsx_event.contains('#')
+            || app.globals.iter().any(String::is_empty)
+            || app.factories.iter().any(|f| {
+                !f.name.contains('#')
+                    || !f.result.contains('#')
+                    || f.methods.iter().any(String::is_empty)
+            })
+            || app.callbacks.iter().any(|c| {
+                c.names.is_empty()
+                    || c.paths.is_empty()
+                    || c.names
+                        .iter()
+                        .any(|n| !n.contains('#') || !selectors.insert(n))
+            })
+        {
+            return Err("invalid app model".into());
+        }
+    }
     let mut names = BTreeSet::new();
     for method in &model.methods {
         if method.names.is_empty() || method.calls.len() > 8 {
@@ -117,6 +194,7 @@ fn parse(source: &str) -> Result<Platform, String> {
         for name in &method.names {
             if !(name.starts_with("global:")
                 || name.starts_with("member:")
+                || name == "symbol:iterator"
                 || name.starts_with("new:"))
                 || !names.insert(name)
             {

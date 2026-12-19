@@ -745,6 +745,61 @@ fn a_callee_read_from_an_array_of_known_functions_has_its_elements_as_candidates
     );
 }
 
+#[test]
+fn computed_calls_keep_known_handlers_after_reordering_or_a_join() {
+    let joined = r#"
+const source = { group: {} };
+for (const [, group] of Object.entries(source)) {
+  for (const [key] of Object.entries(group)) group[key] = source[key];
+}
+function low() {} function high() {}
+function choose(custom, name) {
+  const group = source[name];
+  if (custom) return [group.handler];
+  return [low, high];
+}
+const handlers = choose(Math.random() > 0.5, 'group');
+export function pick(key) { return handlers[key](); }
+"#;
+    let reordered = r#"
+function low() {} function high() {}
+const handlers = [low, high];
+const key = { toString() { handlers.reverse(); return "0"; } };
+handlers[key]();
+"#;
+    for source in [joined, reordered] {
+        assert_eq!(
+            served(source, "handlers[key]()"),
+            candidates(&["low", "high"])
+        );
+    }
+}
+
+#[test]
+fn unrelated_properties_and_iterator_overrides_keep_computed_index_candidates() {
+    for update in [
+        "Object.defineProperties(handlers,{tag:{value:true}})",
+        "const d={tag:{value:true}};Object.defineProperties(handlers,d)",
+        "const d=()=>({tag:{value:true}});Object.defineProperties(handlers,d())",
+        "handlers[Symbol.toStringTag]='handlers'",
+        "handlers[Symbol('tag')]=true",
+        "Object.defineProperty(handlers,Symbol(),{value:1})",
+        "Object.setPrototypeOf(handlers,Array.prototype)",
+        "handlers[Symbol.iterator]=function*(){yield high}",
+    ] {
+        let source = format!(
+            "function low(){{}} function high(){{}}
+             const handlers=[low,high]; {update};
+             export function pick(key){{return handlers[key]()}}"
+        );
+        assert_eq!(
+            served(&source, "handlers[key]()"),
+            candidates(&["low", "high"]),
+            "{update}"
+        );
+    }
+}
+
 const ARRAY_WITH_AN_UNKNOWN_ELEMENT: &str = r#"
 function low(value) { return value - 1; }
 function register(extra) {
@@ -754,17 +809,14 @@ function register(extra) {
 module.exports = { register };
 "#;
 
-/// An array that also holds a value from outside may hold anything: the read
-/// names no candidate, and the site stays open.
-// Node: `register((v) => v * 2)(1, 5)` returns 10.
+/// The first element is a known candidate. An outside caller can supply
+/// another function for the second element, so the call stays open.
 #[test]
-fn an_array_holding_an_unknown_element_names_no_candidate() {
-    let answer = served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)");
-    assert!(
-        answer.exact.is_empty() && answer.conservative.is_empty(),
-        "{answer:?}"
+fn an_array_holding_an_unknown_element_keeps_known_candidates() {
+    assert_eq!(
+        served(ARRAY_WITH_AN_UNKNOWN_ELEMENT, "handlers[level](value)"),
+        candidates(&["low"])
     );
-    assert!(answer.open);
 }
 
 const ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY: &str = r#"
@@ -781,17 +833,16 @@ install(1, high);
 module.exports = { pick, install };
 "#;
 
-/// An array the package writes under an index the analysis cannot fold may
-/// hold anything: the read names no candidate.
-// Node: `install(2, (v) => 0)` makes `pick(2, 5)` return 0.
+/// A computed write can leave the original element intact. An exported
+/// installer can also supply more functions, so the call stays open.
+// Node: pick(0, 5) returns 4, pick(1, 5) returns 6 and an external
+// install(2, () => 0) makes pick(2, 5) return 0.
 #[test]
-fn an_array_written_under_an_unfolded_index_names_no_candidate() {
-    let answer = served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)");
-    assert!(
-        answer.exact.is_empty() && answer.conservative.is_empty(),
-        "{answer:?}"
+fn a_computed_array_write_keeps_original_and_installed_candidates() {
+    assert_eq!(
+        served(ARRAY_WRITTEN_UNDER_A_COMPUTED_KEY, "handlers[level](value)"),
+        candidates(&["low", "high"])
     );
-    assert!(answer.open);
 }
 
 const INTEROP_DEFAULTS: &str = r#"
@@ -1424,4 +1475,144 @@ fn a_call_reaching_copies_of_a_function_gives_one_edge() {
         named(&answer.exact),
         named(&answer.conservative)
     );
+}
+
+#[test]
+fn awaited_literal_import_exposes_the_namespace_as_a_candidate() {
+    let files = [
+        (
+            "main.mjs",
+            "const plugin = await import('./plugin.mjs'); plugin.activate();",
+        ),
+        ("plugin.mjs", "export function activate() {}"),
+    ];
+    for capabilities in [BASE, REFINED] {
+        assert_eq!(
+            served_in(&files, "plugin.activate()", capabilities),
+            candidates(&["activate"])
+        );
+    }
+    let unknown = served_in(
+        &[(
+            "main.mjs",
+            "const plugin = await import(path); plugin.activate();",
+        )],
+        "plugin.activate()",
+        REFINED,
+    );
+    assert!(unknown.exact.is_empty() && unknown.open);
+}
+
+#[test]
+fn object_spread_forwards_fields_without_promoting_overridden_values() {
+    let source = "
+        function before() {}
+        function after() {}
+        const original = { run: before };
+        const clone = { ...original };
+        const updated = { ...original, run: after };
+        clone.run();
+        updated.run();
+    ";
+    let clone = served(source, "clone.run()");
+    assert!(
+        clone.conservative.contains("before") && clone.open,
+        "{clone:?}"
+    );
+    let updated = served(source, "updated.run()");
+    assert!(updated.exact.is_empty(), "{updated:?}");
+    assert!(updated.conservative.contains("after"), "{updated:?}");
+}
+
+#[test]
+fn a_function_spanning_the_whole_file_keeps_its_calls() {
+    let result = served(
+        "function walk(list) { if (list) walk(list.next); }",
+        "walk(list.next)",
+    );
+    assert_eq!(result.exact, BTreeSet::from(["walk".to_owned()]));
+}
+
+#[test]
+fn class_expression_evaluates_heritage_and_computed_keys_once() {
+    let source = "
+        class Parent {}
+        function base() { return Parent; }
+        function key() { return 'run'; }
+        const Child = class extends base() { [key()]() {} };
+        new Child();
+    ";
+    for (site, name) in [("base()", "base"), ("key()", "key")] {
+        assert_eq!(
+            served(source, site).exact,
+            BTreeSet::from([name.to_owned()])
+        );
+    }
+}
+
+#[test]
+fn control_transfers_preserve_targets_in_both_call_graph_plans() {
+    let source = "
+        function red() {}
+        function blue() {}
+        function first() {}
+        function next() {}
+        function report(error) {}
+        function close() {}
+        function value() { return 1; }
+        function receive(x) {}
+        function run(obj, flag) {
+            for (const invoke of [red, blue]) { invoke(); }
+            switch (flag) { case 1: first(); case 2: next(); break; }
+            try { throw 3; } catch (error) { report(error); } finally { close(); }
+            obj?.receive?.(value());
+        }
+        run({ receive }, 1);
+    ";
+    for (site, names) in [
+        ("invoke()", &["red", "blue"][..]),
+        ("first()", &["first"]),
+        ("next()", &["next"]),
+        ("report(error)", &["report"]),
+        ("close()", &["close"]),
+        ("value()", &["value"]),
+        ("obj?.receive?.(value())", &["receive"]),
+    ] {
+        let answer = served(source, site);
+        assert_sound(&answer, names, site);
+        for name in names {
+            assert!(
+                answer.exact.contains(*name) || answer.conservative.contains(*name),
+                "missing {name} at {site}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jsx_spread_and_inline_handlers_are_conservative_at_the_opening_tag() {
+    let source = "
+        function save() {}
+        function App() {
+            const props = { onClick: save };
+            return <><button {...props} /><button onClick={() => save()} /></>;
+        }
+    ";
+    for plan in [BASE, REFINED] {
+        let files = [("main.tsx", source)];
+        let spread = served_in(&files, "<button {...props} />", plan);
+        assert!(spread.exact.is_empty());
+        assert_eq!(spread.conservative, BTreeSet::from(["save".to_owned()]));
+        let inline = served_in(&files, "<button onClick={() => save()} />", plan);
+        assert!(inline.exact.is_empty());
+        assert_eq!(inline.conservative.len(), 1);
+        assert!(
+            inline
+                .conservative
+                .first()
+                .unwrap()
+                .starts_with("<polint:anonymous:")
+        );
+        assert!(served_in(&files, "save()", plan).exact.contains("save"));
+    }
 }

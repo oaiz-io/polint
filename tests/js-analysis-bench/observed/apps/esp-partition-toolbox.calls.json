@@ -1,0 +1,2218 @@
+{
+  "source_sha256": "2722d906b3b43b38d126841352752657397642b2ed1a2eba80d9b1dfba11efa7",
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "passed_tests": 365,
+  "instrumented_files": [
+    "src/api/updater.ts",
+    "src/components/AboutModal.tsx",
+    "src/components/AppNavbar.tsx",
+    "src/components/CloseProjectModal.tsx",
+    "src/components/CommentsCard.tsx",
+    "src/components/DeletePartitionModal.tsx",
+    "src/components/EditableContextMenu.tsx",
+    "src/components/ErrorCard.tsx",
+    "src/components/HelpModal.tsx",
+    "src/components/KpiCards.tsx",
+    "src/components/PartitionInformationCard.tsx",
+    "src/components/PartitionPreviewCard.tsx",
+    "src/components/PartitionTableCard.tsx",
+    "src/components/ProjectActionsCard.tsx",
+    "src/components/TargetOutputCard.tsx",
+    "src/components/ToastStack.tsx",
+    "src/components/UpdateDialog.tsx",
+    "src/components/VisualMapCard.tsx",
+    "src/constants/flashOptions.ts",
+    "src/constants/mcuOptions.ts",
+    "src/constants/partitionOptions.ts",
+    "src/constants/platformOptions.ts",
+    "src/hooks/usePartitionProject.ts",
+    "src/utils/configPreview.ts",
+    "src/utils/partition.ts"
+  ],
+  "instrumented_functions": 220,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "src/api/updater.ts@1346..1925",
+      "name": "installAndRelaunch"
+    },
+    {
+      "function": "src/api/updater.ts@1542..1900",
+      "name": ""
+    },
+    {
+      "function": "src/api/updater.ts@796..1256",
+      "name": "checkForUpdate"
+    },
+    {
+      "function": "src/components/AboutModal.tsx@1228..1639",
+      "name": "ExternalLink"
+    },
+    {
+      "function": "src/components/AboutModal.tsx@1656..9194",
+      "name": "AboutModal"
+    },
+    {
+      "function": "src/components/AboutModal.tsx@1912..1984",
+      "name": ""
+    },
+    {
+      "function": "src/components/AboutModal.tsx@2036..2603",
+      "name": "handleCheck"
+    },
+    {
+      "function": "src/components/AboutModal.tsx@3081..3115",
+      "name": ""
+    },
+    {
+      "function": "src/components/AboutModal.tsx@5301..5380",
+      "name": ""
+    },
+    {
+      "function": "src/components/AppNavbar.tsx@244..2324",
+      "name": "AppNavbar"
+    },
+    {
+      "function": "src/components/CloseProjectModal.tsx@125..1601",
+      "name": "CloseProjectModal"
+    },
+    {
+      "function": "src/components/CloseProjectModal.tsx@561..595",
+      "name": ""
+    },
+    {
+      "function": "src/components/CommentsCard.tsx@118..1093",
+      "name": "CommentsCard"
+    },
+    {
+      "function": "src/components/CommentsCard.tsx@728..782",
+      "name": ""
+    },
+    {
+      "function": "src/components/DeletePartitionModal.tsx@198..1587",
+      "name": "DeletePartitionModal"
+    },
+    {
+      "function": "src/components/DeletePartitionModal.tsx@649..683",
+      "name": ""
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@1144..1618",
+      "name": "getRange"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@1620..2437",
+      "name": "applyNativeValue"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@2592..2798",
+      "name": "readClipboard"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@2800..3024",
+      "name": "writeClipboard"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3284..8164",
+      "name": "EditableContextMenu"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3522..3572",
+      "name": ""
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3592..4661",
+      "name": ""
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3604..3834",
+      "name": "onContextMenu"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3840..3984",
+      "name": "onDocPointerDown"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@3990..4069",
+      "name": "onKey"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@4350..4656",
+      "name": ""
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@4933..5075",
+      "name": "doCopy"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@5079..5352",
+      "name": "doCut"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@5356..5679",
+      "name": "doPaste"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@5683..5856",
+      "name": "doDelete"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@5860..6142",
+      "name": "doSelectAll"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@618..920",
+      "name": "isEditableTarget"
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@7577..8144",
+      "name": ""
+    },
+    {
+      "function": "src/components/EditableContextMenu.tsx@7978..8049",
+      "name": ""
+    },
+    {
+      "function": "src/components/ErrorCard.tsx@1817..2573",
+      "name": ""
+    },
+    {
+      "function": "src/components/ErrorCard.tsx@212..2625",
+      "name": "ErrorCard"
+    },
+    {
+      "function": "src/components/ErrorCard.tsx@300..332",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@10360..11974",
+      "name": "PartitionTypesTab"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@11976..16033",
+      "name": "EncryptionTab"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@16035..16400",
+      "name": "KeyConceptsTab"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@16126..16380",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@16417..19252",
+      "name": "HelpModal"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@16630..16692",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@17223..17257",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@18203..18818",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@18388..18414",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@6711..6944",
+      "name": "Code"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@6946..7103",
+      "name": "SubHeading"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@7105..7755",
+      "name": "ReferenceList"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@7224..7736",
+      "name": ""
+    },
+    {
+      "function": "src/components/HelpModal.tsx@7757..9532",
+      "name": "PlatformsTab"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@9534..10358",
+      "name": "GettingStartedTab"
+    },
+    {
+      "function": "src/components/HelpModal.tsx@9635..9889",
+      "name": ""
+    },
+    {
+      "function": "src/components/KpiCards.tsx@246..3180",
+      "name": "KpiCards"
+    },
+    {
+      "function": "src/components/KpiCards.tsx@356..439",
+      "name": "pct"
+    },
+    {
+      "function": "src/components/PartitionInformationCard.tsx@192..1540",
+      "name": "PartitionInformationCard"
+    },
+    {
+      "function": "src/components/PartitionInformationCard.tsx@877..896",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionPreviewCard.tsx@327..1609",
+      "name": "PartitionPreviewCard"
+    },
+    {
+      "function": "src/components/PartitionPreviewCard.tsx@930..949",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@10349..10496",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@12572..12722",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@13885..14024",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@15231..15635",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@16431..16571",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@16659..16745",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@1670..2159",
+      "name": "sliderPositionToBytes"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@17431..17495",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@18131..18187",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@19021..19075",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@19964..19990",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@20643..28123",
+      "name": "PartitionTableCard"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@21313..21904",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@2161..2667",
+      "name": "bytesToSliderPosition"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@22823..22884",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@25770..25825",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@27712..28050",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@3097..3244",
+      "name": "maxValueForUnit"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@3393..3544",
+      "name": "committedBytesForSize"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@3546..3639",
+      "name": "normalizeSelectValue"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@3832..4011",
+      "name": "isCustomTypeValue"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@4095..4366",
+      "name": "parseHexByte"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@4368..4521",
+      "name": "isValidCustomType"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@4523..4676",
+      "name": "isValidCustomSubtype"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@4749..4951",
+      "name": "isValidOffset"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@5185..20303",
+      "name": "PartitionRow"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@6501..6577",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@664..875",
+      "name": "isValidPartitionOffset"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@6844..7191",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@7224..7634",
+      "name": "handleSliderChange"
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@7874..7941",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@7961..8035",
+      "name": ""
+    },
+    {
+      "function": "src/components/PartitionTableCard.tsx@9522..10148",
+      "name": ""
+    },
+    {
+      "function": "src/components/ProjectActionsCard.tsx@413..3456",
+      "name": "ProjectActionsCard"
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@1742..1800",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@1861..1918",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@2224..2265",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@2380..2444",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@2737..2792",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@2849..2897",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@3777..3830",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@4869..4926",
+      "name": ""
+    },
+    {
+      "function": "src/components/TargetOutputCard.tsx@753..5439",
+      "name": "TargetOutputCard"
+    },
+    {
+      "function": "src/components/ToastStack.tsx@1406..1431",
+      "name": ""
+    },
+    {
+      "function": "src/components/ToastStack.tsx@707..1677",
+      "name": "ToastStack"
+    },
+    {
+      "function": "src/components/ToastStack.tsx@964..1654",
+      "name": ""
+    },
+    {
+      "function": "src/components/UpdateDialog.tsx@1100..1530",
+      "name": "handleInstall"
+    },
+    {
+      "function": "src/components/UpdateDialog.tsx@501..709",
+      "name": "formatBytes"
+    },
+    {
+      "function": "src/components/UpdateDialog.tsx@726..5743",
+      "name": "UpdateDialog"
+    },
+    {
+      "function": "src/components/UpdateDialog.tsx@992..1096",
+      "name": "requestClose"
+    },
+    {
+      "function": "src/components/VisualMapCard.tsx@2116..3698",
+      "name": ""
+    },
+    {
+      "function": "src/components/VisualMapCard.tsx@421..5748",
+      "name": "VisualMapCard"
+    },
+    {
+      "function": "src/components/VisualMapCard.tsx@4834..5261",
+      "name": ""
+    },
+    {
+      "function": "src/constants/mcuOptions.ts@471..572",
+      "name": "mcuLabel"
+    },
+    {
+      "function": "src/constants/mcuOptions.ts@537..555",
+      "name": ""
+    },
+    {
+      "function": "src/constants/mcuOptions.ts@671..999",
+      "name": "withDetectedMcu"
+    },
+    {
+      "function": "src/constants/mcuOptions.ts@868..894",
+      "name": ""
+    },
+    {
+      "function": "src/constants/partitionOptions.ts@498..587",
+      "name": "normalizeValue"
+    },
+    {
+      "function": "src/constants/partitionOptions.ts@598..774",
+      "name": "getSubtypeOptionsForType"
+    },
+    {
+      "function": "src/constants/partitionOptions.ts@70..98",
+      "name": ""
+    },
+    {
+      "function": "src/constants/partitionOptions.ts@785..924",
+      "name": "getDefaultSubtypeForType"
+    },
+    {
+      "function": "src/constants/partitionOptions.ts@935..1289",
+      "name": "withCurrentOption"
+    },
+    {
+      "function": "src/constants/platformOptions.ts@299..412",
+      "name": "platformLabel"
+    },
+    {
+      "function": "src/constants/platformOptions.ts@377..395",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@11227..12594",
+      "name": "loadProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@12998..13666",
+      "name": "changePlatform"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@13672..14257",
+      "name": "doCloseProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@14263..14431",
+      "name": "closeProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@14437..14503",
+      "name": "confirmCloseProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@14509..14590",
+      "name": "cancelCloseProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@14596..15398",
+      "name": "resetToSnapshot"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@15404..17234",
+      "name": "saveProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@15544..15584",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@1664..1778",
+      "name": "cloneRows"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17240..17439",
+      "name": "updateRow"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17329..17425",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17369..17424",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17445..17542",
+      "name": "addRow"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17484..17535",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@1752..1773",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17548..17766",
+      "name": "confirmDeleteRow"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17651..17727",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@17687..17726",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@3481..18706",
+      "name": "usePartitionProject"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@5007..5064",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@5169..5211",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@5295..6456",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@6609..6683",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@6871..6942",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@6998..7347",
+      "name": "pushToast"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7157..7205",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7353..7472",
+      "name": "dismissToast"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7410..7465",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7438..7464",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7478..7800",
+      "name": "setSyncSdkconfig"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@7958..8450",
+      "name": "copyToClipboard"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@8456..8598",
+      "name": "copyPartitionInfo"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@8604..8743",
+      "name": "copyPartitionCsv"
+    },
+    {
+      "function": "src/hooks/usePartitionProject.ts@8749..11221",
+      "name": "hydrateProjectState"
+    },
+    {
+      "function": "src/utils/configPreview.ts@1188..1615",
+      "name": "arduinoBlock"
+    },
+    {
+      "function": "src/utils/configPreview.ts@141..232",
+      "name": "safeFilename"
+    },
+    {
+      "function": "src/utils/configPreview.ts@1624..1921",
+      "name": "buildConfigPreview"
+    },
+    {
+      "function": "src/utils/configPreview.ts@234..943",
+      "name": "espIdfBlock"
+    },
+    {
+      "function": "src/utils/configPreview.ts@945..1186",
+      "name": "platformIoBlock"
+    },
+    {
+      "function": "src/utils/partition.ts@1007..1225",
+      "name": "createRowId"
+    },
+    {
+      "function": "src/utils/partition.ts@10275..11182",
+      "name": "resolvePartitionStartOffset"
+    },
+    {
+      "function": "src/utils/partition.ts@11193..16057",
+      "name": "calculateLayout"
+    },
+    {
+      "function": "src/utils/partition.ts@1229..1344",
+      "name": "alignUp"
+    },
+    {
+      "function": "src/utils/partition.ts@1348..1964",
+      "name": "parseNumericValue"
+    },
+    {
+      "function": "src/utils/partition.ts@15465..15498",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@16061..19547",
+      "name": "validatePartitionRules"
+    },
+    {
+      "function": "src/utils/partition.ts@19377..19395",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@1968..2125",
+      "name": "normalizeTypeValue"
+    },
+    {
+      "function": "src/utils/partition.ts@19887..20698",
+      "name": "maxSizeBytesForRow"
+    },
+    {
+      "function": "src/utils/partition.ts@20709..20858",
+      "name": "serializePartitionCsv"
+    },
+    {
+      "function": "src/utils/partition.ts@20869..21768",
+      "name": "serializePartitionCsvForFlash"
+    },
+    {
+      "function": "src/utils/partition.ts@21671..21691",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@21779..22023",
+      "name": "createEmptyRow"
+    },
+    {
+      "function": "src/utils/partition.ts@2200..2415",
+      "name": "composeFlags"
+    },
+    {
+      "function": "src/utils/partition.ts@2426..2885",
+      "name": "normalizeSizeInput"
+    },
+    {
+      "function": "src/utils/partition.ts@2896..2992",
+      "name": "parseSizeToBytes"
+    },
+    {
+      "function": "src/utils/partition.ts@3556..4426",
+      "name": "inferFlashSizeMb"
+    },
+    {
+      "function": "src/utils/partition.ts@3698..3832",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@4232..4296",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@4379..4413",
+      "name": ""
+    },
+    {
+      "function": "src/utils/partition.ts@4437..4534",
+      "name": "formatHex"
+    },
+    {
+      "function": "src/utils/partition.ts@4545..4789",
+      "name": "formatBytes"
+    },
+    {
+      "function": "src/utils/partition.ts@4800..5118",
+      "name": "formatSizeToPartitionUnit"
+    },
+    {
+      "function": "src/utils/partition.ts@5249..5641",
+      "name": "decomposeSize"
+    },
+    {
+      "function": "src/utils/partition.ts@549..709",
+      "name": "normalizeCommentLabel"
+    },
+    {
+      "function": "src/utils/partition.ts@5818..6522",
+      "name": "parseSizeString"
+    },
+    {
+      "function": "src/utils/partition.ts@6533..6706",
+      "name": "composeSizeString"
+    },
+    {
+      "function": "src/utils/partition.ts@6806..7064",
+      "name": "convertSizeUnit"
+    },
+    {
+      "function": "src/utils/partition.ts@7075..8266",
+      "name": "defaultRowsForFlashSize"
+    },
+    {
+      "function": "src/utils/partition.ts@713..863",
+      "name": "isDefaultTableHeaderComment"
+    },
+    {
+      "function": "src/utils/partition.ts@8277..10271",
+      "name": "parsePartitionCsv"
+    },
+    {
+      "function": "src/utils/partition.ts@867..1003",
+      "name": "isGeneratedFlashComment"
+    },
+    {
+      "function": "src/utils/partition.ts@8973..8994",
+      "name": ""
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@3655..3681",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@618..920",
+      "callee_name": "isEditableTarget"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@3970..3977",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@4055..4062",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@4744..4760",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@1144..1618",
+      "callee_name": "getRange"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5005..5051",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@2800..3024",
+      "callee_name": "writeClipboard"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5063..5070",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5161..5207",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@2800..3024",
+      "callee_name": "writeClipboard"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5233..5320",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@1620..2437",
+      "callee_name": "applyNativeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5340..5347",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5460..5475",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@2592..2798",
+      "callee_name": "readClipboard"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5604..5655",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@1620..2437",
+      "callee_name": "applyNativeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5667..5674",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5745..5832",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@1620..2437",
+      "callee_name": "applyNativeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@5844..5851",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@6130..6137",
+      "syntax": "identifier",
+      "callee": "src/components/EditableContextMenu.tsx@3522..3572",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@8023..8036",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@4933..5075",
+      "callee_name": "doCopy"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@8023..8036",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@5079..5352",
+      "callee_name": "doCut"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@8023..8036",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@5356..5679",
+      "callee_name": "doPaste"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@8023..8036",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@5683..5856",
+      "callee_name": "doDelete"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/EditableContextMenu.tsx@8023..8036",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@5860..6142",
+      "callee_name": "doSelectAll"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@1119..1142",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@1568..1590",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@2187..2204",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@2490..2516",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@468..482",
+      "syntax": "identifier",
+      "callee": "src/components/KpiCards.tsx@356..439",
+      "callee_name": "pct"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/KpiCards.tsx@506..515",
+      "syntax": "identifier",
+      "callee": "src/components/KpiCards.tsx@356..439",
+      "callee_name": "pct"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@10022..10056",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@785..924",
+      "callee_name": "getDefaultSubtypeForType"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@11100..11133",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@4523..4676",
+      "callee_name": "isValidCustomSubtype"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@13021..13042",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@13567..13598",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@4749..4951",
+      "callee_name": "isValidOffset"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@13983..14004",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@14891..14912",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@15581..15617",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@6533..6706",
+      "callee_name": "composeSizeString"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@16707..16742",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4800..5118",
+      "callee_name": "formatSizeToPartitionUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@17442..17495",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@7224..7634",
+      "callee_name": "handleSliderChange"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@17752..17787",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4800..5118",
+      "callee_name": "formatSizeToPartitionUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@17941..17965",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@23113..23152",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@664..875",
+      "callee_name": "isValidPartitionOffset"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@27839..27882",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@19887..20698",
+      "callee_name": "maxSizeBytesForRow"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@3905..3931",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3546..3639",
+      "callee_name": "normalizeSelectValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@4438..4457",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@4095..4366",
+      "callee_name": "parseHexByte"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@4596..4615",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@4095..4366",
+      "callee_name": "parseHexByte"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@5327..5357",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3546..3639",
+      "callee_name": "normalizeSelectValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@5397..5430",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3546..3639",
+      "callee_name": "normalizeSelectValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@5455..5482",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3832..4011",
+      "callee_name": "isCustomTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@5508..5548",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@598..774",
+      "callee_name": "getSubtypeOptionsForType"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@5951..5976",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@5818..6522",
+      "callee_name": "parseSizeString"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@6004..6039",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3097..3244",
+      "callee_name": "maxValueForUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@6511..6577",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@2161..2667",
+      "callee_name": "bytesToSliderPosition"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@7143..7185",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@2161..2667",
+      "callee_name": "bytesToSliderPosition"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@7324..7365",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@1670..2159",
+      "callee_name": "sliderPositionToBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@7394..7431",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@6806..7064",
+      "callee_name": "convertSizeUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@7492..7530",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3393..3544",
+      "callee_name": "committedBytesForSize"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@7592..7626",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@6533..6706",
+      "callee_name": "composeSizeString"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@8682..8709",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@4368..4521",
+      "callee_name": "isValidCustomType"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@9780..9808",
+      "syntax": "identifier",
+      "callee": "src/components/PartitionTableCard.tsx@3546..3639",
+      "callee_name": "normalizeSelectValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/PartitionTableCard.tsx@9851..9885",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@598..774",
+      "callee_name": "getSubtypeOptionsForType"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/ProjectActionsCard.tsx@2835..2858",
+      "syntax": "identifier",
+      "callee": "src/constants/platformOptions.ts@299..412",
+      "callee_name": "platformLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TargetOutputCard.tsx@1108..1128",
+      "syntax": "identifier",
+      "callee": "src/constants/mcuOptions.ts@671..999",
+      "callee_name": "withDetectedMcu"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TargetOutputCard.tsx@2420..2434",
+      "syntax": "identifier",
+      "callee": "src/constants/mcuOptions.ts@471..572",
+      "callee_name": "mcuLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/UpdateDialog.tsx@4203..4232",
+      "syntax": "identifier",
+      "callee": "src/components/UpdateDialog.tsx@501..709",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@1791..1817",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@2990..3011",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@3035..3061",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@3067..3091",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@3949..3971",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@4743..4769",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/VisualMapCard.tsx@5632..5654",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4545..4789",
+      "callee_name": "formatBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/constants/mcuOptions.ts@973..993",
+      "syntax": "identifier",
+      "callee": "src/constants/mcuOptions.ts@471..572",
+      "callee_name": "mcuLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/constants/partitionOptions.ts@1058..1086",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@498..587",
+      "callee_name": "normalizeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/constants/partitionOptions.ts@693..713",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@498..587",
+      "callee_name": "normalizeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/constants/partitionOptions.ts@862..892",
+      "syntax": "identifier",
+      "callee": "src/constants/partitionOptions.ts@598..774",
+      "callee_name": "getSubtypeOptionsForType"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@10231..10384",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@10461..10480",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@1664..1778",
+      "callee_name": "cloneRows"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@11073..11136",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@11793..11816",
+      "syntax": "identifier",
+      "callee": "src/constants/platformOptions.ts@299..412",
+      "callee_name": "platformLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@12358..12387",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@8749..11221",
+      "callee_name": "hydrateProjectState"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@13389..13418",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@8749..11221",
+      "callee_name": "hydrateProjectState"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@13450..13611",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@13493..13512",
+      "syntax": "identifier",
+      "callee": "src/constants/platformOptions.ts@299..412",
+      "callee_name": "platformLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@13536..13559",
+      "syntax": "identifier",
+      "callee": "src/constants/platformOptions.ts@299..412",
+      "callee_name": "platformLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@13728..13765",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@7075..8266",
+      "callee_name": "defaultRowsForFlashSize"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@14409..14425",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@13672..14257",
+      "callee_name": "doCloseProject"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@14481..14497",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@13672..14257",
+      "callee_name": "doCloseProject"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@14729..14766",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@7075..8266",
+      "callee_name": "defaultRowsForFlashSize"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@15011..15035",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@1664..1778",
+      "callee_name": "cloneRows"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@15810..15875",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@20869..21768",
+      "callee_name": "serializePartitionCsvForFlash"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@16513..16561",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@8277..10271",
+      "callee_name": "parsePartitionCsv"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@16650..16670",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@1664..1778",
+      "callee_name": "cloneRows"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@16947..17009",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@17518..17534",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@21779..22023",
+      "callee_name": "createEmptyRow"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@4259..4296",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@7075..8266",
+      "callee_name": "defaultRowsForFlashSize"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@5013..5064",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@11193..16057",
+      "callee_name": "calculateLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@6615..6683",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@1624..1921",
+      "callee_name": "buildConfigPreview"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@6877..6942",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@20869..21768",
+      "callee_name": "serializePartitionCsvForFlash"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@7568..7794",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@8092..8128",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@6998..7347",
+      "callee_name": "pushToast"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@8519..8592",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@7958..8450",
+      "callee_name": "copyToClipboard"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@8666..8737",
+      "syntax": "identifier",
+      "callee": "src/hooks/usePartitionProject.ts@7958..8450",
+      "callee_name": "copyToClipboard"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@9123..9192",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@3556..4426",
+      "callee_name": "inferFlashSizeMb"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/usePartitionProject.ts@9301..9367",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@8277..10271",
+      "callee_name": "parsePartitionCsv"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@1039..1070",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@141..232",
+      "callee_name": "safeFilename"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@1279..1310",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@141..232",
+      "callee_name": "safeFilename"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@1769..1792",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@945..1186",
+      "callee_name": "platformIoBlock"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@1827..1847",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@1188..1615",
+      "callee_name": "arduinoBlock"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@1895..1914",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@234..943",
+      "callee_name": "espIdfBlock"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/configPreview.ts@341..372",
+      "syntax": "identifier",
+      "callee": "src/utils/configPreview.ts@141..232",
+      "callee_name": "safeFilename"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@10204..10248",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@7075..8266",
+      "callee_name": "defaultRowsForFlashSize"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@10629..10663",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1348..1964",
+      "callee_name": "parseNumericValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@11122..11178",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@11371..11415",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@10275..11182",
+      "callee_name": "resolvePartitionStartOffset"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@11940..11962",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1348..1964",
+      "callee_name": "parseNumericValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@12904..12940",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13195..13236",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1348..1964",
+      "callee_name": "parseNumericValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13331..13357",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13487..13504",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13563..13580",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13794..13811",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@13910..13936",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2896..2992",
+      "callee_name": "parseSizeToBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14167..14203",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14223..14261",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14278..14306",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2426..2885",
+      "callee_name": "normalizeSizeInput"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14386..14427",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2200..2415",
+      "callee_name": "composeFlags"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14496..14528",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14683..14731",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14962..14976",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@14982..15026",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@15134..15170",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@15188..15226",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@15241..15269",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2426..2885",
+      "callee_name": "normalizeSizeInput"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@15346..15387",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2200..2415",
+      "callee_name": "composeFlags"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@15856..15898",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@16061..19547",
+      "callee_name": "validatePartitionRules"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@16593..16614",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@17640..17664",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@17701..17729",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@18474..18497",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1348..1964",
+      "callee_name": "parseNumericValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@20806..20854",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@20869..21768",
+      "callee_name": "serializePartitionCsvForFlash"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@21253..21286",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@713..863",
+      "callee_name": "isDefaultTableHeaderComment"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@21290..21319",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@867..1003",
+      "callee_name": "isGeneratedFlashComment"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@21586..21607",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@21847..21860",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1007..1225",
+      "callee_name": "createRowId"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@2964..2988",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1348..1964",
+      "callee_name": "parseNumericValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@3887..3913",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@8277..10271",
+      "callee_name": "parsePartitionCsv"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@4001..4050",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@11193..16057",
+      "callee_name": "calculateLayout"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@5098..5114",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4437..4534",
+      "callee_name": "formatHex"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7351..7392",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7415..7458",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7488..7532",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1229..1344",
+      "callee_name": "alignUp"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7580..7593",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1007..1225",
+      "callee_name": "createRowId"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7672..7706",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4800..5118",
+      "callee_name": "formatSizeToPartitionUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7808..7821",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1007..1225",
+      "callee_name": "createRowId"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@785..812",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@549..709",
+      "callee_name": "normalizeCommentLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@7905..7939",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4800..5118",
+      "callee_name": "formatSizeToPartitionUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@8041..8054",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1007..1225",
+      "callee_name": "createRowId"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@8140..8174",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@4800..5118",
+      "callee_name": "formatSizeToPartitionUnit"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@8755..8788",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@713..863",
+      "callee_name": "isDefaultTableHeaderComment"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@8792..8821",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@867..1003",
+      "callee_name": "isGeneratedFlashComment"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@9247..9274",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2426..2885",
+      "callee_name": "normalizeSizeInput"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@9286..9318",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@2896..2992",
+      "callee_name": "parseSizeToBytes"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@935..962",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@549..709",
+      "callee_name": "normalizeCommentLabel"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@9528..9541",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1007..1225",
+      "callee_name": "createRowId"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@9594..9640",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "call",
+      "site": "src/utils/partition.ts@9658..9702",
+      "syntax": "identifier",
+      "callee": "src/utils/partition.ts@1968..2125",
+      "callee_name": "normalizeTypeValue"
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/AboutModal.tsx@5288..5381",
+      "syntax": "member",
+      "callee": "src/components/AboutModal.tsx@5301..5380",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/EditableContextMenu.tsx@7567..8145",
+      "syntax": "member",
+      "callee": "src/components/EditableContextMenu.tsx@7577..8144",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/ErrorCard.tsx@1806..2574",
+      "syntax": "member",
+      "callee": "src/components/ErrorCard.tsx@1817..2573",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/ErrorCard.tsx@286..333",
+      "syntax": "member",
+      "callee": "src/components/ErrorCard.tsx@300..332",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/HelpModal.tsx@16113..16381",
+      "syntax": "member",
+      "callee": "src/components/HelpModal.tsx@16126..16380",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/HelpModal.tsx@18194..18819",
+      "syntax": "member",
+      "callee": "src/components/HelpModal.tsx@18203..18818",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/HelpModal.tsx@7214..7737",
+      "syntax": "member",
+      "callee": "src/components/HelpModal.tsx@7224..7736",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/HelpModal.tsx@9625..9890",
+      "syntax": "member",
+      "callee": "src/components/HelpModal.tsx@9635..9889",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/PartitionTableCard.tsx@10322..10497",
+      "syntax": "member",
+      "callee": "src/components/PartitionTableCard.tsx@10349..10496",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/PartitionTableCard.tsx@12554..12723",
+      "syntax": "member",
+      "callee": "src/components/PartitionTableCard.tsx@12572..12722",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/PartitionTableCard.tsx@16416..16572",
+      "syntax": "member",
+      "callee": "src/components/PartitionTableCard.tsx@16431..16571",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/PartitionTableCard.tsx@27703..28051",
+      "syntax": "member",
+      "callee": "src/components/PartitionTableCard.tsx@27712..28050",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TargetOutputCard.tsx@1840..1919",
+      "syntax": "member",
+      "callee": "src/components/TargetOutputCard.tsx@1861..1918",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TargetOutputCard.tsx@2365..2445",
+      "syntax": "member",
+      "callee": "src/components/TargetOutputCard.tsx@2380..2444",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TargetOutputCard.tsx@2832..2898",
+      "syntax": "member",
+      "callee": "src/components/TargetOutputCard.tsx@2849..2897",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TargetOutputCard.tsx@4851..4927",
+      "syntax": "member",
+      "callee": "src/components/TargetOutputCard.tsx@4869..4926",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/ToastStack.tsx@953..1655",
+      "syntax": "member",
+      "callee": "src/components/ToastStack.tsx@964..1654",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/VisualMapCard.tsx@2107..3699",
+      "syntax": "member",
+      "callee": "src/components/VisualMapCard.tsx@2116..3698",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/VisualMapCard.tsx@4825..5262",
+      "syntax": "member",
+      "callee": "src/components/VisualMapCard.tsx@4834..5261",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/constants/mcuOptions.ts@520..556",
+      "syntax": "member",
+      "callee": "src/constants/mcuOptions.ts@537..555",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/constants/mcuOptions.ts@851..895",
+      "syntax": "member",
+      "callee": "src/constants/mcuOptions.ts@868..894",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/constants/partitionOptions.ts@43..99",
+      "syntax": "member",
+      "callee": "src/constants/partitionOptions.ts@70..98",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/constants/platformOptions.ts@355..396",
+      "syntax": "member",
+      "callee": "src/constants/platformOptions.ts@377..395",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/hooks/usePartitionProject.ts@15527..15585",
+      "syntax": "member",
+      "callee": "src/hooks/usePartitionProject.ts@15544..15584",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/hooks/usePartitionProject.ts@17353..17425",
+      "syntax": "member",
+      "callee": "src/hooks/usePartitionProject.ts@17369..17424",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/hooks/usePartitionProject.ts@1743..1774",
+      "syntax": "member",
+      "callee": "src/hooks/usePartitionProject.ts@1752..1773",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/hooks/usePartitionProject.ts@17668..17727",
+      "syntax": "member",
+      "callee": "src/hooks/usePartitionProject.ts@17687..17726",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/hooks/usePartitionProject.ts@7423..7465",
+      "syntax": "member",
+      "callee": "src/hooks/usePartitionProject.ts@7438..7464",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@15447..15502",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@15465..15498",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@19362..19396",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@19377..19395",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@21515..21692",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@21671..21691",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@3670..3833",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@3698..3832",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@4207..4310",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@4232..4296",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@4357..4414",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@4379..4413",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/utils/partition.ts@8953..8995",
+      "syntax": "member",
+      "callee": "src/utils/partition.ts@8973..8994",
+      "callee_name": ""
+    }
+  ]
+}

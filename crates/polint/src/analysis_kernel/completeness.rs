@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::analysis::unknown_taxonomy::collect::scoped_to_another_capability;
 use crate::analysis::unknown_taxonomy::facts::{UnknownCategory, UnknownRow, UnknownRowInput};
 use crate::analysis_kernel::{AnalysisKernel, ProviderOutcome, ProviderOutcomeStatus};
 use crate::analysis_plan::{AnalysisPlan, PlannedRule};
@@ -167,16 +168,6 @@ fn capability_status(
     }
 
     (CapabilityCompletenessStatus::Complete, None)
-}
-
-/// Unknown rows that describe one capability's answer only: a route
-/// interpretation budget stop says nothing about the call or type facts the
-/// same provider produced.
-fn scoped_to_another_capability(row: &UnknownRow, capability: &str) -> bool {
-    const SCOPED_CAPABILITIES: &[&str] = &["routes"];
-    row.capability
-        .as_deref()
-        .is_some_and(|scoped| scoped != capability && SCOPED_CAPABILITIES.contains(&scoped))
 }
 
 /// The part of `capabilities`' analysis pipeline that did not run, as one error

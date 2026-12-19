@@ -1,6 +1,8 @@
 use crate::analysis::aliases::facts::{AliasOperand, AliasStatus};
-use crate::analysis::calls::facts::{CallCallee, CallPrecision, CallSiteFact, CallTargetStatus};
-use crate::analysis::cfg::facts::{CfgEdgeKind, CfgView};
+use crate::analysis::calls::facts::{
+    CallAlgorithm, CallCallee, CallPrecision, CallSiteFact, CallTargetStatus,
+};
+use crate::analysis::cfg::facts::{BasicBlockKind, CfgEdgeKind, CfgView};
 use crate::analysis::cfg::ids::BasicBlockId;
 use crate::analysis::data_flow::facts::{
     DataFlowConfidence, DataFlowEdgeFact, DataFlowEdgeKind, DataFlowNodeFact, DataFlowNodeKind,
@@ -12,7 +14,7 @@ use crate::analysis::ifds::{
     DataFlowPath, DataFlowPathStatus, DataFlowSearchBudget, find_taint_paths,
 };
 use crate::analysis::mir::op::{
-    AssignMode, BranchNilTest, MirOperation, MirOperationKind, MirValue,
+    AssignMode, BranchNilTest, ConservativeAction, MirOperation, MirOperationKind, MirValue,
 };
 use crate::analysis::places::{PlaceFact, PlaceProjection, PlaceRoot};
 use crate::analysis::reachability::facts::{ReachabilityRootFact, RootKind};
@@ -325,6 +327,7 @@ fn matching_call_events(
                     &site_by_id,
                     PolicyOperation::EventsMatching,
                     query_digest,
+                    policy_precision_from_call_precision(edge.precision),
                     vec![
                         ("event", "call".to_string()),
                         ("target", best_call_target_label(db, edge, &site_by_id)),
@@ -385,6 +388,7 @@ fn forbidden_reachable_calls(
     let roots = selected_reachability_roots(db, query);
     let adjacency = refined_adjacency(db, query, &site_by_id);
     let mut results = Vec::new();
+    let mut emitted = BTreeSet::new();
     let mut truncated = false;
 
     'roots: for root in roots {
@@ -393,8 +397,7 @@ fn forbidden_reachable_calls(
         let mut visited = BTreeSet::new();
         queue.push_back(SearchState {
             function: root.target_function,
-            depth: 0,
-            path: vec![root_label.clone()],
+            path: Vec::new(),
         });
         visited.insert(root.target_function);
 
@@ -403,47 +406,65 @@ fn forbidden_reachable_calls(
                 continue;
             };
 
-            for edge in edges {
-                let edge_depth = state.depth + 1;
+            for &edge in edges {
+                let edge_depth = state.path.len() + 1;
                 if edge_depth > query.max_depth {
                     truncated = true;
                     continue;
                 }
 
-                let target_label = best_call_target_label(db, edge, &site_by_id);
-                let mut path = state.path.clone();
-                path.push(target_label.clone());
-
                 if call_pattern_matches_edge(db, &query.target, edge, &site_by_id) {
-                    if results.len() >= query.max_paths {
-                        truncated = true;
-                        break 'roots;
+                    // Only materialize labels for reported paths. An exact
+                    // terminal call cannot strengthen a modeled earlier hop.
+                    let mut labels = vec![root_label.clone()];
+                    let mut hops = Vec::with_capacity(edge_depth);
+                    let mut precision = PolicyPrecision::Exact;
+                    for hop in state.path.iter().copied().chain([edge]) {
+                        labels.push(best_call_target_label(db, hop, &site_by_id));
+                        let level = policy_precision_from_call_precision(hop.precision);
+                        hops.push((
+                            policy_status_from_call_status_and_precision(hop.status, level),
+                            level,
+                        ));
+                        precision = min_policy_precision([precision, level]);
                     }
-                    results.push(
-                        violation_for_edge(
-                            db,
-                            edge,
-                            &site_by_id,
-                            PolicyOperation::CallsForbiddenReachable,
-                            query_digest,
-                            vec![
-                                ("root", root_label.clone()),
-                                ("path", path.join(" -> ")),
-                                ("target", target_label),
-                                ("depth", edge_depth.to_string()),
-                            ],
-                        )
-                        .with_path_evidence(path.clone(), PolicyEvidenceEdgeKind::Call),
+                    let violation = violation_for_edge(
+                        db,
+                        edge,
+                        &site_by_id,
+                        PolicyOperation::CallsForbiddenReachable,
+                        query_digest,
+                        precision,
+                        vec![
+                            ("root", root_label.clone()),
+                            ("path", labels.join(" -> ")),
+                            ("target", best_call_target_label(db, edge, &site_by_id)),
+                            ("depth", edge_depth.to_string()),
+                        ],
                     );
+                    // Direct and scheduled edges can yield the same diagnostic.
+                    // Count its original identity before marking any result as
+                    // truncated, and still traverse both roles below.
+                    if emitted.insert(violation.stable_key()) {
+                        if results.len() >= query.max_paths {
+                            truncated = true;
+                            break 'roots;
+                        }
+                        results.push(
+                            violation
+                                .with_path_evidence(labels, PolicyEvidenceEdgeKind::Call(&hops)),
+                        );
+                    }
                 }
 
                 if traversable_status(edge.status)
                     && let Some(target_function) = edge.target_function
                     && visited.insert(target_function)
                 {
+                    let mut path = state.path.clone();
+                    path.push(edge);
                     queue.push_back(SearchState {
                         function: target_function,
-                        depth: edge_depth,
                         path,
                     });
                 }
@@ -456,6 +477,41 @@ fn forbidden_reachable_calls(
     }
 
     results
+}
+
+/// A query spends one result slot per protected site. A direct
+/// refutation stands, while a proof must cover every matching role.
+struct ProtectedSite<'a> {
+    event: &'a ControlCallEvent,
+    scheduled: Option<&'a ControlCallEvent>,
+}
+
+impl<'a> ProtectedSite<'a> {
+    fn matching(site: &[&'a ControlCallEvent], pattern: &EventPattern) -> Option<Self> {
+        let mut matching = site
+            .iter()
+            .copied()
+            .filter(|event| event_matches_pattern(event, pattern));
+        let scheduled = matching.clone().find(|event| event.scheduled);
+        // Factory copies and different targets can match the same operation.
+        // Any matching forwarder prevents proof from the written arguments.
+        let event = matching
+            .clone()
+            .find(|event| !event.scheduled && event.remapped_arguments)
+            .or_else(|| matching.find(|event| !event.scheduled))
+            .or(scheduled)?;
+        Some(Self { event, scheduled })
+    }
+
+    fn coverage(self, coverage: RelationCoverage) -> (&'a ControlCallEvent, RelationCoverage) {
+        match (coverage, self.scheduled) {
+            (RelationCoverage::Established, Some(callback)) => (
+                callback,
+                RelationCoverage::NotEstablished(SCHEDULED_CALLBACK),
+            ),
+            _ => (self.event, coverage),
+        }
+    }
 }
 
 fn missing_guard_calls(
@@ -471,25 +527,31 @@ fn missing_guard_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Guard(&query.guard),
+    );
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let mut results = Vec::new();
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for (index, event) in function_events.iter().enumerate() {
-            if !event_matches_pattern(event, &query.event) {
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let Some(protected) = ProtectedSite::matching(site, &query.event) else {
                 continue;
-            }
+            };
+            let event = protected.event;
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[..index]
+                function_events
                     .iter()
-                    .filter(|candidate| guard_matches_event(candidate, &query.guard)),
+                    .filter(|candidate| guard_candidate(candidate, event, query, &dominators)),
                 event,
                 &dominators,
             );
+            let (event, coverage) = protected.coverage(coverage);
             match coverage {
                 RelationCoverage::Established => continue,
                 RelationCoverage::NotEstablished(_) if !query.report_unknown_coverage => continue,
@@ -595,24 +657,29 @@ fn guard_outcome_results(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Guard(&query.guard),
+    );
     let by_function = control_events_by_function(&events);
     let dominators = BlockRelation::dominators(db);
     let index = GuardOutcomeIndex::new(db);
     let mut results = Vec::new();
     let mut truncated = false;
-    // One call site can carry several refined call edges (one per resolved
-    // target). A protected operation is one site, so it gets one outcome.
-    let mut decided = BTreeSet::new();
-
+    // ControlOrder includes the stable site key, so all roles of a
+    // protected operation are adjacent. A refuted direct guard is still
+    // a violation, but a proof must cover scheduled work as well.
     'functions: for function_events in by_function.values() {
-        for (position, event) in function_events.iter().enumerate() {
-            if !event_matches_pattern(event, &query.event) {
+        let mut offset = 0;
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let position = offset;
+            offset += site.len();
+            let Some(ProtectedSite { event, scheduled }) =
+                ProtectedSite::matching(site, &query.event)
+            else {
                 continue;
-            }
-            if !decided.insert(event.site) {
-                continue;
-            }
+            };
             observe_events(1);
             if results.len() >= query.max_paths {
                 truncated = true;
@@ -627,6 +694,16 @@ fn guard_outcome_results(
                 &dominators,
                 &index,
             );
+            let (event, verdict) = if verdict.outcome == PolicyOutcome::Covered
+                && let Some(scheduled) = scheduled
+            {
+                (
+                    scheduled,
+                    GuardVerdict::unknown(SCHEDULED_CALLBACK, SCHEDULED_CALLBACK),
+                )
+            } else {
+                (event, verdict)
+            };
             results.push(guard_outcome_result(
                 db,
                 event,
@@ -709,6 +786,18 @@ impl GuardVerdict {
     }
 }
 
+fn guard_candidate(
+    candidate: &ControlCallEvent,
+    event: &ControlCallEvent,
+    query: &GuardQuery,
+    dominators: &BlockRelation,
+) -> bool {
+    !candidate.scheduled
+        && candidate.site != event.site
+        && guard_matches_event(candidate, &query.guard)
+        && (candidate.order < event.order || dominators.proves_block_order(candidate, event))
+}
+
 fn guard_verdict(
     db: &AnalysisDb,
     function_events: &[&ControlCallEvent],
@@ -718,10 +807,13 @@ fn guard_verdict(
     dominators: &BlockRelation,
     index: &GuardOutcomeIndex<'_>,
 ) -> GuardVerdict {
+    if event.scheduled {
+        return GuardVerdict::unknown(SCHEDULED_CALLBACK, SCHEDULED_CALLBACK);
+    }
     let mut best: Option<GuardVerdict> = None;
-    for candidate in function_events[..position]
+    for candidate in function_events
         .iter()
-        .filter(|candidate| guard_matches_event(candidate, &query.guard))
+        .filter(|candidate| guard_candidate(candidate, event, query, dominators))
     {
         let verdict = guard_candidate_verdict(db, candidate, event, query, dominators, index);
         if best.is_none_or(|current| verdict.rank() < current.rank()) {
@@ -733,9 +825,11 @@ fn guard_verdict(
     }
 
     best.unwrap_or_else(|| {
-        let guard_exists_later = function_events[position..]
-            .iter()
-            .any(|candidate| guard_matches_event(candidate, &query.guard));
+        let guard_exists_later = function_events[position..].iter().any(|candidate| {
+            !candidate.scheduled
+                && candidate.site != event.site
+                && guard_matches_event(candidate, &query.guard)
+        });
         if guard_exists_later {
             GuardVerdict::violation(REASON_GUARD_NOT_ORDERED_BEFORE, DOMINANCE_NO_CANDIDATE)
         } else {
@@ -763,7 +857,7 @@ fn guard_candidate_verdict(
         DominanceAnswer::Holds => {}
     }
     let control = if query.require_checked_error {
-        checked_error_verdict(candidate, event, dominators, index)
+        checked_error_verdict(db, candidate, event, dominators, index)
     } else {
         GuardVerdict::covered(REASON_GUARD_DOMINATES_OPERATION)
     };
@@ -773,7 +867,7 @@ fn guard_candidate_verdict(
     if control.outcome != PolicyOutcome::Covered {
         return control;
     }
-    match identity_answer(db, candidate, event, binding, index) {
+    match identity_answer(db, candidate, event, binding, index, dominators) {
         IdentityAnswer::Bound(identity) => control.with_identity(identity),
         IdentityAnswer::Mismatch(reason) => {
             GuardVerdict::violation(reason, DOMINANCE_FROM_RELATION).with_identity(reason)
@@ -795,6 +889,18 @@ enum IdentityAnswer {
     Indeterminate(&'static str),
 }
 
+// A spread can contribute zero or many arguments. Subsequent
+// positions in the syntax need not match runtime positions.
+fn spread_before_or_at(db: &AnalysisDb, call: &ControlCallEvent, position: usize) -> bool {
+    call.arguments[..=position].iter().any(|id| {
+        place_by_id(db, *id).is_some_and(|place| {
+            place.projections.iter().any(|p| {
+                matches!(p, PlaceProjection::IndexUnknown { evidence } if evidence == "spread argument")
+            })
+        })
+    })
+}
+
 /// Relates one guard argument to one protected-call argument.
 ///
 /// Cheapest evidence first: the same place, then a projection of the same
@@ -807,13 +913,24 @@ fn identity_answer(
     event: &ControlCallEvent,
     binding: ArgumentBinding,
     index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
 ) -> IdentityAnswer {
+    if candidate.remapped_arguments || event.remapped_arguments {
+        return IdentityAnswer::Indeterminate(REASON_ALIAS_INDETERMINATE);
+    }
     let (Some(guard_argument), Some(event_argument)) = (
         candidate.arguments.get(binding.guard_position).copied(),
         event.arguments.get(binding.event_position).copied(),
     ) else {
         return IdentityAnswer::Indeterminate(REASON_ARGUMENT_POSITION_OUT_OF_RANGE);
     };
+
+    if index.ts_spans.contains_key(&candidate.body)
+        && (spread_before_or_at(db, candidate, binding.guard_position)
+            || spread_before_or_at(db, event, binding.event_position))
+    {
+        return IdentityAnswer::Indeterminate(REASON_ALIAS_INDETERMINATE);
+    }
 
     let bound = match place_relation(db, guard_argument, event_argument) {
         PlaceRelation::Same => IdentityAnswer::Bound(IDENTITY_SAME_PLACE),
@@ -828,7 +945,7 @@ fn identity_answer(
         return bound;
     };
 
-    match reassignment_between(db, candidate, event, guard_argument, event_argument, index) {
+    match reassignment_between(db, candidate, event, binding, index, dominators) {
         Reassignment::None => bound,
         Reassignment::FromDistinctRoot => IdentityAnswer::Mismatch(REASON_IDENTITY_REASSIGNED),
         Reassignment::Unknown => IdentityAnswer::Indeterminate(REASON_IDENTITY_REASSIGNED),
@@ -889,13 +1006,102 @@ enum Reassignment {
     Unreadable,
 }
 
+// Repeated reads can invoke a getter twice. Only a known own data
+// property of a local aggregate can support projected identity here.
+fn known_data_property(
+    db: &AnalysisDb,
+    place: &PlaceFact,
+    before: &[&MirOperation],
+    guard: &ControlCallEvent,
+    index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
+) -> bool {
+    let [PlaceProjection::Property(key) | PlaceProjection::IndexKnown(key)] =
+        place.projections.as_slice()
+    else {
+        return false;
+    };
+    for step in before.iter().rev() {
+        // A call can install an accessor. Deletion can expose an
+        // inherited one, even when the optional chain ends in a temporary.
+        if may_change_property(step) {
+            return false;
+        }
+        let Some((id, value)) = assigned_place_and_value(step) else {
+            continue;
+        };
+        let Some(dest) = place_by_id(db, id) else {
+            continue;
+        };
+        if value.is_some_and(|v| exposes_root(db, v, &place.root)) {
+            return false;
+        }
+        if dest.root != place.root || !dest.projections.is_empty() {
+            continue;
+        }
+        // The last aggregate in the lowering stream may be installed
+        // on only one arm. It must reach every execution of the guard.
+        let (Some(&definition), Some(read)) =
+            (index.blocks.get(&(step.body, step.id)), guard.block)
+        else {
+            return false;
+        };
+        if !matches!(
+            dominators.answer_for_blocks(definition, read),
+            DominanceAnswer::Holds
+        ) {
+            return false;
+        }
+        let Some(MirValue::Aggregate { fields, .. }) = value else {
+            return false;
+        };
+        return fields
+            .iter()
+            .rev()
+            .find(|field| field.name.is_none() || field.name.as_ref() == Some(key))
+            .is_some_and(|field| {
+                field.name.is_some()
+                    && matches!(
+                        field.value,
+                        MirValue::Literal { .. } | MirValue::Place(_) | MirValue::Aggregate { .. }
+                    )
+            });
+    }
+    false
+}
+
+fn may_change_property(step: &MirOperation) -> bool {
+    matches!(
+        step.kind,
+        MirOperationKind::Call { .. }
+            | MirOperationKind::Assign {
+                mode: AssignMode::UnknownWrite,
+                ..
+            }
+    )
+}
+
+/// A copy can make the local aggregate available to a guard or to
+/// implicitly invoked code outside this body. A field read alone does
+/// not expose its containing object.
+fn exposes_root(db: &AnalysisDb, value: &MirValue, root: &PlaceRoot) -> bool {
+    match value {
+        MirValue::Place(id) => place_by_id(db, *id)
+            .is_some_and(|place| &place.root == root && place.projections.is_empty()),
+        MirValue::Aggregate { fields, .. } => fields
+            .iter()
+            .any(|field| exposes_root(db, &field.value, root)),
+        _ => false,
+    }
+}
+
 fn reassignment_between(
     db: &AnalysisDb,
     candidate: &ControlCallEvent,
     event: &ControlCallEvent,
-    guard_argument: PlaceId,
-    event_argument: PlaceId,
+    binding: ArgumentBinding,
     index: &GuardOutcomeIndex<'_>,
+    dominators: &BlockRelation,
 ) -> Reassignment {
     if candidate.body != event.body {
         return Reassignment::Unreadable;
@@ -913,32 +1119,159 @@ fn reassignment_between(
     ) else {
         return Reassignment::Unreadable;
     };
-    if end <= start {
-        return Reassignment::None;
-    }
-
-    let roots = [guard_argument, event_argument]
-        .into_iter()
-        .filter_map(|place| place_by_id(db, place).map(|place| place.root.clone()))
+    let arguments = [
+        candidate.arguments[binding.guard_position],
+        event.arguments[binding.event_position],
+    ]
+    .map(|id| place_by_id(db, id));
+    let roots = arguments
+        .iter()
+        .flatten()
+        .map(|place| place.root.clone())
         .collect::<Vec<_>>();
-    let mut answer = Reassignment::None;
-    for operation in &operations[start + 1..end] {
-        let Some((written, value)) = assigned_place_and_value(operation) else {
-            continue;
-        };
-        let Some(written) = place_by_id(db, written) else {
-            continue;
-        };
-        if !roots.contains(&written.root) {
+    // A write through a different binding can change a property read on
+    // either side of the check. Distinct names do not prove disjointness.
+    let projected = index.ts_spans.contains_key(&candidate.body)
+        && arguments
+            .iter()
+            .flatten()
+            .any(|place| !place.projections.is_empty());
+    if projected {
+        // The guard itself runs after the first read. A method can
+        // change its receiver and another argument can carry an alias.
+        if !candidate.direct_identifier || candidate.arguments.len() != 1 {
+            return Reassignment::Unknown;
+        }
+        if arguments.iter().flatten().any(|place| {
+            !place.projections.is_empty()
+                && !known_data_property(
+                    db,
+                    place,
+                    &operations[..start],
+                    candidate,
+                    index,
+                    dominators,
+                )
+        }) {
+            return Reassignment::Unknown;
+        }
+        // Code outside the current body may mutate the receiver while
+        // execution is suspended, even without an intervening call.
+        if let Some(edges) = index.suspensions.get(&candidate.body) {
+            let (Some(from), Some(to)) = (candidate.block, event.block) else {
+                return Reassignment::Unknown;
+            };
+            if edges.iter().any(|&(suspend, resume)| {
+                !matches!(index.reaches(from, suspend), BlockReach::DoesNotReach)
+                    && !matches!(index.reaches(resume, to), BlockReach::DoesNotReach)
+            }) {
+                return Reassignment::Unknown;
+            }
+        }
+    }
+    let captured = index.captures.get(&candidate.body).is_some_and(|places| {
+        places
+            .iter()
+            .any(|id| place_by_id(db, *id).is_some_and(|p| roots.contains(&p.root)))
+    });
+    // A nested body can run implicitly, for instance through a getter
+    // or a coercion. Its write need not have an explicit call operation
+    // between the guard and event in this body's MIR.
+    let mut answer = if roots
+        .iter()
+        .any(|root| index.has_nonlocal_write(candidate.body, root))
+        || (projected && index.has_nested_property_write(candidate.body))
+    {
+        Reassignment::Unknown
+    } else {
+        Reassignment::None
+    };
+    let ts = index.ts_spans.contains_key(&candidate.body);
+    for (position, operation) in operations.iter().enumerate() {
+        if position == start || position == end {
             continue;
         }
-        answer = match value {
-            Some(MirValue::Place(source)) => match place_by_id(db, *source) {
-                Some(source) if source.root != written.root => Reassignment::FromDistinctRoot,
-                _ => Reassignment::Unknown,
-            },
-            _ => Reassignment::Unknown,
+        let assignment = assigned_place_and_value(operation)
+            .and_then(|(id, value)| Some((place_by_id(db, id)?, value)))
+            .filter(|(written, value)| {
+                roots.contains(&written.root)
+                    || (projected
+                        && (!written.projections.is_empty()
+                            || value.is_some_and(|v| {
+                                roots.iter().any(|root| exposes_root(db, v, root))
+                            })))
+            });
+        if assignment.is_none()
+            // Calls can mutate a projected value through the receiver,
+            // an argument or a captured alias, including built-in methods.
+            && !((captured || projected) && matches!(operation.kind, MirOperationKind::Call { .. }))
+            // Optional deletion evaluates to a temporary on the joined
+            // path, so its destination may no longer be a projection.
+            && !(projected && matches!(operation.kind, MirOperationKind::Assign { mode: AssignMode::UnknownWrite, .. }))
+            && !index
+                .unknown_writes
+                .contains(&(operation.body, operation.id))
+        {
+            continue;
+        }
+        // JS evaluates arguments left to right. A write in a later
+        // argument can follow the bound read even though it precedes the
+        // invocation. MIR records the call span, not each argument's end.
+        // Check both calls before excluding writes preceding the guard.
+        let inside = |call: &MirOperation| {
+            call.span.start_byte <= operation.span.start_byte
+                && operation.span.end_byte <= call.span.end_byte
         };
+        if ts
+            && ((binding.guard_position + 1 < candidate.arguments.len()
+                && inside(operations[start]))
+                || (binding.event_position + 1 < event.arguments.len() && inside(operations[end])))
+        {
+            return Reassignment::Unknown;
+        }
+        // A switch test or deferred JSX key can put a write between
+        // these calls even when the MIR list puts it outside the pair.
+        // The union of transform orders can show a possible write, but
+        // cannot prove that every order consumes the replacement.
+        if position < start || position > end {
+            if index.may_intervene(operations, start, position, end) {
+                return Reassignment::Unknown;
+            }
+            continue;
+        }
+        let Some((written, value)) = assignment else {
+            return Reassignment::Unknown;
+        };
+        // A conditional write can invalidate a proof, but cannot prove
+        // replacement along every path to the protected operation.
+        if ts
+            && !matches!(
+                (index.blocks.get(&(operation.body, operation.id)), event.block),
+                (Some(&block), Some(to)) if matches!(dominators.answer_for_blocks(block, to), DominanceAnswer::Holds)
+            )
+        {
+            return Reassignment::Unknown;
+        }
+        let Some(MirValue::Place(source)) = value else {
+            return Reassignment::Unknown;
+        };
+        let Some(place) = place_by_id(db, *source) else {
+            return Reassignment::Unknown;
+        };
+        // A different TS name can be a copy of the guarded value.
+        // Neither a write to a sibling property nor an iterator's
+        // element establishes a replacement of the bound value.
+        if place.root == written.root
+            || (ts
+                && (!roots.contains(&written.root)
+                    || !written.projections.is_empty()
+                    || !place.projections.is_empty()
+                    || alias_status(db, candidate.arguments[binding.guard_position], *source)
+                        != Some(AliasStatus::NoAlias)))
+        {
+            return Reassignment::Unknown;
+        }
+        answer = Reassignment::FromDistinctRoot;
     }
     answer
 }
@@ -956,6 +1289,7 @@ fn assigned_place_and_value(operation: &MirOperation) -> Option<(PlaceId, Option
 /// Decides whether the guard's returned error is tested and its error path
 /// leaves before the protected operation.
 fn checked_error_verdict(
+    db: &AnalysisDb,
     candidate: &ControlCallEvent,
     event: &ControlCallEvent,
     dominators: &BlockRelation,
@@ -993,12 +1327,47 @@ fn checked_error_verdict(
             result_place,
             candidate.site,
         ) {
-            DefinitionReach::Elsewhere => continue,
+            DefinitionReach::Elsewhere => {
+                if index.ts_spans.contains_key(&candidate.body)
+                    && stored_guard_result(
+                        db,
+                        &operations[..branch_position],
+                        predicate,
+                        result_place,
+                        candidate.site,
+                    )
+                {
+                    ambiguous = true;
+                }
+                continue;
+            }
             DefinitionReach::Ambiguous => {
                 ambiguous = true;
                 continue;
             }
             DefinitionReach::FromGuard => {}
+        }
+        // A nested body, including a getter, can replace the result
+        // without an assignment in the operation stream of this body.
+        // Direct eval can also replace a binding without a named write.
+        if operations.iter().enumerate().any(|(position, op)| {
+            if position == guard_position || position == branch_position {
+                return false;
+            }
+            let unknown = index.unknown_writes.contains(&(op.body, op.id));
+            if (guard_position..branch_position).contains(&position) {
+                return unknown;
+            }
+            // Later case tests can execute before a default arm. Check
+            // writes outside the textual window in execution order.
+            index.ts_spans.contains_key(&candidate.body)
+                && (unknown || writes_place(op, predicate))
+                && index.may_intervene(operations, guard_position, position, branch_position)
+        }) || place_by_id(db, predicate)
+            .is_some_and(|place| index.has_nonlocal_write(candidate.body, &place.root))
+        {
+            ambiguous = true;
+            continue;
         }
         let Some(nil_test) = nil_test else {
             return GuardVerdict::unknown(REASON_UNRECOGNIZED_ERROR_TEST, DOMINANCE_FROM_RELATION);
@@ -1009,13 +1378,49 @@ fn checked_error_verdict(
         let Some(branch_block) = index.blocks.get(&(candidate.body, branch.id)).copied() else {
             return GuardVerdict::unknown(REASON_MISSING_BRANCH_BLOCK, DOMINANCE_FROM_RELATION);
         };
-        if dominators.answer_for_blocks(branch_block, event_block) != DominanceAnswer::Holds {
+        // A caught throw can bypass the assignment even though the
+        // invocation itself dominates the test. Require the definition
+        // carrying the successful return to reach every path to the test.
+        if index.ts_spans.contains_key(&candidate.body)
+            && let Some(write) = operations[..branch_position]
+                .iter()
+                .rev()
+                .find(|op| writes_place(op, predicate))
+            && !index
+                .blocks
+                .get(&(write.body, write.id))
+                .is_some_and(|&block| {
+                    matches!(
+                        dominators.answer_for_blocks(block, branch_block),
+                        DominanceAnswer::Holds
+                    )
+                })
+        {
+            ambiguous = true;
             continue;
+        }
+        match dominators.answer_for_blocks(branch_block, event_block) {
+            DominanceAnswer::Holds => {}
+            DominanceAnswer::DoesNotHold => continue,
+            DominanceAnswer::Unknown(reason) => return GuardVerdict::unknown(reason, reason),
         }
         let Some(error_block) = index.error_edge_target(branch_block, nil_test) else {
             return GuardVerdict::unknown(REASON_MISSING_ERROR_EDGE, DOMINANCE_FROM_RELATION);
         };
         return match index.reaches(error_block, event_block) {
+            // Entering a finalizer does not choose which incoming
+            // completion it resumes. A path through its synthetic exit
+            // alone cannot refute a checked return or throw.
+            BlockReach::Reaches
+                if index.ts_spans.contains_key(&candidate.body)
+                    && dominators.orders.paths.contains_key(&event_block)
+                    && !matches!(
+                        index.search(error_block, event_block, false),
+                        BlockReach::Reaches
+                    ) =>
+            {
+                GuardVerdict::unknown("shared_finally_completion", DOMINANCE_FROM_RELATION)
+            }
             BlockReach::Reaches => GuardVerdict::violation(
                 REASON_ERROR_PATH_REACHES_OPERATION,
                 DOMINANCE_FROM_RELATION,
@@ -1089,6 +1494,67 @@ fn definition_reaching(
     }
 }
 
+/// A JS property assignment first saves the expression result, then
+/// writes that temporary through the reference. The test can observe
+/// the result, but a setter, conversion or alias can change the read.
+fn stored_guard_result(
+    db: &AnalysisDb,
+    window: &[&MirOperation],
+    predicate: PlaceId,
+    result_place: PlaceId,
+    site: CallSiteId,
+) -> bool {
+    // An optional chain assigns either the property or undefined to
+    // the branch temporary. A possible match only prevents a false
+    // violation. It cannot prove the property still holds the result.
+    let reads = std::iter::once(predicate)
+        .chain(window.iter().filter_map(|op| {
+            let (dst, Some(MirValue::Place(source))) = assigned_place_and_value(op)? else {
+                return None;
+            };
+            (dst == predicate).then_some(*source)
+        }))
+        .collect::<Vec<_>>();
+    // Both operations have the assignment span. Their stable IDs can
+    // order either one first, so follow the temporary in either order.
+    window.iter().any(|write| {
+        let MirOperationKind::Assign {
+            place,
+            value: MirValue::Place(temporary),
+            mode: AssignMode::ProjectionMutation,
+        } = write.kind
+        else {
+            return false;
+        };
+        reads.iter().any(|&read| same_js_property(db, read, place))
+            && window.iter().any(|definition| {
+                definition.span == write.span
+                    && writes_place(definition, temporary)
+                    && classify_write(definition, result_place, site) == DefinitionReach::FromGuard
+            })
+    })
+}
+
+// A static string index and a dotted property select the same JS key.
+fn same_js_property(db: &AnalysisDb, read: PlaceId, written: PlaceId) -> bool {
+    if read == written {
+        return true;
+    }
+    let (Some(a), Some(b)) = (place_by_id(db, read), place_by_id(db, written)) else {
+        return false;
+    };
+    a.root == b.root
+        && a.projections.len() == b.projections.len()
+        && a.projections
+            .iter()
+            .zip(&b.projections)
+            .all(|(a, b)| match (a, b) {
+                (PlaceProjection::Property(x), PlaceProjection::IndexKnown(y))
+                | (PlaceProjection::IndexKnown(x), PlaceProjection::Property(y)) => x == y,
+                _ => a == b,
+            })
+}
+
 fn writes_place(operation: &MirOperation, place: PlaceId) -> bool {
     match &operation.kind {
         MirOperationKind::Assign { place: target, .. }
@@ -1149,9 +1615,20 @@ enum BlockReach {
 struct GuardOutcomeIndex<'a> {
     /// MIR operations per body, in evaluation order.
     operations: BTreeMap<MirBodyId, Vec<&'a MirOperation>>,
+    captures: BTreeMap<MirBodyId, BTreeSet<PlaceId>>,
+    /// Assignments to names outside a TS body's own parameters and locals.
+    /// Index by file and name so sibling functions don't affect local roots.
+    free_writes: BTreeMap<FileId, BTreeMap<&'a str, Vec<u32>>>,
+    property_writes: BTreeMap<FileId, Vec<(MirBodyId, u32)>>,
+    ts_spans: BTreeMap<MirBodyId, &'a crate::core::Span>,
     blocks: BTreeMap<(MirBodyId, MirOpId), BasicBlockId>,
+    /// Unsupported writes such as destructuring with no known set of roots.
+    unknown_writes: BTreeSet<(MirBodyId, MirOpId)>,
+    /// A nested direct eval can write any binding of an enclosing body.
+    eval_sites: BTreeMap<FileId, Vec<(MirBodyId, u32)>>,
+    suspensions: BTreeMap<MirBodyId, Vec<(BasicBlockId, BasicBlockId)>>,
     /// Normal-control successors, used for the error-path search.
-    successors: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
+    successors: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
     /// Normal-control condition edges, used to name the error edge.
     condition_edges: BTreeMap<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>,
 }
@@ -1165,20 +1642,89 @@ impl<'a> GuardOutcomeIndex<'a> {
                 .or_default()
                 .push(operation);
         }
-        for body in operations.values_mut() {
-            body.sort_by_key(|operation| (operation.ordinal, operation.id));
+        let mut captures = BTreeMap::<MirBodyId, BTreeSet<PlaceId>>::new();
+        let mut free_writes = BTreeMap::<FileId, BTreeMap<&str, Vec<u32>>>::new();
+        let mut property_writes = BTreeMap::<FileId, Vec<_>>::new();
+        let mut ts_spans = BTreeMap::new();
+        for body in db.mir_bodies() {
+            if let Some(steps) = operations.get_mut(&body.id) {
+                if body.language.is_ts_family() {
+                    // TS ordinals are source offsets. The lowering stream
+                    // evaluates argument writes before invoking the call.
+                    steps.sort_by_key(|operation| operation.id);
+                    ts_spans.insert(body.id, &body.span);
+                    for step in steps {
+                        // An implicit getter or coercion can run a nested
+                        // call that mutates a captured object without a
+                        // property assignment in either body.
+                        if may_change_property(step) {
+                            property_writes
+                                .entry(body.file)
+                                .or_default()
+                                .push((body.id, step.span.start_byte));
+                        }
+                        // A free destination is a global for a binding write.
+                        // A member write reads its base first, so that same
+                        // free name can also appear as an unresolved root.
+                        if let Some((id, Some(_))) = assigned_place_and_value(step)
+                            && let Some(place) = place_by_id(db, id)
+                        {
+                            if !place.projections.is_empty() {
+                                property_writes
+                                    .entry(body.file)
+                                    .or_default()
+                                    .push((body.id, step.span.start_byte));
+                            }
+                            if let PlaceRoot::Global { name, .. }
+                            | PlaceRoot::Unknown { evidence: name } = &place.root
+                            {
+                                free_writes
+                                    .entry(body.file)
+                                    .or_default()
+                                    .entry(name)
+                                    .or_default()
+                                    .push(step.span.start_byte);
+                            }
+                        }
+                        if let Some((
+                            _,
+                            Some(MirValue::Closure {
+                                captures: places, ..
+                            }),
+                        )) = assigned_place_and_value(step)
+                        {
+                            captures.entry(body.id).or_default().extend(places);
+                        }
+                    }
+                } else {
+                    steps.sort_by_key(|operation| (operation.ordinal, operation.id));
+                }
+            }
         }
 
-        let mut successors = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
+        for writes in property_writes.values_mut() {
+            writes.sort_unstable_by_key(|&(_, offset)| offset);
+        }
+        let mut successors = BTreeMap::<BasicBlockId, Vec<_>>::new();
         let mut condition_edges = BTreeMap::<BasicBlockId, Vec<(CfgEdgeKind, BasicBlockId)>>::new();
+        let mut suspensions = BTreeMap::<_, Vec<_>>::new();
         for edge in db.cfg_edges() {
+            if matches!(
+                edge.kind,
+                CfgEdgeKind::AwaitSuspend | CfgEdgeKind::YieldSuspend
+            ) {
+                suspensions
+                    .entry(edge.cfg_function)
+                    .or_default()
+                    .push((edge.from_block, edge.to_block));
+            }
             if edge.view != CfgView::NormalControl {
                 continue;
             }
             successors
                 .entry(edge.from_block)
                 .or_default()
-                .push(edge.to_block);
+                .push((edge.to_block, edge.kind));
             if matches!(edge.kind, CfgEdgeKind::True | CfgEdgeKind::False) {
                 condition_edges
                     .entry(edge.from_block)
@@ -1187,11 +1733,97 @@ impl<'a> GuardOutcomeIndex<'a> {
             }
         }
 
+        let mut eval_sites = BTreeMap::<_, Vec<_>>::new();
+        for row in db.unsupported_semantics() {
+            if row.language.is_ts_family()
+                && row.construct == "eval"
+                && let Some(body) = row.body
+            {
+                eval_sites
+                    .entry(row.file)
+                    .or_default()
+                    .push((body, row.span.start_byte));
+            }
+        }
+
         Self {
+            eval_sites,
             operations,
+            captures,
+            free_writes,
+            property_writes,
+            ts_spans,
             blocks: cfg_blocks_by_operation(db),
+            unknown_writes: db
+                .unsupported_semantics()
+                .iter()
+                .filter(|row| {
+                    row.language.is_ts_family()
+                        && row.affected_places.is_empty()
+                        && row.conservative_action == ConservativeAction::HavocAffectedPlaces
+                })
+                .filter_map(|row| Some((row.body?, row.operation?)))
+                .collect(),
+            suspensions: db
+                .cfg_functions()
+                .iter()
+                .filter_map(|cfg| Some((cfg.body, suspensions.remove(&cfg.id)?)))
+                .collect(),
             successors,
             condition_edges,
+        }
+    }
+
+    /// Nested assignments and calls can change a property through an
+    /// alias. Implicit invocation need not appear in the outer MIR.
+    fn has_nested_property_write(&self, body: MirBodyId) -> bool {
+        let span = self.ts_spans[&body];
+        self.property_writes.get(&span.file).is_some_and(|writes| {
+            let start = writes.partition_point(|&(_, offset)| offset < span.start_byte);
+            writes[start..]
+                .iter()
+                .take_while(|&&(_, offset)| offset < span.end_byte)
+                .any(|&(owner, _)| owner != body)
+        })
+    }
+
+    fn has_nonlocal_write(&self, body: MirBodyId, root: &PlaceRoot) -> bool {
+        let Some(span) = self.ts_spans.get(&body) else {
+            return false;
+        };
+        if self.eval_sites.get(&span.file).is_some_and(|sites| {
+            sites.iter().any(|&(owner, offset)| {
+                // A sibling closure can evaluate code in the same
+                // enclosing environment as a free reference.
+                owner != body
+                    && (matches!(root, PlaceRoot::Global { .. } | PlaceRoot::Unknown { .. })
+                        || (span.start_byte..span.end_byte).contains(&offset))
+            })
+        }) {
+            return true;
+        }
+        let Some(writes) = self.free_writes.get(&span.file) else {
+            return false;
+        };
+        match root {
+            PlaceRoot::Local { name, .. }
+            | PlaceRoot::ScopedLocal { name, .. }
+            | PlaceRoot::Parameter {
+                name: Some(name), ..
+            } => writes.get(name.as_str()).is_some_and(|offsets| {
+                offsets
+                    .iter()
+                    .any(|offset| (span.start_byte..span.end_byte).contains(offset))
+            }),
+            PlaceRoot::Global { name, .. } | PlaceRoot::Unknown { evidence: name } => {
+                writes.contains_key(name.as_str())
+            }
+            // For an unnamed temporary, conservatively retain nested writes.
+            PlaceRoot::Temporary { .. } => writes
+                .values()
+                .flatten()
+                .any(|offset| (span.start_byte..span.end_byte).contains(offset)),
+            _ => false,
         }
     }
 
@@ -1216,14 +1848,48 @@ impl<'a> GuardOutcomeIndex<'a> {
             .map(|(_, target)| *target)
     }
 
+    fn may_intervene(
+        &self,
+        operations: &[&MirOperation],
+        start: usize,
+        position: usize,
+        end: usize,
+    ) -> bool {
+        let block_at = |i: usize| {
+            let op = operations[i];
+            self.blocks.get(&(op.body, op.id)).copied()
+        };
+        let (Some(from), Some(block), Some(to)) =
+            (block_at(start), block_at(position), block_at(end))
+        else {
+            return true;
+        };
+        !(block == from && position < start
+            || block == to && position > end
+            || matches!(self.reaches(from, block), BlockReach::DoesNotReach)
+            || matches!(self.reaches(block, to), BlockReach::DoesNotReach))
+    }
+
     fn reaches(&self, start: BasicBlockId, target: BasicBlockId) -> BlockReach {
+        self.search(start, target, true)
+    }
+
+    fn search(
+        &self,
+        start: BasicBlockId,
+        target: BasicBlockId,
+        include_cleanup: bool,
+    ) -> BlockReach {
         if start == target {
             return BlockReach::Reaches;
         }
         let mut seen = BTreeSet::from([start]);
         let mut queue = VecDeque::from([start]);
         while let Some(current) = queue.pop_front() {
-            for destination in self.successors.get(&current).into_iter().flatten().copied() {
+            for &(destination, kind) in self.successors.get(&current).into_iter().flatten() {
+                if !include_cleanup && kind == CfgEdgeKind::Cleanup {
+                    continue;
+                }
                 if destination == target {
                     return BlockReach::Reaches;
                 }
@@ -1306,25 +1972,43 @@ fn missing_cleanup_calls(
         return Vec::new();
     }
 
-    let events = ordered_control_call_events(db, query.minimum_precision);
+    let events = ordered_control_call_events(
+        db,
+        query.minimum_precision,
+        ControlProof::Cleanup(&query.cleanup),
+    );
     let by_function = control_events_by_function(&events);
-    let postdominators = BlockRelation::postdominators(db);
+    let starts = events
+        .iter()
+        .filter(|event| event_matches_pattern(event, &query.start))
+        .map(|event| event.body)
+        .collect::<BTreeSet<_>>();
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let postdominators = BlockRelation::postdominators(db, &starts);
     let mut results = Vec::new();
     let mut truncated = false;
 
     'functions: for function_events in by_function.values() {
-        for (index, event) in function_events.iter().enumerate() {
-            if !event_matches_pattern(event, &query.start) {
+        for site in function_events.chunk_by(|a, b| a.site == b.site) {
+            let Some(protected) = ProtectedSite::matching(site, &query.start) else {
                 continue;
-            }
+            };
+            let event = protected.event;
             observe_events(1);
             let coverage = relation_coverage(
-                function_events[index + 1..]
-                    .iter()
-                    .filter(|candidate| event_matches_pattern(candidate, &query.cleanup)),
+                function_events.iter().filter(|candidate| {
+                    !candidate.scheduled
+                        && candidate.site != event.site
+                        && event_matches_pattern(candidate, &query.cleanup)
+                        && (candidate.order > event.order
+                            || postdominators.proves_block_order(candidate, event))
+                }),
                 event,
                 &postdominators,
             );
+            let (event, coverage) = protected.coverage(coverage);
             match coverage {
                 RelationCoverage::Established => continue,
                 RelationCoverage::NotEstablished(_) if !query.report_unknown_coverage => continue,
@@ -1423,6 +2107,9 @@ fn relation_coverage<'a>(
     event: &ControlCallEvent,
     relation: &BlockRelation,
 ) -> RelationCoverage {
+    if event.scheduled {
+        return RelationCoverage::NotEstablished(SCHEDULED_CALLBACK);
+    }
     let mut unknown_reason = None;
     let mut saw_candidate = false;
     for candidate in candidates {
@@ -1468,18 +2155,167 @@ enum DominanceAnswer {
     Unknown(&'static str),
 }
 
+/// A transform chooses one evaluation order throughout a function. The
+/// union CFG is conservative, but can switch orders midway through a tag.
+/// Only index functions with a choice or a queried cleanup obligation.
+#[derive(Default)]
+struct EvaluationOrders {
+    paths: BTreeMap<BasicBlockId, Vec<(BasicBlockId, CfgEdgeKind)>>,
+    boundaries: BTreeSet<BasicBlockId>,
+    normal_returns: BTreeMap<BasicBlockId, BasicBlockId>,
+}
+
+impl EvaluationOrders {
+    fn new(db: &AnalysisDb, starts: Option<&BTreeSet<MirBodyId>>) -> Self {
+        let reverse = starts.is_some();
+        let functions = if let Some(starts) = starts {
+            db.cfg_functions()
+                .iter()
+                .filter(|cfg| cfg.language.is_ts_family() && starts.contains(&cfg.body))
+                .map(|cfg| cfg.id)
+                .collect::<BTreeSet<_>>()
+        } else {
+            db.cfg_edges()
+                .iter()
+                .filter(|edge| {
+                    matches!(edge.kind, CfgEdgeKind::DeferredOrder | CfgEdgeKind::Finally)
+                })
+                .map(|edge| edge.cfg_function)
+                .collect()
+        };
+        let mut orders = Self::default();
+        if functions.is_empty() {
+            return orders;
+        }
+        // Walk from the event toward entry for guards, toward exits for cleanup.
+        for edge in db.cfg_edges() {
+            if edge.view != CfgView::NormalControl
+                || edge.from_block == edge.to_block
+                || !functions.contains(&edge.cfg_function)
+            {
+                continue;
+            }
+            let (from, to) = if reverse {
+                (edge.from_block, edge.to_block)
+            } else {
+                (edge.to_block, edge.from_block)
+            };
+            orders.paths.entry(from).or_default().push((to, edge.kind));
+        }
+        for block in db.cfg_blocks() {
+            if !functions.contains(&block.cfg_function) {
+                continue;
+            }
+            let boundary = if reverse {
+                matches!(
+                    block.kind,
+                    BasicBlockKind::ExitNormal | BasicBlockKind::ExitExceptional
+                ) || !orders.paths.contains_key(&block.id)
+            } else {
+                block.kind == BasicBlockKind::Entry
+            };
+            if boundary {
+                orders.boundaries.insert(block.id);
+            }
+        }
+        if reverse {
+            // A start that throws out of its function never returns a resource.
+            // Check from its normal continuation. An intervening call can
+            // still exit exceptionally, and local handlers remain observable.
+            let exits = exceptional_exits(db);
+            for (&block, paths) in &orders.paths {
+                if paths
+                    .iter()
+                    .any(|(to, kind)| *kind == CfgEdgeKind::ImplicitThrow && exits.contains(to))
+                    && let Some(&(normal, _)) =
+                        paths.iter().find(|(_, kind)| *kind == CfgEdgeKind::Normal)
+                {
+                    orders.normal_returns.insert(block, normal);
+                }
+            }
+        }
+        orders
+    }
+
+    fn requires(&self, candidate: BasicBlockId, event: BasicBlockId) -> bool {
+        if !self.paths.contains_key(&event) {
+            return false;
+        }
+        [CfgEdgeKind::SourceOrder, CfgEdgeKind::DeferredOrder]
+            .into_iter()
+            .all(|excluded| {
+                let mut seen = BTreeSet::new();
+                let mut pending = vec![event];
+                while let Some(block) = pending.pop() {
+                    if !seen.insert(block) || block == candidate {
+                        continue;
+                    }
+                    if self.boundaries.contains(&block) {
+                        return false;
+                    }
+                    for &(next, kind) in self.paths.get(&block).into_iter().flatten() {
+                        if kind != excluded {
+                            pending.push(next);
+                        }
+                    }
+                }
+                seen.contains(&candidate)
+            })
+    }
+
+    /// A shared finalizer can resume the wrong completion, and an
+    /// intervening call may always return. If every bypass depends on
+    /// one of those possibilities, the graph cannot prove a violation.
+    fn uncertain_bypass(
+        &self,
+        candidate: BasicBlockId,
+        event: BasicBlockId,
+    ) -> Option<&'static str> {
+        if !self.paths.contains_key(&event) {
+            return None;
+        }
+        let mut pending = vec![event];
+        let mut seen = BTreeSet::new();
+        let mut reason = None;
+        while let Some(block) = pending.pop() {
+            if block == candidate || !seen.insert(block) {
+                continue;
+            }
+            if self.boundaries.contains(&block) {
+                return None;
+            }
+            for &(next, kind) in self.paths.get(&block).into_iter().flatten() {
+                if kind == CfgEdgeKind::Cleanup {
+                    reason = Some("shared_finally_completion");
+                } else if kind == CfgEdgeKind::ImplicitThrow
+                    && self.normal_returns.contains_key(&block)
+                {
+                    reason = Some("possible_call_exception");
+                } else {
+                    pending.push(next);
+                }
+            }
+        }
+        reason
+    }
+}
+
 /// Adjacency over one CFG block relation, built once per query.
 struct BlockRelation {
     by_source: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
+    orders: EvaluationOrders,
 }
 
 impl BlockRelation {
-    fn new(edges: impl IntoIterator<Item = (BasicBlockId, BasicBlockId)>) -> Self {
+    fn new(
+        edges: impl IntoIterator<Item = (BasicBlockId, BasicBlockId)>,
+        orders: EvaluationOrders,
+    ) -> Self {
         let mut by_source = BTreeMap::<BasicBlockId, Vec<BasicBlockId>>::new();
         for (source, destination) in edges {
             by_source.entry(source).or_default().push(destination);
         }
-        Self { by_source }
+        Self { by_source, orders }
     }
 
     fn dominators(db: &AnalysisDb) -> Self {
@@ -1487,33 +2323,58 @@ impl BlockRelation {
             db.cfg_dominators()
                 .iter()
                 .map(|fact| (fact.dominated, fact.dominator)),
+            EvaluationOrders::new(db, None),
         )
     }
 
-    fn postdominators(db: &AnalysisDb) -> Self {
+    fn postdominators(db: &AnalysisDb, starts: &BTreeSet<MirBodyId>) -> Self {
         Self::new(
             db.cfg_postdominators()
                 .iter()
                 .map(|fact| (fact.postdominated, fact.postdominator)),
+            EvaluationOrders::new(db, Some(starts)),
         )
     }
 
+    /// Switch tests and transformed decorators can execute in a different
+    /// order from the MIR list. Only a proven relation between distinct
+    /// blocks can override the operation order within the list.
+    fn proves_block_order(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> bool {
+        matches!((candidate.block, event.block), (Some(a), Some(b))
+            if a != b && matches!(self.answer_for_blocks(a,b), DominanceAnswer::Holds))
+    }
+
     fn answer(&self, candidate: &ControlCallEvent, event: &ControlCallEvent) -> DominanceAnswer {
-        match (candidate.block, event.block) {
-            (Some(candidate), Some(event)) => self.answer_for_blocks(candidate, event),
-            _ => DominanceAnswer::Unknown(DOMINANCE_MISSING_BLOCK_IDS),
+        let (Some(source), Some(target)) = (candidate.block, event.block) else {
+            return DominanceAnswer::Unknown(DOMINANCE_MISSING_BLOCK_IDS);
+        };
+        // A path that skips this site refutes dominance regardless of the
+        // target. Only a positive proof depends on which callee ran.
+        match self.answer_for_blocks(source, target) {
+            DominanceAnswer::Holds if candidate.alternative => {
+                DominanceAnswer::Unknown(ALTERNATIVE_TARGET)
+            }
+            answer => answer,
         }
     }
 
     fn answer_for_blocks(&self, candidate: BasicBlockId, event: BasicBlockId) -> DominanceAnswer {
+        let event = self
+            .orders
+            .normal_returns
+            .get(&event)
+            .copied()
+            .unwrap_or(event);
         if candidate == event {
             return DominanceAnswer::Holds;
         }
         if self.by_source.is_empty() {
             return DominanceAnswer::Unknown(DOMINANCE_EMPTY_RELATION);
         }
-        if self.reaches(event, candidate) {
+        if self.reaches(event, candidate) || self.orders.requires(candidate, event) {
             DominanceAnswer::Holds
+        } else if let Some(reason) = self.orders.uncertain_bypass(candidate, event) {
+            DominanceAnswer::Unknown(reason)
         } else {
             DominanceAnswer::DoesNotHold
         }
@@ -1639,6 +2500,9 @@ fn matching_flow_sinks(
     let mut sinks = BTreeMap::<(CallSiteId, DataFlowNodeId), FlowSink>::new();
 
     for edge in db.refined_call_edges() {
+        if edge.has_remapped_arguments() {
+            continue;
+        }
         let Some(site) = site_by_id.get(&edge.site).copied() else {
             continue;
         };
@@ -1789,9 +2653,24 @@ fn barrier_matches_call_site(
     for edge in db
         .refined_call_edges()
         .iter()
-        .filter(|edge| edge.site == site)
+        .filter(|edge| edge.site == site && !edge.has_remapped_arguments())
     {
         let candidates = call_edge_match_candidates(db, edge, site_by_id);
+        // The barrier kills every transfer for the site, so matching just
+        // one branch of a JavaScript function value is insufficient.
+        // A possible direct argument is enough for a sink, but cannot
+        // prove a barrier when a wrapper may supply different arguments.
+        if edge.language.is_ts_family()
+            && (edge.may_remap_arguments()
+                || edge.status != CallTargetStatus::Resolved
+                || !explicit_values_match_preferred(
+                    barrier.values(),
+                    &candidates.semantic,
+                    &candidates.syntax,
+                ))
+        {
+            return false;
+        }
         semantic.extend(candidates.semantic);
         syntax.extend(candidates.syntax);
     }
@@ -2053,7 +2932,9 @@ fn place_label(place: &PlaceFact) -> String {
 fn place_name_values(place: &PlaceFact) -> Vec<String> {
     let mut values = Vec::new();
     match &place.root {
-        PlaceRoot::Local { name, .. } | PlaceRoot::Global { name, .. } => {
+        PlaceRoot::Local { name, .. }
+        | PlaceRoot::ScopedLocal { name, .. }
+        | PlaceRoot::Global { name, .. } => {
             values.push(name.clone());
         }
         PlaceRoot::Parameter { name, index, .. } => {
@@ -2195,10 +3076,9 @@ fn policy_precision_label(precision: PolicyPrecision) -> &'static str {
 }
 
 #[derive(Debug, Clone)]
-struct SearchState {
+struct SearchState<'a> {
     function: FunctionId,
-    depth: usize,
-    path: Vec<String>,
+    path: Vec<&'a RefinedCallEdgeFact>,
 }
 
 #[derive(Debug, Clone)]
@@ -2212,12 +3092,17 @@ struct ControlCallEvent {
     site: CallSiteId,
     /// Place holding the call's returned value, when the frontend recorded one.
     result: Option<PlaceId>,
-    /// Argument places in source order.
+    direct_identifier: bool,
+    /// Synchronous invocation preserves ordering even if the source
+    /// arguments cannot establish the identities of the actual arguments.
+    remapped_arguments: bool,
     arguments: Vec<PlaceId>,
     file: String,
     range: crate::diagnostics::TextRange,
     target_label: String,
     candidates: Vec<String>,
+    scheduled: bool,
+    alternative: bool,
     order: ControlOrder,
     order_source: &'static str,
     status: CallTargetStatus,
@@ -2248,23 +3133,100 @@ fn call_sites_by_id(db: &AnalysisDb) -> BTreeMap<CallSiteId, &CallSiteFact> {
     db.call_sites().iter().map(|site| (site.id, site)).collect()
 }
 
+const SCHEDULED_CALLBACK: &str = "scheduled_callback";
+const ALTERNATIVE_TARGET: &str = "alternative_call_target";
+
+fn exceptional_exits(db: &AnalysisDb) -> BTreeSet<BasicBlockId> {
+    db.cfg_blocks()
+        .iter()
+        .filter(|block| block.kind == BasicBlockKind::ExitExceptional)
+        .map(|block| block.id)
+        .collect()
+}
+
+enum ControlProof<'a> {
+    Guard(&'a GuardPattern),
+    Cleanup(&'a EventPattern),
+}
+
 fn ordered_control_call_events(
     db: &AnalysisDb,
     minimum_precision: PolicyPrecision,
+    proof: ControlProof<'_>,
 ) -> Vec<ControlCallEvent> {
+    let proof_names = match proof {
+        ControlProof::Guard(pattern) => pattern.values(),
+        ControlProof::Cleanup(pattern) => pattern.values(),
+    };
     let site_by_id = call_sites_by_id(db);
     let operation_orders = control_orders_by_operation(db);
     let blocks = cfg_blocks_by_operation(db);
     let mut events = Vec::new();
+    let mut alternatives = BTreeSet::new();
+    let mut forwarded_guards = BTreeSet::new();
+    // If a non-callable guard exits the function, it cannot reach the
+    // protected operation. A non-callable cleanup instead leaves the
+    // resource outstanding even when the exception is uncaught.
+    let exits = match proof {
+        ControlProof::Guard(_) => exceptional_exits(db),
+        ControlProof::Cleanup(_) => BTreeSet::new(),
+    };
+    let unwinding = db
+        .cfg_edges()
+        .iter()
+        .filter(|edge| edge.kind == CfgEdgeKind::ImplicitThrow && !exits.contains(&edge.to_block))
+        .map(|edge| edge.from_block)
+        .collect::<BTreeSet<_>>();
 
     for edge in db.refined_call_edges() {
-        if !precision_meets(edge.precision, minimum_precision) {
+        let accepted = precision_meets(edge.precision, minimum_precision);
+        let direct = edge.language.is_ts_family() && !edge.is_scheduled_callback();
+        // Open rows describe possible callees for which no name is known.
+        // Matching every named alternative is insufficient at such a site.
+        if direct && edge.status != CallTargetStatus::Resolved {
+            alternatives.insert(edge.site);
+        }
+        if !accepted && !direct {
             continue;
         }
         if let Some(event) =
             control_event_for_edge(db, edge, &site_by_id, &operation_orders, &blocks)
         {
-            events.push(event);
+            // A whole-site proof must hold for every direct alternative,
+            // including targets below the query's display threshold.
+            if direct {
+                if event.remapped_arguments
+                    && explicit_values_match_preferred(proof_names, &event.candidates, &[])
+                {
+                    forwarded_guards.insert(event.site);
+                }
+                // Even a single exact callable target does not exclude null
+                // or another non-callable value. An unwind can then reach a
+                // handler before invocation. A fixed function binding does
+                // not need this additional callability assumption.
+                let can_fail_before_call = event.block.is_some_and(|b| unwinding.contains(&b))
+                    && !db.call_targets_by_site(edge.site).iter().any(|target| {
+                        target.algorithm == CallAlgorithm::DirectReference
+                            && target.status == CallTargetStatus::Resolved
+                            && target.target_function.is_some()
+                    });
+                if can_fail_before_call
+                    || !explicit_values_match_preferred(proof_names, &event.candidates, &[])
+                {
+                    alternatives.insert(edge.site);
+                }
+            }
+            if accepted {
+                events.push(event);
+            }
+        }
+    }
+    for event in &mut events {
+        event.alternative = alternatives.contains(&event.site);
+        if forwarded_guards.contains(&event.site)
+            && explicit_values_match_preferred(proof_names, &event.candidates, &[])
+        {
+            event.remapped_arguments = true;
         }
     }
 
@@ -2354,11 +3316,18 @@ fn control_event_for_edge(
         operation: site.operation,
         site: site.id,
         result: site.result,
+        // The TS frontend can identify a method without a receiver
+        // place. For complex callees it records only the evidence "call".
+        direct_identifier: site.receiver.is_none()
+            && matches!(&site.callee, CallCallee::Identifier { name, .. } if name != "call"),
+        remapped_arguments: edge.may_remap_arguments(),
         arguments: site.arguments.clone(),
         file: db.path_for(site.file),
         range: site.span.diagnostic_range(),
         target_label,
         candidates,
+        scheduled: edge.is_scheduled_callback(),
+        alternative: false,
         order: control_order(db, site, operation_orders),
         order_source: control_order_source(site, operation_orders),
         status: edge.status,
@@ -2648,6 +3617,25 @@ fn call_edge_match_candidates(
         && synthetic_target_is_user_matchable(synthetic_target)
     {
         semantic.push(synthetic_target.clone());
+        if edge.language.is_ts_family()
+            && edge.algorithm == CallAlgorithm::ImportBinding
+            && !edge.is_scheduled_callback()
+        {
+            // The package edge supersedes the graph's import placeholder.
+            // Keep the names that policies could match on the binding.
+            for target in db.call_targets_by_site(edge.site) {
+                if target.algorithm == CallAlgorithm::ImportBinding
+                    && target.target_function.is_none()
+                    && let Some(symbol) = target.target_symbol.and_then(|id| db.symbol_by_id(id))
+                {
+                    semantic.push(symbol.name.clone());
+                    semantic.push(symbol.qualified_name.clone());
+                }
+            }
+            if let Some(site) = site_by_id.get(&edge.site) {
+                semantic.push(call_site_label(site));
+            }
+        }
     }
     if let Some(symbol) = edge
         .target_symbol
@@ -2769,6 +3757,7 @@ fn violation_for_edge(
     site_by_id: &BTreeMap<CallSiteId, &CallSiteFact>,
     query: PolicyOperation,
     query_digest: &str,
+    precision: PolicyPrecision,
     mut evidence: Vec<(&'static str, String)>,
 ) -> PolicyViolation {
     let (file, range) = site_by_id.get(&edge.site).map_or_else(
@@ -2796,8 +3785,8 @@ fn violation_for_edge(
         query_digest,
         file,
         range,
-        policy_status_from_call_status_and_precision(edge.status, edge.precision),
-        policy_precision_from_call_precision(edge.precision),
+        policy_status_from_call_status_and_precision(edge.status, precision),
+        precision,
         evidence
             .into_iter()
             .map(|(label, value)| (label.to_string(), value))
@@ -2830,11 +3819,10 @@ fn edge_is_query_candidate(edge: &RefinedCallEdgeFact, query: &ReachQuery) -> bo
 
 fn policy_status_from_call_status_and_precision(
     status: CallTargetStatus,
-    precision: CallPrecision,
+    precision: PolicyPrecision,
 ) -> PolicyStatus {
     match status {
         CallTargetStatus::Resolved => {
-            let precision = policy_precision_from_call_precision(precision);
             if matches!(
                 precision,
                 PolicyPrecision::Exact | PolicyPrecision::SetupAware
@@ -4059,6 +5047,33 @@ mod tests {
         let violations = forbidden_flows(&db, query);
 
         assert_eq!(violations.len(), 1);
+    }
+
+    #[test]
+    fn ts_barrier_requires_every_alternative_target_to_match() {
+        let mut db = data_flow_policy_db_with_barrier();
+        let mut edges = db.refined_call_edges().to_vec();
+        let mut other = edges
+            .iter()
+            .find(|e| e.site == CallSiteId(2))
+            .unwrap()
+            .clone();
+        other.language = Language::TypeScript;
+        other.base_target = None;
+        other.target_function = None;
+        other.synthetic_target = Some("pkg#identity".into());
+        other.id = RefinedCallEdgeId(3);
+        other.stable_key = crate::core::stable_key_for_test("identity");
+        edges.push(other);
+        db.replace_refined_call_facts(RefinedCallOutput { edges })
+            .expect("valid alternatives");
+        let sites = call_sites_by_id(&db);
+        let matches = |barrier| barrier_matches_call_site(&db, &sites, CallSiteId(2), &barrier);
+        assert!(!matches(BarrierPattern::call_any(["validate"])));
+        assert!(matches(BarrierPattern::call_any([
+            "validate",
+            "pkg#identity"
+        ])));
     }
 
     #[test]

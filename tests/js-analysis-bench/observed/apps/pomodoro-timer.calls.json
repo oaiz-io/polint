@@ -1,0 +1,1367 @@
+{
+  "source_sha256": "6a8772f3fc4b38aa66f2c475804907f46fd63e55a51fce93d4f7e178fe3da3bb",
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "passed_tests": 24,
+  "instrumented_files": [
+    "src/App.tsx",
+    "src/components/DeskNotes.tsx",
+    "src/components/Dialog.tsx",
+    "src/components/Guide.tsx",
+    "src/components/Rhythm.tsx",
+    "src/components/SettingsDialog.tsx",
+    "src/components/TaskPanel.tsx",
+    "src/components/TimerPanel.tsx",
+    "src/hooks/useOffline.ts",
+    "src/hooks/useWorkspace.ts",
+    "src/lib/i18n.ts",
+    "src/lib/model.ts",
+    "src/lib/storage.ts",
+    "src/locales/default/en.ts",
+    "src/locales/default/zh.ts"
+  ],
+  "instrumented_functions": 177,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "src/App.tsx@10886..11382",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@13550..13578",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@13770..13855",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@1605..1692",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@1717..1934",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@2003..2227",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@2258..2889",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@2976..3113",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3082..3109",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3136..3421",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3301..3417",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3456..3581",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3616..4267",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@3628..4149",
+      "name": "shortcut"
+    },
+    {
+      "function": "src/App.tsx@4210..4263",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@5163..5569",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@7741..7996",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@8867..8894",
+      "name": ""
+    },
+    {
+      "function": "src/App.tsx@899..14029",
+      "name": "App"
+    },
+    {
+      "function": "src/components/DeskNotes.tsx@1336..1399",
+      "name": ""
+    },
+    {
+      "function": "src/components/DeskNotes.tsx@252..3561",
+      "name": "DeskNotes"
+    },
+    {
+      "function": "src/components/DeskNotes.tsx@452..492",
+      "name": ""
+    },
+    {
+      "function": "src/components/Dialog.tsx@140..886",
+      "name": "Dialog"
+    },
+    {
+      "function": "src/components/Dialog.tsx@351..453",
+      "name": ""
+    },
+    {
+      "function": "src/components/Dialog.tsx@427..449",
+      "name": ""
+    },
+    {
+      "function": "src/components/SettingsDialog.tsx@2322..2921",
+      "name": ""
+    },
+    {
+      "function": "src/components/SettingsDialog.tsx@351..7851",
+      "name": "SettingsDialog"
+    },
+    {
+      "function": "src/components/SettingsDialog.tsx@6685..6814",
+      "name": ""
+    },
+    {
+      "function": "src/components/SettingsDialog.tsx@7600..7689",
+      "name": ""
+    },
+    {
+      "function": "src/components/SettingsDialog.tsx@814..1287",
+      "name": "readFile"
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@1046..1247",
+      "name": "add"
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@1250..2800",
+      "name": "taskRow"
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@2271..2378",
+      "name": ""
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@307..7369",
+      "name": "TaskPanel"
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@4116..4155",
+      "name": ""
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@4996..5017",
+      "name": ""
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@669..689",
+      "name": ""
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@730..749",
+      "name": ""
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@774..900",
+      "name": "completedFor"
+    },
+    {
+      "function": "src/components/TaskPanel.tsx@941..1012",
+      "name": ""
+    },
+    {
+      "function": "src/components/TimerPanel.tsx@1425..1768",
+      "name": ""
+    },
+    {
+      "function": "src/components/TimerPanel.tsx@266..462",
+      "name": "clockText"
+    },
+    {
+      "function": "src/components/TimerPanel.tsx@3654..3686",
+      "name": ""
+    },
+    {
+      "function": "src/components/TimerPanel.tsx@478..5511",
+      "name": "TimerPanel"
+    },
+    {
+      "function": "src/components/TimerPanel.tsx@794..828",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useOffline.ts@163..1219",
+      "name": "useOffline"
+    },
+    {
+      "function": "src/hooks/useOffline.ts@343..1196",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@1178..1269",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@1300..1485",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@1533..1912",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@173..2642",
+      "name": "useWorkspace"
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@1859..1908",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@1943..2420",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2042..2091",
+      "name": "tick"
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2264..2416",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2466..2571",
+      "name": "replace"
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@253..279",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2650..2857",
+      "name": "useNow"
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2725..2837",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2767..2791",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@2810..2833",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@566..1273",
+      "name": ""
+    },
+    {
+      "function": "src/hooks/useWorkspace.ts@604..813",
+      "name": "acquire"
+    },
+    {
+      "function": "src/lib/model.ts@10516..10547",
+      "name": ""
+    },
+    {
+      "function": "src/lib/model.ts@10838..10869",
+      "name": ""
+    },
+    {
+      "function": "src/lib/model.ts@11194..11390",
+      "name": "backupState"
+    },
+    {
+      "function": "src/lib/model.ts@1413..1438",
+      "name": "uid"
+    },
+    {
+      "function": "src/lib/model.ts@1446..1791",
+      "name": "newTimer"
+    },
+    {
+      "function": "src/lib/model.ts@1799..2096",
+      "name": "initialState"
+    },
+    {
+      "function": "src/lib/model.ts@2104..2316",
+      "name": "remaining"
+    },
+    {
+      "function": "src/lib/model.ts@2341..2414",
+      "name": "isActive"
+    },
+    {
+      "function": "src/lib/model.ts@2422..2627",
+      "name": "dayKey"
+    },
+    {
+      "function": "src/lib/model.ts@2635..2881",
+      "name": "weekDays"
+    },
+    {
+      "function": "src/lib/model.ts@2734..2878",
+      "name": ""
+    },
+    {
+      "function": "src/lib/model.ts@2889..3049",
+      "name": "nextMode"
+    },
+    {
+      "function": "src/lib/model.ts@3050..4356",
+      "name": "finish"
+    },
+    {
+      "function": "src/lib/model.ts@3572..3606",
+      "name": ""
+    },
+    {
+      "function": "src/lib/model.ts@4364..4536",
+      "name": "reconcile"
+    },
+    {
+      "function": "src/lib/model.ts@5312..11186",
+      "name": "reducer"
+    },
+    {
+      "function": "src/lib/model.ts@9448..9479",
+      "name": ""
+    },
+    {
+      "function": "src/lib/model.ts@9690..9797",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@1232..1288",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@169..293",
+      "name": "record"
+    },
+    {
+      "function": "src/lib/storage.ts@1693..1936",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@2073..2232",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@2370..2794",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@306..449",
+      "name": "num"
+    },
+    {
+      "function": "src/lib/storage.ts@462..561",
+      "name": "str"
+    },
+    {
+      "function": "src/lib/storage.ts@4967..5007",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@5077..5581",
+      "name": "loadState"
+    },
+    {
+      "function": "src/lib/storage.ts@5589..7210",
+      "name": "demoState"
+    },
+    {
+      "function": "src/lib/storage.ts@576..639",
+      "name": "oneOf"
+    },
+    {
+      "function": "src/lib/storage.ts@6265..6962",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@6329..6961",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@659..712",
+      "name": "nullableId"
+    },
+    {
+      "function": "src/lib/storage.ts@728..818",
+      "name": "unique"
+    },
+    {
+      "function": "src/lib/storage.ts@777..794",
+      "name": ""
+    },
+    {
+      "function": "src/lib/storage.ts@826..5069",
+      "name": "parseState"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "src/App.tsx@1106..1129",
+      "syntax": "identifier",
+      "callee": "src/hooks/useWorkspace.ts@173..2642",
+      "callee_name": "useWorkspace"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@13794..13807",
+      "syntax": "identifier",
+      "callee": "src/hooks/useWorkspace.ts@2466..2571",
+      "callee_name": "replace"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@1411..1419",
+      "syntax": "identifier",
+      "callee": "src/hooks/useWorkspace.ts@2650..2857",
+      "callee_name": "useNow"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@1444..1456",
+      "syntax": "identifier",
+      "callee": "src/hooks/useOffline.ts@163..1219",
+      "callee_name": "useOffline"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@1618..1641",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2422..2627",
+      "callee_name": "dayKey"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@1646..1657",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2422..2627",
+      "callee_name": "dayKey"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@2107..2139",
+      "syntax": "identifier",
+      "callee": "src/components/TimerPanel.tsx@266..462",
+      "callee_name": "clockText"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@2117..2138",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2104..2316",
+      "callee_name": "remaining"
+    },
+    {
+      "kind": "call",
+      "site": "src/App.tsx@4135..4143",
+      "syntax": "identifier",
+      "callee": "src/App.tsx@3456..3581",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@1053..1082",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@826..5069",
+      "callee_name": "parseState"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@6721..6754",
+      "syntax": "identifier",
+      "callee": "src/components/SettingsDialog.tsx@814..1287",
+      "callee_name": "readFile"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@7552..7573",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@7626..7643",
+      "syntax": "identifier",
+      "callee": "src/App.tsx@13770..13855",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@7662..7671",
+      "syntax": "identifier",
+      "callee": "src/App.tsx@13550..13578",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "src/components/SettingsDialog.tsx@883..904",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@1350..1371",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@1920..1941",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@2315..2336",
+      "syntax": "identifier",
+      "callee": "src/components/TaskPanel.tsx@774..900",
+      "callee_name": "completedFor"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@2421..2442",
+      "syntax": "identifier",
+      "callee": "src/components/TaskPanel.tsx@774..900",
+      "callee_name": "completedFor"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@5325..5346",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@5561..5582",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TaskPanel.tsx@990..1011",
+      "syntax": "identifier",
+      "callee": "src/components/TaskPanel.tsx@774..900",
+      "callee_name": "completedFor"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@1555..1570",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@2227..2242",
+      "syntax": "identifier",
+      "callee": "src/components/TimerPanel.tsx@266..462",
+      "callee_name": "clockText"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@2946..2961",
+      "syntax": "identifier",
+      "callee": "src/components/TimerPanel.tsx@266..462",
+      "callee_name": "clockText"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@4007..4022",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2889..3049",
+      "callee_name": "nextMode"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@4176..4191",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/components/TimerPanel.tsx@740..761",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2104..2316",
+      "callee_name": "remaining"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/useWorkspace.ts@1157..1166",
+      "syntax": "identifier",
+      "callee": "src/hooks/useWorkspace.ts@604..813",
+      "callee_name": "acquire"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/useWorkspace.ts@2246..2252",
+      "syntax": "identifier",
+      "callee": "src/hooks/useWorkspace.ts@2042..2091",
+      "callee_name": "tick"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/useWorkspace.ts@259..279",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@5077..5581",
+      "callee_name": "loadState"
+    },
+    {
+      "kind": "call",
+      "site": "src/hooks/useWorkspace.ts@674..694",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@5077..5581",
+      "callee_name": "loadState"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@10071..10086",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@10212..10217",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1413..1438",
+      "callee_name": "uid"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@10259..10274",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@10703..10708",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1413..1438",
+      "callee_name": "uid"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@11269..11290",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@4364..4536",
+      "callee_name": "reconcile"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@11337..11378",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@5312..11186",
+      "callee_name": "reducer"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@1554..1559",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1413..1438",
+      "callee_name": "uid"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@2008..2035",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1446..1791",
+      "callee_name": "newTimer"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@2844..2866",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2422..2627",
+      "callee_name": "dayKey"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@3154..3169",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@3199..3220",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2104..2316",
+      "callee_name": "remaining"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@4464..4491",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2104..2316",
+      "callee_name": "remaining"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@4504..4522",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@3050..4356",
+      "callee_name": "finish"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@5404..5434",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@4364..4536",
+      "callee_name": "reconcile"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@5824..5852",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2104..2316",
+      "callee_name": "remaining"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@6239..6270",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@3050..4356",
+      "callee_name": "finish"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@6321..6371",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1446..1791",
+      "callee_name": "newTimer"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@6646..6866",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1446..1791",
+      "callee_name": "newTimer"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@6670..6685",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2889..3049",
+      "callee_name": "nextMode"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@6912..6927",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@7449..7464",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@7643..7690",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1446..1791",
+      "callee_name": "newTimer"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@7828..7843",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@8076..8081",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1413..1438",
+      "callee_name": "uid"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@8311..8326",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/model.ts@9314..9329",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@2341..2414",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1026..1048",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1053..1072",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1241..1260",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1297..1320",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1365..1383",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1503..1534",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1542..1575",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1711..1723",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1735..1752",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1764..1784",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1796..1821",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@1918..1936",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2091..2103",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2115..2132",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2144..2163",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2175..2194",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2206..2232",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@659..712",
+      "callee_name": "nullableId"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2388..2400",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2412..2429",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2441..2464",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@659..712",
+      "callee_name": "nullableId"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2476..2500",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2512..2531",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2543..2560",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2614..2640",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2652..2680",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2692..2737",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2749..2794",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2827..2845",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2853..2886",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2937..2982",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@2990..3052",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3060..3097",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3105..3148",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3184..3203",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3241..3261",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3270..3294",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@659..712",
+      "callee_name": "nullableId"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3302..3348",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3356..3408",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3525..3571",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@576..639",
+      "callee_name": "oneOf"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3580..3599",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3608..3635",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@306..449",
+      "callee_name": "num"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3732..3751",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@728..818",
+      "callee_name": "unique"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3756..3778",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@728..818",
+      "callee_name": "unique"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@3783..3805",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@728..818",
+      "callee_name": "unique"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@5250..5288",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@4364..4536",
+      "callee_name": "reconcile"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@5260..5275",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@826..5069",
+      "callee_name": "parseState"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@5340..5403",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1799..2096",
+      "callee_name": "initialState"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@5546..5560",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1799..2096",
+      "callee_name": "initialState"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@5635..5649",
+      "syntax": "identifier",
+      "callee": "src/lib/model.ts@1799..2096",
+      "callee_name": "initialState"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@697..712",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@462..561",
+      "callee_name": "str"
+    },
+    {
+      "kind": "call",
+      "site": "src/lib/storage.ts@985..998",
+      "syntax": "identifier",
+      "callee": "src/lib/storage.ts@169..293",
+      "callee_name": "record"
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@10842..11383",
+      "syntax": "member",
+      "callee": "src/App.tsx@10886..11382",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@1578..1697",
+      "syntax": "member",
+      "callee": "src/App.tsx@1605..1692",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/App.tsx@5155..5570",
+      "syntax": "member",
+      "callee": "src/App.tsx@5163..5569",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/DeskNotes.tsx@435..493",
+      "syntax": "member",
+      "callee": "src/components/DeskNotes.tsx@452..492",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/SettingsDialog.tsx@2280..2922",
+      "syntax": "member",
+      "callee": "src/components/SettingsDialog.tsx@2322..2921",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TaskPanel.tsx@2220..2379",
+      "syntax": "member",
+      "callee": "src/components/TaskPanel.tsx@2271..2378",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TaskPanel.tsx@3165..3188",
+      "syntax": "member",
+      "callee": "src/components/TaskPanel.tsx@1250..2800",
+      "callee_name": "taskRow"
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TaskPanel.tsx@650..690",
+      "syntax": "member",
+      "callee": "src/components/TaskPanel.tsx@669..689",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TaskPanel.tsx@711..750",
+      "syntax": "member",
+      "callee": "src/components/TaskPanel.tsx@730..749",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TaskPanel.tsx@923..1016",
+      "syntax": "member",
+      "callee": "src/components/TaskPanel.tsx@941..1012",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TimerPanel.tsx@1382..1769",
+      "syntax": "member",
+      "callee": "src/components/TimerPanel.tsx@1425..1768",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/components/TimerPanel.tsx@777..829",
+      "syntax": "member",
+      "callee": "src/components/TimerPanel.tsx@794..828",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@10496..10548",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@10516..10547",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@10816..10870",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@10838..10869",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@2708..2879",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@2734..2878",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@3555..3607",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@3572..3606",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@9429..9480",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@9448..9479",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/model.ts@9674..9812",
+      "syntax": "member",
+      "callee": "src/lib/model.ts@9690..9797",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@1199..1289",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@1232..1288",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@1668..1943",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@1693..1936",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@2045..2239",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@2073..2232",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@2342..2801",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@2370..2794",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@4950..5008",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@4967..5007",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@6235..6967",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@6265..6962",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@6278..6962",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@6329..6961",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "src/lib/storage.ts@767..795",
+      "syntax": "member",
+      "callee": "src/lib/storage.ts@777..794",
+      "callee_name": ""
+    }
+  ]
+}

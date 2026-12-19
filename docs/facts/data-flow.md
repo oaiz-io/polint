@@ -36,6 +36,39 @@ pub(crate) fn no_secret_logs(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 }
 ```
 
+A TS/JS callback registration does not bind the callback's parameters or
+return value to the registering call. For instance, the delay in
+`setTimeout(save, delay)` is not an argument to `save`. A bounded
+`forbidden` query for `save` cannot use the timer registration as a sink.
+Synchronous platform callbacks also have their own argument positions.
+For example, `rows.map(visit, context)` supplies an index as the second
+argument of `visit` and uses `context` as its receiver. The call graph can
+reach `visit`, but bounded flow checks skip this callback edge instead of
+using the outer arguments as callback parameters. The same applies to
+modeled forwarding through `call`, `apply`, `Reflect.apply` and bound
+functions, including wrappers loaded from properties or returned from
+helpers. An import that resolves to the same target as the forwarder
+does not establish an independent direct path. In
+`Reflect.apply(save, context, args)`, the arguments to
+`save` come from `args`. These checks can miss flows that depend on the
+modeled argument mapping.
+
+When a call can reach the same target both directly and through a
+wrapper, the direct path can still support a possible flow. For example,
+`const f = flag ? save : save.bind(null, 0)` followed by `f(token)` can
+pass `token` as argument zero. An argument identity check cannot prove
+that this happens on both paths. The same distinction applies when a
+function can be both a method override and a callback at one call site.
+Separate closures from the same factory share the source site of the
+call in the closure body. A direct path in one closure can support a
+possible flow even if another closure calls a bound function. This also
+applies when the factory declares the target function inside its body.
+The analysis compares paths to the same declaration across factory calls.
+
+In call-based barrier checks, a sanitizer must match every direct TS/JS target at a site before it can
+suppress flow through the whole site. An open site may have additional
+targets, so its known sanitizers cannot suppress the flow.
+
 ## Query Shape
 
 - `FlowQuery::new(source, sink)` requires one `SourcePattern` and one
@@ -79,9 +112,11 @@ located step by step; other languages keep the value-flow graph search below.
   route params, query strings, request bodies, request headers, and cookies. The
   private provider introduces these source models into matching handler
   parameter places before bounded path search.
-- `SourcePattern::secret_like([...])` matches explicit source names supplied by
-  the rule author against source labels and MIR place names/projections. This is
-  heuristic name matching, not exact secret detection.
+- `SourcePattern::secret_like([...])` matches names supplied by the rule author
+  against source labels and MIR place names and projections. In TypeScript and
+  JavaScript, two blocks that each declare `token` have distinct bindings.
+  Both can match `secret_like(["token"])` and produce separate findings.
+  Name matching is heuristic.
 - `SinkPattern::call("target")` matches exact call target candidates from
   existing call/refined-call facts and checks whether a source reaches an
   argument or receiver place for that call.
@@ -210,11 +245,10 @@ SARIF output renders as a code flow.
 `FlowAnswer::unknowns` and `Flow::unknowns` name what limited the search: a
 package's step budget (`UnitBudget`), the question's deadline (`Deadline`),
 calls nested too deep or a recursive cycle that did not settle (`CallDepth`),
-dynamic calls with no known callee (`UnresolvedCall`), and a typed Go frontend
-that loaded no package for the scan's Go files (`NoProgram`). A flow a budget
-cut off is missing from the answer; `is_complete()` is false whenever a budget,
-the deadline or the depth limit cut anything, or no program was loaded, so an
-empty answer is then "not proved", not "no flow".
+dynamic calls with no known callee (`UnresolvedCall`), and a missing flow
+program for a scanned language (`NoProgram`). If a budget, deadline or depth
+limit cuts the search short, or a program is missing, `is_complete()` is
+false. An empty answer then leaves the question open.
 
 ### How Go is analysed
 
@@ -246,7 +280,15 @@ variables; one passed to a library function is assumed called by it
 program of hundreds of packages; each package has a step budget of two million
 facts per question and each question a two-minute deadline.
 
-TypeScript programs get no flows from `flows` yet.
+### TypeScript and JavaScript
+
+The solver has no TypeScript or JavaScript flow program yet. If the scan
+includes these files, `flows` adds `FlowUnknown::NoProgram` once to the
+answer and `is_complete()` returns false. Completeness applies to the whole
+scan, even for a query that matches only Go code. Mixed scans still return
+any Go flows found. For a Go-only scan, set `include = ["**/*.go"]` under
+`[workspace]` in `.polint.toml`. The separate `forbidden` query can still search the bounded
+value-flow graph.
 
 ### Setup
 

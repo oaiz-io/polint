@@ -779,7 +779,7 @@ fn parse_syntax_files<D: SyntaxShardDriver>(
             .and_then(|digests| digests.get(index))
             .map(|digest| digest.value.as_str())
     };
-    if parallel && files.len() > 1 {
+    if parallel && files.len() > 1 && !SourceFile::small_batch(files) {
         files
             .par_iter()
             .enumerate()
@@ -810,7 +810,7 @@ fn parse_syntax_files_for_uncached_restore<D: SyntaxShardDriver>(
         }
         parsed
     };
-    if parallel && files.len() > 1 {
+    if parallel && files.len() > 1 && !SourceFile::small_batch(files) {
         files.par_iter().map(analyze).collect()
     } else {
         files.iter().map(analyze).collect()

@@ -1,15 +1,13 @@
-use std::sync::Arc;
-
 use foldhash::HashMap;
 use rayon::prelude::*;
 
 use crate::analysis_api::{FactFamily, FunctionFact, PackageFact, write_stable_key_text};
-use crate::internal_core::{StableKeyId, StableKeyInterner};
+use crate::internal_core::{FunctionId, StableKeyId, StableKeyInterner};
 
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::store::AdaptationModelStore;
 use crate::analysis_neutral::calls::facts::{CallCallee, CallSiteFact};
-use crate::analysis_neutral::ids::{PlaceId, ScopeId, SemanticNodeId};
+use crate::analysis_neutral::ids::{CallSiteId, PlaceId, ScopeId, SemanticNodeId};
 use crate::analysis_neutral::points_to::facts::{PointsToPrecision, PointsToStatus};
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::{
@@ -27,6 +25,10 @@ pub struct SemanticGraphBuilder {
     /// node stable key -> pre-sort SemanticNodeId, so a node identity is projected
     /// at most once and edges/constraints can resolve their endpoints.
     node_by_key: HashMap<StableKeyId, SemanticNodeId>,
+    // Record the result of interning, including when two source rows map
+    // to the same stable key. Later projections need only the local handle.
+    functions: HashMap<FunctionId, SemanticNodeId>,
+    callsites: HashMap<CallSiteId, SemanticNodeId>,
     key_text: String,
     /// A language whose functions, packages, call sites, scopes and values the
     /// projections leave out: a run that derives no points-to facts for it has
@@ -219,7 +221,7 @@ impl SemanticGraphBuilder {
     }
 
     /// Look up a pre-sort node by its composed stable-key text.
-    pub fn node_for_key(&self, interner: &StableKeyInterner, key: &str) -> Option<SemanticNodeId> {
+    fn node_for_key(&self, interner: &StableKeyInterner, key: &str) -> Option<SemanticNodeId> {
         self.node_by_key.get(&interner.intern(key)).copied()
     }
 
@@ -270,12 +272,15 @@ impl SemanticGraphBuilder {
     pub fn project_nodes(&mut self, db: &impl AnalysisHost) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
+        self.functions.reserve(db.functions().len());
+        self.callsites.reserve(db.call_sites().len());
         for function in db.functions() {
             if !self.projects(function.language) {
                 continue;
             }
             let key = function_node_key(db, function);
-            self.intern_node(interner, NodeKind::Function(function.id), key);
+            let node = self.intern_node(interner, NodeKind::Function(function.id), key);
+            self.functions.insert(function.id, node);
         }
         for package in db.packages() {
             if !self.projects(package.language) {
@@ -289,7 +294,8 @@ impl SemanticGraphBuilder {
                 continue;
             }
             let key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
-            self.intern_node(interner, NodeKind::Callsite(site.id), key);
+            let node = self.intern_node(interner, NodeKind::Callsite(site.id), key);
+            self.callsites.insert(site.id, node);
         }
         for scope in db.semantic_scopes() {
             if !self.projects(scope.language) {
@@ -300,14 +306,12 @@ impl SemanticGraphBuilder {
         }
     }
 
-    pub fn function_node(
-        &self,
-        interner: &StableKeyInterner,
-        db: &impl AnalysisHost,
-        function: &FunctionFact,
-    ) -> Option<SemanticNodeId> {
-        let key = function_node_key(db, function);
-        self.node_by_key.get(&interner.intern(key)).copied()
+    pub(crate) fn function_node(&self, id: FunctionId) -> Option<SemanticNodeId> {
+        self.functions.get(&id).copied()
+    }
+
+    pub(crate) fn callsite_node(&self, id: CallSiteId) -> Option<SemanticNodeId> {
+        self.callsites.get(&id).copied()
     }
 
     // -- call edges + call constraints --------------------------------------
@@ -315,36 +319,23 @@ impl SemanticGraphBuilder {
     pub fn project_call_edges_and_constraints(&mut self, db: &impl AnalysisHost) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
-        // Map FunctionId -> its node id by walking functions once. Functions that
-        // were not interned as nodes are simply absent (no sentinel).
-        let func_node: HashMap<_, _> = db
-            .functions()
+        let place_key_by_id: HashMap<_, _> = db
+            .mir_places()
             .iter()
-            .filter_map(|function| {
-                self.function_node(interner, db, function)
-                    .map(|node| (function.id, node))
-            })
+            .map(|place| (place.id, place.stable_key))
             .collect();
-        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
-            let view = interner.read_view();
-            db.mir_places()
-                .iter()
-                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
-                .collect()
-        };
 
         for site in db.call_sites() {
             if !self.projects(site.language) {
                 continue;
             }
             let site_stable_key = interner.resolve(site.stable_key);
-            let site_key = node_key_from_identity("callsite", &site_stable_key);
-            let Some(&callsite_node) = self.node_by_key.get(&interner.intern(site_key)) else {
+            let Some(callsite_node) = self.callsite_node(site.id) else {
                 continue;
             };
             // Call edge: caller function node -> callsite node, only where the caller
             // resolves to a projected function node (honest: no fabricated endpoints).
-            if let Some(&caller_node) = func_node.get(&site.caller) {
+            if let Some(caller_node) = self.function_node(site.caller) {
                 self.push_edge(interner, EdgeKind::Call, caller_node, callsite_node);
             }
             // CallConstraint anchored at the callsite node — one per call site.
@@ -364,13 +355,17 @@ impl SemanticGraphBuilder {
     fn ts_call_constraint(
         &mut self,
         interner: &StableKeyInterner,
-        place_key_by_id: &HashMap<PlaceId, Arc<str>>,
+        place_key_by_id: &HashMap<PlaceId, StableKeyId>,
         site: &CallSiteFact,
         callsite: SemanticNodeId,
     ) -> ConstraintKind {
         let mut place_node = |place: PlaceId| {
             place_key_by_id.get(&place).map(|stable| {
-                self.intern_node(interner, NodeKind::Place(place), place_node_key(stable))
+                self.intern_node(
+                    interner,
+                    NodeKind::Place(place),
+                    place_node_key(&interner.resolve(*stable)),
+                )
             })
         };
         let callee = match site.callee {
@@ -465,13 +460,11 @@ impl SemanticGraphBuilder {
         // copy chains through a shared place. A place absent from the MIR place table
         // has no honest stable identity at this layer, so its copy is skipped rather
         // than fabricated (D-07), mirroring the Alloc/Field deferrals.
-        let place_key_by_id: HashMap<PlaceId, Arc<str>> = {
-            let view = interner.read_view();
-            db.mir_places()
-                .iter()
-                .map(|place| (place.id, Arc::from(view.text(place.stable_key))))
-                .collect()
-        };
+        let place_key_by_id: HashMap<_, _> = db
+            .mir_places()
+            .iter()
+            .map(|place| (place.id, place.stable_key))
+            .collect();
 
         for value in db.value_facts() {
             // Only project where the value's subject is a concrete place — that is the
@@ -498,12 +491,12 @@ impl SemanticGraphBuilder {
             let dst_node = self.intern_node(
                 interner,
                 NodeKind::Place(dst_place),
-                place_node_key(dst_stable),
+                place_node_key(&interner.resolve(*dst_stable)),
             );
             let src_node = self.intern_node(
                 interner,
                 NodeKind::Place(*src_place),
-                place_node_key(src_stable),
+                place_node_key(&interner.resolve(*src_stable)),
             );
             self.push_constraint(
                 interner,
@@ -541,7 +534,7 @@ fn write_constraint_key(
 }
 
 /// Compose a function node key from its stable source identity.
-pub fn function_node_key(db: &impl AnalysisHost, function: &FunctionFact) -> String {
+fn function_node_key(db: &impl AnalysisHost, function: &FunctionFact) -> String {
     let path = db.path_for(function.file);
     let mut text = String::new();
     write_stable_key_text(

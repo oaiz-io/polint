@@ -57,77 +57,48 @@ pub struct TsPointsToInputs {
 
 impl TsPointsToInputs {
     pub fn from_db(db: &impl AnalysisHost) -> Self {
-        let function_node_by_id = db
-            .semantic_nodes()
-            .iter()
-            .filter_map(|node| match node.kind {
-                NodeKind::Function(function) => Some((function, node.id)),
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
-        let callsite_node_by_id = db
-            .semantic_nodes()
-            .iter()
-            .filter_map(|node| match node.kind {
-                NodeKind::Callsite(callsite) => Some((callsite, node.id)),
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
-        let node_key_by_id = db
-            .semantic_nodes()
-            .iter()
-            .map(|node| (node.id, node.stable_key))
-            .collect::<BTreeMap<_, _>>();
-        let constraint_key_by_callsite = db
-            .semantic_constraints()
-            .iter()
-            .filter_map(|constraint| match constraint.kind {
-                ConstraintKind::CallConstraint { callsite, .. } => {
-                    Some((callsite, constraint.stable_key))
+        let mut function_node_by_id = foldhash::HashMap::default();
+        let mut callsite_node_by_id = foldhash::HashMap::default();
+        let mut callable_objects = BTreeMap::new();
+        for node in db.semantic_nodes() {
+            match node.kind {
+                NodeKind::Function(function) => {
+                    function_node_by_id.insert(function, node.id);
+                    callable_objects.insert(object_for_node(node.id), (node.id, node.stable_key));
                 }
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        let mut precision_by_callsite = BTreeMap::<SemanticNodeId, PointsToPrecision>::new();
-        for constraint in db.semantic_constraints() {
-            if let ConstraintKind::CallConstraint { callsite, .. } = constraint.kind {
-                precision_by_callsite
-                    .entry(callsite)
-                    .and_modify(|precision| *precision = (*precision).max(constraint.precision))
-                    .or_insert(constraint.precision);
+                NodeKind::Callsite(site) => {
+                    callsite_node_by_id.insert(site, (node.id, node.stable_key));
+                }
+                _ => {}
             }
         }
-
-        let callable_objects = db
-            .semantic_nodes()
-            .iter()
-            .filter_map(|node| match node.kind {
-                NodeKind::Function(_) => {
-                    Some((object_for_node(node.id), (node.id, node.stable_key)))
-                }
-                _ => None,
-            })
-            .collect();
+        let mut by_callsite = foldhash::HashMap::default();
+        for constraint in db.semantic_constraints() {
+            if let ConstraintKind::CallConstraint { callsite, .. } = constraint.kind {
+                let (key, precision) = by_callsite
+                    .entry(callsite)
+                    .or_insert((constraint.stable_key, constraint.precision));
+                *precision = (*precision).max(constraint.precision);
+                *key = constraint.stable_key;
+            }
+        }
         let callsites = db
             .call_sites()
             .iter()
             .filter(|site| site.language.is_ts_family())
             .filter_map(|site| {
-                let callsite_node = *callsite_node_by_id.get(&site.id)?;
+                let &(callsite_node, callsite_stable_key) = callsite_node_by_id.get(&site.id)?;
                 let caller_node = *function_node_by_id.get(&site.caller)?;
+                let (constraint_stable_key, precision) = by_callsite
+                    .get(&callsite_node)
+                    .copied()
+                    .unwrap_or((site.stable_key, PointsToPrecision::FlowInsensitive));
                 Some(TsPointsToCallsite {
                     caller_node,
                     callsite_node,
-                    precision: precision_by_callsite
-                        .get(&callsite_node)
-                        .copied()
-                        .unwrap_or(PointsToPrecision::FlowInsensitive),
-                    callsite_stable_key: *node_key_by_id.get(&callsite_node)?,
-                    constraint_stable_key: constraint_key_by_callsite
-                        .get(&callsite_node)
-                        .copied()
-                        .unwrap_or(site.stable_key),
+                    precision,
+                    callsite_stable_key,
+                    constraint_stable_key,
                 })
             })
             .collect();
@@ -171,7 +142,16 @@ impl TsPointsToInputs {
             callsites,
             signatures,
         };
-        inputs.add_copies(|node| node_key_by_id.get(&node).copied());
+        // The graph is normalized in dense id order. Only copies need
+        // arbitrary node keys, so avoid indexing every place a second time.
+        inputs.add_copies(|id| {
+            let nodes = db.semantic_nodes();
+            nodes
+                .get(id.0 as usize)
+                .filter(|n| n.id == id)
+                .or_else(|| nodes.iter().find(|n| n.id == id))
+                .map(|n| n.stable_key)
+        });
         inputs
     }
 
@@ -573,7 +553,7 @@ fn project_constraints(
     interner: &crate::internal_core::StableKeyInterner,
     inputs: &TsPointsToInputs,
 ) -> Vec<PointsToConstraintFact> {
-    let mut projected = Vec::new();
+    let mut projected = Vec::with_capacity(inputs.constraints.len());
     for (&object, &(node, node_stable_key)) in &inputs.callable_objects {
         // A copy holds its own object; see `ConstraintKind::FunctionCopy`.
         if object != object_for_node(node) {
@@ -718,32 +698,33 @@ fn project_constraints(
             .flatten()
             .collect()
     };
-    let mut keyed: foldhash::HashMap<String, (PointsToConstraintKind, PointsToPrecision)> =
-        foldhash::HashMap::with_capacity_and_hasher(texts.len(), Default::default());
-    for (text, (_, _, precision, kind)) in texts.into_iter().zip(projected) {
-        // A key seen twice keeps the weaker precision, so a heuristic source is
-        // never projected as exact.
-        keyed
-            .entry(text)
-            .and_modify(|(_, held)| *held = (*held).max(precision))
-            .or_insert((kind, precision));
-    }
-    let mut sorted: Vec<(String, (PointsToConstraintKind, PointsToPrecision))> =
-        keyed.into_iter().collect();
-    sorted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-
-    sorted
+    // Sort references instead of moving constraint payloads or hashing
+    // every key again. Keep the first kind and weakest precision on ties.
+    let mut order: Vec<_> = texts.iter().map(String::as_str).enumerate().collect();
+    order.sort_unstable_by_key(|&(index, text)| (text, index));
+    order.dedup_by(|(index, text), (first, previous)| {
+        if text != previous {
+            return false;
+        }
+        projected[*first].2 = projected[*first].2.max(projected[*index].2);
+        true
+    });
+    let keys: Vec<_> = order.iter().map(|&(_, text)| text).collect();
+    let interned = interner.intern_batch(&keys);
+    order
         .into_iter()
+        .zip(interned)
         .enumerate()
-        .map(
-            |(index, (text, (kind, precision)))| PointsToConstraintFact {
+        .map(|(index, ((source, _), stable_key))| {
+            let (_, _, precision, kind) = &projected[source];
+            PointsToConstraintFact {
                 id: PointsToConstraintId(index as u64),
-                stable_key: interner.intern(text),
-                kind,
+                stable_key,
+                kind: kind.clone(),
                 status: PointsToStatus::Present,
-                precision,
-            },
-        )
+                precision: *precision,
+            }
+        })
         .collect()
 }
 

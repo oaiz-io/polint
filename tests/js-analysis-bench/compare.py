@@ -445,8 +445,9 @@ def median_cost(samples: list[dict]) -> dict:
     return row
 
 
-def run(args) -> int:
-    inputs = bench.load_inputs()
+def run(args, *, inputs: dict | None = None, recordings: str = "packages") -> int:
+    if inputs is None:
+        inputs = bench.load_inputs()
     packages = bench.select_packages(inputs, args.only)
     typescript = report.find_typescript(args)
     plans = [NO_TYPES_PLAN]
@@ -514,7 +515,7 @@ def run(args) -> int:
             scores = {}
             for package in packages:
                 name = package["name"]
-                observed = json.loads((bench.OBSERVED / "packages" / f"{name}.calls.json").read_text())
+                observed = json.loads((bench.OBSERVED / recordings / f"{name}.calls.json").read_text())
                 sources[name] = report.Sources(bench.require_fetched(package))
                 sides = {}
                 for side in binaries:

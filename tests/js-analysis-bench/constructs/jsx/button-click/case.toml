@@ -1,0 +1,4 @@
+construct = "jsx"
+held_out = false
+description = "A JSX event prop registers a named handler, clicked by the test runtime."
+runtime = "jsx-click.mjs"

@@ -1,0 +1,608 @@
+//! Keep the names of values from outside alongside their unknown tokens.
+//! Follow the solve's existing copy, argument, return and property links.
+//! These names never close a value or turn a possible call into an exact one.
+use super::*;
+use crate::ts::constraints::platform::{App, embedded};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Boundary {
+    Module(Rc<str>),
+    Namespace(Rc<str>),
+    CommonJs(Rc<str>),
+    Export(Rc<str>),
+    Member(Rc<str>),
+    Client(Rc<str>, usize),
+    Method(Rc<str>),
+    Global(Rc<str>),
+}
+
+fn valid_part(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+}
+
+impl Boundary {
+    pub(super) fn request(specifier: &str, module: bool) -> Option<Self> {
+        let path = specifier.strip_prefix('@').unwrap_or(specifier);
+        if path.starts_with('.')
+            || !path.split('/').all(valid_part)
+            || (specifier.starts_with('@') && !path.contains('/'))
+        {
+            return None;
+        }
+        Some(if module {
+            Self::Module(specifier.into())
+        } else {
+            Self::Namespace(specifier.into())
+        })
+    }
+
+    fn member(&self, field: &str, app: &App) -> Option<Self> {
+        let name = field.strip_prefix("exact:").filter(|p| valid_part(p))?;
+        // Dots in quoted exports belong to a single segment. A literal
+        // percent sign is outside valid_part, so this escape is injective.
+        let escaped;
+        let name = if name.contains('.') {
+            escaped = name.replace('.', "%2E");
+            &escaped
+        } else {
+            name
+        };
+        match self {
+            // CommonJS module.exports can itself be callable, unlike an
+            // ESM namespace. Its named properties are package exports too.
+            Self::Module(pkg) if name == "exports" => {
+                Some(Self::CommonJs(format!("{pkg}#default").into()))
+            }
+            Self::Namespace(pkg) => Some(Self::Export(format!("{pkg}#{name}").into())),
+            // The callable module.exports and its own "default" property
+            // can be distinct functions.
+            Self::CommonJs(path) if name == "default" => {
+                Some(Self::Export(format!("{path}.default").into()))
+            }
+            Self::CommonJs(path) => {
+                let pkg = path.strip_suffix("#default")?;
+                Some(Self::Export(format!("{pkg}#{name}").into()))
+            }
+            // Bound generic access by the number of member steps, not by
+            // punctuation in the label. A CommonJS default property is an
+            // export even though its label already contains a dot.
+            Self::Export(path) => Some(Self::Member(format!("{path}.{name}").into())),
+            Self::Client(base, instance) => {
+                let full = format!("{base}.{name}");
+                for factory in &app.factories {
+                    let Some(path) = full
+                        .strip_prefix(&factory.result)
+                        .and_then(|s| s.strip_prefix('.'))
+                    else {
+                        continue;
+                    };
+                    if factory.methods.iter().any(|m| m == path) {
+                        return Some(Self::Method(full.into()));
+                    }
+                    if factory
+                        .methods
+                        .iter()
+                        .any(|m| m.strip_prefix(path).is_some_and(|s| s.starts_with('.')))
+                    {
+                        return Some(Self::Client(full.into(), *instance));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> Option<(&str, ExternalOrigin)> {
+        match self {
+            Self::CommonJs(name) | Self::Export(name) | Self::Member(name) => {
+                Some((name, ExternalOrigin::Import))
+            }
+            Self::Method(name) | Self::Global(name) => Some((name, ExternalOrigin::Model)),
+            _ => None,
+        }
+    }
+}
+
+/// A wrapper can forward arguments to an already wrapped function. Keep
+/// the binding site until the inner function's argument position is known.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Forwarder {
+    Bound,
+    Call,
+    Apply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Binding {
+    kind: Forwarder,
+    origin: (usize, usize),
+    first: usize,
+}
+
+impl Call {
+    pub(super) fn link_bound(
+        &self,
+        target: usize,
+        first: usize,
+        kind: Forwarder,
+        links: &mut BTreeSet<(usize, usize, Binding)>,
+    ) {
+        links.insert((
+            target,
+            self.result,
+            Binding {
+                kind,
+                origin: self.origin,
+                first,
+            },
+        ));
+    }
+}
+
+// Bound the selector even when wrappers flow back into their own inputs.
+// An unsupported position cannot supply a callback or an identity result.
+type ListPath = [Option<u8>; 2];
+const VALUE: ListPath = [None, None];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prefix {
+    Direct,
+    Argument(usize, ListPath),
+    Captured(usize, ListPath),
+    Unknown,
+}
+
+impl Prefix {
+    fn forward(self, kind: Forwarder) -> Self {
+        let (position, path) = match self {
+            Self::Direct => (0, VALUE),
+            Self::Argument(position, path) => (position, path),
+            Self::Captured(..) | Self::Unknown => return self,
+        };
+        match kind {
+            Forwarder::Bound => Self::Argument(position, path),
+            Forwarder::Call if position < 2 => Self::Argument(position + 1, path),
+            Forwarder::Apply if path[1].is_none() => {
+                Self::Argument(1, [Some(position as u8), path[0]])
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn bind(
+        self,
+        solve: &Solve<'_>,
+        file: usize,
+        args: &[FlowVar],
+        spread: Option<usize>,
+        start: usize,
+        mut emit: impl FnMut(Prefix),
+    ) {
+        let Self::Argument(position, path) = self else {
+            emit(self);
+            return;
+        };
+        let fixed = spread.unwrap_or(args.len());
+        let at = start + position;
+        let captured = |var| Self::Captured(solve.index[&(Solve::var_file(file, var), var)], path);
+        if at < fixed {
+            emit(captured(args[at]));
+            return;
+        }
+        let remaining = position - fixed.saturating_sub(start);
+        emit(Self::Argument(remaining, path));
+        if spread.is_some() {
+            // The spread can supply the selected argument or any
+            // number of preceding positions, including none.
+            for offset in 0..remaining {
+                emit(Self::Argument(offset, path));
+            }
+            for &var in &args[fixed..] {
+                emit(captured(var));
+            }
+        }
+    }
+}
+
+impl Solve<'_> {
+    /// Keep a visited pair per name and place. Access paths are bounded by
+    /// the namespace, export, and member steps or by a declared factory path.
+    /// Returns whether a new link can carry names on another pass.
+    pub(super) fn package_calls(&mut self, maps: &HashMap<Tok, Vec<usize>>) -> bool {
+        let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
+            return false;
+        };
+        let mut pending = self
+            .boundary
+            .iter()
+            .map(|(node, value)| (*node, value.clone(), Prefix::Direct))
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut links = Vec::new();
+        let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
+        let mut reads = Vec::new();
+        let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
+        while let Some((node, value, prefix)) = pending.pop() {
+            if node == self.sink
+                || node == self.export
+                || !seen.insert((node, value.clone(), prefix))
+            {
+                continue;
+            }
+            for &dst in &self.successors[node] {
+                if let Some(&(file, binding)) = self.bound_results.get(&dst) {
+                    prefix.forward(Forwarder::Bound).bind(
+                        self,
+                        file,
+                        &binding.prefix,
+                        binding.spread_from,
+                        0,
+                        |next| pending.push((dst, value.clone(), next)),
+                    );
+                } else {
+                    pending.push((dst, value.clone(), prefix));
+                }
+            }
+            if let Some(results) = self.bound_links.get(&node) {
+                for &(dst, binding) in results {
+                    let (file, index) = binding.origin;
+                    let call = &self.files[file].calls[index];
+                    prefix.forward(binding.kind).bind(
+                        self,
+                        file,
+                        &call.arguments,
+                        call.spread_from,
+                        binding.first,
+                        |next| pending.push((dst, value.clone(), next)),
+                    );
+                }
+            }
+            // The unknown token cannot distinguish packages. Match writes
+            // by the imported path or the producing factory call instead.
+            // Keep the outside value too, since the write may not execute.
+            for store in &self.stores_by_base[node] {
+                if !self.internal[store.field] && store.field != self.proto {
+                    writes
+                        .entry((value.clone(), store.field))
+                        .or_default()
+                        .push(store.src);
+                }
+            }
+            for load in &self.loads_by_base[node] {
+                let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
+                    continue;
+                };
+                if let Some(member) = value.member(field, app) {
+                    reads.push(((value.clone(), load.field), load.dst));
+                    pending.push((load.dst, member, Prefix::Direct));
+                }
+            }
+            for call in &self.calls_by_callee[node] {
+                let Some((label, origin)) = value.label() else {
+                    continue;
+                };
+                let (file, index) = call.origin;
+                let flow = &self.files[file].calls[index];
+                // Imported handlers at an event prop or an asynchronous
+                // platform call keep their label and scheduling role.
+                if flow
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model == app.jsx_event || model.starts_with("callback:"))
+                {
+                    scheduled.entry(node).or_default().push(call.origin);
+                    continue;
+                }
+                if let Some(model) = flow.model.as_deref()
+                    && model != app.jsx_component
+                {
+                    // A synchronous invocation has its own argument list.
+                    // The ordinary bound path already carries its package label.
+                    if model != app.jsx_factory && model != "member:bind" {
+                        self.descriptions[file]
+                            .external
+                            .entry(index)
+                            .or_default()
+                            .entry((label.to_owned(), ExternalOrigin::Invocation))
+                            .or_default();
+                    }
+                    continue;
+                }
+                let description = &mut self.descriptions[file];
+                let paths = description
+                    .external
+                    .entry(index)
+                    .or_default()
+                    .entry((label.to_owned(), origin))
+                    .or_default();
+                let bound = prefix != Prefix::Direct;
+                paths.bound |= bound;
+                paths.direct |= !bound;
+                for factory in &app.factories {
+                    if factory.name == label {
+                        pending.push((
+                            call.result,
+                            Boundary::Client(factory.result.as_str().into(), call.result),
+                            Prefix::Direct,
+                        ));
+                    }
+                }
+                for callback in &app.callbacks {
+                    if !callback.names.iter().any(|n| n == label) {
+                        continue;
+                    }
+                    let (inputs, path) = match &prefix {
+                        Prefix::Direct => (call.candidates(0), VALUE),
+                        Prefix::Argument(position, path) => (call.candidates(*position), *path),
+                        Prefix::Captured(arg, path) => (std::slice::from_ref(arg), *path),
+                        Prefix::Unknown => continue,
+                    };
+                    let mut captures = BTreeSet::new();
+                    let mut slots = std::borrow::Cow::Borrowed(inputs);
+                    for index in path.into_iter().flatten() {
+                        let field = ["exact:0", "exact:1", "exact:2"][usize::from(index)];
+                        // Only the final load supplies the identity result.
+                        captures.clear();
+                        slots = self
+                            .list_arguments(&slots, field, &mut captures, maps)
+                            .into();
+                    }
+                    let candidates = slots.as_ref();
+                    for &arg in candidates {
+                        for slot in self.callback_slots(arg, callback) {
+                            scheduled.entry(slot).or_default().push(call.origin);
+                            if !self.bound_links.is_empty() {
+                                self.callback_uses.entry(slot).or_default().insert((
+                                    file,
+                                    index,
+                                    label.to_owned(),
+                                ));
+                            }
+                            for token in self.sets[slot].iter() {
+                                if let function @ Token::Function(..) = self.tokens[token as usize]
+                                {
+                                    self.descriptions[file]
+                                        .callbacks
+                                        .entry(index)
+                                        .or_default()
+                                        .insert((label.to_owned(), function));
+                                }
+                            }
+                        }
+                    }
+                    if callback.identity {
+                        // Project the same input links as the name solver.
+                        // Copying a function token would erase spread evidence.
+                        if matches!(prefix, Prefix::Direct | Prefix::Argument(0, [None, None])) {
+                            self.descriptions[file].identities.insert(index);
+                        } else {
+                            for &arg in candidates {
+                                if let Some((origin, var)) = self.vars[arg]
+                                    && origin != usize::MAX
+                                {
+                                    if origin != file {
+                                        self.descriptions[origin].capture_sources.insert(var);
+                                    }
+                                    captures.insert(Capture::Variable(origin, var));
+                                }
+                            }
+                            self.descriptions[file]
+                                .captured_identities
+                                .entry(index)
+                                .or_default()
+                                .extend(captures);
+                        }
+                        links.extend(candidates.iter().map(|&arg| (arg, call.result)));
+                    }
+                }
+            }
+        }
+        // The import and the framework call can arrive in either order.
+        // Join them after propagation so callbacks imported from packages
+        // get the same scheduling tier as callbacks defined in the app.
+        if !scheduled.is_empty() {
+            for (slot, value, _) in seen {
+                if let Some(sites) = scheduled.get(&slot)
+                    && let Some((label, _)) = value.label()
+                {
+                    for &(file, index) in sites {
+                        // Only suppress the package runtime after resolving
+                        // imports. Local implementations still receive the
+                        // tag, props and children through ordinary flow.
+                        if self.files[file].calls[index].model.as_deref() == Some(&app.jsx_factory)
+                            && app.jsx_runtime.iter().any(|name| name == label)
+                        {
+                            continue;
+                        }
+                        self.descriptions[file]
+                            .external
+                            .entry(index)
+                            .or_default()
+                            .entry((label.to_owned(), ExternalOrigin::Callback))
+                            .or_default();
+                    }
+                }
+            }
+        }
+        let before = self.edges.len();
+        for (key, dst) in reads {
+            if let Some(sources) = writes.get(&key) {
+                links.extend(sources.iter().map(|&src| (src, dst)));
+            }
+        }
+        for (src, dst) in links {
+            self.edge(src, dst);
+        }
+        self.edges.len() != before
+    }
+
+    /// Apply reads a positional argument from a list. A list without
+    /// known positions can still contribute its possible elements.
+    fn list_arguments(
+        &self,
+        lists: &[usize],
+        key: &'static str,
+        captures: &mut BTreeSet<Capture>,
+        maps: &HashMap<Tok, Vec<usize>>,
+    ) -> Vec<usize> {
+        let position = self.fields.get(key).copied();
+        let getter = self
+            .fields
+            .get(format!("{}{key}", super::super::GETTER_PREFIX).as_str());
+        let mut pending: Vec<_> = lists.iter().map(|&node| (node, false, true)).collect();
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        let mut descriptors = Vec::new();
+        while let Some((node, reordered, inherited)) = pending.pop() {
+            for token in self.sets[node].iter() {
+                if token <= PRIM || !visited.insert((token, reordered, inherited)) {
+                    continue;
+                }
+                // A getter supplies its return value, not the function
+                // object stored in the accessor slot.
+                let keyed_getter = self.accessors.get(&self.keyed);
+                let mut has_getter = false;
+                for field in [getter, keyed_getter].into_iter().flatten() {
+                    if let Some(&slot) = self.slots.get(&(token, *field)) {
+                        has_getter = true;
+                        sources.extend(self.getter_results(slot));
+                    }
+                }
+                // A getter on an array-like object does not move its other
+                // numeric fields. A rewritten array can still be reordered.
+                let array = self.is_array(token);
+                // Generic array methods can move the numeric properties
+                // of an ordinary array-like object as well.
+                let reordered_here = self.reordered_indices(token);
+                // Shrinking a list allows an append to reuse an index.
+                // Unlike a reorder, that does not copy inherited indices.
+                let resized = self
+                    .array_resizes
+                    .iter()
+                    .any(|&node| self.sets[node].contains(token));
+                let moved = reordered
+                    || resized
+                    || (self.inserted.contains(&token) && !self.has_array_elements(token))
+                    || reordered_here
+                    || (array && self.rewritten_objects[token as usize]);
+                if moved {
+                    self.indexed_getter_results(token, false, &mut sources);
+                    if let Some(inputs) = maps.get(&token) {
+                        for (owner, slot) in
+                            self.descriptor_values(inputs.clone(), None, &mut sources)
+                        {
+                            captures
+                                .insert(Capture::Field(self.tokens[owner as usize], "exact:value"));
+                            sources.push(slot);
+                        }
+                    }
+                } else {
+                    descriptors.extend(maps.get(&token).into_iter().flatten());
+                }
+                let indexed = position.and_then(|field| self.slots.get(&(token, field)));
+                if let Some(&slot) = indexed {
+                    captures.insert(Capture::Field(self.tokens[token as usize], key));
+                    sources.push(slot);
+                }
+                let (elements, key) = if self.collections.contains(&token) {
+                    (self.numeric_elements, super::super::NUMERIC_ELEMENTS)
+                } else {
+                    (self.elements, "$elements")
+                };
+                if (moved || (indexed.is_none() && (array || !has_getter)))
+                    && let Some(&slot) = self.slots.get(&(token, elements))
+                {
+                    captures.insert(Capture::Field(self.tokens[token as usize], key));
+                    sources.push(slot);
+                }
+                // Computed stores are absent from the projected field
+                // graph. Capture their original variables instead.
+                sources.extend(self.keyed_sources.get(&token).into_iter().flatten());
+                // Reordering reads other indices through the receiver's
+                // prototype even if the requested position is an own field.
+                // Reordering on a copy source can materialize inherited
+                // indices as own properties before they are copied.
+                if (inherited || reordered_here)
+                    && (moved || position.is_none_or(|field| self.may_inherit(token, field)))
+                    && let Some(&next) = self.slots.get(&(token, self.proto))
+                {
+                    pending.push((next, moved, true));
+                }
+                // A copy can overwrite an own index, but cannot supply
+                // properties inherited by the source.
+                for link in [self.copied, self.snapshot] {
+                    if let Some(&next) = self.slots.get(&(token, link)) {
+                        pending.push((next, moved, false));
+                    }
+                }
+            }
+        }
+        if !descriptors.is_empty() {
+            for (token, slot) in self.descriptor_values(
+                descriptors,
+                Some(position.unwrap_or(self.keyed)),
+                &mut sources,
+            ) {
+                captures.insert(Capture::Field(self.tokens[token as usize], "exact:value"));
+                sources.push(slot);
+            }
+        }
+        sources
+    }
+
+    fn callback_slots(
+        &self,
+        arg: usize,
+        callback: &super::super::platform::Callback,
+    ) -> BTreeSet<usize> {
+        let mut roots = BTreeSet::from([arg]);
+        if let Some(descend) = &callback.descend {
+            // Route trees can be cyclic through aliases or a flow-insensitive
+            // join. Follow each array once, regardless of nesting depth.
+            let mut work = vec![arg];
+            while let Some(node) = work.pop() {
+                for child in self.follow(node, descend) {
+                    if roots.insert(child) {
+                        work.push(child);
+                    }
+                }
+            }
+        }
+        roots
+            .into_iter()
+            .flat_map(|root| {
+                callback
+                    .paths
+                    .iter()
+                    .flat_map(move |path| self.follow(root, path))
+            })
+            .collect()
+    }
+
+    fn follow(&self, arg: usize, path: &str) -> BTreeSet<usize> {
+        let mut nodes = BTreeSet::from([arg]);
+        for part in path.split('.').filter(|p| !p.is_empty()) {
+            let field = if part == "$elements" {
+                self.elements
+            } else if let Some(&field) = self.fields.get(format!("exact:{part}").as_str()) {
+                field
+            } else {
+                return BTreeSet::new();
+            };
+            nodes = nodes
+                .into_iter()
+                .flat_map(|node| self.sets[node].iter())
+                .filter_map(|tok| self.slots.get(&(tok, field)).copied())
+                .collect();
+        }
+        nodes
+    }
+}

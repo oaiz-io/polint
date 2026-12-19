@@ -26,8 +26,25 @@ pub fn resolve_direct_call_targets(
     let index = DirectIndex::new(db);
     let mut rows = Vec::new();
 
+    let mut blocked = BTreeMap::<FileId, Vec<&Span>>::new();
+    for row in db.unsupported_semantics() {
+        if row.affected_domains.contains(&UnsupportedDomain::Calls)
+            && unsupported_call_construct_blocks_direct_target(&row.construct, &row.source_evidence)
+        {
+            blocked.entry(row.file).or_default().push(&row.span);
+        }
+    }
+    let files = db
+        .files()
+        .iter()
+        .map(|f| (f.id, f.source.as_ref()))
+        .collect::<BTreeMap<_, &str>>();
     for site in sites {
-        if has_unsupported_call_evidence(db, site) {
+        if blocked.get(&site.file).is_some_and(|spans| {
+            spans
+                .iter()
+                .any(|span| spans_overlap_or_touch(span, &site.span))
+        }) {
             continue;
         }
         // A call lexically inside a `throw` argument sits on an error path the
@@ -46,7 +63,9 @@ pub fn resolve_direct_call_targets(
         if matches!(
             site.kind,
             CallSyntaxKind::StaticMember | CallSyntaxKind::Member
-        ) && receiver_is_builtin_global(db, site)
+        ) && files
+            .get(&site.file)
+            .is_some_and(|source| receiver_is_builtin_global(source, site))
         {
             continue;
         }
@@ -531,13 +550,10 @@ const BUILTIN_GLOBAL_RECEIVERS: &[&str] = &[
 /// Is the receiver of this member call a built-in global namespace? Reads the
 /// leading identifier of the call-site source slice (the part before the first
 /// `.`), which for a member call is the receiver expression.
-fn receiver_is_builtin_global(db: &impl AnalysisHost, site: &CallSiteFact) -> bool {
-    let Some(file) = db.files().iter().find(|file| file.id == site.file) else {
-        return false;
-    };
+fn receiver_is_builtin_global(source: &str, site: &CallSiteFact) -> bool {
     let start = site.span.start_byte as usize;
     let end = site.span.end_byte as usize;
-    let Some(slice) = file.source.get(start..end) else {
+    let Some(slice) = source.get(start..end) else {
         return false;
     };
     let receiver: String = slice
@@ -745,15 +761,6 @@ fn short_function_name(function_name: &str) -> Option<&str> {
         .rsplit_once('.')
         .map(|(_, short)| short)
         .filter(|short| !short.is_empty())
-}
-
-fn has_unsupported_call_evidence(db: &impl AnalysisHost, site: &CallSiteFact) -> bool {
-    db.unsupported_semantics().iter().any(|row| {
-        row.file == site.file
-            && row.affected_domains.contains(&UnsupportedDomain::Calls)
-            && spans_overlap_or_touch(&row.span, &site.span)
-            && unsupported_call_construct_blocks_direct_target(&row.construct, &row.source_evidence)
-    })
 }
 
 fn unsupported_call_construct_blocks_direct_target(construct: &str, evidence: &str) -> bool {

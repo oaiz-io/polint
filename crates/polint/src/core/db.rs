@@ -1212,7 +1212,7 @@ impl AnalysisDb {
     ) -> Result<(), AnalysisError> {
         let interner_handle = self.stable_key_interner();
         let interner = &interner_handle;
-        self.populate_call_owner_symbols(&mut output);
+        crate::analysis_neutral::host::populate_call_owner_symbols(self, &mut output);
         let store = CallStore::from_output(output, interner)?;
         *self.calls_store_mut() = store;
         self.refresh_call_metadata(interner);
@@ -1432,64 +1432,6 @@ impl AnalysisDb {
         *self.domain_store_mut() = store;
         let interner = self.stable_key_interner();
         self.refresh_abstract_domain_metadata(&interner);
-    }
-
-    #[allow(
-        dead_code,
-        reason = "Call metadata helpers retained for AnalysisDb tests until dual accessors are removed."
-    )]
-    fn populate_call_owner_symbols(&self, output: &mut CallOutput) {
-        if output.sites.iter().all(|site| site.owner_symbol.is_some()) {
-            return;
-        }
-
-        let function_symbols = self
-            .functions()
-            .iter()
-            .filter_map(|function| {
-                let symbol = self
-                    .symbols()
-                    .iter()
-                    .find(|symbol| {
-                        symbol.file == Some(function.file)
-                            && symbol.name == function.name
-                            && symbol.primary_span.as_ref().is_some_and(|span| {
-                                span == &function.span || Self::span_is_within(span, &function.span)
-                            })
-                    })
-                    .map(|symbol| symbol.id)
-                    .or_else(|| {
-                        self.definitions()
-                            .iter()
-                            .find(|definition| {
-                                definition.file == Some(function.file)
-                                    && definition.name == function.name
-                                    && definition.primary_span.as_ref().is_some_and(|span| {
-                                        span == &function.span
-                                            || Self::span_is_within(span, &function.span)
-                                    })
-                            })
-                            .map(|definition| definition.symbol)
-                    });
-                symbol.map(|symbol| (function.id, symbol))
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        for site in &mut output.sites {
-            if site.owner_symbol.is_none() {
-                site.owner_symbol = function_symbols.get(&site.caller).copied();
-            }
-        }
-    }
-
-    #[allow(
-        dead_code,
-        reason = "Call metadata helpers retained for AnalysisDb tests until dual accessors are removed."
-    )]
-    fn span_is_within(inner: &Span, outer: &Span) -> bool {
-        inner.file == outer.file
-            && inner.start_byte >= outer.start_byte
-            && inner.end_byte <= outer.end_byte
     }
 
     pub(crate) fn call_sites(&self) -> &[CallSiteFact] {

@@ -384,12 +384,18 @@ fn collect_adaptation_model_input(
         }
     }
 
-    let node_keys = base_output
-        .nodes
-        .iter()
-        .map(|node| interner.resolve(node.stable_key).to_string())
-        .collect::<Vec<_>>();
-    let universe = ValidationUniverse::new(node_keys.clone(), node_keys);
+    // Embedded models have already been projected. Only repo-local facts
+    // need a validation universe, which otherwise copies every node key twice.
+    let universe = if facts.is_empty() {
+        ValidationUniverse::default()
+    } else {
+        let keys = interner.read_view();
+        let nodes = base_output
+            .nodes
+            .iter()
+            .map(|node| keys.text(node.stable_key));
+        ValidationUniverse::new(nodes.clone(), nodes)
+    };
     let store = AdaptationModelStore::build(interner, facts, &universe, budget);
     let model_digest = adaptation_model_digest(&store, budget, interner);
     digest_parts.push(format!("validated_models={model_digest}"));

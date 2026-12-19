@@ -144,7 +144,7 @@ fn validate_refined_call_edges(
             ));
         }
         if let Some(synthetic_target) = &edge.synthetic_target
-            && !valid_synthetic_target(synthetic_target)
+            && !valid_synthetic_target(synthetic_target, edge.language.is_ts_family())
         {
             diagnostics.push(invalid_refined_call_diagnostic(
                 stable_key.as_ref(),
@@ -166,11 +166,15 @@ fn validate_refined_call_edges(
     }
 }
 
-fn valid_synthetic_target(target: &str) -> bool {
+fn valid_synthetic_target(target: &str, ts: bool) -> bool {
     !target.trim().is_empty()
         && !target.starts_with('/')
         && !target.contains("..")
-        && target.contains(':')
+        && (target.contains(':')
+            || ts
+                && target.split_once('#').is_some_and(|(package, export)| {
+                    !package.is_empty() && !export.is_empty() && !export.contains('#')
+                }))
 }
 
 fn invalid_refined_call_diagnostic(stable_key: &str, reason: String) -> Diagnostic {

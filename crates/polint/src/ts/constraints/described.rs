@@ -12,8 +12,18 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod bindings;
+mod effects;
+mod forward;
+mod iteration;
+mod packages;
+use packages::{Binding, Boundary, Forwarder};
+
+use super::PrototypeFamily;
 use super::copies::{Reaching, Substitutions};
-use super::{CALLEE_ELEMENTS, FlowObject, FlowRow, FlowSpan, FlowVar, TsValueFlows};
+use super::{
+    CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowObject, FlowRow, FlowSpan, FlowVar, Intrinsic, TsValueFlows,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Obj {
@@ -51,12 +61,57 @@ pub(crate) enum Token {
     Outside(u32, Obj),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ExternalOrigin {
+    Model,
+    Import,
+    Callback,
+    Invocation,
+}
+
+/// Reading the original variable or field during projection preserves
+/// the evidence behind a modeled value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Capture {
+    Variable(usize, FlowVar),
+    Field(Token, &'static str),
+}
+
+/// A direct path suffices for a possible argument flow. A bound path
+/// prevents proof of argument identity, even when both paths exist.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArgumentPaths {
+    pub(crate) direct: bool,
+    pub(crate) bound: bool,
+}
+
+/// Argument sources at a call through a bound local function, including
+/// the arguments supplied before the wrapper reached its call site.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoundInputs {
+    open_from: Option<usize>,
+    pub(crate) receivers: BTreeSet<(Token, usize, FlowVar)>,
+    pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
+    pub(crate) spread_from: Option<usize>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Described {
+    /// Split property access through a mixed receiver. Collection
+    /// entries and ordinary numeric properties use separate slots.
+    pub(crate) numeric_targets: BTreeMap<FlowVar, Vec<(Token, bool)>>,
+    /// Borrowed array methods can write to a different object from
+    /// the one on which the method was looked up.
+    pub(crate) insertions: BTreeSet<(Token, &'static str, FlowVar)>,
+    /// Array-like consumers can read getter results and computed data values.
+    pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
+    /// Receiver reads routed to the function that actually bound them.
+    pub(crate) receiver_reads: BTreeSet<(FlowSpan, usize, FlowVar)>,
+    pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
     pub(crate) named: BTreeMap<FlowSpan, u8>,
-    /// Named calls (by call index) whose callee is read from a receiver
-    /// outside code may have constructed, and whose callee set also holds an
-    /// unknown value: the functions the set holds, which the call may invoke.
+    /// Local candidates of open calls on outside instances and named
+    /// package values, indexed by call. Neither has a local allocation
+    /// for the graph to read these functions from.
     pub(crate) open_named: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) open: BTreeSet<FlowVar>,
     /// The open variables whose unknown value has one explanation: code
@@ -69,10 +124,19 @@ pub(crate) struct Described {
     pub(crate) escaped_functions: BTreeSet<FlowSpan>,
     pub(crate) escaped_objects: BTreeSet<Obj>,
     pub(crate) lookups: BTreeSet<(usize, Token)>,
-    /// Loads (by row) of a callee `o[k]` with an unfolded key, and each array
-    /// `o` may be that the package alone holds and writes by name: the load
-    /// reads its elements.
+    /// Loads (by row) of a callee `o[k]` with an unfolded key and each
+    /// possible array that contributes known candidates to the call.
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
+    pub(crate) external: BTreeMap<usize, BTreeMap<(String, ExternalOrigin), ArgumentPaths>>,
+    pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
+    pub(crate) identities: BTreeSet<usize>,
+    pub(crate) captured_identities: BTreeMap<usize, BTreeSet<Capture>>,
+    pub(crate) capture_sources: BTreeSet<FlowVar>,
+    /// Targets reached through bind. The ordinary callee copy keeps
+    /// the target but cannot establish positional argument identity.
+    pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
+    /// Direct alternatives at sites which also have a modeled invocation.
+    pub(crate) direct_targets: BTreeSet<(FlowSpan, Token)>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -92,9 +156,9 @@ pub(crate) fn describe_program(
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
     let mut solve = Solve::new(files, substitutions);
-    solve.seed(has_node, request_target);
+    solve.seed(&has_node, &request_target);
     solve.run();
-    solve.finish()
+    solve.resolve(has_node, request_target)
 }
 
 /// Describes the program as [`describe_program`] does without copies, unless
@@ -113,7 +177,7 @@ pub(crate) fn describe_or_copy<T>(
     copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
 ) -> Result<Vec<Described>, T> {
     let mut solve = Solve::new(files, &[]);
-    solve.seed(has_node, request_target);
+    solve.seed(&has_node, &request_target);
     let factories = files
         .iter()
         .enumerate()
@@ -186,7 +250,7 @@ pub(crate) fn describe_or_copy<T>(
         }
     }
     solve.run();
-    Ok(solve.finish())
+    Ok(solve.resolve(has_node, request_target))
 }
 
 #[cfg(test)]
@@ -208,6 +272,10 @@ type Tok = u32;
 /// unknown shape). A read of a field follows the link; `super` and the
 /// prototype chain do not.
 pub(crate) const COPIED_FROM: &str = "$copied";
+
+/// A spread or object rest copies own enumerable values into a fresh
+/// object. It cannot inherit methods or accessors from the source.
+pub(super) const SNAPSHOT_SOURCE: &str = "$snapshot";
 
 /// The field that marks an object the package writes in a way the rows
 /// cannot name (a computed key, a source of unknown shape, an accessor, a
@@ -351,6 +419,10 @@ impl TokenSet {
         }
     }
 
+    fn multiple_receivers(&self) -> bool {
+        self.iter().filter(|&token| token > PRIM).nth(1).is_some()
+    }
+
     fn iter(&self) -> TokenIter<'_> {
         match self {
             Self::Few(tokens) => TokenIter::Few(tokens.iter()),
@@ -457,36 +529,51 @@ struct Load {
 /// The requirement of a [`Load`] any outside instance meets.
 const NO_REQUIREMENT: u32 = u32::MAX;
 
-/// The members a function has from the built-in `Function.prototype` and
-/// `Object.prototype`, and its own built-in fields.
-const FUNCTION_MEMBERS: &[&str] = &[
-    "apply",
-    "arguments",
-    "bind",
-    "call",
-    "caller",
-    "constructor",
-    "hasOwnProperty",
-    "isPrototypeOf",
-    "length",
-    "name",
-    "propertyIsEnumerable",
-    "prototype",
-    "toLocaleString",
-    "toString",
-    "valueOf",
-    "__proto__",
-    "__defineGetter__",
-    "__defineSetter__",
-    "__lookupGetter__",
-    "__lookupSetter__",
-];
+/// Implicit members have no prototype allocation for an ordinary lookup
+/// to follow. Classify each field once when interning its name.
+#[derive(Clone, Copy)]
+enum Builtin {
+    Object,
+    Function,
+    Array,
+    Unnamed,
+    Other,
+}
+
+impl Builtin {
+    fn for_field(field: &str) -> Self {
+        let Some(name) = field.strip_prefix("exact:") else {
+            return Self::Unnamed;
+        };
+        match name {
+            "constructor"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "toString"
+            | "valueOf"
+            | "__proto__"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__" => Self::Object,
+            "apply" | "arguments" | "bind" | "call" | "caller" | "length" | "name"
+            | "prototype" => Self::Function,
+            _ if super::platform::embedded().is_some_and(|p| p.array_prototype.contains(name)) => {
+                Self::Array
+            }
+            _ => Self::Other,
+        }
+    }
+}
 
 /// The file of a [`Load`] that reads a field from the outside instances.
 const OUTSIDE_FIELD: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
 struct Store {
+    possible: bool,
     src: usize,
     field: usize,
 }
@@ -536,13 +623,60 @@ struct Found {
 }
 
 #[derive(Clone)]
+struct LocalInputs {
+    receivers: HashMap<Token, Vec<usize>>,
+    arguments: Vec<usize>,
+    spread_from: Option<usize>,
+}
+
+#[derive(Clone)]
 struct Call {
+    origin: (usize, usize),
     result: usize,
     receiver: Option<usize>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
+    /// Only local function parameters consume the recovered prefix.
+    /// Intrinsic and package alternatives use their own argument mapping.
+    local_inputs: Option<Rc<LocalInputs>>,
     /// The functions the call runs a copy of, each with its copy.
     copies: Vec<(Tok, Tok)>,
+}
+
+impl Call {
+    /// Any argument after an unknown-length spread can occupy this slot.
+    fn candidates(&self, position: usize) -> &[usize] {
+        match self.spread_from {
+            Some(start) if start <= position => &self.arguments[start..],
+            _ => self.arguments.get(position..=position).unwrap_or_default(),
+        }
+    }
+
+    /// The first argument to bind supplies this. A destination supplied
+    /// after the bound prefix may instead come from a later invocation.
+    fn bind_destination(
+        &self,
+        start: usize,
+        position: usize,
+        targets: &mut BTreeSet<usize>,
+        pending: &mut Vec<(usize, Intrinsic)>,
+    ) {
+        targets.extend(self.candidates(start + 1 + position));
+        let prefix = self
+            .spread_from
+            .unwrap_or(self.arguments.len())
+            .saturating_sub(start + 1);
+        if let Some(remaining) = position.checked_sub(prefix) {
+            let first = if self.spread_from.is_some() {
+                0
+            } else {
+                remaining
+            };
+            for index in first..=remaining {
+                pending.push((self.result, Intrinsic::SetReceiver(index)));
+            }
+        }
+    }
 }
 
 struct Solve<'a> {
@@ -563,19 +697,69 @@ struct Solve<'a> {
     loads_by_base: Vec<Vec<Load>>,
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
+    boundary: Vec<(usize, Boundary)>,
+    /// An implicit prototype can supply a replacement iterator even
+    /// for a fresh array literal in another module.
+    iterator_replaced: bool,
+    iteration_reads: Vec<(usize, usize)>,
+    bound_results: HashMap<usize, (usize, &'a super::BoundValue)>,
+    callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
+    /// Binding call or apply captures the target separately from the
+    /// forwarder itself. Record where its first argument comes from.
+    bound_links: BTreeMap<usize, BTreeSet<(usize, Binding)>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
-    /// By field: whether a function has it without storing it: a member of
-    /// the built-in prototypes, or a field the rows do not name.
-    function_builtin: Vec<bool>,
+    numeric: Vec<bool>,
+    getter: Vec<bool>,
+    getter_slots: HashMap<Tok, Vec<usize>>,
+    indexed_getters: Vec<usize>,
+    /// Skip optional alias and accessor lookups for plain receivers.
+    dynamic_members: Vec<bool>,
+    /// Getter slot key by the key a property read uses.
+    accessors: HashMap<usize, usize>,
+    /// Numeric stores on the allocating expression itself. A later
+    /// assignment through a binding need not precede the read.
+    initial_indices: HashSet<(Tok, usize)>,
+    unpositioned: BTreeSet<usize>,
+    inserted: HashSet<Tok>,
+    /// Reads that may pick a writer from the receiver's element union.
+    indexed_reads: Vec<(Tok, usize, usize)>,
+    indirect_reads: BTreeSet<(Tok, usize)>,
+    /// Computed extraction is a possible call, not evidence that an
+    /// accessor function belongs in every field the descriptor reaches.
+    accessor_effects: BTreeSet<(usize, usize)>,
+    /// Each possible setter source shares one pair of input nodes.
+    setter_inputs: BTreeMap<usize, (usize, usize)>,
+    /// Identical sets of callback targets share effect links across calls.
+    setter_targets: HashMap<Vec<Tok>, effects::SetterTargets>,
+    /// Shared receiver and result nodes for each key on implicit prototypes.
+    implicit_properties: BTreeMap<(PrototypeFamily, usize), (usize, usize)>,
+    enumerated: HashSet<usize>,
+    /// Shallow copies read own values even if the result is discarded.
+    copy_inputs: HashSet<usize>,
+    /// Unknown callees can read inherited properties. JSON serialization
+    /// visits only the object's own enumerable values.
+    outside_arguments: HashSet<usize>,
+    serialized: Vec<usize>,
+    /// Source to destination of a shallow copy. Only subsequent reads
+    /// through the copy can affect the original's nested objects.
+    snapshot_copies: HashMap<usize, Vec<usize>>,
+    builtin: Vec<Builtin>,
     slots: HashMap<(Tok, usize), usize>,
     /// By token: the slots of its fields.
     slots_of: Vec<Vec<usize>>,
     stored: HashSet<(Tok, usize)>,
+    /// A later store through a binding or a deletion can leave an
+    /// inherited method visible at a read of this particular key.
+    open_fields: HashSet<(Tok, usize)>,
     /// By token: where loads from it write.
     loads_of: Vec<Vec<usize>>,
     /// By node: whether it is the prototype link of an object.
     chain_link: Vec<bool>,
+    /// Prototype slots and their owners. New prototype values add reverse
+    /// links for inherited getters during ordinary delta propagation.
+    prototype_owners: HashMap<usize, Tok>,
+    prototype_children: HashMap<Tok, Vec<Tok>>,
     /// Whether propagation changed anything a prototype walk reads since the
     /// last pass over the lookups: a prototype link's tokens, a stored field
     /// or an escaped object.
@@ -600,13 +784,40 @@ struct Solve<'a> {
     proto: usize,
     /// The field [`COPIED_FROM`].
     copied: usize,
+    snapshot: usize,
+    /// Allocated lazily, so programs without opaque copies skip the lookup pass.
+    snapshot_objects: Vec<bool>,
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
+    dynamic_value: usize,
+    keyed: usize,
+    /// Computed stores have no named field in the projected graph. Keep
+    /// their source variables for consumers that read every index.
+    keyed_sources: HashMap<Tok, Vec<usize>>,
+    member_sources: HashMap<Tok, Vec<(usize, usize)>>,
+    /// The original object for each Object.getOwnPropertyDescriptors result.
+    reflected_maps: HashMap<Tok, usize>,
+    collections: HashSet<Tok>,
+    numeric_elements: usize,
+    enumerated_value: usize,
+    descriptor_entries: usize,
+    descriptor_maps: Vec<(Tok, usize)>,
+    /// A descriptor's get and value fields can themselves be accessors.
+    descriptor_inputs: HashSet<usize>,
     elements: usize,
     /// The field [`REWRITTEN`].
     rewritten: usize,
+    rewritten_indices: usize,
+    named_rewrites: Vec<bool>,
     /// By token: whether a store marked the object as [`REWRITTEN`].
     rewritten_objects: Vec<bool>,
+    consumed: Vec<usize>,
+    /// Receivers of methods that can move existing array elements.
+    array_mutations: BTreeSet<usize>,
+    array_resizes: BTreeSet<usize>,
+    computed_stores: BTreeSet<usize>,
+    /// Values supplied by an outside caller, import or unknown call.
+    outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
     /// Functions with a node that have a rest parameter.
@@ -665,14 +876,43 @@ impl<'a> Solve<'a> {
             loads_by_base: Vec::new(),
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
+            boundary: Vec::new(),
+            iterator_replaced: false,
+            iteration_reads: Vec::new(),
+            bound_results: HashMap::new(),
+            callback_uses: HashMap::new(),
+            bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
-            function_builtin: Vec::new(),
+            numeric: Vec::new(),
+            getter: Vec::new(),
+            getter_slots: HashMap::new(),
+            indexed_getters: Vec::new(),
+            dynamic_members: Vec::new(),
+            accessors: HashMap::new(),
+            initial_indices: HashSet::new(),
+            unpositioned: BTreeSet::new(),
+            inserted: HashSet::new(),
+            indexed_reads: Vec::new(),
+            indirect_reads: BTreeSet::new(),
+            accessor_effects: BTreeSet::new(),
+            setter_inputs: BTreeMap::new(),
+            setter_targets: HashMap::new(),
+            implicit_properties: BTreeMap::new(),
+            enumerated: HashSet::new(),
+            copy_inputs: HashSet::new(),
+            outside_arguments: HashSet::new(),
+            serialized: Vec::new(),
+            snapshot_copies: HashMap::new(),
+            builtin: Vec::new(),
             slots: HashMap::new(),
             slots_of: Vec::new(),
             stored: HashSet::new(),
+            open_fields: HashSet::new(),
             loads_of: Vec::new(),
             chain_link: Vec::new(),
+            prototype_owners: HashMap::new(),
+            prototype_children: HashMap::new(),
             chains_changed: true,
             lookups: Vec::new(),
             lookup_keys: Vec::new(),
@@ -688,10 +928,30 @@ impl<'a> Solve<'a> {
             prototype: 0,
             proto: 0,
             copied: 0,
+            snapshot: 0,
+            snapshot_objects: Vec::new(),
             callee_elements: 0,
+            dynamic_value: 0,
+            keyed: 0,
+            keyed_sources: HashMap::new(),
+            member_sources: HashMap::new(),
+            reflected_maps: HashMap::new(),
+            collections: HashSet::new(),
+            numeric_elements: 0,
+            enumerated_value: 0,
+            descriptor_entries: 0,
+            descriptor_maps: Vec::new(),
+            descriptor_inputs: HashSet::new(),
             elements: 0,
             rewritten: 0,
+            rewritten_indices: 0,
+            named_rewrites: Vec::new(),
             rewritten_objects: Vec::new(),
+            consumed: Vec::new(),
+            array_mutations: BTreeSet::new(),
+            array_resizes: BTreeSet::new(),
+            computed_stores: BTreeSet::new(),
+            outside_inputs: Vec::new(),
             constructible: HashSet::new(),
             rests: HashSet::new(),
             constructors: Vec::new(),
@@ -713,9 +973,16 @@ impl<'a> Solve<'a> {
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
         solve.copied = solve.field(COPIED_FROM);
+        solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
+        solve.dynamic_value = solve.field(DYNAMIC_VALUE);
+        solve.keyed = solve.field(super::KEYED_MEMBER);
+        solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
+        solve.descriptor_entries = solve.field(super::DESCRIPTOR_ENTRIES);
         solve.elements = solve.field("$elements");
+        solve.numeric_elements = solve.field(super::NUMERIC_ELEMENTS);
         solve.rewritten = solve.field(REWRITTEN);
+        solve.rewritten_indices = solve.field("$rewritten_indices");
         solve
     }
 
@@ -733,12 +1000,16 @@ impl<'a> Solve<'a> {
         node
     }
 
-    fn var(&mut self, file: usize, var: FlowVar) -> usize {
-        let file = if matches!(var, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
+    fn var_file(file: usize, var: FlowVar) -> usize {
+        if matches!(var, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
             usize::MAX
         } else {
             file
-        };
+        }
+    }
+
+    fn var(&mut self, file: usize, var: FlowVar) -> usize {
+        let file = Self::var_file(file, var);
         if let Some(&node) = self.index.get(&(file, var)) {
             return node;
         }
@@ -751,16 +1022,30 @@ impl<'a> Solve<'a> {
         if let Some(&id) = self.fields.get(field) {
             return id;
         }
+        // An accessor can be the only mention of the property in the
+        // program. Descriptor reads still need a key for that property.
+        if let Some(key) = field.strip_prefix(super::GETTER_PREFIX) {
+            self.field(key);
+        }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
+        self.getter.push(field.starts_with(super::GETTER_PREFIX));
+        if field
+            .strip_prefix(super::GETTER_PREFIX)
+            .and_then(|key| key.strip_prefix("exact:"))
+            .is_some_and(|index| index.parse::<usize>().is_ok())
+        {
+            self.indexed_getters.push(id);
+        }
+        self.numeric.push(
+            field
+                .strip_prefix("exact:")
+                .is_some_and(|key| key.parse::<usize>().is_ok()),
+        );
         // Internal slots other than the prototype link hold primitives only.
         self.internal
             .push(field.starts_with('$') && field != "$proto");
-        self.function_builtin.push(
-            field
-                .strip_prefix("exact:")
-                .is_none_or(|name| FUNCTION_MEMBERS.contains(&name)),
-        );
+        self.builtin.push(Builtin::for_field(field));
         id
     }
 
@@ -800,6 +1085,8 @@ impl<'a> Solve<'a> {
         self.exported = vec![false; tokens.len()];
         self.held = vec![false; tokens.len()];
         self.rewritten_objects = vec![false; tokens.len()];
+        self.named_rewrites = vec![false; tokens.len()];
+        self.dynamic_members = vec![false; tokens.len()];
         self.tokens = tokens;
         // Outside code reaches a file's module objects by importing the file.
         for token in 0..self.tokens.len() {
@@ -1000,7 +1287,17 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
-        self.chain_link[node] = field == self.proto || field == self.copied;
+        if field == self.keyed || field == self.descriptor_entries || self.getter[field] {
+            self.dynamic_members[token as usize] = true;
+        }
+        if self.getter[field] {
+            self.getter_slots.entry(token).or_default().push(node);
+        }
+        self.chain_link[node] =
+            field == self.proto || field == self.copied || field == self.snapshot;
+        if field == self.proto {
+            self.prototype_owners.insert(node, token);
+        }
         if self.escaped[token as usize] {
             self.edge(node, self.sink);
         }
@@ -1119,6 +1416,7 @@ impl<'a> Solve<'a> {
                     FlowRow::Load { dst, base, field } => {
                         written.insert(*dst);
                         read.insert(*base);
+                        let iteration = field.as_ref() == "$array";
                         let outside =
                             matches!(base, FlowVar::Param(..)) || receivers.contains(base);
                         let require = required.get(base).copied().unwrap_or(NO_REQUIREMENT);
@@ -1127,6 +1425,16 @@ impl<'a> Solve<'a> {
                             self.var(file, *base),
                             self.field(field),
                         );
+                        if iteration {
+                            self.iteration_reads.push((base, dst));
+                        } else if field == self.enumerated_value {
+                            self.enumerated.insert(dst);
+                        } else if field == self.callee_elements {
+                            // A direct a[k]() can select a mutator. Keep
+                            // the known functions as candidates of this
+                            // call while opening reads of fixed positions.
+                            self.array_mutations.insert(base);
+                        }
                         self.loads_by_base[base].push(Load {
                             file,
                             row,
@@ -1136,28 +1444,111 @@ impl<'a> Solve<'a> {
                             require,
                         });
                     }
-                    FlowRow::Store { base, field, src } => {
+                    FlowRow::Store {
+                        base,
+                        field,
+                        src,
+                        possible,
+                    } => {
                         read.insert(*base);
                         read.insert(*src);
+                        let direct = matches!(base, FlowVar::Temp(_));
                         let (base, src, field) = (
                             self.var(file, *base),
                             self.var(file, *src),
                             self.field(field),
                         );
-                        self.stores_by_base[base].push(Store { src, field });
+                        // Before propagation the allocating temporary holds
+                        // its own token. Copies into aliases have not run.
+                        if direct && !possible && self.numeric[field] {
+                            self.initial_indices
+                                .extend(self.sets[base].iter().map(|token| (token, field)));
+                        }
+                        if field == self.snapshot {
+                            self.snapshot_copies.entry(src).or_default().push(base);
+                        }
+                        if field == self.snapshot || field == self.copied {
+                            self.copy_inputs.insert(src);
+                        }
+                        if self.getter[field]
+                            || field == self.descriptor_entries
+                            || field == self.keyed
+                        {
+                            self.descriptor_inputs.insert(src);
+                        }
+                        self.stores_by_base[base].push(Store {
+                            src,
+                            field,
+                            possible: *possible && !self.internal[field],
+                        });
                     }
                 }
             }
-            for var in &flows.rewritten {
-                read.insert(*var);
-                let node = self.var(file, *var);
+            for &(var, kind) in &flows.intrinsic_roots {
+                if let Intrinsic::DescriptorSource {
+                    target,
+                    plural: true,
+                } = kind
+                {
+                    let result = self.var(file, var);
+                    let source = self.var(file, target);
+                    for token in self.sets[result].iter().filter(|&t| t > PRIM) {
+                        self.reflected_maps.insert(token, source);
+                    }
+                }
+                if matches!(kind, Intrinsic::Collection) {
+                    // The allocation temporary still holds only its own token.
+                    let node = self.var(file, var);
+                    self.collections
+                        .extend(self.sets[node].iter().filter(|&t| t > PRIM));
+                }
+            }
+            for &(var, kind) in &flows.rewritten {
+                read.insert(var);
+                let node = self.var(file, var);
+                match kind {
+                    super::Rewrite::Unpositioned => {
+                        self.unpositioned.insert(node);
+                        continue;
+                    }
+                    super::Rewrite::ArraySlots => {
+                        self.array_mutations.insert(node);
+                    }
+                    super::Rewrite::ArrayLength => {
+                        self.array_resizes.insert(node);
+                    }
+                    super::Rewrite::Computed => {
+                        self.computed_stores.insert(node);
+                    }
+                    super::Rewrite::Consumer => self.consumed.push(node),
+                    super::Rewrite::Object => {}
+                }
                 // The store holds nothing: it marks the objects it reaches.
                 self.stores_by_base[node].push(Store {
+                    possible: false,
                     src: node,
-                    field: self.rewritten,
+                    field: match kind {
+                        super::Rewrite::ArraySlots | super::Rewrite::ArrayLength => {
+                            self.rewritten_indices
+                        }
+                        _ => self.rewritten,
+                    },
                 });
             }
-            for call in &flows.calls {
+            for (&var, binding) in &flows.bound_values {
+                let result = self.var(file, var);
+                self.var(file, binding.receiver);
+                for &arg in &binding.prefix {
+                    self.var(file, arg);
+                }
+                self.bound_results.insert(result, (file, binding));
+            }
+            for (var, name) in &flows.globals {
+                let node = self.var(file, *var);
+                self.boundary
+                    .push((node, Boundary::Global(format!("platform#{name}").into())));
+            }
+            for (index, call) in flows.calls.iter().enumerate() {
                 written.insert(call.result);
                 read.insert(call.callee);
                 read.extend(call.receiver);
@@ -1191,6 +1582,8 @@ impl<'a> Solve<'a> {
                         .collect()
                 };
                 let call = Call {
+                    local_inputs: None,
+                    origin: (file, index),
                     copies,
                     result: self.var(file, call.result),
                     receiver: call.receiver.map(|var| self.var(file, var)),
@@ -1215,7 +1608,8 @@ impl<'a> Solve<'a> {
                         }
                     }
                     FlowVar::RequestNamespace(request) | FlowVar::RequestModule(request) => {
-                        if let Some(target) = request_target(file, request)
+                        let local = request_target(file, request);
+                        if let Some(target) = local
                             .filter(|&target| self.files.get(target).is_some_and(|f| f.lowered))
                         {
                             let target_var = if matches!(var, FlowVar::RequestNamespace(_)) {
@@ -1226,8 +1620,22 @@ impl<'a> Solve<'a> {
                             let src = self.var(target, target_var);
                             self.edge(src, node);
                         } else {
+                            if local.is_none()
+                                && let Some(request) = flows.requests.get(request as usize)
+                                && let Some(boundary) = Boundary::request(
+                                    &request.specifier,
+                                    matches!(var, FlowVar::RequestModule(_)),
+                                )
+                            {
+                                self.boundary.push((node, boundary));
+                            }
+                            self.outside_inputs.push(node);
                             self.add_unknown(node);
                         }
+                    }
+                    FlowVar::Outside => {
+                        self.outside_inputs.push(node);
+                        self.add_unknown(node);
                     }
                     FlowVar::Local(_) | FlowVar::Temp(_) if !written.contains(&var) => {
                         self.add_unknown(node)
@@ -1246,12 +1654,15 @@ impl<'a> Solve<'a> {
     fn open_signature(&mut self, file: u32, span: FlowSpan, params: u8, boundary: usize) {
         for position in 0..params {
             let param = self.var(file as usize, FlowVar::Param(span, position));
+            self.outside_inputs.push(param);
             self.add_unknown(param);
         }
         let this = self.var(file as usize, FlowVar::This(span));
+        self.outside_inputs.push(this);
         self.add_unknown(this);
         if self.rests.contains(&(file, span)) {
             let rest = self.var(file as usize, FlowVar::Rest(span));
+            self.outside_inputs.push(rest);
             self.add_unknown(rest);
         }
         let ret = self.var(file as usize, FlowVar::Return(span));
@@ -1326,7 +1737,34 @@ impl<'a> Solve<'a> {
             )
     }
 
-    fn load(&mut self, load: Load, token: Tok) {
+    fn load(&mut self, mut load: Load, token: Tok) {
+        if load.field == self.numeric_elements && !self.collections.contains(&token) {
+            load.field = self.elements;
+        }
+        if load.field == self.descriptor_entries {
+            if token > PRIM {
+                self.descriptor_maps.push((token, load.dst));
+            } else if token == UNKNOWN {
+                self.add_unknown(load.dst);
+            }
+            return;
+        }
+        if load.field == self.dynamic_value || load.field == self.enumerated_value {
+            if token == UNKNOWN {
+                // Keep the connection to the receiver when a computed
+                // read can return an escaped object, e.g. a proxy trap.
+                self.add_unknown(load.dst);
+            } else if token != PRIM {
+                self.indirect_reads.insert((token, load.dst));
+            }
+            return;
+        }
+        if token != UNKNOWN
+            && token != PRIM
+            && (self.numeric[load.field] || load.field == self.callee_elements)
+        {
+            self.indexed_reads.push((token, load.field, load.dst));
+        }
         if load.field == self.callee_elements {
             // Recorded only: the graph reads the elements of the arrays that
             // pass the check in `finish`. The callee here is the unknown
@@ -1377,8 +1815,14 @@ impl<'a> Solve<'a> {
         }
     }
 
-    fn store(&mut self, store: Store, token: Tok) {
-        if store.field == self.rewritten {
+    fn store(&mut self, mut store: Store, token: Tok) {
+        if store.field == self.numeric_elements && !self.collections.contains(&token) {
+            store.field = self.elements;
+        }
+        if store.field == self.rewritten || store.field == self.rewritten_indices {
+            if token > PRIM && store.field == self.rewritten {
+                self.named_rewrites[token as usize] = true;
+            }
             if token != UNKNOWN
                 && token != PRIM
                 && !std::mem::replace(&mut self.rewritten_objects[token as usize], true)
@@ -1391,13 +1835,42 @@ impl<'a> Solve<'a> {
         if token == UNKNOWN || token == PRIM {
             self.edge(store.src, self.sink);
         } else {
+            if store.field == self.snapshot {
+                if self.snapshot_objects.is_empty() {
+                    self.snapshot_objects.resize(self.tokens.len(), false);
+                }
+                self.snapshot_objects[token as usize] = true;
+            }
             let slot = self.slot(token, store.field);
+            if store.field == self.keyed {
+                self.keyed_sources.entry(token).or_default().push(store.src);
+            } else if !self.internal[store.field] && store.field != self.proto {
+                self.member_sources
+                    .entry(token)
+                    .or_default()
+                    .push((store.field, store.src));
+            }
+            if store.possible && self.open_fields.insert((token, store.field)) {
+                self.chains_changed = true;
+            }
             self.store_field(token, store.field);
             self.edge(store.src, slot);
         }
     }
 
+    fn bind_receiver(&mut self, file: usize, span: FlowSpan, this: usize, src: usize) {
+        self.edge(src, this);
+        let (origin, var) = self.vars[src].expect("receiver variable");
+        self.descriptions[file]
+            .receiver_reads
+            .insert((span, origin, var));
+        if origin != file && origin != usize::MAX {
+            self.descriptions[origin].capture_sources.insert(var);
+        }
+    }
+
     fn call(&mut self, call: &Call, token: Tok) {
+        let original = self.tokens[token as usize];
         let token = call
             .copies
             .iter()
@@ -1406,19 +1879,40 @@ impl<'a> Solve<'a> {
         let Token::Function(file, span) = self.tokens[token as usize] else {
             if token != PRIM {
                 for &src in call.receiver.iter().chain(&call.arguments) {
+                    self.outside_arguments.insert(src);
                     self.edge(src, self.sink);
                 }
+                self.outside_inputs.push(call.result);
                 self.add_unknown(call.result);
             }
             return;
         };
         let params = self.functions.get(&(file, span)).copied().unwrap_or(0);
         let this = self.var(file as usize, FlowVar::This(span));
-        match call.receiver {
-            Some(receiver) => self.edge(receiver, this),
-            None => self.add_unknown(this),
+        let local = call.local_inputs.as_deref();
+        if let Some(inputs) = local.filter(|inputs| !inputs.receivers.is_empty()) {
+            // Different functions at the same site can have different bound
+            // receivers. Route them to their own signatures, including copies.
+            let sources = inputs
+                .receivers
+                .get(&original)
+                .map_or_else(|| call.receiver.as_slice(), Vec::as_slice);
+            if sources.is_empty() {
+                self.add_unknown(this);
+            }
+            for &src in sources {
+                self.bind_receiver(file as usize, span, this, src);
+            }
+        } else if let Some(receiver) = call.receiver {
+            self.edge(receiver, this);
+        } else {
+            self.add_unknown(this);
         }
-        let bound = call.spread_from.unwrap_or(call.arguments.len());
+        let (arguments, spread_from) = local
+            .map_or((&call.arguments, call.spread_from), |inputs| {
+                (&inputs.arguments, inputs.spread_from)
+            });
+        let bound = spread_from.unwrap_or(arguments.len());
         let rest = self
             .rests
             .contains(&(file, span))
@@ -1427,7 +1921,7 @@ impl<'a> Solve<'a> {
         // parameter, or only `arguments`, which lets it escape. An argument
         // from a spread may fill any parameter from the spread on.
         let past = rest.unwrap_or(self.sink);
-        for (position, &arg) in call.arguments.iter().enumerate() {
+        for (position, &arg) in arguments.iter().enumerate() {
             if position < bound {
                 if position < usize::from(params) {
                     let param = self.var(file as usize, FlowVar::Param(span, position as u8));
@@ -1450,6 +1944,18 @@ impl<'a> Solve<'a> {
     fn propagate(&mut self) {
         while let Some(node) = self.queue.pop_front() {
             let delta = std::mem::take(&mut self.delta[node]);
+            if self.chain_link[node]
+                && let Some(&child) = self.prototype_owners.get(&node)
+            {
+                for &parent in &delta {
+                    if parent > PRIM {
+                        self.prototype_children
+                            .entry(parent)
+                            .or_default()
+                            .push(child);
+                    }
+                }
+            }
             // Propagate the whole delta batch to each existing successor first
             // so `sets[dst]` stays cache-hot across the slice. Any successor
             // added later by `loads`/`stores`/`calls`/`boundary` receives the
@@ -1492,6 +1998,58 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// A possible write does not establish that the receiver had an
+    /// own property at every read. Preserve the inherited alternatives.
+    fn may_inherit(&self, token: Tok, field: usize) -> bool {
+        if !self.stored.contains(&(token, field)) {
+            return true;
+        }
+        if self.internal[field]
+            || matches!(
+                self.tokens[token as usize],
+                Token::Outside(..) | Token::Object(_, Obj::Instance(_))
+            )
+            || field == self.proto
+            || !self.open_fields.contains(&(token, field))
+        {
+            return false;
+        }
+        // Look for a field supplied by a real ancestor. Treating every
+        // missing member as an alternative to an own write introduces an
+        // unknown value at every read of an initialized instance.
+        let Some(&link) = self.slots.get(&(token, self.proto)) else {
+            return false;
+        };
+        let mut pending = self.sets[link].iter().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if parent <= PRIM || !seen.insert(parent) {
+                continue;
+            }
+            if self.stored.contains(&(parent, field)) {
+                // A shared constructor prototype reached through outside
+                // receivers conflates writes from independent instances.
+                // Its escaped chain already keeps the own read open.
+                if self.outside_writes(token)
+                    && self.outside_writes(parent)
+                    && matches!(
+                        self.tokens[parent as usize],
+                        Token::Object(_, Obj::Prototype(_))
+                    )
+                {
+                    continue;
+                }
+                return true;
+            }
+            for link in [self.proto, self.copied] {
+                if let Some(&slot) = self.slots.get(&(parent, link)) {
+                    pending.extend(self.sets[slot].iter());
+                }
+            }
+        }
+        false
+    }
+
     /// Reads lookup `index` from what its object inherits through its
     /// prototype chain.
     ///
@@ -1512,7 +2070,7 @@ impl<'a> Solve<'a> {
         if self.lookup_keys[key].pass != self.pass {
             // An object that stores the field itself and inherits through
             // nothing escaped is read by the load's own row alone.
-            let found = if !self.stored.contains(&(token, load.field))
+            let found = if self.may_inherit(token, load.field)
                 || self.inherits_escaped(token, 0, &mut HashSet::new())
             {
                 Some(self.walk(token, load.field, 0, &mut HashSet::new()))
@@ -1601,11 +2159,28 @@ impl<'a> Solve<'a> {
                 // outside code holds.
                 found.plain |= self.chain_is_irregular(token);
             }
-        } else if let Some(&proto) = self.slots.get(&(token, self.proto))
+        }
+        if self.may_inherit(token, field)
+            && let Some(&proto) = self.slots.get(&(token, self.proto))
             && !self.sets[proto].is_empty()
         {
             let parents: Vec<Tok> = self.sets[proto].iter().collect();
             for parent in parents {
+                // An untouched constructor prototype contributes no
+                // alternative to an own method installed by an initializer.
+                if !found.holders.is_empty()
+                    && matches!(
+                        self.tokens[parent as usize],
+                        Token::Object(_, Obj::Prototype(_))
+                    )
+                    && !self.stored.contains(&(parent, field))
+                    && !self.slots.contains_key(&(parent, self.proto))
+                    && !self.slots.contains_key(&(parent, self.copied))
+                    && !self.rewritten_objects[parent as usize]
+                    && !self.outside_writes(parent)
+                {
+                    continue;
+                }
                 let inherited = self.walk(parent, field, depth + 1, path);
                 found.holders.extend(&inherited.holders);
                 found.unknown |= inherited.unknown;
@@ -1613,12 +2188,14 @@ impl<'a> Solve<'a> {
                 found.prim |= inherited.prim;
                 found.escaping.extend(&inherited.escaping);
             }
-        } else if self.internal[field] {
+        } else if found.holders.is_empty() && self.internal[field] {
             found.prim = true;
-        } else if !matches!(
-            self.tokens[token as usize],
-            Token::Object(_, Obj::Namespace)
-        ) {
+        } else if found.holders.is_empty()
+            && !matches!(
+                self.tokens[token as usize],
+                Token::Object(_, Obj::Namespace)
+            )
+        {
             // A field nothing on the chain stores. On an object outside code
             // holds, outside code may have added it; on any other, only the
             // package can have, through a store the rows do not name. Such a
@@ -1627,14 +2204,16 @@ impl<'a> Solve<'a> {
             // `Function.prototype`, the field is absent and reads undefined.
             let function = matches!(self.tokens[token as usize], Token::Function(..));
             if function
-                && !self.function_builtin[field]
+                && matches!(self.builtin[field], Builtin::Other | Builtin::Array)
                 && !self.outside_writes(token)
                 && !self.rewritten_objects[token as usize]
             {
                 found.prim = true;
             } else {
                 found.unknown = true;
-                found.plain |= !self.outside_writes(token);
+                // An inherited built-in remains callable even without
+                // outside writes to an escaped prototype.
+                found.plain |= !self.outside_writes(token) || self.has_builtin(token, field);
             }
             if function {
                 found.escaping.insert(token);
@@ -1779,8 +2358,10 @@ impl<'a> Solve<'a> {
         for (field, require, node, instance) in unmet {
             if self.meets(instance, require) {
                 met = true;
+                self.read_outside(field, NO_REQUIREMENT, node, instance);
+            } else {
+                self.unmet.push((field, require, node, instance));
             }
-            self.read_outside(field, require, node, instance);
         }
         met
     }
@@ -1827,11 +2408,7 @@ impl<'a> Solve<'a> {
                 matches!(value, Token::Function(..)).then_some(value)
             }));
         };
-        let base_file = if matches!(base, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
-            usize::MAX
-        } else {
-            file
-        };
+        let base_file = Self::var_file(file, base);
         let Some(&node) = self.index.get(&(base_file, base)) else {
             return getters;
         };
@@ -1840,34 +2417,29 @@ impl<'a> Solve<'a> {
             .iter()
             .filter(|token| *token != UNKNOWN && *token != PRIM)
             .collect();
-        for _ in 0..16 {
-            let mut next = Vec::new();
-            for token in frontier {
-                if !seen.insert(token) {
-                    continue;
-                }
-                if let Some(&slot) = self.slots.get(&(token, getter)) {
-                    functions(slot, &mut getters);
-                    continue;
-                }
-                // A field the object holds itself hides a getter further up.
-                if self.stored.contains(&(token, self.fields[field.as_ref()])) {
-                    continue;
-                }
-                for link in [self.proto, self.copied] {
-                    if let Some(&link) = self.slots.get(&(token, link)) {
-                        next.extend(
-                            self.sets[link]
-                                .iter()
-                                .filter(|parent| *parent != UNKNOWN && *parent != PRIM),
-                        );
-                    }
+        // A visited token already accounts for all of its parents, even
+        // on a cycle. A depth cutoff would silently lose inherited getters.
+        while let Some(token) = frontier.pop() {
+            if !seen.insert(token) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&(token, getter)) {
+                functions(slot, &mut getters);
+                continue;
+            }
+            // A field the object holds itself hides a getter further up.
+            if !self.may_inherit(token, self.fields[field.as_ref()]) {
+                continue;
+            }
+            for link in [self.proto, self.copied] {
+                if let Some(&link) = self.slots.get(&(token, link)) {
+                    frontier.extend(
+                        self.sets[link]
+                            .iter()
+                            .filter(|parent| *parent != UNKNOWN && *parent != PRIM),
+                    );
                 }
             }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
         }
         getters
     }
@@ -2084,18 +2656,147 @@ impl<'a> Solve<'a> {
         }
     }
 
+    /// An open model signature alone is not evidence that an array
+    /// came back from outside. Follow actual inputs through value flow
+    /// and through properties of unknown objects, including descriptor
+    /// and collection reads. Effect-only projections can carry the
+    /// alias without copying the unknown token into a callee set.
+    fn mutates_outside(&self, writes: &BTreeSet<usize>, dynamic: &[Vec<usize>]) -> bool {
+        if writes.is_empty() {
+            return false;
+        }
+        let mut visited = vec![false; self.sets.len()];
+        let mut pending = self.outside_inputs.clone();
+        while let Some(node) = pending.pop() {
+            if node == self.sink
+                || node == self.export
+                || std::mem::replace(&mut visited[node], true)
+            {
+                continue;
+            }
+            if writes.contains(&node) {
+                return true;
+            }
+            pending.extend(&self.successors[node]);
+            pending.extend(dynamic.get(node).into_iter().flatten());
+            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+        }
+        false
+    }
+
+    /// Trace a computed write back to the unknown calls that could
+    /// return one of their inputs. A method on an unrelated object
+    /// does not become writable merely because it also escaped.
+    fn returned_write_targets(&self) -> HashSet<Tok> {
+        if self.computed_stores.is_empty() {
+            return HashSet::new();
+        }
+        // A copy or a field read can carry the returned alias. Do not
+        // cross another call or a shared heap slot in reverse: those
+        // edges merge independent invocations of the same function.
+        let mut sources = HashMap::<usize, Vec<usize>>::new();
+        let mut pending = Vec::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            let node = |v| self.index.get(&(Self::var_file(file, v), v)).copied();
+            for &(var, kind) in &flows.rewritten {
+                if matches!(kind, super::Rewrite::Computed) {
+                    pending.extend(node(var));
+                }
+            }
+            for row in &flows.rows {
+                let (dst, src) = match *row {
+                    FlowRow::Copy { dst, src } | FlowRow::Load { dst, base: src, .. } => (dst, src),
+                    _ => continue,
+                };
+                if let (Some(dst), Some(src)) = (node(dst), node(src))
+                    && dst != self.sink
+                    && dst != self.export
+                    && self.sets[src].contains(UNKNOWN)
+                {
+                    sources.entry(dst).or_default().push(src);
+                }
+            }
+        }
+        let mut written = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if written.insert(node) {
+                pending.extend(sources.remove(&node).unwrap_or_default());
+            }
+        }
+        let inputs = self
+            .calls_by_callee
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| self.sets[*node].contains(UNKNOWN))
+            .flat_map(|(_, calls)| calls)
+            .filter(|call| written.contains(&call.result))
+            .flat_map(|call| call.receiver.iter().chain(&call.arguments).copied())
+            .filter(|&node| {
+                !self.sets[node].contains(UNKNOWN) && !self.sets[node].multiple_receivers()
+            });
+        let mut returned = HashSet::new();
+        let mut pending = inputs.collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter().filter(|&t| t > PRIM) {
+                if returned.insert(token) {
+                    pending.extend(
+                        self.member_sources
+                            .get(&token)
+                            .into_iter()
+                            .flatten()
+                            .map(|&(_, src)| src)
+                            .filter(|&src| {
+                                !self.sets[src].contains(UNKNOWN)
+                                    && !self.sets[src].multiple_receivers()
+                            }),
+                    );
+                }
+            }
+        }
+        returned
+    }
+
     /// By node: whether an unknown value reaches it that outside code
     /// writing a field of an object it holds does not explain. Every value
     /// follows the edges, so such a value reaches what its node reaches.
-    fn plain_unknown_nodes(&self) -> Vec<bool> {
+    fn plain_unknown_nodes(&self, dynamic: &[Vec<usize>]) -> Vec<bool> {
         let mut plain = vec![false; self.sets.len()];
         let mut work = self.plain_unknown.clone();
+        // An unknown receiver may be an array that escaped and came
+        // back. Moving its elements is a write by this package, so an
+        // indexed read cannot rely on outside code leaving it intact.
+        // Check named properties separately against actual call inputs.
+        if self.mutates_outside(&self.computed_stores, dynamic)
+            || self.mutates_outside(&self.array_mutations, dynamic)
+            || self.mutates_outside(&self.array_resizes, dynamic)
+        {
+            work.extend(
+                self.indexed_reads
+                    .iter()
+                    .filter_map(|&(token, _, dst)| self.outside_writes(token).then_some(dst)),
+            );
+        }
         // A read from an object the package may have rewritten, or from one
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
+        let returned = self.returned_write_targets();
         for token in 0..self.tokens.len() {
-            if !self.loads_of[token].is_empty() && self.reads_rewritten(token as Tok) {
+            if !self.loads_of[token].is_empty()
+                && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
+                    || self.reads_rewritten(token as Tok, &self.named_rewrites))
+            {
                 work.extend(&self.loads_of[token]);
+            }
+        }
+        // Array methods and length changes can replace indices, including
+        // inherited indices, while leaving named methods untouched.
+        let length = self.fields.get("exact:length").copied();
+        for lookup in &self.lookups {
+            let field = lookup.load.field;
+            if (self.numeric[field] || self.internal[field] || Some(field) == length)
+                && self.reads_rewritten(lookup.token, &self.rewritten_objects)
+            {
+                work.push(lookup.load.dst);
             }
         }
         while let Some(node) = work.pop() {
@@ -2136,13 +2837,21 @@ impl<'a> Solve<'a> {
 
     /// Whether `token`, or an object it inherits or was copied from, is one
     /// the package may have rewritten. A chain past the depth limit counts.
-    fn reads_rewritten(&self, token: Tok) -> bool {
+    fn reads_rewritten(&self, token: Tok, writes: &[bool]) -> bool {
+        if writes[token as usize] {
+            return true;
+        }
+        if !self.slots.contains_key(&(token, self.proto))
+            && !self.slots.contains_key(&(token, self.copied))
+        {
+            return false;
+        }
         let mut seen = BTreeSet::from([token]);
         let mut frontier = vec![token];
         for _ in 0..16 {
             let mut next = Vec::new();
             for token in frontier {
-                if self.rewritten_objects[token as usize] {
+                if writes[token as usize] {
                     return true;
                 }
                 for link in [self.proto, self.copied] {
@@ -2163,23 +2872,1770 @@ impl<'a> Solve<'a> {
         true
     }
 
-    fn finish(mut self) -> Vec<Described> {
-        let plain = self.plain_unknown_nodes();
-        // The elements are candidates of the callee when the package put
-        // only values the rows know into the array, by name. An array that
-        // holds an unknown value, or that the package writes under a key the
-        // rows cannot fold, may hold anything: its elements are no narrower
-        // than the unknown value the read already gives.
+    // A getter with no return node has no value to propagate.
+    fn getter_results(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
+        self.sets[slot].iter().filter_map(|v| {
+            let Token::Function(file, span) = self.tokens[v as usize] else {
+                return None;
+            };
+            self.index
+                .get(&(file as usize, FlowVar::Return(span)))
+                .copied()
+        })
+    }
+
+    // A saved value can reach a call through copies, parameters, returns
+    // and heap slots. Revisit these links as the solve discovers aliases.
+    // Reading a data property alone should not import every method of
+    // every other receiver into the array's element flow.
+    fn reaches_callee(&self, value: usize) -> bool {
+        let mut pending = vec![value];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            if !self.calls_by_callee[node].is_empty() {
+                return true;
+            }
+            // A data value may flow into several unrelated parameters.
+            // Keep identity returns across those ambiguous handoffs.
+            let successors = &self.successors[node];
+            let parameter = |dst: usize| match self.vars[dst] {
+                Some((file, FlowVar::Param(span, _))) => Some((file, FlowVar::Return(span))),
+                _ => None,
+            };
+            let mut parameters = successors.iter().filter_map(|&dst| parameter(dst));
+            if parameters.nth(1).is_none() {
+                pending.extend(successors);
+                continue;
+            }
+            for &target in successors {
+                let Some(returned) = parameter(target) else {
+                    pending.push(target);
+                    continue;
+                };
+                // A saved callback can be passed independently to a
+                // dispatcher and an unrelated helper. A shared expression
+                // result can instead merge arguments of unrelated callees.
+                let saved = matches!(self.vars[node], Some((_, FlowVar::Local(_))));
+                if saved && !self.calls_by_callee[target].is_empty() {
+                    return true;
+                }
+                for &binding in &self.successors[target] {
+                    if saved && !self.calls_by_callee[binding].is_empty() {
+                        return true;
+                    }
+                    if self.vars[binding] == Some(returned) {
+                        pending.push(binding);
+                    }
+                    pending.extend(
+                        self.successors[binding]
+                            .iter()
+                            .copied()
+                            .filter(|&dst| self.vars[dst] == Some(returned)),
+                    );
+                }
+            }
+        }
+        false
+    }
+
+    /// Follow the same heap, parameter and return links as the writer
+    /// value. A syntactic alias walk alone misses calls through collections
+    /// and helpers. An effect opens reads, never establishes a call target.
+    fn apply_intrinsic_writes(
+        &mut self,
+        state: &mut effects::Projections,
+        maps: &HashMap<Tok, Vec<usize>>,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let mut applied = Vec::new();
+        let mut computed_arrays = Vec::new();
+        let mut array_reads = HashSet::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            for &(var, kind) in &flows.intrinsic_roots {
+                let kind = match kind {
+                    Intrinsic::DescriptorMap(_)
+                    | Intrinsic::DescriptorValue(_)
+                    | Intrinsic::ReadProperties { .. }
+                    | Intrinsic::Collection
+                    | Intrinsic::DescriptorGetter { .. } => continue,
+                    Intrinsic::ComputedArray { base, arrays_only } => {
+                        let base = self.var(file, base);
+                        let dst = self.index[&(file, var)];
+                        if self.sets[base]
+                            .iter()
+                            .any(|token| self.has_array_elements(token))
+                            && self.reaches_callee(dst)
+                        {
+                            array_reads.insert(dst);
+                        }
+                        computed_arrays.extend(
+                            self.sets[base]
+                                .iter()
+                                // A constructed instance can be an Array subclass
+                                // even when there is no literal element marker.
+                                .filter(|&token| {
+                                    !arrays_only
+                                        || self.has_array_elements(token)
+                                        || self.slots.contains_key(&(token, self.proto))
+                                })
+                                .map(|token| (token, dst)),
+                        );
+                        continue;
+                    }
+                    Intrinsic::ApplySource(list)
+                    | Intrinsic::IndexedSource(list)
+                    | Intrinsic::IterationSource(list) => {
+                        let list = self.var(file, list);
+                        let dst = self.index[&(file, var)];
+                        applied.push((list, dst, kind));
+                        continue;
+                    }
+                    Intrinsic::DescriptorSource { target, plural } => Intrinsic::Descriptor {
+                        source: self.var(file, target),
+                        plural,
+                        projected: false,
+                    },
+                    _ => kind,
+                };
+                pending.push((self.index[&(file, var)], kind));
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut targets = BTreeSet::new();
+        let mut array_targets = BTreeSet::new();
+        let mut insertions = BTreeSet::new();
+        let mut forwarded = Vec::<forward::Invocation<'_>>::new();
+        let mut linked_binds = 0;
+        let mut wrappers = HashMap::<usize, Vec<(usize, bool, Option<usize>)>>::new();
+        let mut rebound = HashSet::new();
+        let mut bound_writers = Vec::<(usize, usize, &Call)>::new();
+        let mut bound_links = BTreeSet::new();
+        let mut bindings = Vec::new();
+        let mut reflective_reads = BTreeSet::new();
+        let mut descriptor_copies = None;
+        let mut accessor_reads = BTreeSet::new();
+        let mut installers = BTreeSet::new();
+        let mut prototypes = BTreeSet::new();
+        let mut families = BTreeMap::<_, BTreeSet<_>>::new();
+        self.dynamic_sources(state);
+        let dynamic = &state.dynamic;
+        let computed_receivers = &state.aliases;
+        let group = effects::read_groups(dynamic);
+        let mut sent = HashSet::new();
+        let reads_before = self.indirect_reads.len();
+        let effects_before = self.accessor_effects.len();
+        let before_elements = self.edges.len();
+        // A direct a[k]() has its own element load to preserve the
+        // receiver. It can select the same callbacks as const f = a[k].
+        // Keep the other possible receivers of the same call. Any of
+        // them can supply a bound callback with a different argument list.
+        array_reads.extend(
+            self.indexed_reads
+                .iter()
+                .filter_map(|&(token, field, dst)| {
+                    (field == self.callee_elements
+                        && (self.has_array_elements(token) || self.collections.contains(&token)))
+                    .then_some(dst)
+                }),
+        );
+        computed_arrays.extend(
+            self.indexed_reads
+                .iter()
+                .filter_map(|&(token, field, dst)| {
+                    (field == self.callee_elements
+                        && (self.is_array(token) || array_reads.contains(&dst)))
+                    .then_some((token, dst))
+                }),
+        );
+        if !self.collections.is_empty() {
+            // Collection entries never supply an extracted property.
+            // Only recover the missing numeric union for holders on
+            // which an ordinary indexed property was actually stored.
+            let mut collection_reads = HashSet::new();
+            for &(token, dst) in &self.indirect_reads {
+                if self.collections.contains(&token)
+                    && self.stored.contains(&(token, self.numeric_elements))
+                    && !self.enumerated.contains(&dst)
+                {
+                    collection_reads.insert(dst);
+                }
+            }
+            // These reads need not have an array literal at the read
+            // site. Recover the elements of alternative array receivers
+            // as well as ordinary properties of the collection.
+            if !collection_reads.is_empty() {
+                let mut elements = Vec::new();
+                for &(token, dst) in &self.indirect_reads {
+                    if !collection_reads.contains(&dst) {
+                        continue;
+                    }
+                    computed_arrays.push((token, dst));
+                    array_reads.insert(dst);
+                    if self.has_array_elements(token)
+                        && let Some(&slot) = self.slots.get(&(token, self.elements))
+                    {
+                        elements.push((token, slot, dst));
+                    }
+                }
+                for (token, slot, dst) in elements {
+                    self.edge(slot, dst);
+                    let (file, value) = self.vars[dst].expect("computed property read");
+                    self.descriptions[file].element_sources.insert((
+                        value,
+                        Capture::Field(self.tokens[token as usize], "$elements"),
+                    ));
+                }
+            }
+        }
+        for (array, dst) in computed_arrays {
+            self.link_array_members(array, dst, maps, array_reads.contains(&dst));
+        }
+        for (list, dst, kind) in applied {
+            if self.sets[list].multiple_receivers() && self.sets[list].contains(UNKNOWN) {
+                continue;
+            }
+            let iteration = matches!(kind, Intrinsic::IterationSource(_));
+            let all_elements = !matches!(kind, Intrinsic::ApplySource(_));
+            self.link_list_values(list, dst, all_elements.then_some(maps), iteration);
+            if iteration {
+                // Yielded values already carry the mutation aliases. An
+                // iterable need not enumerate any of its own properties.
+                continue;
+            }
+            for src in self.list_sources(list, computed_receivers) {
+                self.accessor_effects.insert((src, dst));
+            }
+        }
+        let new_elements = self.edges.len() != before_elements;
+        let mut computed_calls = BTreeMap::<usize, Vec<&Call>>::new();
+        let writes = loop {
+            let Some((node, kind)) = pending.pop() else {
+                if linked_binds == seen.len() {
+                    // A nested invocation can itself return a bound method.
+                    // Propagate these results before finalizing its effects.
+                    let writes = self.forwarded_effects(
+                        &seen,
+                        computed_receivers,
+                        &mut forwarded,
+                        &mut pending,
+                    );
+                    pending.retain(|pair| {
+                        pair.0 != self.sink && pair.0 != self.export && !seen.contains(pair)
+                    });
+                    if pending.is_empty() {
+                        break writes;
+                    }
+                    continue;
+                }
+                // A bound call can itself forward bind. Wait until both
+                // the forwarder and its method have reached the call.
+                linked_binds = seen.len();
+                let direct = bindings.len();
+                for &forward::Invocation {
+                    method: forwarder,
+                    call,
+                    start,
+                    receiver,
+                    ..
+                } in &forwarded
+                {
+                    if receiver.is_none() && seen.contains(&(forwarder, Intrinsic::Bind)) {
+                        for &method in call.candidates(start) {
+                            bindings.push((method, call, start + 1));
+                        }
+                    }
+                }
+                // A bound call can capture both the receiver and part
+                // of a writer's arguments. Each rebind shifts the remaining
+                // destinations by the number of newly captured values.
+                for &(target, first, call) in &bound_writers {
+                    call.bind_writer(target, first, &seen, &mut targets, &mut pending);
+                }
+                // An indirect bind receives the method as this. It can
+                // capture a mutator receiver or part of a writer's prefix.
+                // Propagate only the remaining destination positions.
+                for &(method, call, start) in &bindings {
+                    let (file, index) = call.origin;
+                    if start > 0 || self.files[file].calls[index].model.is_some() {
+                        // A forwarder supplied the method as bind's receiver.
+                        // A lowered model already removed the forwarding prefix.
+                        call.link_bound(method, start + 1, Forwarder::Bound, &mut bound_links);
+                    }
+                    // An indirect bind can capture the missing receiver of
+                    // a previously forwarded call, just like method.bind.
+                    for &(target, apply, receiver) in wrappers.get(&method).into_iter().flatten() {
+                        if !rebound.insert((call.origin, start, target, apply, receiver)) {
+                            continue;
+                        }
+                        if receiver.is_none() {
+                            call.bind_forwarder(target, start + 1, apply, &mut pending);
+                        } else {
+                            pending.push((
+                                call.result,
+                                Intrinsic::BoundForward {
+                                    method: target,
+                                    apply,
+                                    receiver,
+                                },
+                            ));
+                        }
+                        forwarded.push(forward::Invocation {
+                            method: target,
+                            call,
+                            start: start + 1,
+                            apply,
+                            receiver,
+                        });
+                        if !apply {
+                            let first = start + usize::from(receiver.is_none());
+                            if !call.candidates(first).is_empty() {
+                                call.bind_writer(target, first, &seen, &mut targets, &mut pending);
+                            }
+                        }
+                    }
+                    // Binding bind itself captures the method to bind on
+                    // the next call. Process newly discovered bindings
+                    // until no new intrinsic reaches a call.
+                    if seen.contains(&(method, Intrinsic::Bind)) {
+                        for &captured in call.candidates(start) {
+                            pending.push((call.result, Intrinsic::BoundBind(captured)));
+                        }
+                    }
+                    // The bind operation may itself have been forwarded.
+                    // Preserve whether its target takes a list even when
+                    // there was no direct read of the target's bind field.
+                    for kind in [Intrinsic::Call, Intrinsic::Apply] {
+                        if seen.contains(&(method, kind)) {
+                            for &target in call.candidates(start) {
+                                let prefix = if kind == Intrinsic::Apply {
+                                    Forwarder::Apply
+                                } else {
+                                    Forwarder::Call
+                                };
+                                call.link_bound(target, start + 1, prefix, &mut bound_links);
+                                if kind == Intrinsic::Call && !call.candidates(start + 1).is_empty()
+                                {
+                                    call.bind_writer(
+                                        target,
+                                        start + 1,
+                                        &seen,
+                                        &mut targets,
+                                        &mut pending,
+                                    );
+                                }
+                                call.bind_forwarder(
+                                    target,
+                                    start + 1,
+                                    kind == Intrinsic::Apply,
+                                    &mut pending,
+                                );
+                            }
+                        }
+                    }
+                    if seen.contains(&(method, Intrinsic::ReflectApply)) {
+                        // Reflect.apply ignores bind's thisArg. A prefix can
+                        // capture the method and receiver separately, even
+                        // when the resulting wrapper crosses a heap slot.
+                        let first = start + 1;
+                        if call.candidates(first).is_empty()
+                            || call.spread_from.is_some_and(|at| at <= first)
+                        {
+                            pending.push((call.result, Intrinsic::ReflectApply));
+                        }
+                        for &target in call.candidates(first) {
+                            call.link_bound(target, first + 1, Forwarder::Apply, &mut bound_links);
+                            call.bind_forwarder(target, first + 1, true, &mut pending);
+                        }
+                    }
+                    if seen.contains(&(method, Intrinsic::ArrayMutation)) {
+                        for &receiver in call.candidates(start) {
+                            array_targets.insert(receiver);
+                            // A bound apply supplies the receiver inside
+                            // its argument list, which may be stored.
+                            if start > 0 {
+                                array_targets
+                                    .extend(self.list_sources(receiver, computed_receivers));
+                            }
+                        }
+                    }
+                    for position in forward::destinations(&seen, method) {
+                        if start > 0 {
+                            // The same list can supply a writer's target
+                            // or explicit receiver in the bound prefix.
+                            for &list in call.candidates(start) {
+                                targets.extend(self.list_sources(list, computed_receivers));
+                            }
+                        }
+                        call.bind_destination(start, position, &mut targets, &mut pending);
+                    }
+                }
+                bindings.truncate(direct);
+                continue;
+            };
+            if node == self.sink || node == self.export || !seen.insert((node, kind)) {
+                continue;
+            }
+            if let Intrinsic::BoundForward {
+                method,
+                apply,
+                receiver,
+            } = kind
+            {
+                wrappers
+                    .entry(node)
+                    .or_default()
+                    .push((method, apply, receiver));
+            }
+            if let Intrinsic::ImplicitPrototype(family) = kind {
+                families.entry(node).or_default().insert(family);
+                prototypes.insert(node);
+            } else if kind == Intrinsic::InstancePrototype {
+                prototypes.insert(node);
+            }
+            pending.extend(self.successors[node].iter().map(|&dst| (dst, kind)));
+            if let Some(reads) = dynamic.get(node)
+                && (reads.len() < 2 || sent.insert((group[node], kind)))
+            {
+                let projected = match kind {
+                    Intrinsic::Descriptor { source, plural, .. } => Intrinsic::Descriptor {
+                        source,
+                        plural,
+                        projected: true,
+                    },
+                    _ => kind,
+                };
+                pending.extend(reads.iter().map(|&dst| (dst, projected)));
+            }
+            if matches!(kind, Intrinsic::Descriptor { .. }) {
+                // A descriptor's fields can be read through a shallow copy
+                // or an inheriting object. Copy these field effects only:
+                // spreading a function does not copy its call behavior.
+                let copies = descriptor_copies.get_or_insert_with(|| {
+                    let mut copies = HashMap::<usize, Vec<usize>>::new();
+                    for (dst, stores) in self.stores_by_base.iter().enumerate() {
+                        for store in stores {
+                            if [self.snapshot, self.copied, self.proto].contains(&store.field) {
+                                copies.entry(store.src).or_default().push(dst);
+                            }
+                        }
+                    }
+                    copies
+                });
+                if let Some(destinations) = copies.get(&node) {
+                    pending.extend(destinations.iter().map(|&dst| (dst, kind)));
+                }
+            }
+            for load in &self.loads_by_base[node] {
+                let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
+                    continue;
+                };
+                // Aliased descriptor readers can bypass the direct platform
+                // model. Their results can expose a mutator even when its
+                // source is a built-in prototype with no local heap slots.
+                let computed = matches!(field.as_ref(), DYNAMIC_VALUE | super::ENUMERATED_VALUE);
+                if let Intrinsic::Descriptor {
+                    source,
+                    plural,
+                    projected,
+                } = kind
+                {
+                    if plural {
+                        if computed || !self.internal[load.field] {
+                            pending.push((
+                                load.dst,
+                                Intrinsic::Descriptor {
+                                    source,
+                                    plural: false,
+                                    projected,
+                                },
+                            ));
+                        }
+                    } else {
+                        let accessor = match field.as_ref() {
+                            "exact:get" => Some(super::ANY_GETTER),
+                            "exact:set" => Some(super::ANY_SETTER),
+                            _ => None,
+                        };
+                        if computed || (projected && accessor.is_some()) {
+                            pending.push((load.dst, Intrinsic::ComputedAccessor(source)));
+                        } else if let Some(slot) = accessor {
+                            accessor_reads.insert((source, load.dst, slot, false));
+                        }
+                        // A built-in can itself be installed as a getter
+                        // or setter. It has no local body to follow when
+                        // the descriptor came through a computed read.
+                        if computed
+                            || field.as_ref() == "exact:value"
+                            || (projected && accessor.is_some())
+                        {
+                            pending.push((load.dst, Intrinsic::ArrayMutation));
+                            pending.push((load.dst, Intrinsic::PropertyWrite));
+                            // Reflect.set can write to its fourth argument instead.
+                            pending.push((load.dst, Intrinsic::Set));
+                        }
+                    }
+                }
+                // A stored bound method can escape before invocation.
+                // Keep its possible destinations even when the intrinsic
+                // is discovered only through a heap load.
+                if field.as_ref() == "exact:bind" {
+                    for call in &self.calls_by_callee[load.dst] {
+                        match kind {
+                            Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
+                                installers.extend(call.candidates(0));
+                            }
+                            Intrinsic::ArrayMutation => array_targets.extend(call.candidates(0)),
+                            Intrinsic::Bind => {
+                                for &method in call.candidates(0) {
+                                    pending.push((call.result, Intrinsic::BoundBind(method)));
+                                }
+                            }
+                            Intrinsic::Call | Intrinsic::Apply => {
+                                for &method in call.candidates(0) {
+                                    let apply = kind == Intrinsic::Apply;
+                                    call.bind_forwarder(method, 1, apply, &mut pending);
+                                    forwarded.push(forward::Invocation {
+                                        method,
+                                        call,
+                                        start: 1,
+                                        apply,
+                                        receiver: None,
+                                    });
+                                }
+                            }
+                            Intrinsic::ReflectApply | Intrinsic::BoundForward { .. } => {
+                                // A second bind can close the receiver or supply
+                                // the entire argument list. Account for effects
+                                // of the captured prefix even if the resulting
+                                // wrapper escapes before it is called.
+                                forwarded.push(forward::Invocation {
+                                    method: node,
+                                    call,
+                                    start: 0,
+                                    apply: false,
+                                    receiver: None,
+                                });
+                                if let Intrinsic::BoundForward {
+                                    method,
+                                    apply,
+                                    receiver,
+                                } = kind
+                                {
+                                    if !apply {
+                                        let first = usize::from(receiver.is_none());
+                                        if !call.candidates(first).is_empty() {
+                                            bound_writers.push((method, first, call));
+                                        }
+                                    }
+                                    if receiver.is_some() {
+                                        pending.push((call.result, kind));
+                                    } else {
+                                        call.bind_forwarder(method, 1, apply, &mut pending);
+                                    }
+                                }
+                            }
+                            Intrinsic::GetPrototype => pending.push((call.result, kind)),
+                            Intrinsic::PropertyWrite => targets.extend(call.candidates(1)),
+                            Intrinsic::ReflectGet | Intrinsic::BoundGet(_) => {
+                                // A stored bound read can outlive the local
+                                // binding that supplied the target or this.
+                                for &src in call.candidates(1).iter().chain(call.candidates(3)) {
+                                    pending.push((call.result, Intrinsic::BoundGet(src)));
+                                }
+                                pending.push((call.result, kind));
+                            }
+                            Intrinsic::Set | Intrinsic::SetReceiver(_) => {
+                                let position = match kind {
+                                    Intrinsic::SetReceiver(position) => position,
+                                    _ => {
+                                        targets.extend(call.candidates(1));
+                                        3
+                                    }
+                                };
+                                call.bind_destination(0, position, &mut targets, &mut pending);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if kind == Intrinsic::Object && field.as_ref() == "exact:assign" {
+                    pending.push((load.dst, Intrinsic::Assign));
+                }
+                if let Some(member) = Intrinsic::member(field, |base| base == kind) {
+                    pending.push((load.dst, member));
+                }
+            }
+            for call in &self.calls_by_callee[node] {
+                match kind {
+                    Intrinsic::DefineGetter | Intrinsic::DefineSetter => {
+                        installers.extend(call.receiver);
+                    }
+                    Intrinsic::ArrayMutation => array_targets.extend(call.receiver),
+                    Intrinsic::ArrayInsert(first) => {
+                        if let Some(receiver) = call.receiver {
+                            let start = first.min(call.spread_from.unwrap_or(first));
+                            insertions.extend(
+                                call.arguments
+                                    .iter()
+                                    .skip(start)
+                                    .map(|&src| (receiver, src)),
+                            );
+                        }
+                    }
+                    Intrinsic::ReflectApply => {
+                        for &method in call.candidates(0) {
+                            forwarded.push(forward::Invocation {
+                                method,
+                                call,
+                                start: 1,
+                                apply: true,
+                                receiver: None,
+                            });
+                        }
+                    }
+                    Intrinsic::Call | Intrinsic::Apply => {
+                        if let Some(method) = call.receiver {
+                            forwarded.push(forward::Invocation {
+                                method,
+                                call,
+                                start: 0,
+                                apply: kind == Intrinsic::Apply,
+                                receiver: None,
+                            });
+                        }
+                    }
+                    // bind can itself be invoked through call or Reflect.apply.
+                    // Its first argument can become the method of a forwarder.
+                    Intrinsic::Bind | Intrinsic::BoundBind(_) => {
+                        let method = match kind {
+                            Intrinsic::BoundBind(captured) => {
+                                call.link_bound(captured, 1, Forwarder::Bound, &mut bound_links);
+                                Some(captured)
+                            }
+                            _ => call.receiver,
+                        };
+                        if let Some(method) = method {
+                            bindings.push((method, call, 0));
+                        }
+                        for &method in call.candidates(0) {
+                            pending.push((
+                                call.result,
+                                Intrinsic::BoundForward {
+                                    method,
+                                    apply: false,
+                                    receiver: None,
+                                },
+                            ));
+                        }
+                    }
+                    Intrinsic::BoundForward {
+                        method,
+                        apply,
+                        receiver,
+                    } => {
+                        forwarded.push(forward::Invocation {
+                            method,
+                            call,
+                            start: 0,
+                            apply,
+                            receiver,
+                        });
+                    }
+                    Intrinsic::GetDescriptor | Intrinsic::GetDescriptors => {
+                        for &source in call.candidates(0) {
+                            let descriptor = Intrinsic::Descriptor {
+                                source,
+                                plural: kind == Intrinsic::GetDescriptors,
+                                projected: false,
+                            };
+                            pending.push((call.result, descriptor));
+                        }
+                    }
+                    Intrinsic::ComputedAccessor(source) => {
+                        computed_calls.entry(source).or_default().push(call);
+                    }
+                    Intrinsic::LookupGetter | Intrinsic::LookupSetter => {
+                        if let Some(receiver) = call.receiver {
+                            let slot = if kind == Intrinsic::LookupGetter {
+                                super::ANY_GETTER
+                            } else {
+                                super::ANY_SETTER
+                            };
+                            accessor_reads.insert((receiver, call.result, slot, true));
+                        }
+                    }
+                    Intrinsic::GetPrototype => {
+                        pending.push((call.result, Intrinsic::InstancePrototype));
+                    }
+                    Intrinsic::ReflectGet => {
+                        for &src in call.candidates(0).iter().chain(call.candidates(2)) {
+                            reflective_reads.insert((src, call.result));
+                        }
+                    }
+                    Intrinsic::BoundGet(src) => {
+                        reflective_reads.insert((src, call.result));
+                        // The remaining prefix can shift the receiver to
+                        // either of the first two argument positions.
+                        for &arg in call.candidates(0).iter().chain(call.candidates(1)) {
+                            reflective_reads.insert((arg, call.result));
+                        }
+                    }
+                    Intrinsic::SetReceiver(position) => targets.extend(call.candidates(position)),
+                    Intrinsic::Set | Intrinsic::PropertyWrite => {
+                        // Reflect.set can use an explicit receiver. After
+                        // a spread any later argument can fill that slot.
+                        let args = &call.arguments;
+                        let spread = call.spread_from.unwrap_or(args.len()).min(args.len());
+                        if kind == Intrinsic::Set && spread > 3 {
+                            targets.insert(args[3]);
+                        } else {
+                            targets.extend(args.first());
+                            if spread == 0 || (kind == Intrinsic::Set && spread <= 3) {
+                                targets.extend(&args[spread..]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        targets.extend(writes.properties);
+        array_targets.extend(writes.arrays);
+        reflective_reads.extend(writes.reads);
+        insertions.extend(writes.insertions);
+        // The effect relation already tracks projections from a computed
+        // value. Forward the invocation's receiver and return there too,
+        // without assigning a concrete callee to an unknown property.
+        for (source, calls) in computed_calls {
+            let receivers = self.sets[source].iter().chain(
+                computed_receivers
+                    .get(&source)
+                    .into_iter()
+                    .filter(|aliases| !aliases.values.multiple_receivers())
+                    .flat_map(|aliases| aliases.values.iter()),
+            );
+            for (file, span) in self.accessor_functions(receivers) {
+                let ret = self.index.get(&(file, FlowVar::Return(span)));
+                let this = self.index.get(&(file, FlowVar::This(span)));
+                let param = self.index.get(&(file, FlowVar::Param(span, 0)));
+                for call in &calls {
+                    if let Some(&ret) = ret {
+                        self.accessor_effects.insert((ret, call.result));
+                    }
+                    if let (Some(receiver), Some(&this)) = (call.receiver, this) {
+                        self.accessor_effects.insert((receiver, this));
+                    }
+                    if let Some(&param) = param {
+                        self.accessor_effects
+                            .extend(call.candidates(0).iter().map(|&arg| (arg, param)));
+                    }
+                }
+            }
+        }
+        // An indirect Reflect.get loses its key. A getter can return
+        // either a field value or the receiver itself. Keep both effects
+        // without merging every field into the value of the call.
+        for (src, dst) in reflective_reads {
+            for token in self.sets[src].iter() {
+                if token != UNKNOWN && token != PRIM {
+                    self.indirect_reads.insert((token, dst));
+                }
+            }
+            if self.computed_writes(dst, &targets, dynamic).is_none() {
+                targets.insert(src);
+            }
+        }
+        // A new insertion can carry an intrinsic or an import name even
+        // when its unknown token was already present in the element slot.
+        let before = self.edges.len();
+        for (source, dst, slot, inherited) in accessor_reads {
+            if let Some(&field) = self.fields.get(slot) {
+                // A computed object may have only mutation aliases. Reuse
+                // those receivers without adding them to ordinary reads.
+                let mut receivers = self.sets[source].iter().collect::<Vec<_>>();
+                if let Some(aliases) = computed_receivers.get(&source) {
+                    receivers.extend(aliases.values.iter());
+                }
+                self.link_extracted_accessors(receivers, dst, field, inherited);
+            }
+        }
+        self.link_consumer_writes(computed_receivers, &mut array_targets);
+        let implicit = prototypes
+            .iter()
+            .copied()
+            .filter(|&node| {
+                families.contains_key(&node)
+                    || installers.contains(&node)
+                    || writes.accessors.contains(&node)
+            })
+            .collect::<BTreeSet<_>>();
+        self.link_setter_writes(&implicit, dynamic, computed_receivers);
+        for (receiver, src) in insertions {
+            let tokens = self.sets[receiver].iter().collect::<Vec<_>>();
+            for token in tokens {
+                if token != UNKNOWN && token != PRIM {
+                    self.inserted.insert(token);
+                    // Borrowed insertions create enumerable properties.
+                    // Preserve the argument alongside explicit numeric
+                    // stores for dynamic reads and shallow copies.
+                    if self.vars[src].is_some() && !self.has_array_elements(token) {
+                        let members = self.member_sources.entry(token).or_default();
+                        if !members.contains(&(self.numeric_elements, src)) {
+                            members.push((self.numeric_elements, src));
+                        }
+                    }
+                    if let Some((file, var)) = self.vars[src]
+                        && file != usize::MAX
+                    {
+                        let field = if self.collections.contains(&token) {
+                            super::NUMERIC_ELEMENTS
+                        } else {
+                            "$elements"
+                        };
+                        self.descriptions[file].insertions.insert((
+                            self.tokens[token as usize],
+                            field,
+                            var,
+                        ));
+                    }
+                    self.store(
+                        Store {
+                            src,
+                            possible: false,
+                            field: self.numeric_elements,
+                        },
+                        token,
+                    );
+                }
+            }
+        }
+        // A possible mutation of a computed value invalidates the
+        // source objects. Joining their values into the result instead
+        // would also propagate them to unrelated calls and heap slots.
+        self.computed_stores.extend(&targets);
+        self.array_mutations.extend(&array_targets);
+        // Forwarding a property writer can install a descriptor. An
+        // array method only moves indices and cannot install an accessor.
+        let mut intercepts = BTreeSet::new();
+        let (aliases, fields, indexed_aliases) = self.computed_mutations(dynamic, &targets);
+        array_targets.extend(indexed_aliases);
+        // A named store through an alias can change that field without
+        // replacing every method of every possible receiver.
+        let open = self.var(0, FlowVar::Open);
+        self.open_builtin_overrides(open);
+        let mut inherited = BTreeMap::<_, BTreeSet<_>>::new();
+        self.iterator_replaced |= prototypes
+            .iter()
+            .any(|node| installers.contains(node) || writes.accessors.contains(node));
+        self.link_iteration(&prototypes, &seen, open);
+        for node in prototypes {
+            let installed = installers.contains(&node) || writes.accessors.contains(&node);
+            // Assigning an ordinary data property, even with an unknown
+            // key, cannot install an accessor on unrelated objects.
+
+            // A prototype obtained from an arbitrary instance is not
+            // necessarily a prototype shared by all object literals.
+            if !implicit.contains(&node) {
+                continue;
+            }
+            let sources = families.entry(node).or_default();
+            if seen.contains(&(node, Intrinsic::InstancePrototype)) || sources.is_empty() {
+                sources.insert(PrototypeFamily::Any);
+            }
+            if installed || targets.contains(&node) {
+                intercepts.extend(sources.iter().copied());
+            }
+            for store in &self.stores_by_base[node] {
+                if self.getter[store.field] {
+                    intercepts.extend(sources.iter().copied());
+                } else if (self.internal[store.field] || store.field == self.proto)
+                    && store.field != self.keyed
+                    && store.field != self.descriptor_entries
+                {
+                    continue;
+                }
+                for &family in sources.iter() {
+                    inherited
+                        .entry(family)
+                        .or_default()
+                        .insert((store.field, store.src));
+                }
+            }
+        }
+        if !intercepts.is_empty() {
+            self.open_inherited_assignments(open, &intercepts);
+        }
+        for (family, properties) in inherited {
+            self.link_implicit_properties(family, properties);
+        }
+        for slot in fields {
+            self.edge(open, slot);
+        }
+        targets.extend(aliases);
+        let all_writes = targets;
+        let mut targets = array_targets;
+        targets.extend(&all_writes);
+        self.link_getter_writes(&targets);
+        self.link_descriptor_entries();
+        self.link_snapshot_writes(&targets, &seen);
+        // Package names travel separately from points-to tokens. A new
+        // wrapper can propagate a label without enqueuing a token.
+        let mut new_bound_link = false;
+        for (target, wrapper, prefix) in bound_links {
+            new_bound_link |= self
+                .bound_links
+                .entry(target)
+                .or_default()
+                .insert((wrapper, prefix));
+        }
+        let changed = new_elements
+            || (new_bound_link && !self.boundary.is_empty())
+            || self.edges.len() != before
+            || self.indirect_reads.len() != reads_before
+            || self.accessor_effects.len() != effects_before;
+        for node in targets {
+            self.edge(node, self.sink);
+            let tokens = self.sets[node].iter().collect::<Vec<_>>();
+            for token in tokens {
+                self.store(
+                    Store {
+                        src: node,
+                        possible: false,
+                        field: if all_writes.contains(&node) {
+                            self.rewritten
+                        } else {
+                            self.rewritten_indices
+                        },
+                    },
+                    token,
+                );
+            }
+        }
+        changed
+    }
+
+    fn reordered_indices(&self, token: Tok) -> bool {
+        self.rewritten_objects[token as usize]
+            && self
+                .array_mutations
+                .iter()
+                .any(|&node| self.sets[node].contains(token))
+    }
+
+    fn is_array(&self, token: Tok) -> bool {
+        self.fields
+            .get("$array")
+            .is_some_and(|&id| self.stored.contains(&(token, id)))
+    }
+
+    fn has_builtin(&self, token: Tok, field: usize) -> bool {
+        match self.builtin[field] {
+            Builtin::Object => true,
+            Builtin::Function => matches!(self.tokens[token as usize], Token::Function(..)),
+            Builtin::Array => self.is_array(token),
+            Builtin::Unnamed | Builtin::Other => false,
+        }
+    }
+
+    // A possible store through any alias can leave an implicit member
+    // visible. Definite own properties on literals do not open the slot.
+    fn open_builtin_overrides(&mut self, open: usize) {
+        let slots = self
+            .open_fields
+            .iter()
+            .filter(|&&(token, field)| self.has_builtin(token, field))
+            .filter_map(|key| self.slots.get(key).copied())
+            .collect::<BTreeSet<_>>();
+        for slot in slots {
+            self.edge(open, slot);
+        }
+    }
+
+    // An accessor on a built-in prototype can intercept even the
+    // first assignment to a fresh object. The implicit prototype has no
+    // local allocation. Open assignments only on receivers that can
+    // inherit the accessor. Literal properties are defined directly.
+    fn open_inherited_assignments(&mut self, open: usize, families: &BTreeSet<PrototypeFamily>) {
+        let mut slots = BTreeSet::new();
+        for (base, stores) in self.stores_by_base.iter().enumerate() {
+            let temporary = matches!(self.vars[base], Some((_, FlowVar::Temp(_))));
+            for store in stores {
+                if self.internal[store.field] || (temporary && !store.possible) {
+                    continue;
+                }
+                for token in self.sets[base].iter() {
+                    if let Some(&slot) = self.slots.get(&(token, store.field))
+                        && families
+                            .iter()
+                            .any(|&family| self.inherits_builtin(token, family))
+                    {
+                        slots.insert(slot);
+                    }
+                }
+            }
+        }
+        for slot in slots {
+            self.edge(open, slot);
+        }
+    }
+
+    /// An implicit prototype has no allocation token connecting it to its
+    /// descendants. Group all possible receivers and results by property
+    /// key. Only mutation effects flow across these links. Adding every
+    /// receiver to a computed getter's ordinary this binding would also
+    /// connect unrelated calls inside its body.
+    fn link_implicit_properties(
+        &mut self,
+        family: PrototypeFamily,
+        properties: BTreeSet<(usize, usize)>,
+    ) {
+        if properties.is_empty() {
+            return;
+        }
+        let keys = self
+            .accessors
+            .iter()
+            .map(|(&field, &getter)| (getter, field))
+            .collect::<HashMap<_, _>>();
+        let mut groups = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (field, src) in properties {
+            let key = if self.getter[field] {
+                // A named getter with no literal read can still be
+                // reached through a computed property.
+                keys.get(&field).copied().unwrap_or(field)
+            } else {
+                field
+            };
+            let key = if key == self.descriptor_entries {
+                self.keyed
+            } else {
+                key
+            };
+            self.link_implicit_result((family, key), src, self.getter[field]);
+            let getters = groups.entry(key).or_default();
+            if self.getter[field] {
+                getters.insert(src);
+            }
+        }
+        for index in 0..self.lookups.len() {
+            let Lookup { load, token, .. } = self.lookups[index];
+            if !self.inherits_builtin(token, family) {
+                continue;
+            }
+            if self.getter[load.field] {
+                // Reflect.get can supply its own receiver.
+                for field in [Some(self.keyed), keys.get(&load.field).copied()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(getters) = groups.get(&field) {
+                        for &getter in getters {
+                            self.edge(getter, load.dst);
+                        }
+                    }
+                }
+            } else if !self.internal[load.field] && load.field != self.proto {
+                for key in [self.keyed, load.field] {
+                    // A data property on a built-in prototype cannot
+                    // replace an existing own method. Only an accessor
+                    // can intercept the assignment itself.
+                    if groups.get(&key).is_some_and(BTreeSet::is_empty)
+                        && self.stored.contains(&(token, load.field))
+                    {
+                        continue;
+                    }
+                    if let Some(&(receivers, result)) = self.implicit_properties.get(&(family, key))
+                    {
+                        self.add(receivers, token);
+                        self.accessor_effects.insert((result, load.dst));
+                    }
+                }
+            }
+        }
+        let reads = self
+            .indirect_reads
+            .iter()
+            .copied()
+            .filter(|&(token, dst)| {
+                !self.enumerated.contains(&dst) && self.inherits_builtin(token, family)
+            })
+            .collect::<Vec<_>>();
+        for key in groups.keys() {
+            let (receivers, result) = self.implicit_properties[&(family, *key)];
+            for &(token, dst) in &reads {
+                self.add(receivers, token);
+                self.accessor_effects.insert((result, dst));
+            }
+        }
+    }
+
+    // An explicit prototype can connect a plain object to a built-in
+    // prototype. With no such link, arrays and functions have separate
+    // prototype chains below Object.prototype.
+    fn inherits_builtin(&self, token: Tok, family: PrototypeFamily) -> bool {
+        match family {
+            PrototypeFamily::Any => true,
+            PrototypeFamily::Array => {
+                self.is_array(token) || self.slots.contains_key(&(token, self.proto))
+            }
+            PrototypeFamily::Function => {
+                matches!(self.tokens[token as usize], Token::Function(..))
+                    || self.slots.contains_key(&(token, self.proto))
+            }
+        }
+    }
+
+    fn link_implicit_result(&mut self, key: (PrototypeFamily, usize), src: usize, getter: bool) {
+        let (receivers, result) = match self.implicit_properties.get(&key) {
+            Some(&nodes) => nodes,
+            None => {
+                let nodes = (self.node(None), self.node(None));
+                self.implicit_properties.insert(key, nodes);
+                nodes
+            }
+        };
+        if !getter {
+            self.accessor_effects.insert((src, result));
+            return;
+        }
+        for token in self.sets[src].iter() {
+            if let Token::Function(file, span) = self.tokens[token as usize] {
+                if let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span))) {
+                    self.accessor_effects.insert((receivers, this));
+                }
+                if let Some(&ret) = self.index.get(&(file as usize, FlowVar::Return(span))) {
+                    self.accessor_effects.insert((ret, result));
+                }
+            }
+        }
+    }
+
+    fn accessor_functions(
+        &self,
+        receivers: impl Iterator<Item = Tok>,
+    ) -> BTreeSet<(usize, FlowSpan)> {
+        let mut functions = BTreeSet::new();
+        for token in receivers {
+            for key in [super::ANY_GETTER, super::ANY_SETTER] {
+                if let Some(&field) = self.fields.get(key)
+                    && let Some(&slot) = self.slots.get(&(token, field))
+                {
+                    for value in self.sets[slot].iter() {
+                        if let Token::Function(file, span) = self.tokens[value as usize] {
+                            functions.insert((file as usize, span));
+                        }
+                    }
+                }
+            }
+        }
+        functions
+    }
+
+    /// Reading a descriptor returns the accessor itself. Only a later
+    /// invocation produces the getter's result. The key can be lost when
+    /// descriptors are copied or enumerated, so each candidate stays open.
+    /// Legacy accessor lookups can also find a prototype's accessor.
+    fn link_extracted_accessors(
+        &mut self,
+        mut pending: Vec<Tok>,
+        dst: usize,
+        field: usize,
+        inherited: bool,
+    ) {
+        let mut seen = HashSet::new();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !seen.insert(token) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&(token, field)) {
+                let open = self.var(0, FlowVar::Open);
+                self.edge(open, dst);
+                self.edge(slot, dst);
+            }
+            if inherited && let Some(&parents) = self.slots.get(&(token, self.proto)) {
+                pending.extend(self.sets[parents].iter());
+            }
+        }
+    }
+
+    /// An inherited getter runs on the object being read, not the
+    /// prototype defining the getter. This also applies to computed reads
+    /// where only the mutation effects of the result are tracked. A copy
+    /// reads the getter on the source, so only follow prototype links.
+    fn link_getter_receivers(&mut self) {
+        if self.getter_slots.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        for (&owner, slots) in &self.getter_slots {
+            for &slot in slots {
+                for token in self.sets[slot].iter() {
+                    if let Token::Function(file, span) = self.tokens[token as usize]
+                        && let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span)))
+                    {
+                        pending.push((owner, this));
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some((receiver, this)) = pending.pop() {
+            if seen.insert((receiver, this)) {
+                self.add(this, receiver);
+                if let Some(derived) = self.prototype_children.get(&receiver) {
+                    pending.extend(derived.iter().map(|&child| (child, this)));
+                }
+            }
+        }
+    }
+
+    /// An accessor can return a mutable object. The getter call is already
+    /// recorded separately, but its result must also reach writes through
+    /// the property, even if the getter was inherited.
+    fn link_getter_writes(&mut self, targets: &BTreeSet<usize>) {
+        if self.accessors.is_empty() {
+            return;
+        }
+        let mut checked = HashSet::new();
+        for index in 0..self.lookups.len() {
+            let load = self.lookups[index].load;
+            if load.file == OUTSIDE_FIELD
+                || !self.accessors.contains_key(&load.field)
+                || !checked.insert((load.file, load.row))
+                || (self.calls_by_callee[load.dst].is_empty()
+                    && !self.descriptor_inputs.contains(&load.dst)
+                    && !self.reaches_write(load.dst, targets))
+            {
+                continue;
+            }
+            let FlowRow::Load { base, .. } = self.files[load.file].rows[load.row] else {
+                continue;
+            };
+            let invoked = !self.calls_by_callee[load.dst].is_empty()
+                || self.descriptor_inputs.contains(&load.dst);
+            if !invoked && self.local_holder(load).is_none() {
+                continue;
+            }
+            for getter in self.getters_read(load.file, load.row, base) {
+                if let Token::Function(file, span) = getter {
+                    let result = self.var(file as usize, FlowVar::Return(span));
+                    if invoked {
+                        self.edge(result, load.dst);
+                    } else {
+                        self.accessor_effects.insert((result, load.dst));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A descriptor map contributes its own values, including entries
+    /// copied by spread, rest or Object.assign. The destination consumes
+    /// these through the unknown-key descriptor path, never as proof of
+    /// which property is defined.
+    fn link_descriptor_entries(&mut self) {
+        let mut seen = HashSet::new();
+        let mut pending = self.descriptor_maps.clone();
+        let mut slots = Vec::new();
+        while let Some((map, dst)) = pending.pop() {
+            if !seen.insert((map, dst)) {
+                continue;
+            }
+            self.effect_slots(map, self.dynamic_value, &mut slots);
+            for slot in slots.drain(..) {
+                self.edge(slot, dst);
+            }
+            for link in [self.snapshot, self.copied] {
+                if let Some(&slot) = self.slots.get(&(map, link)) {
+                    pending.extend(
+                        self.sets[slot]
+                            .iter()
+                            .filter(|&t| t > PRIM)
+                            .map(|t| (t, dst)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// One field of an opaque spread can carry a nested object that a
+    /// later operation mutates. Resolve that field only when its value
+    /// reaches a write, including through parameters, returns and aliases.
+    /// Following every field would connect otherwise unrelated snapshots.
+    fn link_snapshot_writes(
+        &mut self,
+        targets: &BTreeSet<usize>,
+        effects: &HashSet<(usize, Intrinsic)>,
+    ) {
+        if self.snapshot_objects.is_empty() {
+            return;
+        }
+        let writers: HashSet<_> = effects.iter().map(|&(node, _)| node).collect();
+        // A load can read many copies of the same source. Group the
+        // receivers so each (source, field, destination) is tested once,
+        // even when several paths through spreads reach that source.
+        let mut groups = Vec::<(Load, Vec<Tok>)>::new();
+        let mut by_read = HashMap::new();
+        for &Lookup { load, token, .. } in &self.lookups {
+            if self.snapshot_objects[token as usize] && !self.internal[load.field] {
+                let group = *by_read.entry((load.field, load.dst)).or_insert_with(|| {
+                    groups.push((load, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[group].1.push(token);
+            }
+        }
+        let mut demanded = HashMap::new();
+        let mut sources = HashMap::new();
+        let mut visited = vec![usize::MAX; self.tokens.len()];
+        let mut results = Vec::new();
+        for (group, (load, receivers)) in groups.into_iter().enumerate() {
+            // A read shared by several snapshots can expose a mutation
+            // without making their fields interchangeable in ordinary calls.
+            let shared = receivers.len() > 1;
+            if shared && self.local_holder(load).is_none() {
+                continue;
+            }
+            // Each receiver's own slot was already linked by load().
+            for &receiver in &receivers {
+                visited[receiver as usize] = group;
+            }
+            for receiver in receivers {
+                // Object rest and spread copy own data fields. A prototype
+                // method or an inherited getter is not one of those fields.
+                let holders = sources
+                    .entry(receiver)
+                    .or_insert_with(|| self.snapshot_sources(receiver));
+                for &source in holders.iter() {
+                    if visited[source as usize] == group {
+                        continue;
+                    }
+                    visited[source as usize] = group;
+                    // A shallow copy reads an enumerable own getter once
+                    // and stores its result, not the accessor itself.
+                    if let Some(&getter) = self.accessors.get(&load.field)
+                        && let Some(&slot) = self.slots.get(&(source, getter))
+                    {
+                        results.extend(self.getter_results(slot));
+                        for result in results.drain(..) {
+                            self.edge(result, load.dst);
+                        }
+                    }
+                    if let Some(&slot) = self.slots.get(&(source, load.field))
+                        && !self.edges.contains(&(slot, load.dst))
+                        && (writers.contains(&slot)
+                            || *demanded
+                                .entry(load.dst)
+                                .or_insert_with(|| self.reaches_write(load.dst, targets)))
+                    {
+                        if shared {
+                            self.accessor_effects.insert((slot, load.dst));
+                        } else {
+                            self.edge(slot, load.dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn snapshot_sources(&self, token: Tok) -> BTreeSet<Tok> {
+        let mut seen = BTreeSet::from([token]);
+        let mut pending = vec![token];
+        while let Some(copy) = pending.pop() {
+            if let Some(&slot) = self.slots.get(&(copy, self.snapshot)) {
+                for source in self.sets[slot].iter() {
+                    if source != UNKNOWN && source != PRIM && seen.insert(source) {
+                        pending.push(source);
+                    }
+                }
+            }
+        }
+        seen.remove(&token);
+        seen
+    }
+
+    /// Follow a computed value through local copies and arguments.
+    /// A named assignment affects only that key. A mutating method can
+    /// replace arbitrary fields, represented here by None.
+    fn computed_writes(
+        &self,
+        dst: usize,
+        targets: &BTreeSet<usize>,
+        dynamic: &[Vec<usize>],
+    ) -> Option<BTreeSet<usize>> {
+        let mut pending = vec![dst];
+        let mut seen = HashSet::new();
+        let mut keys = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            if targets.contains(&node) {
+                return None;
+            }
+            if self.array_mutations.contains(&node) || self.array_resizes.contains(&node) {
+                keys.insert(self.rewritten_indices);
+            }
+            for store in &self.stores_by_base[node] {
+                // A computed assignment or length change can replace
+                // any slot even without a named, possible store.
+                if store.field == self.rewritten {
+                    return None;
+                }
+                if store.possible {
+                    keys.insert(store.field);
+                    if self.numeric[store.field] {
+                        keys.insert(self.elements);
+                    }
+                }
+            }
+            // The value can pass through an object field or array entry.
+            // A shallow copy is a different object, so only the projection walk
+            // follows the extra links to copies.
+            pending.extend(&self.successors[node]);
+            pending.extend(dynamic.get(node).into_iter().flatten());
+        }
+        Some(keys)
+    }
+
+    fn reaches_write(&self, dst: usize, targets: &BTreeSet<usize>) -> bool {
+        let mut pending = vec![dst];
+        let mut seen = HashSet::default();
+        while let Some(node) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert(node) {
+                continue;
+            }
+            // The field may itself hold a container of methods. The
+            // callee inside it can acquire a writer tag only after we
+            // pass the container to the load.
+            if targets.contains(&node)
+                || !self.stores_by_base[node].is_empty()
+                || (node != dst && !self.calls_by_callee[node].is_empty())
+            {
+                return true;
+            }
+            pending.extend(&self.successors[node]);
+            pending.extend(self.loads_by_base[node].iter().map(|load| load.dst));
+        }
+        false
+    }
+
+    /// Inserted values have no fixed position, but a shallow copy can
+    /// still expose their aliases through any numeric property.
+    fn link_copied_insertions(&mut self, root: Tok, dst: usize) {
+        let mut pending = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(token) = pending.pop() {
+            if token <= PRIM || !seen.insert(token) {
+                continue;
+            }
+            if token != root && self.inserted.contains(&token) {
+                self.link_numeric_elements(token, dst, true);
+            }
+            for link in [self.snapshot, self.copied] {
+                if let Some(&slot) = self.slots.get(&(token, link)) {
+                    pending.extend(self.sets[slot].iter());
+                }
+            }
+        }
+    }
+
+    /// An insertion may supply an object, an imported callback or a
+    /// property writer. Resolve the whole value through the normal heap
+    /// links after stores through aliases have reached the receiver.
+    /// The union cannot establish which element occupies this position.
+    fn link_indexed_reads(&mut self, maps: &HashMap<Tok, Vec<usize>>) {
+        if self.indexed_reads.is_empty() {
+            return;
+        }
+        let unpositioned = self
+            .unpositioned
+            .iter()
+            .flat_map(|&node| self.sets[node].iter())
+            .collect::<HashSet<_>>();
+        let computed_receivers = self
+            .indexed_reads
+            .iter()
+            .filter_map(|&(token, field, _)| (field == self.callee_elements).then_some(token))
+            .collect::<HashSet<_>>();
+        for index in 0..self.indexed_reads.len() {
+            let (token, field, dst) = self.indexed_reads[index];
+            if self.numeric[field]
+                && let Some(entries) = maps.get(&token)
+            {
+                self.link_element_sources(dst, entries.clone(), Vec::new(), Some(field));
+            }
+            if self.numeric[field]
+                && !self.inserted.is_empty()
+                && (self.slots.contains_key(&(token, self.snapshot))
+                    || self.slots.contains_key(&(token, self.copied)))
+            {
+                self.link_copied_insertions(token, dst);
+            }
+            // An append preserves occupied array indices. An array-like
+            // object can already have an index at or beyond its length.
+            let array = self.has_array_elements(token);
+            let collection = self.collections.contains(&token);
+            let inserted = self.inserted.contains(&token);
+            let reordered = !array && self.numeric[field] && self.reordered_indices(token);
+            // A write to a[1] cannot supply a[0] just because both
+            // assignments happened after the literal was allocated.
+            // If all positions are known, a missing position is a hole,
+            // not a reason to consider every other element.
+            let positioned =
+                array && self.numeric[field] && !inserted && !unpositioned.contains(&token);
+            if (collection && !inserted && !reordered)
+                || ((positioned || self.initial_indices.contains(&(token, field)))
+                    && !self.rewritten_objects[token as usize]
+                    && !computed_receivers.contains(&token)
+                    && (!inserted || array))
+            {
+                continue;
+            }
+            self.link_numeric_elements(token, dst, array || inserted || reordered);
+        }
+    }
+
+    fn link_numeric_elements(&mut self, token: Tok, dst: usize, capture: bool) {
+        let (slot, key) = if self.collections.contains(&token) {
+            (self.numeric_elements, super::NUMERIC_ELEMENTS)
+        } else {
+            (self.elements, "$elements")
+        };
+        if let Some(&elements) = self.slots.get(&(token, slot)) {
+            let open = self.var(0, FlowVar::Open);
+            self.edge(open, dst);
+            self.edge(elements, dst);
+            if capture && let Some((file, value)) = self.vars[dst] {
+                self.descriptions[file]
+                    .element_sources
+                    .insert((value, Capture::Field(self.tokens[token as usize], key)));
+            }
+        }
+    }
+
+    /// Follow the settled value links from the bound result and the
+    /// original function separately. A wrapper is a cut point on direct
+    /// paths. Visit only functions that were actually bound.
+    fn bound_calls(&mut self) {
+        let mut pending = Vec::new();
+        let mut prefixes = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut direct = HashSet::new();
+        let mut previous = bindings::Previous::default();
+        let sources = self.bound_results.keys().chain(self.bound_links.keys());
+        for &source in sources {
+            for id in self.sets[source].iter() {
+                if let Token::Function(file, span) = self.tokens[id as usize] {
+                    if self.bound_results.contains_key(&source) {
+                        pending.push((source, id, Some(source)));
+                    }
+                    if let Some(results) = self.bound_links.get(&source) {
+                        pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
+                    }
+                    if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
+                    {
+                        pending.push((source, id, None));
+                    }
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some((node, id, binding)) = pending.pop() {
+            let bound = binding.is_some();
+            if node == self.sink
+                || node == self.export
+                || (!bound && self.bound_results.contains_key(&node))
+                || !visited.insert((node, id, binding))
+            {
+                continue;
+            }
+            for &dst in &self.successors[node] {
+                if self.bound_results.contains_key(&dst) {
+                    // Start a new prefix at the wrapper, preserving the
+                    // previous bind as an earlier part of the same call.
+                    previous.entry((id, dst)).or_default().insert(binding);
+                    pending.push((dst, id, Some(dst)));
+                } else {
+                    pending.push((dst, id, binding));
+                }
+            }
+            if let Some(results) = self.bound_links.get(&node) {
+                pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
+            }
+            // A forwarded function can be the callback itself. Its
+            // wrapper may carry no ordinary function token at all.
+            let token = self.tokens[id as usize];
+            if bound {
+                for (file, index, label) in self.callback_uses.get(&node).into_iter().flatten() {
+                    self.descriptions[*file]
+                        .callbacks
+                        .entry(*index)
+                        .or_default()
+                        .insert((label.clone(), token));
+                }
+            }
+            for call in &self.calls_by_callee[node] {
+                let (file, index) = call.origin;
+                if let Some(source) = binding {
+                    prefixes
+                        .entry(call.origin)
+                        .or_default()
+                        .insert((id, source));
+                } else {
+                    direct.insert((call.origin, id));
+                }
+                if self.files[file].calls[index].model.is_some() {
+                    if bound {
+                        self.descriptions[file]
+                            .model_targets
+                            .entry(index)
+                            .or_default()
+                            .insert(token);
+                    }
+                    continue;
+                }
+                let paths = self.descriptions[file]
+                    .bound_targets
+                    .entry(index)
+                    .or_default()
+                    .entry(self.tokens[id as usize])
+                    .or_default();
+                paths.bound |= bound;
+                paths.direct |= !bound;
+            }
+        }
+        for (origin, sources) in prefixes {
+            self.collect_bound_inputs(origin, sources, &previous, &direct);
+        }
+        self.spread_inputs();
+        // Copies of a closure share one source site. A separate copy
+        // can call the same target without going through a wrapper.
+        for (file, description) in self.descriptions.iter_mut().enumerate() {
+            for (&index, targets) in &description.bound_targets {
+                let site = self.files[file].calls[index].site;
+                for (&token, paths) in targets {
+                    if paths.direct {
+                        description.direct_targets.insert((site, token));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Described> {
+        self.accessors = self
+            .fields
+            .iter()
+            .filter_map(|(name, &accessor)| {
+                Some((
+                    *self.fields.get(name.strip_prefix(super::GETTER_PREFIX)?)?,
+                    accessor,
+                ))
+            })
+            .collect();
+        // Both argument lists and iterable consumers can obtain their
+        // indexed inputs from a descriptor map, including through aliases.
+        let mut descriptors = Vec::new();
+        let mut single = Vec::new();
+        let mut serializers = Vec::new();
+        let mut getters = Vec::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            for &(var, kind) in &flows.intrinsic_roots {
+                if let Intrinsic::DescriptorMap(map) = kind {
+                    descriptors.push((self.var(file, var), self.var(file, map)));
+                } else if let Intrinsic::DescriptorValue(descriptor) = kind {
+                    single.push((self.var(file, var), self.var(file, descriptor)));
+                } else if let Intrinsic::ReadProperties { method } = kind {
+                    let node = self.var(file, var);
+                    self.serialized.push(node);
+                    serializers.push((node, self.var(file, method)));
+                } else if let Intrinsic::DescriptorGetter { target, getter } = kind {
+                    let invoked = self.var(file, var);
+                    self.descriptor_inputs.insert(invoked);
+                    getters.push((self.var(file, target), self.var(file, getter), invoked));
+                }
+            }
+        }
+        let mut projections = effects::Projections::default();
+        loop {
+            // Imported names share an unknown token. A new link can
+            // propagate a name even if it did not enqueue an ordinary token.
+            let mut maps = HashMap::<Tok, Vec<usize>>::new();
+            for &(target, map) in &descriptors {
+                for token in self.sets[target].iter().filter(|&t| t > PRIM) {
+                    maps.entry(token).or_default().push(map);
+                }
+            }
+            for &(dst, descriptor) in &single {
+                self.link_descriptor_value(dst, descriptor);
+            }
+            self.link_indexed_reads(&maps);
+            self.link_getter_receivers();
+            self.link_descriptor_getters(&getters);
+            for &(object, method) in &serializers {
+                self.link_serializer(object, method);
+            }
+            let new_link = self.package_calls(&maps);
+            let new_insertion = self.apply_intrinsic_writes(&mut projections, &maps);
+            if self.queue.is_empty() && !new_link && !new_insertion && !self.chains_changed {
+                break;
+            }
+            self.run();
+        }
+        let plain = self.plain_unknown_nodes(&projections.dynamic);
+        drop(projections);
+        self.bound_calls();
+        if !self.collections.is_empty() {
+            for (file, flows) in self.files.iter().enumerate() {
+                for row in &flows.rows {
+                    if let FlowRow::Store { base, field, .. } | FlowRow::Load { base, field, .. } =
+                        row
+                        && field.as_ref() == super::NUMERIC_ELEMENTS
+                    {
+                        let node = self.index[&(Self::var_file(file, *base), *base)];
+                        if self.sets[node]
+                            .iter()
+                            .any(|id| self.collections.contains(&id))
+                        {
+                            self.descriptions[file]
+                                .numeric_targets
+                                .entry(*base)
+                                .or_insert_with(|| {
+                                    self.sets[node]
+                                        .iter()
+                                        .filter(|id| *id > PRIM)
+                                        .map(|id| {
+                                            (
+                                                self.tokens[id as usize],
+                                                self.collections.contains(&id),
+                                            )
+                                        })
+                                        .collect()
+                                });
+                        }
+                    }
+                }
+            }
+        }
+        // Moving elements invalidates their positions, not the set of
+        // candidates of a computed call. Check the contents of each array
+        // independently, including stores through an unknown key.
         for file in 0..self.descriptions.len() {
             let reads = std::mem::take(&mut self.descriptions[file].element_reads);
             self.descriptions[file].element_reads = reads
                 .into_iter()
                 .filter(|&(_, token)| {
                     let token = self.tok(token);
-                    self.slots
+                    !self.collections.contains(&token) && self.slots
                         .get(&(token, self.elements))
                         .is_some_and(|&slot| !self.sets[slot].contains(UNKNOWN))
-                        && !self.reads_rewritten(token)
+                        // A computed write can add a candidate without
+                        // replacing every existing element of the array.
+                        && (self.is_array(token) || !self.stored.contains(&(token, self.keyed)))
                 })
                 .collect();
         }
@@ -2188,12 +4644,19 @@ impl<'a> Solve<'a> {
                 continue;
             }
             let mut sites = BTreeMap::<FlowSpan, Option<u8>>::new();
-            // A site whose callee set holds functions beside an unknown value
-            // is named only when its callee is read from a receiver outside
-            // code may have constructed: an outside value, or an object that
-            // holds an outside instance. Elsewhere the unknown value says
-            // only that the object read from escaped, and the earlier answer
-            // at the site stands.
+            let modeled = flows
+                .calls
+                .iter()
+                .enumerate()
+                .filter(|(index, call)| {
+                    call.model.is_some()
+                        || self.descriptions[file].bound_targets.contains_key(index)
+                })
+                .map(|(_, call)| call.site)
+                .collect::<HashSet<_>>();
+            // An outside instance or a named package value can hold local
+            // functions alongside the unknown value. Keep those candidates
+            // without closing the site.
             let mut open = BTreeMap::<usize, BTreeSet<Token>>::new();
             let mut unnamed = BTreeSet::<FlowSpan>::new();
             let mut empty = BTreeSet::<FlowSpan>::new();
@@ -2204,12 +4667,7 @@ impl<'a> Solve<'a> {
                 }
             }
             for (index, call) in flows.calls.iter().enumerate() {
-                let callee_file =
-                    if matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim) {
-                        usize::MAX
-                    } else {
-                        file
-                    };
+                let callee_file = Self::var_file(file, call.callee);
                 if call.model.is_none() {
                     for &(row, base) in loads_by_dst.get(&call.callee).into_iter().flatten() {
                         let getters = self.getters_read(file, row, base);
@@ -2220,16 +4678,45 @@ impl<'a> Solve<'a> {
                         }
                     }
                 }
-                let set = &self.sets[self.index[&(callee_file, call.callee)]];
+                let callee = self.index[&(callee_file, call.callee)];
+                let set = &self.sets[callee];
                 if call.model.is_some() {
-                    self.descriptions[file].model_targets.insert(
-                        index,
-                        set.iter()
-                            .map(|token| self.tokens[token as usize])
-                            .collect(),
-                    );
+                    // The heap projection omits computed descriptor maps.
+                    // Keep the installed getter on its implicit call so
+                    // captured arguments can reach the returned callback.
+                    if self.descriptor_inputs.contains(&callee) {
+                        for id in set.iter() {
+                            if let Token::Function(origin, span) = self.tokens[id as usize] {
+                                let origin = origin as usize;
+                                let var = FlowVar::Function(span);
+                                self.descriptions[file]
+                                    .element_sources
+                                    .insert((call.callee, Capture::Variable(origin, var)));
+                                if origin != file {
+                                    self.descriptions[origin].capture_sources.insert(var);
+                                }
+                            }
+                        }
+                    }
+                    self.descriptions[file]
+                        .model_targets
+                        .entry(index)
+                        .or_default()
+                        .extend(set.iter().map(|token| self.tokens[token as usize]));
                     sites.insert(call.site, None);
                     continue;
+                }
+                if modeled.contains(&call.site) {
+                    let description = &mut self.descriptions[file];
+                    let bound = description.bound_targets.get(&index);
+                    for id in set.iter() {
+                        let token = self.tokens[id as usize];
+                        if matches!(token, Token::Function(..))
+                            && bound.and_then(|m| m.get(&token)).is_none_or(|p| p.direct)
+                        {
+                            description.direct_targets.insert((call.site, token));
+                        }
+                    }
                 }
                 // A callee that holds nothing never runs: the call adds
                 // nothing to its site. A site whose calls all hold nothing
@@ -2270,7 +4757,9 @@ impl<'a> Solve<'a> {
                     // stays open in that one way.
                     self.descriptions[file].callee_open_by_field.insert(index);
                 } else if set.contains(UNKNOWN) {
-                    if self.read_on_instance(file, call.callee, &loads_by_dst) {
+                    if self.descriptions[file].external.contains_key(&index)
+                        || self.read_on_instance(file, call.callee, &loads_by_dst)
+                    {
                         open.entry(index).or_default().extend(
                             set.iter()
                                 .map(|token| self.tokens[token as usize])
@@ -2442,16 +4931,19 @@ mod tests {
                 object: FlowObject::Site(INNER_PROTO),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(3),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(2),
                 field: "$proto".into(),
                 src: FlowVar::Local(3),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:next".into(),
                 src: FlowVar::Local(2),
@@ -2461,6 +4953,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
@@ -2507,11 +5000,13 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:self".into(),
                 src: FlowVar::Local(1),
@@ -2522,6 +5017,7 @@ mod tests {
                 field: "exact:self".into(),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Temp(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -2564,16 +5060,19 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "$proto".into(),
                 src: FlowVar::Local(0),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -2676,6 +5175,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -2708,6 +5208,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(F),
@@ -2729,6 +5230,7 @@ mod tests {
                 object: FlowObject::Site(PROTO),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(1),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -2738,6 +5240,7 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
@@ -2780,11 +5283,13 @@ mod tests {
                 object: FlowObject::Site(OBJ),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "$proto".into(),
                 src: FlowVar::Local(1),
             },
             FlowRow::Store {
+                possible: false,
                 base: FlowVar::Local(0),
                 field: "exact:run".into(),
                 src: FlowVar::Function(G),
@@ -2889,6 +5394,7 @@ mod tests {
                     object: FlowObject::Exports,
                 },
                 FlowRow::Store {
+                    possible: false,
                     base: FlowVar::Exports,
                     field: "exact:F".into(),
                     src: FlowVar::Function(F),
@@ -2899,6 +5405,7 @@ mod tests {
                     field: "exact:prototype".into(),
                 },
                 FlowRow::Store {
+                    possible: false,
                     base: FlowVar::Temp(1),
                     field: "exact:run".into(),
                     src: FlowVar::Function(G),

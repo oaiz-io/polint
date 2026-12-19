@@ -403,7 +403,7 @@ fn type_shape_for_place(place: &PlaceFact, ty: Option<&TypeShape>) -> TypeShape 
                     .unwrap_or_default()
             ),
         },
-        PlaceRoot::Local { name, .. } => TypeShape::Unknown {
+        PlaceRoot::Local { name, .. } | PlaceRoot::ScopedLocal { name, .. } => TypeShape::Unknown {
             reason: format!("ts/js local:{name}"),
         },
         PlaceRoot::Global { name, .. } => TypeShape::Module {
@@ -1083,7 +1083,9 @@ fn evidence_mentions_place(evidence: &str, place: &PlaceFact) -> bool {
         PlaceRoot::Unknown {
             evidence: place_evidence,
         } => evidence.contains(place_evidence),
-        PlaceRoot::Parameter { name: None, .. }
+        // A text match cannot identify which declaration a reused name refers to.
+        PlaceRoot::ScopedLocal { .. }
+        | PlaceRoot::Parameter { name: None, .. }
         | PlaceRoot::Temporary { .. }
         | PlaceRoot::CallReturn { .. } => false,
     }

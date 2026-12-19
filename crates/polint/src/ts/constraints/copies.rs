@@ -26,7 +26,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, TsValueFlows};
+use super::{
+    BoundValue, FlowCall, FlowObject, FlowRow, FlowSpan, FlowVar, FunctionExtent, Intrinsic,
+    TsValueFlows,
+};
 
 /// One call site's copy of one function: when the call reaches the function
 /// of `file` at `function`, it runs the copy at `copy` instead.
@@ -288,7 +291,67 @@ fn copy_function(
         .collect::<Vec<_>>();
     let rewritten = flows.rewritten[extent.rewritten.clone()]
         .iter()
-        .map(|&var| renaming.var(var))
+        .map(|&(var, kind)| (renaming.var(var), kind))
+        .collect::<Vec<_>>();
+    let spread_positions = flows
+        .spread_positions
+        .range(FlowVar::Temp(extent.temps.start)..FlowVar::Temp(extent.temps.end))
+        .map(|(&key, (width, vars))| {
+            (
+                renaming.var(key),
+                (*width, vars.iter().map(|&v| renaming.var(v)).collect()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let bound_values = flows
+        .bound_values
+        .range(FlowVar::Temp(extent.temps.start)..FlowVar::Temp(extent.temps.end))
+        .map(|(&result, binding)| {
+            (
+                renaming.var(result),
+                BoundValue {
+                    target: renaming.var(binding.target),
+                    receiver: renaming.var(binding.receiver),
+                    prefix: binding
+                        .prefix
+                        .iter()
+                        .map(|&arg| renaming.var(arg))
+                        .collect(),
+                    spread_from: binding.spread_from,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let intrinsic_roots = flows.intrinsic_roots[extent.intrinsic_roots.clone()]
+        .iter()
+        .map(|&(var, kind)| {
+            let kind = match kind {
+                Intrinsic::ComputedArray { base, arrays_only } => Intrinsic::ComputedArray {
+                    base: renaming.var(base),
+                    arrays_only,
+                },
+                Intrinsic::IndexedSource(list) => Intrinsic::IndexedSource(renaming.var(list)),
+                Intrinsic::IterationSource(list) => Intrinsic::IterationSource(renaming.var(list)),
+                Intrinsic::ReadProperties { method } => Intrinsic::ReadProperties {
+                    method: renaming.var(method),
+                },
+                Intrinsic::DescriptorMap(map) => Intrinsic::DescriptorMap(renaming.var(map)),
+                Intrinsic::DescriptorValue(descriptor) => {
+                    Intrinsic::DescriptorValue(renaming.var(descriptor))
+                }
+                Intrinsic::DescriptorGetter { target, getter } => Intrinsic::DescriptorGetter {
+                    target: renaming.var(target),
+                    getter: renaming.var(getter),
+                },
+                Intrinsic::ApplySource(list) => Intrinsic::ApplySource(renaming.var(list)),
+                Intrinsic::DescriptorSource { target, plural } => Intrinsic::DescriptorSource {
+                    target: renaming.var(target),
+                    plural,
+                },
+                _ => kind,
+            };
+            (renaming.var(var), kind)
+        })
         .collect::<Vec<_>>();
     let copy = renaming.span(extent.span);
     let spans = renaming.spans;
@@ -308,6 +371,9 @@ fn copy_function(
     flows.rests.extend(rests);
     flows.required.extend(required);
     flows.rewritten.extend(rewritten);
+    flows.intrinsic_roots.extend(intrinsic_roots);
+    flows.spread_positions.extend(spread_positions);
+    flows.bound_values.extend(bound_values);
     copy
 }
 
@@ -386,7 +452,13 @@ impl Renaming<'_, '_> {
                 base: self.var(*base),
                 field: field.clone(),
             },
-            FlowRow::Store { base, field, src } => FlowRow::Store {
+            FlowRow::Store {
+                base,
+                field,
+                src,
+                possible,
+            } => FlowRow::Store {
+                possible: *possible,
                 base: self.var(*base),
                 field: field.clone(),
                 src: self.var(*src),
@@ -429,6 +501,7 @@ mod tests {
                 rests: 0..0,
                 required: 0..0,
                 rewritten: 0..0,
+                intrinsic_roots: 0..0,
             }],
             ..Default::default()
         }

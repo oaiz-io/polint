@@ -12,7 +12,7 @@ use oxc_ast::ast::{
 use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolId as OxcSymbolId};
 use oxc_span::GetSpan;
 
-use crate::analysis_api::SourceFile;
+use crate::analysis_api::{SourceFile, frontend_key_text as stable_object_key};
 use crate::internal_core::{Span, StableKeyInterner};
 use crate::ts::inventory::extract::extract_ts_inventory_from_program;
 use crate::ts::inventory::store::TsInventoryOutput;
@@ -906,7 +906,11 @@ impl<'a> ObjectModelExtractor<'a> {
 
     fn parent_callsite_key(&self, node_id: NodeId) -> Option<String> {
         match self.nodes.parent_kind(node_id) {
-            AstKind::CallExpression(call) => self.callsite_key_for_span(call.span),
+            AstKind::CallExpression(call)
+                if call.callee.span() == self.nodes.kind(node_id).span() =>
+            {
+                self.callsite_key_for_span(call.span)
+            }
             _ => None,
         }
     }
@@ -1385,27 +1389,6 @@ fn parent_key(
             ),
         ],
     )
-}
-
-fn stable_object_key(prefix: &str, parts: &[(&str, String)]) -> String {
-    let mut normalized = parts
-        .iter()
-        .map(|(label, value)| (*label, value.replace('\\', "/")))
-        .collect::<Vec<_>>();
-    normalized.sort_by(|left, right| left.0.cmp(right.0));
-
-    let mut key = length_prefixed(prefix);
-    for (label, value) in normalized {
-        key.push('|');
-        key.push_str(&length_prefixed(label));
-        key.push('=');
-        key.push_str(&length_prefixed(&value));
-    }
-    key
-}
-
-fn length_prefixed(value: &str) -> String {
-    format!("{}:{}", value.len(), value)
 }
 
 fn span_from_oxc(file: &SourceFile, span: oxc_span::Span) -> Span {

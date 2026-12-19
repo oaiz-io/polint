@@ -84,9 +84,27 @@ pub enum MirTerminatorKind {
         resume: MirBlockId,
     },
     Unreachable,
+    Jump {
+        kind: JumpKind,
+        target: MirBlockId,
+        /// Some transfers are possible rather than unconditional, as when
+        /// resuming one of several completions after a shared finalizer.
+        fallthrough: Option<MirBlockId>,
+    },
     Unsupported {
         unsupported: UnsupportedId,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JumpKind {
+    ImplicitThrow,
+    Break,
+    Continue,
+    Finally,
+    Cleanup,
+    OptionalChain,
+    DeferredOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

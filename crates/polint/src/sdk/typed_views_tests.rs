@@ -317,6 +317,42 @@ fn flows_report_no_program_when_a_mixed_scan_loaded_no_go_package() {
     assert!(!answer.is_complete());
 }
 
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn flows_keep_go_findings_but_report_missing_javascript_coverage() {
+    use crate::sdk::facts::{DataFlow, FlowSink, FlowSource, FlowSpec, FlowUnknown};
+
+    let (_temp, output) = run_files(
+        Some(MODULE),
+        &[
+            (
+                "typed.go",
+                "package typed\nfunc send(s string) {}\nfunc Run(token string) { send(token) }\n",
+            ),
+            ("app.js", "export function run(token) { send(token); }"),
+        ],
+        &["dataflow"],
+    );
+    if !crate::go::semantic::process::typed_frontend_loaded_for_tests(&output.db) {
+        eprintln!("skipping: the typed Go frontend loaded no package here");
+        return;
+    }
+
+    let flow = DataFlow::build(&output.db);
+    let spec = FlowSpec::new()
+        .source(FlowSource::named(["token"]))
+        .sink(FlowSink::call("send"));
+    let answer = flow.flows(&spec);
+    assert_eq!(answer.flows.len(), 1);
+    assert_eq!(answer.flows[0].sink.path, "typed.go");
+    assert_eq!(answer.unknowns, vec![FlowUnknown::NoProgram]);
+    assert!(!answer.is_complete());
+    assert_eq!(
+        flow.flows(&FlowSpec::new()).unknowns,
+        vec![FlowUnknown::NoProgram]
+    );
+}
+
 #[test]
 fn data_flow_through_exactly_resolved_calls_stays_within_its_precision_ceiling() {
     use crate::sdk::prelude::{

@@ -1,0 +1,4 @@
+construct = "jsx"
+held_out = false
+description = "A spread prop carries a click callback that calls another local function."
+runtime = "jsx-click.mjs"

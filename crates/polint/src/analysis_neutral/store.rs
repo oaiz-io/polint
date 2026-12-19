@@ -329,6 +329,16 @@ fn remap_terminator_kind(
     unsupported_ids: &BTreeMap<UnsupportedId, UnsupportedId>,
 ) -> Result<(), AnalysisError> {
     match kind {
+        MirTerminatorKind::Jump {
+            target,
+            fallthrough,
+            ..
+        } => {
+            *target = remap_id(*target, block_ids, "dangling MIR jump target")?;
+            if let Some(next) = fallthrough {
+                *next = remap_id(*next, block_ids, "dangling MIR jump fallthrough")?;
+            }
+        }
         MirTerminatorKind::Goto { target } => {
             *target = remap_id(*target, block_ids, "dangling MIR goto target")?;
         }

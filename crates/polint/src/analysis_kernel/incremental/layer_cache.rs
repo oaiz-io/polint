@@ -316,7 +316,7 @@ impl LayerCacheStore {
         }
     }
 
-    fn read_payload_bytes_validated<F>(
+    pub(crate) fn read_payload_bytes_validated<F>(
         &self,
         key: &LayerKey,
         validator: F,

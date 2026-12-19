@@ -38,15 +38,35 @@ pub(crate) fn no_dangerous_reachable(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) ->
   roots by root kind labels, function names, and symbol names that already exist
   in stored facts.
 - `query.include_tests` defaults to `false`.
-- `query.max_depth` and `query.max_paths` bound search and returned results.
+- `query.max_depth` bounds traversal. `query.max_paths` counts distinct
+  results. If a direct call and a scheduled callback at the same site
+  yield identical policy evidence, they use one slot. A matching call at
+  a different site uses another.
 - `query.minimum_precision` and `query.minimum_confidence` filter the private
-  refined-call edges used for traversal.
+  refined-call edges used for traversal. An unresolved terminal call can
+  still yield an `unknown` result even at `Exact` precision. For example,
+  matching a package import by its local name can find the open site
+  after the precision filter excludes the conservative package edge.
+  A query for the package label itself, such as `pkg#save`, needs
+  `Conservative` or lower to match that edge. The `Syntactic` algorithm
+  identifies where the name came from. It does not give the edge
+  `Syntax` precision. An empty filtered result leaves lower tiers untested.
+  Check `policy_status` before treating a result as proof of reachability.
 
 Returned diagnostics include the common policy evidence header documented in
 [evidence.md](evidence.md), plus target, root, path, depth, call status, call
 precision, and confidence evidence where available. Budget truncation is
 surfaced as budget evidence instead of being treated as a complete absence
 proof.
+
+The weakest call in a reported path determines `policy_precision` and the
+precision of the structured evidence bundle. Each hop retains its own
+precision. For example, if React may schedule `body` and `body` calls
+`dangerous()` directly, the path can have a conservative first hop and an
+exact last hop. The result has `heuristic` status and `conservative`
+precision. Setting `minimum_precision` to `Exact` excludes this path.
+The flat `call_status`, `call_precision` and `confidence` fields describe
+the final call.
 
 `Calls<'_>` is not the `CallGraph<'_>` view. `CallGraph<'_>`
 ([call-graph.md](call-graph.md)) exposes the call edges themselves, keyed by

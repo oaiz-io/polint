@@ -2598,15 +2598,10 @@ fn unknowns(root: PathBuf, args: &UnknownsArgs) -> Result<u8> {
         args.no_cache,
         &[args.capability.as_str()],
     )?;
-    // A resource-budget stop is run-level: it is why the run could not finish,
-    // so it belongs in every capability's answer, not only the
-    // all-capabilities view.
     let mut taxonomy_rows = crate::analysis::unknown_taxonomy::collect::public_capability_unknowns(
         &analysis.db,
         &args.capability,
-    );
-    taxonomy_rows.extend(
-        crate::analysis::unknown_taxonomy::collect::resource_budget_unknowns(&analysis.diagnostics),
+        &analysis.diagnostics,
     );
     // A pipeline that did not run leaves nothing to report unknowns from, so an
     // empty answer would read as "nothing is unknown". Name what did not run and
@@ -2671,19 +2666,11 @@ fn inspect_unknowns(root: PathBuf, args: &InspectUnknownsArgs) -> Result<u8> {
     let failures = analysis.pipeline_failures(&requested_caps);
     let exit = if failures.is_empty() { 0 } else { 1 };
     let rows = if let Some(capability) = &args.capability {
-        // A resource-budget stop is run-level: it is why the run could not
-        // finish, so it belongs in every capability's answer, not only the
-        // all-capabilities view.
-        let mut rows = crate::analysis::unknown_taxonomy::collect::public_capability_unknowns(
+        crate::analysis::unknown_taxonomy::collect::public_capability_unknowns(
             &analysis.db,
             capability,
-        );
-        rows.extend(
-            crate::analysis::unknown_taxonomy::collect::resource_budget_unknowns(
-                &analysis.diagnostics,
-            ),
-        );
-        crate::analysis::unknown_taxonomy::facts::normalize_rows(rows)
+            &analysis.diagnostics,
+        )
     } else {
         crate::analysis::unknown_taxonomy::collect::all_unknowns_with_diagnostics(
             &analysis.db,

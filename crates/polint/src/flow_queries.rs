@@ -10,7 +10,7 @@ use crate::analysis_neutral::taint::solver::{
     self, Arguments, ExternalModels, Matcher, Precision, Query, SinkSpec, Solver, SourceSpec,
     Unknown,
 };
-use crate::core::{AnalysisDb, FileId};
+use crate::core::{AnalysisDb, FileId, Language};
 use crate::sdk::dataflow::{
     Flow, FlowAnswer, FlowPrecision, FlowSinkKind, FlowSourceKind, FlowSpec, FlowStep, FlowUnknown,
     FlowValueKind,
@@ -22,28 +22,23 @@ const UNIT_BUDGET: u64 = 2_000_000;
 /// How long one question may take.
 const DEADLINE: Duration = Duration::from_secs(120);
 
-/// Answers `spec` over the run's Go flow program. Without one, a scan that has
-/// Go files answers no flows and one [`FlowUnknown::NoProgram`], so the empty
-/// answer is visibly not a proof; a scan without Go files answers nothing.
+/// A Go program can answer the Go part of a mixed scan. Record missing
+/// language coverage even if the question matches no Go models.
 pub(crate) fn flows(db: &AnalysisDb, spec: &FlowSpec) -> FlowAnswer {
-    let Some(program) = db.go_flow_program() else {
-        let has_go_files = db
-            .files()
-            .iter()
-            .any(|file| file.language == crate::core::Language::Go);
-        return FlowAnswer {
-            flows: Vec::new(),
-            unknowns: if has_go_files {
-                vec![FlowUnknown::NoProgram]
-            } else {
-                Vec::new()
-            },
-        };
+    let program = db.go_flow_program();
+    let mut answer = FlowAnswer::default();
+    if db.files().iter().any(|file| {
+        file.language.is_ts_family() || (file.language == Language::Go && program.is_none())
+    }) {
+        answer.unknowns.push(FlowUnknown::NoProgram);
+    }
+    let Some(program) = program else {
+        return answer;
     };
     let models = db.go_flow_models().map(|loaded| &loaded.models);
     let query = query(spec, models, Instant::now() + DEADLINE);
     if query.sources.is_empty() || query.sinks.is_empty() {
-        return FlowAnswer::default();
+        return answer;
     }
     let external = models.map(Models::external).unwrap_or_default();
     let output = solve(program.program(), program.index(), &external, &query);
@@ -53,14 +48,15 @@ pub(crate) fn flows(db: &AnalysisDb, spec: &FlowSpec) -> FlowAnswer {
         .map(|file| (file.relative_path.as_str(), file.id))
         .collect();
     let program = program.program();
-    FlowAnswer {
-        flows: output
-            .flows
-            .iter()
-            .map(|flow| sdk_flow(program, &files, flow))
-            .collect(),
-        unknowns: output.unknowns.iter().map(sdk_unknown).collect(),
-    }
+    answer.flows = output
+        .flows
+        .iter()
+        .map(|flow| sdk_flow(program, &files, flow))
+        .collect();
+    answer
+        .unknowns
+        .extend(output.unknowns.iter().map(sdk_unknown));
+    answer
 }
 
 fn solve(

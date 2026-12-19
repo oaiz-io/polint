@@ -356,6 +356,20 @@ impl CfgBuilder {
         self.add_node_edge(interner, from_node, to_node, from_block, to_block, kind)
     }
 
+    pub(super) fn add_possible_edge(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        from: BasicBlockId,
+        to: BasicBlockId,
+        kind: CfgEdgeKind,
+    ) {
+        let id = self.add_edge(interner, from, to, kind);
+        // Builder-owned edge ids start at one and follow insertion order.
+        let edge = &mut self.output.edges[(id.0 - 1) as usize];
+        debug_assert_eq!(edge.id, id);
+        edge.precision = CfgPrecision::Conservative;
+    }
+
     pub fn mark_unreachable(&mut self, block: BasicBlockId) {
         self.block_mut(block).reachable = false;
     }

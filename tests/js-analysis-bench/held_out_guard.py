@@ -12,7 +12,7 @@ apart.
 
 A held-out file is anything under the held-out driver directory, or a recorded
 file under `observed/` whose name starts with a held-out package's name and a
-dot. The names come from the `held_out = true` packages in `inputs.toml`.
+dot. The names come from the `held_out = true` packages in `inputs.toml` and `apps.toml`.
 """
 
 from __future__ import annotations
@@ -33,7 +33,10 @@ RULE = "research/package-graphs/HELD-OUT.md rule 2 (separation of authorship)"
 
 def held_out_names(inputs: Path) -> set[str]:
     packages = tomllib.loads(inputs.read_text())["package"]
-    return {package["name"] for package in packages if package.get("held_out")}
+    apps = tomllib.loads(inputs.with_name("apps.toml").read_text())["app"]
+    return {package["name"] for package in packages if package.get("held_out")} | {
+        app["repo"].split("/")[1] for app in apps if app.get("held_out")
+    }
 
 
 def is_held_out(path: str, names: set[str]) -> bool:

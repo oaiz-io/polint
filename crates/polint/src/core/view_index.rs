@@ -25,8 +25,8 @@ use crate::snapshot_protocol::SnapshotCallEdge;
 /// target, by caller and by callee.
 ///
 /// The refined layer holds every base call target and each refinement tier's
-/// edges, so one site may name the same callee more than once; the index keeps
-/// the strongest claim for each site and callee.
+/// edges. Keep the strongest claim per site and callee separately for
+/// direct invocation and scheduled work, even if they name the same import.
 #[cfg(feature = "engine")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CallGraphIndex {
@@ -48,7 +48,7 @@ pub(crate) struct CallGraphIndex {
     pub(crate) by_callee: HashMap<FunctionId, Vec<u32>>,
 }
 
-/// What an edge calls, for keeping one edge per site and callee.
+/// What an edge calls.
 #[cfg(feature = "engine")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CalleeKey<'a> {
@@ -67,7 +67,7 @@ impl CallGraphIndex {
             .map(|(index, site)| (site.id, index))
             .collect::<HashMap<CallSiteId, usize>>();
         let mut index = Self::default();
-        let mut by_key = HashMap::<(CallSiteId, CalleeKey<'_>), u32>::new();
+        let mut by_key = HashMap::new();
         for (row, edge) in db.refined_call_edges().iter().enumerate() {
             let (Some(precision), Some(callee)) = (claimed_precision(edge), callee_key(edge))
             else {
@@ -76,7 +76,8 @@ impl CallGraphIndex {
             let Some(&site) = site_index.get(&edge.site) else {
                 continue;
             };
-            if let Some(&kept) = by_key.get(&(edge.site, callee.clone())) {
+            let key = (edge.site, callee, edge.is_scheduled_callback());
+            if let Some(&kept) = by_key.get(&key) {
                 let kept = kept as usize;
                 if claim_rank(precision) < claim_rank(index.precisions[kept]) {
                     index.edges[kept] = row;
@@ -89,10 +90,10 @@ impl CallGraphIndex {
             index.sites.push(site);
             index.precisions.push(precision);
             index.by_caller.entry(edge.caller).or_default().push(id);
-            if let CalleeKey::Function(callee) = callee {
+            if let CalleeKey::Function(callee) = key.1 {
                 index.by_callee.entry(callee).or_default().push(id);
             }
-            by_key.insert((edge.site, callee), id);
+            by_key.insert(key, id);
         }
         index
     }

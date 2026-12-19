@@ -21,10 +21,11 @@ impl CallOutput {
 
     pub fn normalized(mut self, interner: &StableKeyInterner) -> Self {
         interner.sort_by_key_text(&mut self.sites, |row| row.stable_key, |row| row.id);
+        let keys = interner.read_view();
         self.targets.sort_by(|left, right| {
-            (left.site, interner.resolve(left.stable_key), left.id).cmp(&(
+            (left.site, keys.text(left.stable_key), left.id).cmp(&(
                 right.site,
-                interner.resolve(right.stable_key),
+                keys.text(right.stable_key),
                 right.id,
             ))
         });
@@ -33,13 +34,13 @@ impl CallOutput {
                 left.site,
                 left.reason,
                 left.status,
-                interner.resolve(left.stable_key),
+                keys.text(left.stable_key),
             )
                 .cmp(&(
                     right.site,
                     right.reason,
                     right.status,
-                    interner.resolve(right.stable_key),
+                    keys.text(right.stable_key),
                 ))
         });
         self

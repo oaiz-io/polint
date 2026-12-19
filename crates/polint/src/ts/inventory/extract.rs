@@ -9,7 +9,7 @@ use oxc_ast::ast::{
 use oxc_semantic::{AstNodes, NodeId, SemanticBuilder};
 use oxc_span::GetSpan;
 
-use crate::analysis_api::SourceFile;
+use crate::analysis_api::{SourceFile, frontend_key_text as stable_inventory_key};
 use crate::internal_core::{Span, StableKeyInterner};
 use crate::ts::ids::{TsInventoryCallsiteId, TsInventoryFunctionId};
 use crate::ts::inventory::facts::{
@@ -439,27 +439,6 @@ fn inventory_status_label(status: &TsInventoryStatus) -> &'static str {
         TsInventoryStatus::Unresolved { .. } => "unresolved",
         TsInventoryStatus::Unsupported { .. } => "unsupported",
     }
-}
-
-fn stable_inventory_key(prefix: &str, parts: &[(&str, String)]) -> String {
-    let mut normalized = parts
-        .iter()
-        .map(|(label, value)| (*label, value.replace('\\', "/")))
-        .collect::<Vec<_>>();
-    normalized.sort_by(|left, right| left.0.cmp(right.0));
-
-    let mut key = length_prefixed(prefix);
-    for (label, value) in normalized {
-        key.push('|');
-        key.push_str(&length_prefixed(label));
-        key.push('=');
-        key.push_str(&length_prefixed(&value));
-    }
-    key
-}
-
-fn length_prefixed(value: &str) -> String {
-    format!("{}:{}", value.len(), value)
 }
 
 fn span_from_oxc(file: &SourceFile, span: oxc_span::Span) -> Span {

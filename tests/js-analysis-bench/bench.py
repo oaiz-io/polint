@@ -30,6 +30,8 @@ Subcommands:
                    print the standard tables: recall, precision and F1 per
                    package and tier with the change against the base, cost, and
                    the wrong exact targets, lost edges and heuristic edges.
+  apps             compare the pinned React apps, record their own tests, or
+                   run the public SDK census on pinned or local apps.
   report           analyse every construct case and package with polint,
                    score the facts against hand labels and observed calls,
                    measure cost, and write baseline/report.json and
@@ -65,7 +67,7 @@ OBSERVED = BENCH_DIR / "observed"
 RULE_PACK = BENCH_DIR / "rule-pack"
 BASELINE = BENCH_DIR / "baseline"
 PACKAGES_DIR = REPO_ROOT / "research" / "evaluation-harness" / "repos" / "js-analysis-bench"
-SOURCE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+SOURCE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx")
 FETCH_MARKER = ".polint-js-bench-fetched"
 SANDBOX_MEMORY = "4g"
 JELLY_IMAGE = "polint-js-bench-jelly"
@@ -150,7 +152,7 @@ def package_files(package: dict, shipped_only: bool = True) -> tuple[list[str], 
     root = package_dir(package)
     analysed = matching_files(root, package["analysed"])
     if shipped_only:
-        analysed = [rel for rel in analysed if not is_not_shipped(rel)]
+        analysed = [rel for rel in analysed if not is_not_shipped(rel) and rel not in package.get("exclude", ())]
     skipped = set(matching_files(root, package.get("exports_skip", [])))
     return analysed, [rel for rel in analysed if rel not in skipped]
 
@@ -166,7 +168,7 @@ def construct_cases() -> list[dict]:
             for path in root.rglob("*")
             if path.is_file() and path.suffix in SOURCE_SUFFIXES
         )
-        entry = next(name for name in ("main.js", "main.ts", "main.mjs") if (root / name).exists())
+        entry = next(name for name in ("main.js", "main.ts", "main.mjs", "main.tsx") if (root / name).exists())
         cases.append(
             {
                 "id": f"{root.parent.name}/{root.name}",
@@ -176,6 +178,7 @@ def construct_cases() -> list[dict]:
                 "root": root,
                 "files": files,
                 "entry": entry,
+                "runtime": meta.get("runtime"),
             }
         )
     return cases
@@ -203,8 +206,8 @@ def fetch(args: argparse.Namespace) -> int:
     return 0
 
 
-def fetch_tarball(dest: Path, origin: str, integrity: str, pinned: str | None) -> str:
-    """Download `origin` once, check it against its pins, unpack its `package/`
+def fetch_tarball(dest: Path, origin: str, integrity: str, pinned: str | None, *, prefix: str = "package") -> str:
+    """Download `origin` once, check it against its pins, unpack its top-level
     directory into `dest`; return its sha256."""
     marker = dest / FETCH_MARKER
     if pinned is not None and marker.exists() and marker.read_text().strip() == pinned:
@@ -229,7 +232,7 @@ def fetch_tarball(dest: Path, origin: str, integrity: str, pinned: str | None) -
         members = []
         for member in archive.getmembers():
             head, _, rest = member.name.partition("/")
-            if head != "package" or not rest:
+            if head != prefix or not rest:
                 continue
             member.name = rest
             members.append(member)
@@ -386,6 +389,14 @@ def require_fetched(package: dict) -> Path:
 # record-observed
 
 
+def recorder_tool(inputs: dict, name: str) -> Path:
+    source = inputs["recorder"][name]
+    root = PACKAGES_DIR / f"recorder-{name}"
+    PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
+    fetch_tarball(root, source["origin"], source["integrity"], source["sha256"])
+    return root
+
+
 def sandbox_flags(*, tmp_size: str, network: str = "none") -> list[str]:
     """The `docker run` flags every container of the bench runs third-party code with.
 
@@ -412,6 +423,7 @@ def sandbox_run(
     files: list[str],
     out: Path,
     driver: str | None = None,
+    runtime: str | None = None,
     stubs: bool = False,
     modules: Path | None = None,
 ) -> str:
@@ -432,6 +444,11 @@ def sandbox_run(
             "-v", f"{OBSERVED}:/bench/observed:ro",
             "-v", f"{scratch}:/out",
         ]
+        if any(rel.endswith(".tsx") for rel in files):
+            for name in ("parser", "typescript"):
+                argv += ["-v", f"{recorder_tool(inputs, name)}:/{name}:ro"]
+        if runtime is not None:
+            argv += ["-e", f"BENCH_RUNTIME=/bench/observed/drivers/{runtime}"]
         if driver is not None:
             argv += ["-e", f"BENCH_DRIVER={driver}"]
         if stubs:
@@ -480,6 +497,7 @@ def record_observed(args: argparse.Namespace) -> int:
                     tree=case["root"],
                     mode=mode,
                     files=case["files"],
+                    runtime=case["runtime"],
                     out=base.with_name(f"{base.name}.{mode}.json"),
                     driver=f"/bench/pkg/{case['entry']}" if mode == "calls" else None,
                 )
@@ -671,6 +689,16 @@ def main() -> int:
     record_parser.add_argument("--only", default="", help="comma-separated package names")
     record_parser.set_defaults(run=record_observed)
 
+    app_parser = commands.add_parser("apps", help="compare pinned apps, record their tests or run an SDK census")
+    mode = app_parser.add_mutually_exclusive_group()
+    mode.add_argument("--record", action="store_true", help="execute public app tests twice under Docker")
+    mode.add_argument("--polint", type=Path, help="run the app census with this release CLI instead of comparing tiers")
+    app_parser.add_argument("--private", type=Path, nargs="+", help="local checkouts for a pooled census only")
+    app_parser.add_argument("--graph-only", action="store_true", help="omit flow queries in the census")
+    app_parser.add_argument("--base", default="", help="revision for public app tier deltas (default merge-base)")
+    app_parser.add_argument("--out", default="", help="output directory for public app tier tables")
+    app_parser.set_defaults(run=run_apps, only="", no_types=True, refined=False, runs=3, dump_timeout=600, no_cost=False)
+
     report_parser = commands.add_parser("report", help="analyse, score and measure; write the report")
     report_parser.add_argument("--out", default="", help="directory for report.json and report.md (default baseline/)")
     report_parser.add_argument("--no-cost", action="store_true", help="skip the cost measurements")
@@ -732,6 +760,12 @@ def run_selftest(_args: argparse.Namespace) -> int:
     import selftest
 
     return selftest.main()
+
+
+def run_apps(args: argparse.Namespace) -> int:
+    import apps
+
+    return apps.run(args)
 
 
 def run_compare(args: argparse.Namespace) -> int:

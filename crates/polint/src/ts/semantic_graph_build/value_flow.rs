@@ -14,35 +14,40 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::analysis_api::{FunctionFact, ImportSyntax, ResolutionStatus};
+use crate::analysis_api::{
+    FunctionFact, ImportSyntax, ResolutionStatus, is_synthetic_ts_js_module_function,
+};
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::platform;
 use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::PointsToPrecision;
-use crate::analysis_neutral::semantic_graph::build::{function_node_key, node_key_from_identity};
+use crate::analysis_neutral::semantic_graph::build::node_key_from_identity;
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
-use crate::internal_core::{FileId, ModuleNodeId, StableKeyInterner};
+use crate::internal_core::{FileId, FunctionId, ModuleNodeId, StableKeyInterner};
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
-    Described, Obj, Token, describe_or_copy, describe_program,
+    Capture, Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
 };
 use crate::ts::constraints::{
-    CALLEE_ELEMENTS, FlowCall, FlowRow, FlowSpan, FlowVar, KEYED_MEMBER, TsValueFlows,
-    lower_ts_source_value_flows,
+    CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
+    KEYED_MEMBER, NUMERIC_ELEMENTS, TsValueFlows, lower_ts_source_value_flows,
 };
 
-use super::{GraphBuilder, TsFileAnalysis};
+use super::{FunctionPlaces, GraphBuilder, TsFileAnalysis};
 
 /// A function node of one file, with the key its signature places derive from.
 struct FunctionNode<'a> {
     function: &'a FunctionFact,
     node: SemanticNodeId,
-    key: String,
+    this: SemanticNodeId,
+    ret: SemanticNodeId,
+    key: Arc<str>,
 }
 
 /// A copy of a function made for one call site: the place that holds the
@@ -96,6 +101,9 @@ impl<'a> FileNodes<'a> {
 #[derive(Default)]
 struct Pending {
     constraints: Vec<(ConstraintKind, String)>,
+    /// A lookup's receiver holds one allocation and is never assigned
+    /// another value. Share it across reads of the same allocation.
+    receivers: HashMap<Token, SemanticNodeId>,
     /// Call sites whose callee the rows name: earlier writes of their callee
     /// value and earlier calls at them are removed.
     named: HashSet<SemanticNodeId>,
@@ -106,6 +114,10 @@ struct Pending {
     shared: HashSet<SemanticNodeId>,
     /// The model edges added so far; see `FileProjection::push_model_edge`.
     model_edges: HashSet<ConstraintKind>,
+    /// A bind and the hook call can live in different modules. Resolve
+    /// these references once both files have projected their places.
+    capture_sources: BTreeMap<(usize, FlowVar), SemanticNodeId>,
+    capture_reads: Vec<((usize, FlowVar), SemanticNodeId, String)>,
 }
 
 impl GraphBuilder {
@@ -114,6 +126,7 @@ impl GraphBuilder {
         &mut self,
         db: &impl AnalysisHost,
         ts_analyses: Option<&[TsFileAnalysis]>,
+        places: HashMap<FunctionId, FunctionPlaces>,
     ) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
@@ -139,13 +152,15 @@ impl GraphBuilder {
 
         let mut nodes = BTreeMap::<FileId, FileNodes<'_>>::new();
         for function in db.functions() {
-            if !function.language.is_ts_family() {
+            // A whole-file declaration shares its span with the synthetic
+            // module. Only the declaration is a callable value.
+            if !function.language.is_ts_family() || is_synthetic_ts_js_module_function(function) {
                 continue;
             }
-            let key = function_node_key(db, function);
-            let Some(node) = self.node_for_key(interner, &key) else {
+            let Some(&FunctionPlaces { node, this, ret }) = places.get(&function.id) else {
                 continue;
             };
+            let key = interner.resolve(self.inner.node_key_for(node));
             nodes
                 .entry(function.file)
                 .or_default()
@@ -155,9 +170,12 @@ impl GraphBuilder {
                 .push(FunctionNode {
                     function,
                     node,
+                    this,
+                    ret,
                     key,
                 });
         }
+        drop(places);
         for &(file, _) in &flows {
             nodes.entry(file).or_default();
         }
@@ -166,8 +184,7 @@ impl GraphBuilder {
             if !site.language.is_ts_family() {
                 continue;
             }
-            let key = node_key_from_identity("callsite", &interner.resolve(site.stable_key));
-            let Some(node) = self.node_for_key(interner, &key) else {
+            let Some(node) = self.inner.callsite_node(site.id) else {
                 continue;
             };
             let span = (site.span.start_byte, site.span.end_byte);
@@ -245,7 +262,7 @@ impl GraphBuilder {
             .iter()
             .map(|path| install_of(path).0)
             .collect::<Vec<_>>();
-        let (requests, links): (Vec<_>, Vec<_>) = flows
+        let (mut requests, links): (Vec<_>, Vec<_>) = flows
             .iter()
             .enumerate()
             .map(|(index, (file, file_flows))| {
@@ -263,9 +280,11 @@ impl GraphBuilder {
                         else {
                             return (None, Vec::new());
                         };
-                        match target.filter(lowered) {
+                        // Keep local resolution even when the file could not
+                        // be lowered. Its name must not select a package model.
+                        match *target {
                             Some(target) if packages[target] != packages[index] => {
-                                (None, vec![target])
+                                (None, Some(target).filter(lowered).into_iter().collect())
                             }
                             Some(target) => (Some(target), Vec::new()),
                             None => (None, alternatives.iter().copied().filter(lowered).collect()),
@@ -338,6 +357,13 @@ impl GraphBuilder {
                 request_target,
             )
         });
+        // The graph cannot link a module place from an unlowered file.
+        // Project its imports as open values after deciding package identity.
+        for request in requests.iter_mut().flatten() {
+            if request.is_some_and(|target| !flow_refs[target].lowered) {
+                *request = None;
+            }
+        }
         let earlier_callees = self
             .inner
             .constraints()
@@ -399,10 +425,19 @@ impl GraphBuilder {
                 pending: &mut pending,
                 rows: 0,
                 held_field: None,
+                direct_targets: HashSet::new(),
                 identity_buf: String::new(),
             };
             projection.project(flows, &described[file_index], &results_by_callsite);
             described_sites.extend(flows.calls.iter().map(|call| (file, call.site)));
+        }
+
+        for (input, dst, key) in pending.capture_reads.drain(..) {
+            if let Some(&src) = pending.capture_sources.get(&input) {
+                pending
+                    .constraints
+                    .push((ConstraintKind::CopyEdge { dst, src }, key));
+            }
         }
 
         // A call the rows do not describe may call a lowered function with
@@ -430,7 +465,7 @@ impl GraphBuilder {
             named,
             returns,
             shared,
-            model_edges: _,
+            ..
         } = pending;
         // At a site copies share, the earlier calls bind at a place of their
         // own as well: it holds what the earlier projections wrote into the
@@ -568,6 +603,7 @@ struct FileProjection<'b, 'n> {
     rows: usize,
     /// The place [`Self::held_field`] made, once it has.
     held_field: Option<SemanticNodeId>,
+    direct_targets: HashSet<(FlowSpan, SemanticNodeId)>,
     identity_buf: String,
 }
 
@@ -614,26 +650,24 @@ impl FileProjection<'_, '_> {
                 call: function.invocable.call,
                 construct: function.invocable.construct,
             });
-            let ret = self.signature_node(node, "function_return", None);
-            self.pending.returns.insert(ret);
-            let this = self.signature_node(node, "function_this", None);
+            self.pending.returns.insert(node.ret);
             self.push(ConstraintKind::CopyEdge {
-                dst: ret,
+                dst: node.ret,
                 src: prim,
             });
             self.push(ConstraintKind::CopyEdge {
-                dst: this,
+                dst: node.this,
                 src: prim,
             });
             for position in 0..function.params {
-                let param = self.signature_node(node, "function_param", Some(position));
+                let param = self.var(FlowVar::Param(function.span, position), false);
                 self.push(ConstraintKind::CopyEdge {
                     dst: param,
                     src: prim,
                 });
             }
             if flows.rests.contains(&function.span) {
-                let rest = self.signature_node(node, "function_rest", None);
+                let rest = self.var(FlowVar::Rest(function.span), false);
                 self.push(ConstraintKind::CopyEdge {
                     dst: rest,
                     src: prim,
@@ -650,9 +684,38 @@ impl FileProjection<'_, '_> {
             // A callee read through `o[k]` reaches the graph through
             // `element_reads` alone, and a function installed under a key the
             // rows cannot fold is a member the describe solve alone keeps.
-            if matches!(row, FlowRow::Load { field, .. } if field.as_ref() == CALLEE_ELEMENTS)
+            if matches!(row, FlowRow::Load { field, .. } if matches!(field.as_ref(), CALLEE_ELEMENTS | DYNAMIC_VALUE | ENUMERATED_VALUE))
                 || matches!(row, FlowRow::Store { field, .. } if field.as_ref() == KEYED_MEMBER)
             {
+                continue;
+            }
+            if let FlowRow::Store { base, field, .. } | FlowRow::Load { base, field, .. } = row
+                && field.as_ref() == NUMERIC_ELEMENTS
+                && let Some(targets) = described.numeric_targets.get(base)
+            {
+                for &(target, collection) in targets {
+                    let base = self.token_value(target);
+                    let field = if collection {
+                        NUMERIC_ELEMENTS
+                    } else {
+                        "$elements"
+                    }
+                    .into();
+                    let kind = match row {
+                        FlowRow::Store { src, .. } => ConstraintKind::FieldStore {
+                            base,
+                            field,
+                            src: self.var(*src, false),
+                        },
+                        FlowRow::Load { dst, .. } => ConstraintKind::FieldLoad {
+                            base,
+                            field,
+                            dst: self.var(*dst, true),
+                        },
+                        _ => unreachable!(),
+                    };
+                    self.push(kind);
+                }
                 continue;
             }
             let kind = match row {
@@ -667,17 +730,36 @@ impl FileProjection<'_, '_> {
                 FlowRow::Load { dst, base, field } => ConstraintKind::FieldLoad {
                     dst: self.var(*dst, true),
                     base: self.var(*base, false),
-                    field: field.to_string(),
+                    field: if field.as_ref() == NUMERIC_ELEMENTS {
+                        "$elements".into()
+                    } else {
+                        field.to_string()
+                    },
                 },
-                FlowRow::Store { base, field, src } => ConstraintKind::FieldStore {
+                FlowRow::Store {
+                    base, field, src, ..
+                } => ConstraintKind::FieldStore {
                     base: self.var(*base, false),
-                    field: field.to_string(),
+                    field: if field.as_ref() == NUMERIC_ELEMENTS {
+                        "$elements".into()
+                    } else {
+                        field.to_string()
+                    },
                     src: self.var(*src, false),
                 },
             };
             self.push(kind);
         }
 
+        for &(token, field, var) in &described.insertions {
+            let base = self.token_value(token);
+            let src = self.var(var, false);
+            self.push(ConstraintKind::FieldStore {
+                base,
+                field: field.into(),
+                src,
+            });
+        }
         for &span in &described.prototypes {
             let Some(function) = nodes.value(span) else {
                 continue;
@@ -715,6 +797,30 @@ impl FileProjection<'_, '_> {
             });
         }
 
+        for &(span, file, var) in &described.receiver_reads {
+            let dst = self.var(FlowVar::This(span), true);
+            self.capture(file, var, dst);
+        }
+        for &(values, input) in &described.element_sources {
+            let dst = self.var(values, true);
+            self.capture_input(input, dst);
+        }
+        for &var in &described.capture_sources {
+            let src = self.var(var, false);
+            self.pending
+                .capture_sources
+                .insert((self.file_index, var), src);
+        }
+        // Roles belong to the function the user sees, even when each
+        // invocation of the factory has a separate function object.
+        for &(site, token) in &described.direct_targets {
+            if let Token::Function(file, span) = token
+                && let Some(target) = self.function_target(file, span)
+            {
+                self.direct_targets.insert((site, target));
+            }
+        }
+
         // The sites a copy calls from: every call there binds its own values
         // to its own callees.
         let shared = flows
@@ -741,7 +847,11 @@ impl FileProjection<'_, '_> {
         for var in &described.open {
             if matches!(
                 var,
-                FlowVar::Open | FlowVar::Sink | FlowVar::Prim | FlowVar::Function(_)
+                FlowVar::Open
+                    | FlowVar::Outside
+                    | FlowVar::Sink
+                    | FlowVar::Prim
+                    | FlowVar::Function(_)
             ) {
                 continue;
             }
@@ -777,33 +887,108 @@ impl FileProjection<'_, '_> {
         described: &Described,
         results_by_callsite: &BTreeMap<SemanticNodeId, Vec<SemanticNodeId>>,
     ) {
+        if let Some(source) = self.nodes.callsite(call.site) {
+            for (token, paths) in described.bound_targets.get(&index).into_iter().flatten() {
+                if paths.bound
+                    && let Token::Function(file, span) = token
+                    && let Some(target) = self.function_target(*file, *span)
+                {
+                    let role = if paths.direct || self.direct_targets.contains(&(call.site, target))
+                    {
+                        "ambiguous:bound"
+                    } else {
+                        "invocation:bound"
+                    };
+                    self.push_model_edge(source, target, role);
+                }
+            }
+            for ((label, origin), paths) in described.external.get(&index).into_iter().flatten() {
+                let target = self.place(format!("external#{label}"));
+                let kind = match origin {
+                    ExternalOrigin::Import if call.model.is_some() => "callback:import",
+                    ExternalOrigin::Import => "import",
+                    ExternalOrigin::Callback => "callback:external",
+                    ExternalOrigin::Invocation => "invocation:external",
+                    ExternalOrigin::Model if call.model.is_some() => "callback:external",
+                    ExternalOrigin::Model => "external",
+                };
+                let remapped = if !paths.bound || kind.starts_with("callback:") {
+                    ""
+                } else if paths.direct {
+                    "ambiguous:"
+                } else {
+                    "invocation:"
+                };
+                self.push_model_edge(source, target, &format!("{remapped}{kind}:{label}"));
+            }
+            for (label, token) in described.callbacks.get(&index).into_iter().flatten() {
+                if let Token::Function(file, span) = token
+                    && let Some(target) = self.function_target(*file, *span)
+                {
+                    self.push_model_edge(source, target, &format!("callback:{label}"));
+                }
+            }
+        }
+        if let Some(captured) = described.captured_identities.get(&index) {
+            let dst = self.var(call.result, true);
+            for &input in captured {
+                self.capture_input(input, dst);
+            }
+        }
+        if described.identities.contains(&index) {
+            let dst = self.var(call.result, true);
+            for &argument in call.first_argument_candidates() {
+                let src = self.var(argument, false);
+                self.push(ConstraintKind::CopyEdge { dst, src });
+            }
+        }
         if let Some(model) = &call.model {
+            let jsx = crate::ts::constraints::platform::embedded()
+                .and_then(|p| p.app.as_ref())
+                .is_some_and(|app| {
+                    app.jsx_component == model.as_ref() || app.jsx_event == model.as_ref()
+                });
             if let Some(source) = self.nodes.callsite(call.site) {
                 for token in described.model_targets.get(&index).into_iter().flatten() {
                     if let Token::Function(file, span) = token
                         && let Some(target) = self.function_target(*file, *span)
                     {
-                        self.push_model_edge(source, target, model);
+                        if jsx {
+                            self.push_model_edge(source, target, &format!("callback:{model}"));
+                        } else if model.starts_with("callback:") {
+                            self.push_model_edge(source, target, model);
+                        } else {
+                            // Even synchronous invocations (including call,
+                            // apply and bound functions) have their own argument
+                            // list. Keep that distinction on the source edge.
+                            let role = if self.direct_targets.contains(&(call.site, target)) {
+                                "ambiguous"
+                            } else {
+                                "invocation"
+                            };
+                            self.push_model_edge(source, target, &format!("{role}:{model}"));
+                        }
                     }
                 }
+            }
+            if jsx {
+                // JSX passes the component and props to the runtime. Neither
+                // the callback's arguments nor its return are visible here.
+                return;
             }
             // Argument and return flow uses an internal call site. Only the
             // validated model edge reaches the source call site's targets.
             let callsite = self.place(format!("platform#{}:{}#{index}", call.site.0, call.site.1));
             let callee = self.var(call.callee, false);
-            let receiver = call.receiver.map(|var| self.var(var, false));
-            let arguments = call
-                .arguments
-                .iter()
-                .map(|var| self.var(*var, false))
-                .collect();
+            let receiver = self.call_receiver(index, call, described);
+            let (arguments, spread_from) = self.call_arguments(index, call, described);
             let result = self.var(call.result, true);
             self.push(ConstraintKind::CallConstraint {
                 callsite,
                 callee: Some(callee),
                 receiver,
                 arguments,
-                spread_from: call.spread_from,
+                spread_from,
                 result: Some(result),
             });
             return;
@@ -812,12 +997,8 @@ impl FileProjection<'_, '_> {
             self.accessor_call(index, call, *base, getters);
         }
         let callee = self.var(call.callee, false);
-        let receiver = call.receiver.map(|receiver| self.var(receiver, false));
-        let mut arguments = call
-            .arguments
-            .iter()
-            .map(|argument| self.var(*argument, false))
-            .collect::<Vec<_>>();
+        let receiver = self.call_receiver(index, call, described);
+        let (mut arguments, spread_from) = self.call_arguments(index, call, described);
         let result = self.var(call.result, true);
         let named = described.named.get(&call.site).copied();
         if named.is_none() {
@@ -846,7 +1027,10 @@ impl FileProjection<'_, '_> {
         if named.is_some()
             && let Some(tokens) = described.open_named.get(&index)
             && !tokens.is_empty()
-            && !matches!(call.callee, FlowVar::Open | FlowVar::Prim)
+            && !matches!(
+                call.callee,
+                FlowVar::Open | FlowVar::Outside | FlowVar::Prim
+            )
         {
             let open = self.var(FlowVar::Open, false);
             if callee != open {
@@ -863,7 +1047,7 @@ impl FileProjection<'_, '_> {
                 }
             }
         }
-        if let (Some(params), None) = (named, call.spread_from) {
+        if let (Some(params), None) = (named, spread_from) {
             // A parameter the call leaves out is `undefined`.
             let prim = self.var(FlowVar::Prim, false);
             arguments.resize(arguments.len().max(usize::from(params)), prim);
@@ -923,7 +1107,7 @@ impl FileProjection<'_, '_> {
             callee: Some(callee),
             receiver,
             arguments,
-            spread_from: call.spread_from,
+            spread_from,
             result: Some(result),
         });
         for substitution in self.substitutions.get(&call.site).into_iter().flatten() {
@@ -938,6 +1122,74 @@ impl FileProjection<'_, '_> {
                     copy: copy.node,
                 });
             }
+        }
+    }
+
+    fn capture_input(&mut self, input: Capture, dst: SemanticNodeId) {
+        match input {
+            Capture::Variable(file, var) => self.capture(file, var, dst),
+            Capture::Field(token, field) => {
+                let base = self.token_value(token);
+                self.push(ConstraintKind::FieldLoad {
+                    dst,
+                    base,
+                    field: field.into(),
+                });
+            }
+        }
+    }
+
+    fn capture(&mut self, file: usize, var: FlowVar, dst: SemanticNodeId) {
+        if file == self.file_index || file == usize::MAX {
+            let src = self.var(var, false);
+            self.push(ConstraintKind::CopyEdge { dst, src });
+        } else {
+            let key = self.next_row_key();
+            self.pending.capture_reads.push(((file, var), dst, key));
+        }
+    }
+
+    fn call_receiver(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        described: &Described,
+    ) -> Option<SemanticNodeId> {
+        if let Some(inputs) = described.bound_inputs.get(&index)
+            && !inputs.receivers.is_empty()
+        {
+            // The individual signature copies supply the values. Keep a
+            // receiver dependency so a weak callee still weakens its this.
+            return Some(self.var(FlowVar::Prim, false));
+        }
+        call.receiver.map(|var| self.var(var, false))
+    }
+
+    /// Both ordinary and modeled invocations can call a bound function.
+    fn call_arguments(
+        &mut self,
+        index: usize,
+        call: &FlowCall,
+        described: &Described,
+    ) -> (Vec<SemanticNodeId>, Option<usize>) {
+        if let Some(inputs) = described.bound_inputs.get(&index) {
+            let mut arguments = Vec::new();
+            for (position, sources) in inputs.positions.iter().enumerate() {
+                let dst = self.place(format!("bound#{index}#{position}"));
+                for &(file, var) in sources {
+                    self.capture(file, var, dst);
+                }
+                arguments.push(dst);
+            }
+            (arguments, inputs.spread_from)
+        } else {
+            (
+                call.arguments
+                    .iter()
+                    .map(|argument| self.var(*argument, false))
+                    .collect::<Vec<_>>(),
+                call.spread_from,
+            )
         }
     }
 
@@ -1034,6 +1286,17 @@ impl FileProjection<'_, '_> {
     /// The node of a variable. A variable of a function the graph has no node
     /// for is open where it is read, and escapes where it is written.
     fn var(&mut self, var: FlowVar, written: bool) -> SemanticNodeId {
+        // Only a missing function or signature distinguishes a read (open)
+        // from a write (sink). Intern locals and temporaries once for both.
+        let written = written
+            && matches!(
+                var,
+                FlowVar::Function(_)
+                    | FlowVar::Param(..)
+                    | FlowVar::This(_)
+                    | FlowVar::Return(_)
+                    | FlowVar::Rest(_)
+            );
         if let Some(node) = self.places.get(&(var, written)) {
             return *node;
         }
@@ -1078,6 +1341,7 @@ impl FileProjection<'_, '_> {
             FlowVar::Local(symbol) => self.place_fmt(format_args!("local#{symbol}")),
             FlowVar::Temp(temp) => self.place_fmt(format_args!("temp#{temp}")),
             FlowVar::Open => self.place_str("open"),
+            FlowVar::Outside => self.var(FlowVar::Open, false),
             FlowVar::Sink => self.place_str("sink"),
             FlowVar::Prim => self.place_str("prim"),
             FlowVar::Function(span) if is_copy(span) => match nodes.value(span) {
@@ -1106,48 +1370,35 @@ impl FileProjection<'_, '_> {
                 None => self.var(missing, written),
             },
             FlowVar::Param(span, position) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_param", Some(position)),
+                Some(function) => self.builder.intern_node(
+                    self.interner,
+                    NodeKind::FunctionParam(function.function.id, position),
+                    node_key_from_identity(
+                        "function_param",
+                        &format!("{}#{position}", function.key),
+                    ),
+                ),
                 None => self.var(missing, written),
             },
             FlowVar::This(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_this", None),
+                Some(function) => function.this,
                 None => self.var(missing, written),
             },
             FlowVar::Return(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_return", None),
+                Some(function) => function.ret,
                 None => self.var(missing, written),
             },
             FlowVar::Rest(span) => match nodes.function(span) {
-                Some(function) => self.signature_node(function, "function_rest", None),
+                Some(function) => self.builder.intern_node(
+                    self.interner,
+                    NodeKind::FunctionRest(function.function.id),
+                    node_key_from_identity("function_rest", &function.key),
+                ),
                 None => self.var(missing, written),
             },
         };
         self.places.insert((var, written), node);
         node
-    }
-
-    /// A parameter, `this` or return place of a function node.
-    fn signature_node(
-        &mut self,
-        function: &FunctionNode<'_>,
-        kind: &str,
-        position: Option<u8>,
-    ) -> SemanticNodeId {
-        let id = function.function.id;
-        let (node_kind, identity) = match (kind, position) {
-            ("function_param", Some(position)) => (
-                NodeKind::FunctionParam(id, position),
-                format!("{}#{position}", function.key),
-            ),
-            ("function_this", _) => (NodeKind::FunctionThis(id), function.key.clone()),
-            ("function_rest", _) => (NodeKind::FunctionRest(id), function.key.clone()),
-            _ => (NodeKind::FunctionReturn(id), function.key.clone()),
-        };
-        self.builder.intern_node(
-            self.interner,
-            node_kind,
-            node_key_from_identity(kind, &identity),
-        )
     }
 
     fn object_place(&mut self, file: usize, object: Obj) -> SemanticNodeId {
@@ -1173,12 +1424,18 @@ impl FileProjection<'_, '_> {
     }
 
     fn token_value(&mut self, token: Token) -> SemanticNodeId {
+        if let Some(&receiver) = self.pending.receivers.get(&token) {
+            // Reserve the original row so later identities stay stable.
+            self.rows += 1;
+            return receiver;
+        }
         let rows = self.rows;
         let tmp = self.place_fmt(format_args!("lookup#{rows}"));
         match token {
             Token::Object(file, object) => {
                 let object = self.object_place(file as usize, object);
                 self.push(ConstraintKind::Alloc { dst: tmp, object });
+                self.pending.receivers.insert(token, tmp);
             }
             Token::Function(file, span) => {
                 let src = self.function_value(file, span);
@@ -1283,9 +1540,14 @@ impl FileProjection<'_, '_> {
         }
     }
 
-    fn push(&mut self, kind: ConstraintKind) {
+    fn next_row_key(&mut self) -> String {
         let identity = format!("value_flow:{}#row#{}", self.path, self.rows);
         self.rows += 1;
+        identity
+    }
+
+    fn push(&mut self, kind: ConstraintKind) {
+        let identity = self.next_row_key();
         self.pending.constraints.push((kind, identity));
     }
 }

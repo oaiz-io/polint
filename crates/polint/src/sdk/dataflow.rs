@@ -253,8 +253,8 @@ pub enum FlowUnknown {
         /// The call's line.
         line: u32,
     },
-    /// The typed Go frontend loaded no package for the scan's Go files (none
-    /// lies under a `go.mod` module root), so no Go function was analyzed.
+    /// At least one scanned language has no flow program. This includes
+    /// TypeScript and JavaScript, and Go when the frontend loaded no program.
     NoProgram,
 }
 
@@ -335,8 +335,8 @@ pub struct FlowAnswer {
 }
 
 impl FlowAnswer {
-    /// Whether nothing limited the search of the program the frontend loaded,
-    /// so the absence of a flow is an answer.
+    /// Whether every scanned source language had a program and no budget,
+    /// deadline or call depth limit cut the search short.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {
             matches!(
@@ -371,7 +371,7 @@ fn unknown_label(unknown: &FlowUnknown) -> String {
         FlowUnknown::UnresolvedCall { function, line } => {
             format!("unresolved call: {function} line {line}")
         }
-        FlowUnknown::NoProgram => "no program: the typed Go frontend loaded no package".to_string(),
+        FlowUnknown::NoProgram => "no flow program for a scanned language".to_string(),
     }
 }
 
