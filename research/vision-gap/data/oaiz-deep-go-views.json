@@ -1,0 +1,81 @@
+{
+  "setup": {
+    "oaiz_commit": "f5a0fec5cd (git archive, unmodified sources)",
+    "scope": "core/**/*.go minus *_test.go, *.pb.go (4,116 files in scope)",
+    "rule": "probe/deep-census: Functions + CallGraph + Routes, one info diagnostic with counts",
+    "POLINT_JOBS": 4,
+    "host": "hermes-ax102, 32 CPUs, shared, load 8-46 during runs",
+    "go": "go1.27.4 (host), module says go 1.27.3"
+  },
+  "polint_0_6_0_as_released": {
+    "run": {
+      "wall_s": "0:19.71",
+      "user_s": 31.03,
+      "sys_s": 4.15,
+      "peak_rss_kb": 3279412
+    },
+    "go_semantic": "failed: 5,265 GoPackagesLoadFailed diagnostics, cannot decode export data version 5 (max 4); sidecar pins golang.org/x/tools v0.49.0",
+    "rule_outcome": "capability_blocked"
+  },
+  "throwaway_xtools_v0_53_0": {
+    "first_run_default_timeout": {
+      "run": {
+        "wall_s": "2:25.52",
+        "user_s": 604.15,
+        "sys_s": 56.07,
+        "peak_rss_kb": 3747212
+      },
+      "result": "GoSubprocessTimeout at 120000 ms (first build of the new sidecar and its Go build cache)"
+    },
+    "cold_timeout_30min": {
+      "run": {
+        "wall_s": "0:48.79",
+        "user_s": 135.33,
+        "sys_s": 9.65,
+        "peak_rss_kb": 4948664
+      },
+      "census": "functions=30163 routes_http=464 routes_msg=51 path_complete=511 middleware_complete=512 routes_with_auth_middleware=38 handlers=515 handlers_resolved=489 routes_complete=true frameworks={\"gin\": 442, \"net/http\": 22, \"watermill\": 51} callee_kinds={\"external\": 94719, \"function\": 103332} edges={\"Conservative/ClassHierarchy\": 16603, \"Conservative/TypeHierarchy\": 989, \"Exact/Static\": 146546, \"Heuristic/Model\": 7, \"Heuristic/Syntactic\": 5, \"SetupAware/VariableTypeAnalysis\": 33901} completeness=CompletenessView { entries: [CapabilityCompleteness { capability: \"call_graph\", status: Degraded, reason: Some(\"polint.refined_calls: dynamic_property; polint.refined_calls: framework_dispatch; polint.refined_calls: missing_semantic_reference; polint.refined_calls: unsupported_syntax; polint.semantic_mir: defer_statement; polint.semantic_mir: go_statement; polint.semantic_mir: panic; polint.semantic_mir: recover; polint.semantic_mir: reflect; polint.semantic_mir: select_statement\"), rules: [\"probe/deep-census\"] }, CapabilityCompleteness { capability: \"routes\", status: Complete, reason: None, rules: [\"probe/deep-census\"] }, CapabilityCompleteness { capability: \"syntax\", status: Complete, reason: None, rules: [\"probe/deep-census\"] }], available: true }"
+    },
+    "warm": [
+      {
+        "wall_s": 20.61,
+        "user_s": 22.45,
+        "sys_s": 5.2,
+        "peak_rss_kb": 4869700
+      },
+      {
+        "wall_s": 21.61,
+        "user_s": 23.18,
+        "sys_s": 5.4,
+        "peak_rss_kb": 4874780
+      },
+      {
+        "wall_s": 29.7,
+        "user_s": 30.23,
+        "sys_s": 6.02,
+        "peak_rss_kb": 4872444
+      }
+    ],
+    "edit_one_go_file": [
+      {
+        "wall_s": 30.2,
+        "user_s": 32.49,
+        "sys_s": 7.19,
+        "peak_rss_kb": 4973736
+      },
+      {
+        "wall_s": 49.3,
+        "user_s": 38.84,
+        "sys_s": 7.84,
+        "peak_rss_kb": 4930512
+      }
+    ]
+  },
+  "thin_sdk_icecold_rule_host_build": {
+    "pack": "probe pack, cargo build --release -j 4, fresh target dir",
+    "wall_s": 10.19,
+    "user_s": 26.76,
+    "sys_s": 2.8,
+    "peak_rss_kb": 585788
+  }
+}

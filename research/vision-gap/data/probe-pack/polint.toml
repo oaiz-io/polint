@@ -1,0 +1,10 @@
+[workspace]
+include = ["core/**/*.go"]
+exclude = ["**/vendor/**", "**/*_test.go", "**/*.pb.go"]
+
+[rules]
+paths = [".polint/probe-rules"]
+
+[[rules.config]]
+id = "probe/deep-census"
+severity = "info"

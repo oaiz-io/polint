@@ -1,0 +1,218 @@
+{
+  "setup": {
+    "engine": "polint 0.6.0 release, POLINT_JOBS=4, no node_modules in any app (as checked in), scope **/*.{ts,tsx,js,jsx,mjs} minus node_modules, dist, vendor",
+    "host": "hermes-ax102, 32 CPUs, shared; load 8 to 282 during the runs",
+    "note": "one run each; the first cold run of the starter includes the thin-SDK rule-host build"
+  },
+  "apps": {
+    "starter": {
+      "what": "OAIZ app starter (template for customer apps; TypeScript 7)",
+      "notypes": {
+        "runs": {
+          "cold": {
+            "wall_s": 13.7,
+            "cpu_s": 38.96,
+            "peak_rss_mb": 575
+          },
+          "edit": {
+            "wall_s": 0.67,
+            "cpu_s": 0.82,
+            "peak_rss_mb": 136
+          },
+          "warm1": {
+            "wall_s": 0.67,
+            "cpu_s": 0.81,
+            "peak_rss_mb": 136
+          },
+          "warm2": {
+            "wall_s": 0.59,
+            "cpu_s": 0.71,
+            "peak_rss_mb": 136
+          }
+        },
+        "census": "functions=517 syntactic_calls=707 sites_with_edge=464 sites_with_exact_edge=49 edges={\"Conservative/Model\": 1, \"Conservative/PointsTo\": 31, \"Exact/PointsTo\": 49, \"SetupAware/Model\": 1, \"SetupAware/Syntactic\": 383} callee_kinds={\"function\": 313, \"symbol\": 152} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "Degraded",
+          "dataflow": "Degraded",
+          "syntax": "Degraded"
+        }
+      }
+    },
+    "customer-app-A": {
+      "what": "customer app A (Vite, React, @oaiz/sdk; TypeScript 5.9)",
+      "notypes": {
+        "runs": {
+          "cold": {
+            "wall_s": 1.69,
+            "cpu_s": 2.29,
+            "peak_rss_mb": 232
+          },
+          "edit": {
+            "wall_s": 1.22,
+            "cpu_s": 1.44,
+            "peak_rss_mb": 233
+          },
+          "warm1": {
+            "wall_s": 1.09,
+            "cpu_s": 1.25,
+            "peak_rss_mb": 251
+          },
+          "warm2": {
+            "wall_s": 1.07,
+            "cpu_s": 1.25,
+            "peak_rss_mb": 250
+          }
+        },
+        "census": "functions=939 syntactic_calls=1431 sites_with_edge=1005 sites_with_exact_edge=366 edges={\"Conservative/PointsTo\": 274, \"Exact/PointsTo\": 366, \"Heuristic/Syntactic\": 1, \"SetupAware/Syntactic\": 449} callee_kinds={\"function\": 903, \"symbol\": 187} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "BudgetExceeded",
+          "dataflow": "BudgetExceeded",
+          "syntax": "BudgetExceeded"
+        },
+        "completeness_note": "call_graph BudgetExceeded comes from the control-flow dominance materialisation ceiling (250,000 pairs)"
+      },
+      "types": {
+        "runs": {
+          "cold": {
+            "wall_s": 14.36,
+            "cpu_s": 7.08,
+            "peak_rss_mb": 271
+          },
+          "warm1": {
+            "wall_s": 4.34,
+            "cpu_s": 2.47,
+            "peak_rss_mb": 245
+          }
+        },
+        "census": "functions=939 syntactic_calls=1431 sites_with_edge=1005 sites_with_exact_edge=366 edges={\"Conservative/PointsTo\": 274, \"Conservative/TypeHierarchy\": 1, \"Exact/PointsTo\": 366, \"SetupAware/Syntactic\": 449} callee_kinds={\"function\": 903, \"symbol\": 187} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "BudgetExceeded",
+          "dataflow": "BudgetExceeded",
+          "syntax": "BudgetExceeded"
+        },
+        "completeness_note": "call_graph BudgetExceeded comes from the control-flow dominance materialisation ceiling (250,000 pairs)"
+      }
+    },
+    "customer-app-B": {
+      "what": "customer app B (Vite, React; TypeScript 5.9)",
+      "notypes": {
+        "runs": {
+          "cold": {
+            "wall_s": 1.95,
+            "cpu_s": 2.4,
+            "peak_rss_mb": 186
+          },
+          "edit": {
+            "wall_s": 1.17,
+            "cpu_s": 1.34,
+            "peak_rss_mb": 184
+          },
+          "warm1": {
+            "wall_s": 1.89,
+            "cpu_s": 1.72,
+            "peak_rss_mb": 190
+          },
+          "warm2": {
+            "wall_s": 1.17,
+            "cpu_s": 1.31,
+            "peak_rss_mb": 189
+          }
+        },
+        "census": "functions=591 syntactic_calls=1110 sites_with_edge=1020 sites_with_exact_edge=640 edges={\"Conservative/PointsTo\": 175, \"Conservative/Syntactic\": 11, \"Exact/PointsTo\": 640, \"SetupAware/Syntactic\": 194} callee_kinds={\"function\": 903, \"symbol\": 117} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "BudgetExceeded",
+          "dataflow": "BudgetExceeded",
+          "syntax": "BudgetExceeded"
+        },
+        "completeness_note": "call_graph BudgetExceeded comes from the control-flow dominance materialisation ceiling (250,000 pairs)"
+      },
+      "types": {
+        "runs": {
+          "cold": {
+            "wall_s": 7.1,
+            "cpu_s": 6.35,
+            "peak_rss_mb": 263
+          },
+          "warm1": {
+            "wall_s": 2.5,
+            "cpu_s": 2.26,
+            "peak_rss_mb": 196
+          }
+        },
+        "census": "functions=591 syntactic_calls=1110 sites_with_edge=1020 sites_with_exact_edge=640 edges={\"Conservative/PointsTo\": 175, \"Conservative/Syntactic\": 11, \"Exact/PointsTo\": 640, \"SetupAware/Syntactic\": 194} callee_kinds={\"function\": 903, \"symbol\": 117} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "BudgetExceeded",
+          "dataflow": "BudgetExceeded",
+          "syntax": "BudgetExceeded"
+        },
+        "completeness_note": "call_graph BudgetExceeded comes from the control-flow dominance materialisation ceiling (250,000 pairs)"
+      }
+    },
+    "customer-app-C": {
+      "what": "customer app C (Vite, React, @oaiz/sdk; TypeScript 7)",
+      "notypes": {
+        "runs": {
+          "cold": {
+            "wall_s": 2.57,
+            "cpu_s": 3.48,
+            "peak_rss_mb": 328
+          },
+          "edit": {
+            "wall_s": 2.04,
+            "cpu_s": 2.44,
+            "peak_rss_mb": 328
+          },
+          "warm1": {
+            "wall_s": 1.8,
+            "cpu_s": 2.08,
+            "peak_rss_mb": 326
+          },
+          "warm2": {
+            "wall_s": 1.77,
+            "cpu_s": 2.06,
+            "peak_rss_mb": 335
+          }
+        },
+        "census": "functions=1658 syntactic_calls=2571 sites_with_edge=1948 sites_with_exact_edge=515 edges={\"Conservative/Model\": 15, \"Conservative/PointsTo\": 202, \"Conservative/Syntactic\": 14, \"Exact/PointsTo\": 515, \"SetupAware/Model\": 24, \"SetupAware/Syntactic\": 1264} callee_kinds={\"function\": 1415, \"symbol\": 619} top_externals=[] flows_answer={flows:0 complete:true unknowns:[]} forbidden_secret_to_log=0",
+        "completeness": {
+          "call_graph": "BudgetExceeded",
+          "dataflow": "BudgetExceeded",
+          "syntax": "BudgetExceeded"
+        },
+        "completeness_note": "call_graph BudgetExceeded comes from the control-flow dominance materialisation ceiling (250,000 pairs)"
+      }
+    },
+    "OAIZ-web-app": {
+      "what": "OAIZ web app (apps/web-app at f5a0fec5cd)",
+      "notypes": {
+        "runs": {
+          "cold": "did not finish: killed after 31 min wall, 18.4 CPU-min, engine 13.3 GB RSS; the engine finished and the rule host waited on the DataFlow queries (inferred from process state)"
+        }
+      },
+      "cg": {
+        "runs": {
+          "cold": {
+            "wall_s": 260.37,
+            "cpu_s": 226.94,
+            "peak_rss_mb": 9422
+          },
+          "edit": {
+            "wall_s": 239.88,
+            "cpu_s": 220.37,
+            "peak_rss_mb": 9362
+          },
+          "warm1": {
+            "wall_s": 269.21,
+            "cpu_s": 219.81,
+            "peak_rss_mb": 9365
+          }
+        },
+        "census": "functions=58186 syntactic_calls=132086 sites_with_edge=118847 sites_with_exact_edge=25843 edges={\"Conservative/Model\": 565, \"Conservative/PointsTo\": 5919, \"Conservative/Syntactic\": 798, \"Exact/PointsTo\": 25843, \"Heuristic/PointsTo\": 9, \"Heuristic/Syntactic\": 347, \"SetupAware/Model\": 1254, \"SetupAware/Syntactic\": 86025} callee_kinds={\"function\": 52825, \"symbol\": 67935} top_externals=[]",
+        "completeness": {
+          "call_graph": "Degraded",
+          "syntax": "Degraded"
+        }
+      }
+    }
+  }
+}

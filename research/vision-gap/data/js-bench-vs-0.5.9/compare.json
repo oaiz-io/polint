@@ -1,0 +1,3384 @@
+{
+  "base": {
+    "commit": "0c5fde1a0c9560fbde3e34ba79f0eea049a32c28"
+  },
+  "cost": {
+    "instructions": false,
+    "load_end": [
+      17.87,
+      16.41,
+      12.79
+    ],
+    "load_start": [
+      14.86,
+      14.31,
+      11.7
+    ],
+    "rows": [
+      {
+        "base": {
+          "cpu_ms": 2568,
+          "instructions": null,
+          "peak_rss_bytes": 202403840,
+          "wall_ms": 883
+        },
+        "head": {
+          "cpu_ms": 659,
+          "instructions": null,
+          "peak_rss_bytes": 153763840,
+          "wall_ms": 484
+        },
+        "package": "axios",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 7444,
+          "instructions": null,
+          "peak_rss_bytes": 342757376,
+          "wall_ms": 2909
+        },
+        "head": {
+          "cpu_ms": 2811,
+          "instructions": null,
+          "peak_rss_bytes": 263593984,
+          "wall_ms": 1668
+        },
+        "package": "axios",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 11413,
+          "instructions": null,
+          "peak_rss_bytes": 754102272,
+          "wall_ms": 4732
+        },
+        "head": {
+          "cpu_ms": 3941,
+          "instructions": null,
+          "peak_rss_bytes": 668319744,
+          "wall_ms": 3136
+        },
+        "package": "zod",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 30740,
+          "instructions": null,
+          "peak_rss_bytes": 1224859648,
+          "wall_ms": 21004
+        },
+        "head": {
+          "cpu_ms": 11141,
+          "instructions": null,
+          "peak_rss_bytes": 838275072,
+          "wall_ms": 7323
+        },
+        "package": "zod",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 836,
+          "instructions": null,
+          "peak_rss_bytes": 109289472,
+          "wall_ms": 438
+        },
+        "head": {
+          "cpu_ms": 232,
+          "instructions": null,
+          "peak_rss_bytes": 82677760,
+          "wall_ms": 225
+        },
+        "package": "commander",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 3275,
+          "instructions": null,
+          "peak_rss_bytes": 237961216,
+          "wall_ms": 1461
+        },
+        "head": {
+          "cpu_ms": 1610,
+          "instructions": null,
+          "peak_rss_bytes": 244776960,
+          "wall_ms": 1025
+        },
+        "package": "commander",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 6357,
+          "instructions": null,
+          "peak_rss_bytes": 409800704,
+          "wall_ms": 2268
+        },
+        "head": {
+          "cpu_ms": 836,
+          "instructions": null,
+          "peak_rss_bytes": 162062336,
+          "wall_ms": 651
+        },
+        "package": "async",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 20680,
+          "instructions": null,
+          "peak_rss_bytes": 1314979840,
+          "wall_ms": 9073
+        },
+        "head": {
+          "cpu_ms": 2906,
+          "instructions": null,
+          "peak_rss_bytes": 301953024,
+          "wall_ms": 1930
+        },
+        "package": "async",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 235,
+          "instructions": null,
+          "peak_rss_bytes": 49733632,
+          "wall_ms": 153
+        },
+        "head": {
+          "cpu_ms": 64,
+          "instructions": null,
+          "peak_rss_bytes": 48234496,
+          "wall_ms": 57
+        },
+        "package": "chalk",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 1690,
+          "instructions": null,
+          "peak_rss_bytes": 220872704,
+          "wall_ms": 1285
+        },
+        "head": {
+          "cpu_ms": 1865,
+          "instructions": null,
+          "peak_rss_bytes": 225734656,
+          "wall_ms": 4402
+        },
+        "package": "chalk",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 188,
+          "instructions": null,
+          "peak_rss_bytes": 49643520,
+          "wall_ms": 561
+        },
+        "head": {
+          "cpu_ms": 95,
+          "instructions": null,
+          "peak_rss_bytes": 45563904,
+          "wall_ms": 167
+        },
+        "package": "dayjs",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 1903,
+          "instructions": null,
+          "peak_rss_bytes": 225841152,
+          "wall_ms": 2277
+        },
+        "head": {
+          "cpu_ms": 1563,
+          "instructions": null,
+          "peak_rss_bytes": 230457344,
+          "wall_ms": 1299
+        },
+        "package": "dayjs",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 621,
+          "instructions": null,
+          "peak_rss_bytes": 76283904,
+          "wall_ms": 404
+        },
+        "head": {
+          "cpu_ms": 283,
+          "instructions": null,
+          "peak_rss_bytes": 65478656,
+          "wall_ms": 277
+        },
+        "package": "underscore",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 2974,
+          "instructions": null,
+          "peak_rss_bytes": 232181760,
+          "wall_ms": 2186
+        },
+        "head": {
+          "cpu_ms": 1550,
+          "instructions": null,
+          "peak_rss_bytes": 230359040,
+          "wall_ms": 1046
+        },
+        "package": "underscore",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 95,
+          "instructions": null,
+          "peak_rss_bytes": 38338560,
+          "wall_ms": 78
+        },
+        "head": {
+          "cpu_ms": 32,
+          "instructions": null,
+          "peak_rss_bytes": 38473728,
+          "wall_ms": 24
+        },
+        "package": "co",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 1049,
+          "instructions": null,
+          "peak_rss_bytes": 199704576,
+          "wall_ms": 532
+        },
+        "head": {
+          "cpu_ms": 882,
+          "instructions": null,
+          "peak_rss_bytes": 198901760,
+          "wall_ms": 514
+        },
+        "package": "co",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 829,
+          "instructions": null,
+          "peak_rss_bytes": 106340352,
+          "wall_ms": 589
+        },
+        "head": {
+          "cpu_ms": 245,
+          "instructions": null,
+          "peak_rss_bytes": 78942208,
+          "wall_ms": 235
+        },
+        "package": "pako",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 4268,
+          "instructions": null,
+          "peak_rss_bytes": 250347520,
+          "wall_ms": 1866
+        },
+        "head": {
+          "cpu_ms": 1869,
+          "instructions": null,
+          "peak_rss_bytes": 244097024,
+          "wall_ms": 1226
+        },
+        "package": "pako",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 303,
+          "instructions": null,
+          "peak_rss_bytes": 53293056,
+          "wall_ms": 142
+        },
+        "head": {
+          "cpu_ms": 95,
+          "instructions": null,
+          "peak_rss_bytes": 48144384,
+          "wall_ms": 71
+        },
+        "package": "nanostores",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 1549,
+          "instructions": null,
+          "peak_rss_bytes": 231882752,
+          "wall_ms": 830
+        },
+        "head": {
+          "cpu_ms": 1086,
+          "instructions": null,
+          "peak_rss_bytes": 225906688,
+          "wall_ms": 646
+        },
+        "package": "nanostores",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 445,
+          "instructions": null,
+          "peak_rss_bytes": 69058560,
+          "wall_ms": 205
+        },
+        "head": {
+          "cpu_ms": 130,
+          "instructions": null,
+          "peak_rss_bytes": 58052608,
+          "wall_ms": 126
+        },
+        "package": "express",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 2151,
+          "instructions": null,
+          "peak_rss_bytes": 224948224,
+          "wall_ms": 990
+        },
+        "head": {
+          "cpu_ms": 1141,
+          "instructions": null,
+          "peak_rss_bytes": 224333824,
+          "wall_ms": 714
+        },
+        "package": "express",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 740,
+          "instructions": null,
+          "peak_rss_bytes": 93638656,
+          "wall_ms": 300
+        },
+        "head": {
+          "cpu_ms": 201,
+          "instructions": null,
+          "peak_rss_bytes": 73519104,
+          "wall_ms": 146
+        },
+        "package": "immer",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 2811,
+          "instructions": null,
+          "peak_rss_bytes": 244699136,
+          "wall_ms": 1222
+        },
+        "head": {
+          "cpu_ms": 1468,
+          "instructions": null,
+          "peak_rss_bytes": 236740608,
+          "wall_ms": 896
+        },
+        "package": "immer",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 842,
+          "instructions": null,
+          "peak_rss_bytes": 105291776,
+          "wall_ms": 380
+        },
+        "head": {
+          "cpu_ms": 237,
+          "instructions": null,
+          "peak_rss_bytes": 81510400,
+          "wall_ms": 192
+        },
+        "package": "js-yaml",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 3370,
+          "instructions": null,
+          "peak_rss_bytes": 236056576,
+          "wall_ms": 1440
+        },
+        "head": {
+          "cpu_ms": 1504,
+          "instructions": null,
+          "peak_rss_bytes": 238497792,
+          "wall_ms": 963
+        },
+        "package": "js-yaml",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 1697,
+          "instructions": null,
+          "peak_rss_bytes": 179851264,
+          "wall_ms": 787
+        },
+        "head": {
+          "cpu_ms": 486,
+          "instructions": null,
+          "peak_rss_bytes": 132235264,
+          "wall_ms": 473
+        },
+        "package": "acorn",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 6417,
+          "instructions": null,
+          "peak_rss_bytes": 326094848,
+          "wall_ms": 2453
+        },
+        "head": {
+          "cpu_ms": 2165,
+          "instructions": null,
+          "peak_rss_bytes": 247857152,
+          "wall_ms": 1444
+        },
+        "package": "acorn",
+        "plan": "typed"
+      },
+      {
+        "base": {
+          "cpu_ms": 7463,
+          "instructions": null,
+          "peak_rss_bytes": 512937984,
+          "wall_ms": 3015
+        },
+        "head": {
+          "cpu_ms": 2058,
+          "instructions": null,
+          "peak_rss_bytes": 384741376,
+          "wall_ms": 1540
+        },
+        "package": "node-forge",
+        "plan": "base"
+      },
+      {
+        "base": {
+          "cpu_ms": 18230,
+          "instructions": null,
+          "peak_rss_bytes": 874106880,
+          "wall_ms": 7445
+        },
+        "head": {
+          "cpu_ms": 6446,
+          "instructions": null,
+          "peak_rss_bytes": 551247872,
+          "wall_ms": 4403
+        },
+        "package": "node-forge",
+        "plan": "typed"
+      }
+    ],
+    "runs": 1
+  },
+  "failures": [],
+  "head": {
+    "commit": "e04d06730ecff1a4dabe924d21c02e230dd7bbce",
+    "dirty": false
+  },
+  "plans": {
+    "base": {
+      "packages": {
+        "acorn": {
+          "base": {
+            "all": {
+              "f1": 0.9694623655913979,
+              "precision": 0.9518581081081081,
+              "recall": 0.9877300613496932
+            },
+            "exact": {
+              "f1": 0.27121212121212124,
+              "precision": 1.0,
+              "recall": 0.15687992988606486
+            },
+            "exact_conservative": {
+              "f1": 0.968048359240069,
+              "precision": 0.9540425531914893,
+              "recall": 0.9824715162138475
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 1127,
+                "claimed": 1184,
+                "found": 1127
+              },
+              "exact": {
+                "called": 179,
+                "claimed": 179,
+                "found": 179
+              },
+              "exact_conservative": {
+                "called": 1121,
+                "claimed": 1175,
+                "found": 1121
+              }
+            },
+            "head": {
+              "all": {
+                "called": 1128,
+                "claimed": 1185,
+                "found": 1128
+              },
+              "exact": {
+                "called": 179,
+                "claimed": 179,
+                "found": 179
+              },
+              "exact_conservative": {
+                "called": 1128,
+                "claimed": 1182,
+                "found": 1128
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9699054170249356,
+              "precision": 0.9518987341772152,
+              "recall": 0.9886064855390009
+            },
+            "exact": {
+              "f1": 0.27121212121212124,
+              "precision": 1.0,
+              "recall": 0.15687992988606486
+            },
+            "exact_conservative": {
+              "f1": 0.9711579853637538,
+              "precision": 0.9543147208121827,
+              "recall": 0.9886064855390009
+            }
+          },
+          "heuristic_edges": {
+            "base": 9,
+            "head": 3
+          },
+          "lost": [],
+          "observed_edges": 1141,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "async": {
+          "base": {
+            "all": {
+              "f1": 0.07557791352257756,
+              "precision": 0.03928771558433473,
+              "recall": 0.9905808477237049
+            },
+            "exact": {
+              "f1": 0.6756756756756758,
+              "precision": 1.0,
+              "recall": 0.5102040816326531
+            },
+            "exact_conservative": {
+              "f1": 0.5143160127253446,
+              "precision": 0.388310648518815,
+              "recall": 0.7613814756671899
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 631,
+                "claimed": 16061,
+                "found": 631
+              },
+              "exact": {
+                "called": 325,
+                "claimed": 325,
+                "found": 325
+              },
+              "exact_conservative": {
+                "called": 485,
+                "claimed": 1249,
+                "found": 485
+              }
+            },
+            "head": {
+              "all": {
+                "called": 633,
+                "claimed": 2944,
+                "found": 633
+              },
+              "exact": {
+                "called": 461,
+                "claimed": 461,
+                "found": 461
+              },
+              "exact_conservative": {
+                "called": 582,
+                "claimed": 722,
+                "found": 582
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.35353253281206365,
+              "precision": 0.21501358695652173,
+              "recall": 0.9937205651491365
+            },
+            "exact": {
+              "f1": 0.8397085610200364,
+              "precision": 1.0,
+              "recall": 0.7237048665620094
+            },
+            "exact_conservative": {
+              "f1": 0.8565121412803531,
+              "precision": 0.8060941828254847,
+              "recall": 0.9136577708006279
+            }
+          },
+          "heuristic_edges": {
+            "base": 46124,
+            "head": 7518
+          },
+          "lost": [],
+          "observed_edges": 637,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "axios": {
+          "base": {
+            "all": {
+              "f1": 0.9214340198321891,
+              "precision": 0.949685534591195,
+              "recall": 0.8948148148148148
+            },
+            "exact": {
+              "f1": 0.6168032786885246,
+              "precision": 1.0,
+              "recall": 0.44592592592592595
+            },
+            "exact_conservative": {
+              "f1": 0.8934169278996865,
+              "precision": 0.9484193011647255,
+              "recall": 0.8444444444444444
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 604,
+                "claimed": 636,
+                "found": 604
+              },
+              "exact": {
+                "called": 301,
+                "claimed": 301,
+                "found": 301
+              },
+              "exact_conservative": {
+                "called": 570,
+                "claimed": 601,
+                "found": 570
+              }
+            },
+            "head": {
+              "all": {
+                "called": 609,
+                "claimed": 644,
+                "found": 609
+              },
+              "exact": {
+                "called": 463,
+                "claimed": 463,
+                "found": 463
+              },
+              "exact_conservative": {
+                "called": 609,
+                "claimed": 644,
+                "found": 609
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9234268385140257,
+              "precision": 0.9456521739130435,
+              "recall": 0.9022222222222223
+            },
+            "exact": {
+              "f1": 0.8137082601054482,
+              "precision": 1.0,
+              "recall": 0.6859259259259259
+            },
+            "exact_conservative": {
+              "f1": 0.9234268385140257,
+              "precision": 0.9456521739130435,
+              "recall": 0.9022222222222223
+            }
+          },
+          "heuristic_edges": {
+            "base": 53,
+            "head": 6
+          },
+          "lost": [],
+          "observed_edges": 675,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "chalk": {
+          "base": {
+            "all": {
+              "f1": 0.8750000000000001,
+              "precision": 1.0,
+              "recall": 0.7777777777777778
+            },
+            "exact": {
+              "f1": 0.7478260869565216,
+              "precision": 1.0,
+              "recall": 0.5972222222222222
+            },
+            "exact_conservative": {
+              "f1": 0.8750000000000001,
+              "precision": 1.0,
+              "recall": 0.7777777777777778
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 56,
+                "claimed": 56,
+                "found": 56
+              },
+              "exact": {
+                "called": 43,
+                "claimed": 43,
+                "found": 43
+              },
+              "exact_conservative": {
+                "called": 56,
+                "claimed": 56,
+                "found": 56
+              }
+            },
+            "head": {
+              "all": {
+                "called": 59,
+                "claimed": 59,
+                "found": 59
+              },
+              "exact": {
+                "called": 43,
+                "claimed": 43,
+                "found": 43
+              },
+              "exact_conservative": {
+                "called": 59,
+                "claimed": 59,
+                "found": 59
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9007633587786259,
+              "precision": 1.0,
+              "recall": 0.8194444444444444
+            },
+            "exact": {
+              "f1": 0.7478260869565216,
+              "precision": 1.0,
+              "recall": 0.5972222222222222
+            },
+            "exact_conservative": {
+              "f1": 0.9007633587786259,
+              "precision": 1.0,
+              "recall": 0.8194444444444444
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 72,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "co": {
+          "base": {
+            "all": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            },
+            "exact": {
+              "f1": 0.7058823529411764,
+              "precision": 1.0,
+              "recall": 0.5454545454545454
+            },
+            "exact_conservative": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              },
+              "exact": {
+                "called": 12,
+                "claimed": 12,
+                "found": 12
+              },
+              "exact_conservative": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              }
+            },
+            "head": {
+              "all": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              },
+              "exact": {
+                "called": 12,
+                "claimed": 12,
+                "found": 12
+              },
+              "exact_conservative": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            },
+            "exact": {
+              "f1": 0.7058823529411764,
+              "precision": 1.0,
+              "recall": 0.5454545454545454
+            },
+            "exact_conservative": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 22,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "commander": {
+          "base": {
+            "all": {
+              "f1": 0.9646697388632872,
+              "precision": 0.9429429429429429,
+              "recall": 0.9874213836477987
+            },
+            "exact": {
+              "f1": 0.1931818181818182,
+              "precision": 1.0,
+              "recall": 0.1069182389937107
+            },
+            "exact_conservative": {
+              "f1": 0.9417322834645669,
+              "precision": 0.943217665615142,
+              "recall": 0.940251572327044
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 314,
+                "claimed": 333,
+                "found": 314
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 299,
+                "claimed": 317,
+                "found": 299
+              }
+            },
+            "head": {
+              "all": {
+                "called": 314,
+                "claimed": 329,
+                "found": 314
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 314,
+                "claimed": 329,
+                "found": 314
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9706336939721792,
+              "precision": 0.9544072948328267,
+              "recall": 0.9874213836477987
+            },
+            "exact": {
+              "f1": 0.1931818181818182,
+              "precision": 1.0,
+              "recall": 0.1069182389937107
+            },
+            "exact_conservative": {
+              "f1": 0.9706336939721792,
+              "precision": 0.9544072948328267,
+              "recall": 0.9874213836477987
+            }
+          },
+          "heuristic_edges": {
+            "base": 28,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 318,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "dayjs": {
+          "base": {
+            "all": {
+              "f1": 0.9532710280373832,
+              "precision": 1.0,
+              "recall": 0.9107142857142857
+            },
+            "exact": {
+              "f1": 0.4657534246575342,
+              "precision": 1.0,
+              "recall": 0.30357142857142855
+            },
+            "exact_conservative": {
+              "f1": 0.9532710280373832,
+              "precision": 1.0,
+              "recall": 0.9107142857142857
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 102,
+                "claimed": 102,
+                "found": 102
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 102,
+                "claimed": 102,
+                "found": 102
+              }
+            },
+            "head": {
+              "all": {
+                "called": 103,
+                "claimed": 103,
+                "found": 103
+              },
+              "exact": {
+                "called": 58,
+                "claimed": 58,
+                "found": 58
+              },
+              "exact_conservative": {
+                "called": 103,
+                "claimed": 103,
+                "found": 103
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9581395348837208,
+              "precision": 1.0,
+              "recall": 0.9196428571428571
+            },
+            "exact": {
+              "f1": 0.6823529411764707,
+              "precision": 1.0,
+              "recall": 0.5178571428571429
+            },
+            "exact_conservative": {
+              "f1": 0.9581395348837208,
+              "precision": 1.0,
+              "recall": 0.9196428571428571
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 112,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "express": {
+          "base": {
+            "all": {
+              "f1": 0.5932203389830509,
+              "precision": 1.0,
+              "recall": 0.42168674698795183
+            },
+            "exact": {
+              "f1": 0.3316582914572864,
+              "precision": 1.0,
+              "recall": 0.19879518072289157
+            },
+            "exact_conservative": {
+              "f1": 0.43396226415094347,
+              "precision": 1.0,
+              "recall": 0.27710843373493976
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 70,
+                "claimed": 70,
+                "found": 70
+              },
+              "exact": {
+                "called": 33,
+                "claimed": 33,
+                "found": 33
+              },
+              "exact_conservative": {
+                "called": 46,
+                "claimed": 46,
+                "found": 46
+              }
+            },
+            "head": {
+              "all": {
+                "called": 118,
+                "claimed": 118,
+                "found": 118
+              },
+              "exact": {
+                "called": 33,
+                "claimed": 33,
+                "found": 33
+              },
+              "exact_conservative": {
+                "called": 118,
+                "claimed": 118,
+                "found": 118
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.8309859154929577,
+              "precision": 1.0,
+              "recall": 0.7108433734939759
+            },
+            "exact": {
+              "f1": 0.3316582914572864,
+              "precision": 1.0,
+              "recall": 0.19879518072289157
+            },
+            "exact_conservative": {
+              "f1": 0.8309859154929577,
+              "precision": 1.0,
+              "recall": 0.7108433734939759
+            }
+          },
+          "heuristic_edges": {
+            "base": 25,
+            "head": 0
+          },
+          "lost": [
+            {
+              "edge": "call lib/application.js@12039..12055 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@12107..12130 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@12144..12161 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@3647..3662 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            }
+          ],
+          "observed_edges": 166,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "immer": {
+          "base": {
+            "all": {
+              "f1": 0.922242314647378,
+              "precision": 0.9883720930232558,
+              "recall": 0.864406779661017
+            },
+            "exact": {
+              "f1": 0.8675623800383878,
+              "precision": 1.0,
+              "recall": 0.7661016949152543
+            },
+            "exact_conservative": {
+              "f1": 0.922242314647378,
+              "precision": 0.9883720930232558,
+              "recall": 0.864406779661017
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 255,
+                "claimed": 258,
+                "found": 255
+              },
+              "exact": {
+                "called": 226,
+                "claimed": 226,
+                "found": 226
+              },
+              "exact_conservative": {
+                "called": 255,
+                "claimed": 258,
+                "found": 255
+              }
+            },
+            "head": {
+              "all": {
+                "called": 261,
+                "claimed": 264,
+                "found": 261
+              },
+              "exact": {
+                "called": 226,
+                "claimed": 226,
+                "found": 226
+              },
+              "exact_conservative": {
+                "called": 261,
+                "claimed": 264,
+                "found": 261
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9338103756708407,
+              "precision": 0.9886363636363636,
+              "recall": 0.8847457627118644
+            },
+            "exact": {
+              "f1": 0.8675623800383878,
+              "precision": 1.0,
+              "recall": 0.7661016949152543
+            },
+            "exact_conservative": {
+              "f1": 0.9338103756708407,
+              "precision": 0.9886363636363636,
+              "recall": 0.8847457627118644
+            }
+          },
+          "heuristic_edges": {
+            "base": 1,
+            "head": 1
+          },
+          "lost": [],
+          "observed_edges": 295,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "js-yaml": {
+          "base": {
+            "all": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            },
+            "exact": {
+              "f1": 0.87893864013267,
+              "precision": 1.0,
+              "recall": 0.7840236686390533
+            },
+            "exact_conservative": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              },
+              "exact": {
+                "called": 265,
+                "claimed": 265,
+                "found": 265
+              },
+              "exact_conservative": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              }
+            },
+            "head": {
+              "all": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              },
+              "exact": {
+                "called": 265,
+                "claimed": 265,
+                "found": 265
+              },
+              "exact_conservative": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            },
+            "exact": {
+              "f1": 0.87893864013267,
+              "precision": 1.0,
+              "recall": 0.7840236686390533
+            },
+            "exact_conservative": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 338,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "nanostores": {
+          "base": {
+            "all": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            },
+            "exact": {
+              "f1": 0.4740740740740741,
+              "precision": 1.0,
+              "recall": 0.3106796116504854
+            },
+            "exact_conservative": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              },
+              "exact": {
+                "called": 32,
+                "claimed": 32,
+                "found": 32
+              },
+              "exact_conservative": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              }
+            },
+            "head": {
+              "all": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              },
+              "exact": {
+                "called": 32,
+                "claimed": 32,
+                "found": 32
+              },
+              "exact_conservative": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            },
+            "exact": {
+              "f1": 0.4740740740740741,
+              "precision": 1.0,
+              "recall": 0.3106796116504854
+            },
+            "exact_conservative": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 103,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "node-forge": {
+          "base": {
+            "all": {
+              "f1": 0.9059722438796196,
+              "precision": 0.8851310176721511,
+              "recall": 0.927818588310444
+            },
+            "exact": {
+              "f1": 0.39764585465711366,
+              "precision": 1.0,
+              "recall": 0.24816352603002237
+            },
+            "exact_conservative": {
+              "f1": 0.8898934452696158,
+              "precision": 0.8997714658831211,
+              "recall": 0.880229958479719
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 2905,
+                "claimed": 3282,
+                "found": 2905
+              },
+              "exact": {
+                "called": 777,
+                "claimed": 777,
+                "found": 777
+              },
+              "exact_conservative": {
+                "called": 2756,
+                "claimed": 3063,
+                "found": 2756
+              }
+            },
+            "head": {
+              "all": {
+                "called": 2910,
+                "claimed": 3287,
+                "found": 2910
+              },
+              "exact": {
+                "called": 1316,
+                "claimed": 1316,
+                "found": 1316
+              },
+              "exact_conservative": {
+                "called": 2910,
+                "claimed": 3287,
+                "found": 2910
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9068245559364289,
+              "precision": 0.8853057499239428,
+              "recall": 0.929415522197381
+            },
+            "exact": {
+              "f1": 0.591859680683607,
+              "precision": 1.0,
+              "recall": 0.42031299904183966
+            },
+            "exact_conservative": {
+              "f1": 0.9068245559364289,
+              "precision": 0.8853057499239428,
+              "recall": 0.929415522197381
+            }
+          },
+          "heuristic_edges": {
+            "base": 299,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 3131,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "pako": {
+          "base": {
+            "all": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            },
+            "exact": {
+              "f1": 0.9552845528455285,
+              "precision": 1.0,
+              "recall": 0.914396887159533
+            },
+            "exact_conservative": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              },
+              "exact": {
+                "called": 235,
+                "claimed": 235,
+                "found": 235
+              },
+              "exact_conservative": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              }
+            },
+            "head": {
+              "all": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              },
+              "exact": {
+                "called": 243,
+                "claimed": 243,
+                "found": 243
+              },
+              "exact_conservative": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            },
+            "exact": {
+              "f1": 0.972,
+              "precision": 1.0,
+              "recall": 0.9455252918287937
+            },
+            "exact_conservative": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 257,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "underscore": {
+          "base": {
+            "all": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            },
+            "exact": {
+              "f1": 0.8596491228070176,
+              "precision": 1.0,
+              "recall": 0.7538461538461538
+            },
+            "exact_conservative": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              },
+              "exact": {
+                "called": 196,
+                "claimed": 196,
+                "found": 196
+              },
+              "exact_conservative": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              }
+            },
+            "head": {
+              "all": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              },
+              "exact": {
+                "called": 196,
+                "claimed": 196,
+                "found": 196
+              },
+              "exact_conservative": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            },
+            "exact": {
+              "f1": 0.8596491228070176,
+              "precision": 1.0,
+              "recall": 0.7538461538461538
+            },
+            "exact_conservative": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 260,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "zod": {
+          "base": {
+            "all": {
+              "f1": 0.5888998035363457,
+              "precision": 0.43379160636758324,
+              "recall": 0.9166666666666666
+            },
+            "exact": {
+              "f1": 0.6801210898082745,
+              "precision": 1.0,
+              "recall": 0.5152905198776758
+            },
+            "exact_conservative": {
+              "f1": 0.6985991866244917,
+              "precision": 0.8541436464088398,
+              "recall": 0.5909785932721713
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 1199,
+                "claimed": 2764,
+                "found": 1199
+              },
+              "exact": {
+                "called": 674,
+                "claimed": 674,
+                "found": 674
+              },
+              "exact_conservative": {
+                "called": 773,
+                "claimed": 905,
+                "found": 773
+              }
+            },
+            "head": {
+              "all": {
+                "called": 1199,
+                "claimed": 2790,
+                "found": 1199
+              },
+              "exact": {
+                "called": 906,
+                "claimed": 906,
+                "found": 906
+              },
+              "exact_conservative": {
+                "called": 1199,
+                "claimed": 2790,
+                "found": 1199
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.585163494387506,
+              "precision": 0.4297491039426523,
+              "recall": 0.9166666666666666
+            },
+            "exact": {
+              "f1": 0.8184281842818428,
+              "precision": 1.0,
+              "recall": 0.6926605504587156
+            },
+            "exact_conservative": {
+              "f1": 0.585163494387506,
+              "precision": 0.4297491039426523,
+              "recall": 0.9166666666666666
+            }
+          },
+          "heuristic_edges": {
+            "base": 3439,
+            "head": 7
+          },
+          "lost": [],
+          "observed_edges": 1308,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        }
+      },
+      "pooled": {
+        "held_out": {
+          "base": {
+            "all": {
+              "f1": 0.9160459770114943,
+              "precision": 0.9186646993729252,
+              "recall": 0.9134421419402164
+            },
+            "exact": {
+              "f1": 0.4877981142540211,
+              "precision": 1.0,
+              "recall": 0.3225747295066936
+            },
+            "exact_conservative": {
+              "f1": 0.9040760613762592,
+              "precision": 0.9288201160541586,
+              "recall": 0.8806161745827985
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 4981,
+                "claimed": 5422,
+                "found": 4981
+              },
+              "exact": {
+                "called": 1759,
+                "claimed": 1759,
+                "found": 1759
+              },
+              "exact_conservative": {
+                "called": 4802,
+                "claimed": 5170,
+                "found": 4802
+              }
+            },
+            "head": {
+              "all": {
+                "called": 5041,
+                "claimed": 5482,
+                "found": 5041
+              },
+              "exact": {
+                "called": 2306,
+                "claimed": 2306,
+                "found": 2306
+              },
+              "exact_conservative": {
+                "called": 5041,
+                "claimed": 5479,
+                "found": 5041
+              }
+            }
+          },
+          "head": {
+            "all": {
+              "f1": 0.9219935985368084,
+              "precision": 0.9195549069682598,
+              "recall": 0.9244452594901889
+            },
+            "exact": {
+              "f1": 0.5944064956824333,
+              "precision": 1.0,
+              "recall": 0.4228864845039428
+            },
+            "exact_conservative": {
+              "f1": 0.9222466154409075,
+              "precision": 0.9200584048183975,
+              "recall": 0.9244452594901889
+            }
+          },
+          "observed_edges": 5453
+        },
+        "tune": {
+          "base": {
+            "all": {
+              "f1": 0.26484286493517395,
+              "precision": 0.15432008214757226,
+              "recall": 0.9331756357185098
+            },
+            "exact": {
+              "f1": 0.6442172780116256,
+              "precision": 1.0,
+              "recall": 0.47516262566528683
+            },
+            "exact_conservative": {
+              "f1": 0.7129798903107861,
+              "precision": 0.6798069187449718,
+              "recall": 0.7495564754583087
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 3156,
+                "claimed": 20451,
+                "found": 3156
+              },
+              "exact": {
+                "called": 1607,
+                "claimed": 1607,
+                "found": 1607
+              },
+              "exact_conservative": {
+                "called": 2535,
+                "claimed": 3729,
+                "found": 2535
+              }
+            },
+            "head": {
+              "all": {
+                "called": 3167,
+                "claimed": 7368,
+                "found": 3167
+              },
+              "exact": {
+                "called": 2161,
+                "claimed": 2161,
+                "found": 2161
+              },
+              "exact_conservative": {
+                "called": 3116,
+                "claimed": 5146,
+                "found": 3116
+              }
+            }
+          },
+          "head": {
+            "all": {
+              "f1": 0.5892093023255814,
+              "precision": 0.42983170466883824,
+              "recall": 0.936428149024246
+            },
+            "exact": {
+              "f1": 0.7797221721089662,
+              "precision": 1.0,
+              "recall": 0.6389710230632761
+            },
+            "exact_conservative": {
+              "f1": 0.7307692307692308,
+              "precision": 0.605518849591916,
+              "recall": 0.9213483146067416
+            }
+          },
+          "observed_edges": 3382
+        }
+      }
+    },
+    "typed": {
+      "packages": {
+        "acorn": {
+          "base": {
+            "all": {
+              "f1": 0.9694623655913979,
+              "precision": 0.9518581081081081,
+              "recall": 0.9877300613496932
+            },
+            "exact": {
+              "f1": 0.27121212121212124,
+              "precision": 1.0,
+              "recall": 0.15687992988606486
+            },
+            "exact_conservative": {
+              "f1": 0.9707149009474592,
+              "precision": 0.9542760372565622,
+              "recall": 0.9877300613496932
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 1127,
+                "claimed": 1184,
+                "found": 1127
+              },
+              "exact": {
+                "called": 179,
+                "claimed": 179,
+                "found": 179
+              },
+              "exact_conservative": {
+                "called": 1127,
+                "claimed": 1181,
+                "found": 1127
+              }
+            },
+            "head": {
+              "all": {
+                "called": 1128,
+                "claimed": 1185,
+                "found": 1128
+              },
+              "exact": {
+                "called": 179,
+                "claimed": 179,
+                "found": 179
+              },
+              "exact_conservative": {
+                "called": 1128,
+                "claimed": 1182,
+                "found": 1128
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9699054170249356,
+              "precision": 0.9518987341772152,
+              "recall": 0.9886064855390009
+            },
+            "exact": {
+              "f1": 0.27121212121212124,
+              "precision": 1.0,
+              "recall": 0.15687992988606486
+            },
+            "exact_conservative": {
+              "f1": 0.9711579853637538,
+              "precision": 0.9543147208121827,
+              "recall": 0.9886064855390009
+            }
+          },
+          "heuristic_edges": {
+            "base": 12,
+            "head": 3
+          },
+          "lost": [],
+          "observed_edges": 1141,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "async": {
+          "base": {
+            "all": {
+              "f1": 0.07557791352257756,
+              "precision": 0.03928771558433473,
+              "recall": 0.9905808477237049
+            },
+            "exact": {
+              "f1": 0.6756756756756758,
+              "precision": 1.0,
+              "recall": 0.5102040816326531
+            },
+            "exact_conservative": {
+              "f1": 0.518244315177155,
+              "precision": 0.39074960127591707,
+              "recall": 0.7692307692307693
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 631,
+                "claimed": 16061,
+                "found": 631
+              },
+              "exact": {
+                "called": 325,
+                "claimed": 325,
+                "found": 325
+              },
+              "exact_conservative": {
+                "called": 490,
+                "claimed": 1254,
+                "found": 490
+              }
+            },
+            "head": {
+              "all": {
+                "called": 633,
+                "claimed": 2944,
+                "found": 633
+              },
+              "exact": {
+                "called": 461,
+                "claimed": 461,
+                "found": 461
+              },
+              "exact_conservative": {
+                "called": 582,
+                "claimed": 722,
+                "found": 582
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.35353253281206365,
+              "precision": 0.21501358695652173,
+              "recall": 0.9937205651491365
+            },
+            "exact": {
+              "f1": 0.8397085610200364,
+              "precision": 1.0,
+              "recall": 0.7237048665620094
+            },
+            "exact_conservative": {
+              "f1": 0.8565121412803531,
+              "precision": 0.8060941828254847,
+              "recall": 0.9136577708006279
+            }
+          },
+          "heuristic_edges": {
+            "base": 46124,
+            "head": 7518
+          },
+          "lost": [],
+          "observed_edges": 637,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "axios": {
+          "base": {
+            "all": {
+              "f1": 0.923076923076923,
+              "precision": 0.9498432601880877,
+              "recall": 0.8977777777777778
+            },
+            "exact": {
+              "f1": 0.6168032786885246,
+              "precision": 1.0,
+              "recall": 0.44592592592592595
+            },
+            "exact_conservative": {
+              "f1": 0.9213139801375095,
+              "precision": 0.9511041009463722,
+              "recall": 0.8933333333333333
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 606,
+                "claimed": 638,
+                "found": 606
+              },
+              "exact": {
+                "called": 301,
+                "claimed": 301,
+                "found": 301
+              },
+              "exact_conservative": {
+                "called": 603,
+                "claimed": 634,
+                "found": 603
+              }
+            },
+            "head": {
+              "all": {
+                "called": 610,
+                "claimed": 645,
+                "found": 610
+              },
+              "exact": {
+                "called": 463,
+                "claimed": 463,
+                "found": 463
+              },
+              "exact_conservative": {
+                "called": 610,
+                "claimed": 645,
+                "found": 610
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9242424242424242,
+              "precision": 0.9457364341085271,
+              "recall": 0.9037037037037037
+            },
+            "exact": {
+              "f1": 0.8137082601054482,
+              "precision": 1.0,
+              "recall": 0.6859259259259259
+            },
+            "exact_conservative": {
+              "f1": 0.9242424242424242,
+              "precision": 0.9457364341085271,
+              "recall": 0.9037037037037037
+            }
+          },
+          "heuristic_edges": {
+            "base": 184,
+            "head": 70
+          },
+          "lost": [],
+          "observed_edges": 675,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "chalk": {
+          "base": {
+            "all": {
+              "f1": 0.8750000000000001,
+              "precision": 1.0,
+              "recall": 0.7777777777777778
+            },
+            "exact": {
+              "f1": 0.7478260869565216,
+              "precision": 1.0,
+              "recall": 0.5972222222222222
+            },
+            "exact_conservative": {
+              "f1": 0.8750000000000001,
+              "precision": 1.0,
+              "recall": 0.7777777777777778
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 56,
+                "claimed": 56,
+                "found": 56
+              },
+              "exact": {
+                "called": 43,
+                "claimed": 43,
+                "found": 43
+              },
+              "exact_conservative": {
+                "called": 56,
+                "claimed": 56,
+                "found": 56
+              }
+            },
+            "head": {
+              "all": {
+                "called": 59,
+                "claimed": 59,
+                "found": 59
+              },
+              "exact": {
+                "called": 43,
+                "claimed": 43,
+                "found": 43
+              },
+              "exact_conservative": {
+                "called": 59,
+                "claimed": 59,
+                "found": 59
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9007633587786259,
+              "precision": 1.0,
+              "recall": 0.8194444444444444
+            },
+            "exact": {
+              "f1": 0.7478260869565216,
+              "precision": 1.0,
+              "recall": 0.5972222222222222
+            },
+            "exact_conservative": {
+              "f1": 0.9007633587786259,
+              "precision": 1.0,
+              "recall": 0.8194444444444444
+            }
+          },
+          "heuristic_edges": {
+            "base": 2,
+            "head": 1
+          },
+          "lost": [],
+          "observed_edges": 72,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "co": {
+          "base": {
+            "all": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            },
+            "exact": {
+              "f1": 0.7058823529411764,
+              "precision": 1.0,
+              "recall": 0.5454545454545454
+            },
+            "exact_conservative": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              },
+              "exact": {
+                "called": 12,
+                "claimed": 12,
+                "found": 12
+              },
+              "exact_conservative": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              }
+            },
+            "head": {
+              "all": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              },
+              "exact": {
+                "called": 12,
+                "claimed": 12,
+                "found": 12
+              },
+              "exact_conservative": {
+                "called": 22,
+                "claimed": 22,
+                "found": 22
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            },
+            "exact": {
+              "f1": 0.7058823529411764,
+              "precision": 1.0,
+              "recall": 0.5454545454545454
+            },
+            "exact_conservative": {
+              "f1": 1.0,
+              "precision": 1.0,
+              "recall": 1.0
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 22,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "commander": {
+          "base": {
+            "all": {
+              "f1": 0.9646697388632872,
+              "precision": 0.9429429429429429,
+              "recall": 0.9874213836477987
+            },
+            "exact": {
+              "f1": 0.1931818181818182,
+              "precision": 1.0,
+              "recall": 0.1069182389937107
+            },
+            "exact_conservative": {
+              "f1": 0.9645608628659477,
+              "precision": 0.945619335347432,
+              "recall": 0.9842767295597484
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 314,
+                "claimed": 333,
+                "found": 314
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 313,
+                "claimed": 331,
+                "found": 313
+              }
+            },
+            "head": {
+              "all": {
+                "called": 314,
+                "claimed": 329,
+                "found": 314
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 314,
+                "claimed": 329,
+                "found": 314
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9706336939721792,
+              "precision": 0.9544072948328267,
+              "recall": 0.9874213836477987
+            },
+            "exact": {
+              "f1": 0.1931818181818182,
+              "precision": 1.0,
+              "recall": 0.1069182389937107
+            },
+            "exact_conservative": {
+              "f1": 0.9706336939721792,
+              "precision": 0.9544072948328267,
+              "recall": 0.9874213836477987
+            }
+          },
+          "heuristic_edges": {
+            "base": 28,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 318,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "dayjs": {
+          "base": {
+            "all": {
+              "f1": 0.9532710280373832,
+              "precision": 1.0,
+              "recall": 0.9107142857142857
+            },
+            "exact": {
+              "f1": 0.4657534246575342,
+              "precision": 1.0,
+              "recall": 0.30357142857142855
+            },
+            "exact_conservative": {
+              "f1": 0.9532710280373832,
+              "precision": 1.0,
+              "recall": 0.9107142857142857
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 102,
+                "claimed": 102,
+                "found": 102
+              },
+              "exact": {
+                "called": 34,
+                "claimed": 34,
+                "found": 34
+              },
+              "exact_conservative": {
+                "called": 102,
+                "claimed": 102,
+                "found": 102
+              }
+            },
+            "head": {
+              "all": {
+                "called": 103,
+                "claimed": 103,
+                "found": 103
+              },
+              "exact": {
+                "called": 58,
+                "claimed": 58,
+                "found": 58
+              },
+              "exact_conservative": {
+                "called": 103,
+                "claimed": 103,
+                "found": 103
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.9581395348837208,
+              "precision": 1.0,
+              "recall": 0.9196428571428571
+            },
+            "exact": {
+              "f1": 0.6823529411764707,
+              "precision": 1.0,
+              "recall": 0.5178571428571429
+            },
+            "exact_conservative": {
+              "f1": 0.9581395348837208,
+              "precision": 1.0,
+              "recall": 0.9196428571428571
+            }
+          },
+          "heuristic_edges": {
+            "base": 8,
+            "head": 4
+          },
+          "lost": [],
+          "observed_edges": 112,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "express": {
+          "base": {
+            "all": {
+              "f1": 0.6166666666666667,
+              "precision": 1.0,
+              "recall": 0.4457831325301205
+            },
+            "exact": {
+              "f1": 0.3316582914572864,
+              "precision": 1.0,
+              "recall": 0.19879518072289157
+            },
+            "exact_conservative": {
+              "f1": 0.5244444444444444,
+              "precision": 1.0,
+              "recall": 0.35542168674698793
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 74,
+                "claimed": 74,
+                "found": 74
+              },
+              "exact": {
+                "called": 33,
+                "claimed": 33,
+                "found": 33
+              },
+              "exact_conservative": {
+                "called": 59,
+                "claimed": 59,
+                "found": 59
+              }
+            },
+            "head": {
+              "all": {
+                "called": 118,
+                "claimed": 118,
+                "found": 118
+              },
+              "exact": {
+                "called": 33,
+                "claimed": 33,
+                "found": 33
+              },
+              "exact_conservative": {
+                "called": 118,
+                "claimed": 118,
+                "found": 118
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.8309859154929577,
+              "precision": 1.0,
+              "recall": 0.7108433734939759
+            },
+            "exact": {
+              "f1": 0.3316582914572864,
+              "precision": 1.0,
+              "recall": 0.19879518072289157
+            },
+            "exact_conservative": {
+              "f1": 0.8309859154929577,
+              "precision": 1.0,
+              "recall": 0.7108433734939759
+            }
+          },
+          "heuristic_edges": {
+            "base": 25,
+            "head": 0
+          },
+          "lost": [
+            {
+              "edge": "call lib/application.js@12039..12055 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@12107..12130 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@12144..12161 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            },
+            {
+              "edge": "call lib/application.js@3647..3662 -> lib/application.js@10359..10605",
+              "views": [
+                "all"
+              ]
+            }
+          ],
+          "observed_edges": 166,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "immer": {
+          "base": {
+            "all": {
+              "f1": 0.9290780141843972,
+              "precision": 0.9739776951672863,
+              "recall": 0.888135593220339
+            },
+            "exact": {
+              "f1": 0.8675623800383878,
+              "precision": 1.0,
+              "recall": 0.7661016949152543
+            },
+            "exact_conservative": {
+              "f1": 0.9290780141843972,
+              "precision": 0.9739776951672863,
+              "recall": 0.888135593220339
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 262,
+                "claimed": 269,
+                "found": 262
+              },
+              "exact": {
+                "called": 226,
+                "claimed": 226,
+                "found": 226
+              },
+              "exact_conservative": {
+                "called": 262,
+                "claimed": 269,
+                "found": 262
+              }
+            },
+            "head": {
+              "all": {
+                "called": 262,
+                "claimed": 269,
+                "found": 262
+              },
+              "exact": {
+                "called": 226,
+                "claimed": 226,
+                "found": 226
+              },
+              "exact_conservative": {
+                "called": 262,
+                "claimed": 269,
+                "found": 262
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9290780141843972,
+              "precision": 0.9739776951672863,
+              "recall": 0.888135593220339
+            },
+            "exact": {
+              "f1": 0.8675623800383878,
+              "precision": 1.0,
+              "recall": 0.7661016949152543
+            },
+            "exact_conservative": {
+              "f1": 0.9290780141843972,
+              "precision": 0.9739776951672863,
+              "recall": 0.888135593220339
+            }
+          },
+          "heuristic_edges": {
+            "base": 2,
+            "head": 1
+          },
+          "lost": [],
+          "observed_edges": 295,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "js-yaml": {
+          "base": {
+            "all": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            },
+            "exact": {
+              "f1": 0.87893864013267,
+              "precision": 1.0,
+              "recall": 0.7840236686390533
+            },
+            "exact_conservative": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              },
+              "exact": {
+                "called": 265,
+                "claimed": 265,
+                "found": 265
+              },
+              "exact_conservative": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              }
+            },
+            "head": {
+              "all": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              },
+              "exact": {
+                "called": 265,
+                "claimed": 265,
+                "found": 265
+              },
+              "exact_conservative": {
+                "called": 276,
+                "claimed": 276,
+                "found": 276
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            },
+            "exact": {
+              "f1": 0.87893864013267,
+              "precision": 1.0,
+              "recall": 0.7840236686390533
+            },
+            "exact_conservative": {
+              "f1": 0.8990228013029316,
+              "precision": 1.0,
+              "recall": 0.8165680473372781
+            }
+          },
+          "heuristic_edges": {
+            "base": 4,
+            "head": 2
+          },
+          "lost": [],
+          "observed_edges": 338,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "nanostores": {
+          "base": {
+            "all": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            },
+            "exact": {
+              "f1": 0.4740740740740741,
+              "precision": 1.0,
+              "recall": 0.3106796116504854
+            },
+            "exact_conservative": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              },
+              "exact": {
+                "called": 32,
+                "claimed": 32,
+                "found": 32
+              },
+              "exact_conservative": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              }
+            },
+            "head": {
+              "all": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              },
+              "exact": {
+                "called": 32,
+                "claimed": 32,
+                "found": 32
+              },
+              "exact_conservative": {
+                "called": 71,
+                "claimed": 75,
+                "found": 71
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            },
+            "exact": {
+              "f1": 0.4740740740740741,
+              "precision": 1.0,
+              "recall": 0.3106796116504854
+            },
+            "exact_conservative": {
+              "f1": 0.7977528089887641,
+              "precision": 0.9466666666666667,
+              "recall": 0.6893203883495146
+            }
+          },
+          "heuristic_edges": {
+            "base": 0,
+            "head": 0
+          },
+          "lost": [],
+          "observed_edges": 103,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "node-forge": {
+          "base": {
+            "all": {
+              "f1": 0.9059722438796196,
+              "precision": 0.8851310176721511,
+              "recall": 0.927818588310444
+            },
+            "exact": {
+              "f1": 0.39764585465711366,
+              "precision": 1.0,
+              "recall": 0.24816352603002237
+            },
+            "exact_conservative": {
+              "f1": 0.8925752939281688,
+              "precision": 0.9002599090318388,
+              "recall": 0.8850207601405302
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 2905,
+                "claimed": 3282,
+                "found": 2905
+              },
+              "exact": {
+                "called": 777,
+                "claimed": 777,
+                "found": 777
+              },
+              "exact_conservative": {
+                "called": 2771,
+                "claimed": 3078,
+                "found": 2771
+              }
+            },
+            "head": {
+              "all": {
+                "called": 2910,
+                "claimed": 3287,
+                "found": 2910
+              },
+              "exact": {
+                "called": 1316,
+                "claimed": 1316,
+                "found": 1316
+              },
+              "exact_conservative": {
+                "called": 2910,
+                "claimed": 3287,
+                "found": 2910
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.9068245559364289,
+              "precision": 0.8853057499239428,
+              "recall": 0.929415522197381
+            },
+            "exact": {
+              "f1": 0.591859680683607,
+              "precision": 1.0,
+              "recall": 0.42031299904183966
+            },
+            "exact_conservative": {
+              "f1": 0.9068245559364289,
+              "precision": 0.8853057499239428,
+              "recall": 0.929415522197381
+            }
+          },
+          "heuristic_edges": {
+            "base": 317,
+            "head": 9
+          },
+          "lost": [],
+          "observed_edges": 3131,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "pako": {
+          "base": {
+            "all": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            },
+            "exact": {
+              "f1": 0.9552845528455285,
+              "precision": 1.0,
+              "recall": 0.914396887159533
+            },
+            "exact_conservative": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              },
+              "exact": {
+                "called": 235,
+                "claimed": 235,
+                "found": 235
+              },
+              "exact_conservative": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              }
+            },
+            "head": {
+              "all": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              },
+              "exact": {
+                "called": 243,
+                "claimed": 243,
+                "found": 243
+              },
+              "exact_conservative": {
+                "called": 255,
+                "claimed": 255,
+                "found": 255
+              }
+            }
+          },
+          "group": "held_out",
+          "head": {
+            "all": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            },
+            "exact": {
+              "f1": 0.972,
+              "precision": 1.0,
+              "recall": 0.9455252918287937
+            },
+            "exact_conservative": {
+              "f1": 0.99609375,
+              "precision": 1.0,
+              "recall": 0.9922178988326849
+            }
+          },
+          "heuristic_edges": {
+            "base": 22,
+            "head": 11
+          },
+          "lost": [],
+          "observed_edges": 257,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "underscore": {
+          "base": {
+            "all": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            },
+            "exact": {
+              "f1": 0.8596491228070176,
+              "precision": 1.0,
+              "recall": 0.7538461538461538
+            },
+            "exact_conservative": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              },
+              "exact": {
+                "called": 196,
+                "claimed": 196,
+                "found": 196
+              },
+              "exact_conservative": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              }
+            },
+            "head": {
+              "all": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              },
+              "exact": {
+                "called": 196,
+                "claimed": 196,
+                "found": 196
+              },
+              "exact_conservative": {
+                "called": 250,
+                "claimed": 499,
+                "found": 250
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            },
+            "exact": {
+              "f1": 0.8596491228070176,
+              "precision": 1.0,
+              "recall": 0.7538461538461538
+            },
+            "exact_conservative": {
+              "f1": 0.6587615283267457,
+              "precision": 0.501002004008016,
+              "recall": 0.9615384615384616
+            }
+          },
+          "heuristic_edges": {
+            "base": 8,
+            "head": 4
+          },
+          "lost": [],
+          "observed_edges": 260,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        },
+        "zod": {
+          "base": {
+            "all": {
+              "f1": 0.5913214023044864,
+              "precision": 0.4352219415373511,
+              "recall": 0.9220183486238532
+            },
+            "exact": {
+              "f1": 0.6801210898082745,
+              "precision": 1.0,
+              "recall": 0.5152905198776758
+            },
+            "exact_conservative": {
+              "f1": 0.7027027027027026,
+              "precision": 0.8552631578947368,
+              "recall": 0.5963302752293578
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 1206,
+                "claimed": 2771,
+                "found": 1206
+              },
+              "exact": {
+                "called": 674,
+                "claimed": 674,
+                "found": 674
+              },
+              "exact_conservative": {
+                "called": 780,
+                "claimed": 912,
+                "found": 780
+              }
+            },
+            "head": {
+              "all": {
+                "called": 1206,
+                "claimed": 2797,
+                "found": 1206
+              },
+              "exact": {
+                "called": 906,
+                "claimed": 906,
+                "found": 906
+              },
+              "exact_conservative": {
+                "called": 1206,
+                "claimed": 2797,
+                "found": 1206
+              }
+            }
+          },
+          "group": "tune",
+          "head": {
+            "all": {
+              "f1": 0.5875761266747869,
+              "precision": 0.43117626027887024,
+              "recall": 0.9220183486238532
+            },
+            "exact": {
+              "f1": 0.8184281842818428,
+              "precision": 1.0,
+              "recall": 0.6926605504587156
+            },
+            "exact_conservative": {
+              "f1": 0.5875761266747869,
+              "precision": 0.43117626027887024,
+              "recall": 0.9220183486238532
+            }
+          },
+          "heuristic_edges": {
+            "base": 4012,
+            "head": 160
+          },
+          "lost": [],
+          "observed_edges": 1308,
+          "wrong_exact": {
+            "base": 0,
+            "examples": [],
+            "head": 0
+          }
+        }
+      },
+      "pooled": {
+        "held_out": {
+          "base": {
+            "all": {
+              "f1": 0.9168044077134986,
+              "precision": 0.9181533934154865,
+              "recall": 0.9154593801577113
+            },
+            "exact": {
+              "f1": 0.4877981142540211,
+              "precision": 1.0,
+              "recall": 0.3225747295066936
+            },
+            "exact_conservative": {
+              "f1": 0.9079490063742033,
+              "precision": 0.9286673058485139,
+              "recall": 0.8881349715752797
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 4992,
+                "claimed": 5437,
+                "found": 4992
+              },
+              "exact": {
+                "called": 1759,
+                "claimed": 1759,
+                "found": 1759
+              },
+              "exact_conservative": {
+                "called": 4843,
+                "claimed": 5215,
+                "found": 4843
+              }
+            },
+            "head": {
+              "all": {
+                "called": 5042,
+                "claimed": 5487,
+                "found": 5042
+              },
+              "exact": {
+                "called": 2306,
+                "claimed": 2306,
+                "found": 2306
+              },
+              "exact_conservative": {
+                "called": 5042,
+                "claimed": 5484,
+                "found": 5042
+              }
+            }
+          },
+          "head": {
+            "all": {
+              "f1": 0.9217550274223034,
+              "precision": 0.9188992163295061,
+              "recall": 0.9246286447826885
+            },
+            "exact": {
+              "f1": 0.5944064956824333,
+              "precision": 1.0,
+              "recall": 0.4228864845039428
+            },
+            "exact_conservative": {
+              "f1": 0.9220078632166043,
+              "precision": 0.9194018964259665,
+              "recall": 0.9246286447826885
+            }
+          },
+          "observed_edges": 5453
+        },
+        "tune": {
+          "base": {
+            "all": {
+              "f1": 0.2654978609177083,
+              "precision": 0.15469208211143695,
+              "recall": 0.9358367829686576
+            },
+            "exact": {
+              "f1": 0.6442172780116256,
+              "precision": 1.0,
+              "recall": 0.47516262566528683
+            },
+            "exact_conservative": {
+              "f1": 0.7235704323570432,
+              "precision": 0.6847940865892291,
+              "recall": 0.7670017740981667
+            }
+          },
+          "counts": {
+            "base": {
+              "all": {
+                "called": 3165,
+                "claimed": 20460,
+                "found": 3165
+              },
+              "exact": {
+                "called": 1607,
+                "claimed": 1607,
+                "found": 1607
+              },
+              "exact_conservative": {
+                "called": 2594,
+                "claimed": 3788,
+                "found": 2594
+              }
+            },
+            "head": {
+              "all": {
+                "called": 3175,
+                "claimed": 7376,
+                "found": 3175
+              },
+              "exact": {
+                "called": 2161,
+                "claimed": 2161,
+                "found": 2161
+              },
+              "exact_conservative": {
+                "called": 3124,
+                "claimed": 5154,
+                "found": 3124
+              }
+            }
+          },
+          "head": {
+            "all": {
+              "f1": 0.5902584123443019,
+              "precision": 0.43045010845986986,
+              "recall": 0.9387936132465996
+            },
+            "exact": {
+              "f1": 0.7797221721089662,
+              "precision": 1.0,
+              "recall": 0.6389710230632761
+            },
+            "exact_conservative": {
+              "f1": 0.7319587628865979,
+              "precision": 0.6061311602638727,
+              "recall": 0.9237137788290952
+            }
+          },
+          "observed_edges": 3382
+        }
+      }
+    }
+  },
+  "schema": "polint-js-analysis-bench-compare-1",
+  "typescript": "5.9.3"
+}
