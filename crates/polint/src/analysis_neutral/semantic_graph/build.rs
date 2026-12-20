@@ -220,6 +220,11 @@ impl SemanticGraphBuilder {
         self.nodes[id.0 as usize].stable_key
     }
 
+    /// Stable keys of every pre-sort node, indexed by pre-sort [`SemanticNodeId`].
+    pub(crate) fn node_keys(&self) -> Vec<StableKeyId> {
+        self.nodes.iter().map(|node| node.stable_key).collect()
+    }
+
     /// Look up a pre-sort node by its composed stable-key text.
     fn node_for_key(&self, interner: &StableKeyInterner, key: &str) -> Option<SemanticNodeId> {
         self.node_by_key.get(&interner.intern(key)).copied()
@@ -518,7 +523,7 @@ impl SemanticGraphBuilder {
     }
 }
 
-fn write_constraint_key(
+pub(crate) fn write_constraint_key(
     text: &mut String,
     kind: &ConstraintKind,
     identity: &str,
@@ -567,6 +572,14 @@ pub fn package_node_key(db: &impl AnalysisHost, package: &PackageFact) -> String
 
 pub fn node_key_from_identity(node_kind: &str, identity: &str) -> String {
     node_identity_key(FactFamily::Scope, node_kind, identity)
+}
+
+pub(crate) fn write_node_key_from_identity(out: &mut String, node_kind: &str, identity: &str) {
+    write_stable_key_text(
+        out,
+        FactFamily::Scope,
+        &mut [("node_kind", node_kind), ("identity", identity)],
+    );
 }
 
 pub fn place_node_key(place_stable_key: &str) -> String {

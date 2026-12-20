@@ -531,7 +531,7 @@ pub(crate) fn derive_requested_module_graph(
     loaded: &LoadedConfig,
     plan: &AnalysisPlan,
 ) -> ModuleGraphDerivation {
-    derive_requested_module_graph_uncached(db, loaded, plan)
+    derive_requested_module_graph_uncached(db, loaded, plan, &ts::TsResolverConfig::Conservative)
 }
 
 pub(crate) fn derive_import_to_package_edges(db: &AnalysisDb) -> Vec<ImportToPackageFact> {
@@ -1090,6 +1090,7 @@ fn import_to_package_status_label(status: ImportToPackageStatus) -> &'static str
     }
 }
 
+#[cfg(test)]
 pub(crate) fn derive_requested_module_graph_with_cache_stats(
     db: &mut AnalysisDb,
     loaded: &LoadedConfig,
@@ -1099,8 +1100,44 @@ pub(crate) fn derive_requested_module_graph_with_cache_stats(
     manifest: &ProviderManifest,
     upstream_syntax_output_digests: Vec<Digest>,
 ) -> ModuleGraphDerivation {
+    derive_requested_module_graph_with_resolver_config(
+        db,
+        loaded,
+        plan,
+        cache,
+        input_snapshot,
+        manifest,
+        upstream_syntax_output_digests,
+        &ts::TsResolverConfig::Conservative,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Module-graph derivation coordinates cache, snapshot, and resolver configuration."
+)]
+pub(crate) fn derive_requested_module_graph_with_resolver_config(
+    db: &mut AnalysisDb,
+    loaded: &LoadedConfig,
+    plan: &AnalysisPlan,
+    cache: &Cache,
+    input_snapshot: &InputSnapshot,
+    manifest: &ProviderManifest,
+    upstream_syntax_output_digests: Vec<Digest>,
+    ts_resolver_config: &ts::TsResolverConfig,
+) -> ModuleGraphDerivation {
     if !plan.requests_any_capability(MODULE_GRAPH_TRIGGER_CAPABILITIES) {
         return ModuleGraphDerivation::default();
+    }
+
+    if *ts_resolver_config != ts::TsResolverConfig::Conservative {
+        let mut cache_stats = CacheStats::default();
+        cache_stats.record_disabled_bypass();
+        cache_stats.record_recompute();
+        let mut derivation =
+            derive_requested_module_graph_uncached(db, loaded, plan, ts_resolver_config);
+        derivation.cache_stats = cache_stats;
+        return derivation;
     }
 
     let config_digest = input_snapshot.config.digest.clone();
@@ -1148,7 +1185,8 @@ pub(crate) fn derive_requested_module_graph_with_cache_stats(
         LayerCacheReadStatus::BypassedDisabled => {
             cache_stats.record_disabled_bypass();
             cache_stats.record_recompute();
-            let mut derivation = derive_requested_module_graph_uncached(db, loaded, plan);
+            let mut derivation =
+                derive_requested_module_graph_uncached(db, loaded, plan, ts_resolver_config);
             derivation.cache_stats = cache_stats;
             derivation
         }
@@ -1159,7 +1197,8 @@ pub(crate) fn derive_requested_module_graph_with_cache_stats(
                 cache_stats.record_invalid_evicted_read();
             }
             cache_stats.record_recompute();
-            let mut derivation = derive_requested_module_graph_uncached(db, loaded, plan);
+            let mut derivation =
+                derive_requested_module_graph_uncached(db, loaded, plan, ts_resolver_config);
             let payload = module_graph_layer_payload(db, &derivation);
             let dependencies = module_graph_layer_dependency_edges(
                 loaded.root.as_path(),
@@ -1189,6 +1228,7 @@ fn derive_requested_module_graph_uncached(
     db: &mut AnalysisDb,
     loaded: &LoadedConfig,
     plan: &AnalysisPlan,
+    ts_resolver_config: &ts::TsResolverConfig,
 ) -> ModuleGraphDerivation {
     if !plan.requests_any_capability(MODULE_GRAPH_TRIGGER_CAPABILITIES) {
         return ModuleGraphDerivation::default();
@@ -1262,7 +1302,14 @@ fn derive_requested_module_graph_uncached(
     let ts_resolver_context = imports
         .iter()
         .any(|import| import.language.is_ts_family())
-        .then(|| ts::TsResolverContext::new(loaded.root.as_path(), db, root_module));
+        .then(|| {
+            ts::TsResolverContext::with_config(
+                loaded.root.as_path(),
+                db,
+                root_module,
+                ts_resolver_config,
+            )
+        });
 
     let mut resolved_imports = Vec::with_capacity(imports.len());
     let mut saw_setup_missing = false;

@@ -44,6 +44,15 @@ pub(crate) struct KernelHostSession {
     /// A Go semantic sidecar the schedule started before `polint.go.semantic`
     /// was reached, handed to that provider and to nobody else.
     pub(crate) go_semantic_prefetch: Option<crate::go::semantic::prefetch::GoSemanticPrefetch>,
+    /// Opt-in flag set only by internal package-graph builds so the semantic
+    /// graph provider retains pre-projection TS value flows for export.
+    pub(crate) capture_ts_package_flows: bool,
+    /// Captured pre-projection TS value flows from `polint.semantic_graph`
+    /// when `capture_ts_package_flows` is set.
+    pub(crate) ts_package_capture:
+        Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
+    /// TS/JS module-resolution policy for this run (defaults to conservative).
+    pub(crate) ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
 }
 
 impl KernelHostSession {
@@ -99,6 +108,9 @@ impl From<ProviderHostSession> for KernelHostSession {
             capability_support: session.capability_support,
             scc_closure: session.scc_closure,
             go_semantic_prefetch: session.go_semantic_prefetch,
+            capture_ts_package_flows: false,
+            ts_package_capture: None,
+            ts_resolver_config: crate::ts::module_graph::TsResolverConfig::Conservative,
         }
     }
 }

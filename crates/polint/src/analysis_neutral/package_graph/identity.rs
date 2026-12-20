@@ -42,6 +42,47 @@ pub(crate) struct EntryConfig {
     pub(crate) module_format: String,
 }
 
+fn read_manifest_json(root: &Path) -> serde_json::Value {
+    crate::repo_fs::read_file_with_limit(
+        &root.join("package.json"),
+        crate::repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
+    )
+    .ok()
+    .and_then(|bytes| {
+        crate::bounded_json::from_slice::<serde_json::Value>(
+            &bytes,
+            crate::repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
+        )
+        .ok()
+    })
+    .unwrap_or(serde_json::Value::Null)
+}
+
+impl EntryConfig {
+    /// Reads the package's `main` and `module_format` from its bounded
+    /// `package.json` and records the active export `conditions` in order.
+    pub(crate) fn read<S: AsRef<str>>(root: &Path, conditions: &[S]) -> Self {
+        let manifest = read_manifest_json(root);
+        Self::from_manifest(&manifest, conditions)
+    }
+
+    fn from_manifest<S: AsRef<str>>(manifest: &serde_json::Value, conditions: &[S]) -> Self {
+        let text = |field: &str| manifest.get(field).and_then(|value| value.as_str());
+        Self {
+            main: text("main").map(str::to_string),
+            conditions: conditions
+                .iter()
+                .map(|name| name.as_ref().to_string())
+                .collect(),
+            module_format: match text("type") {
+                Some("module") => "module",
+                _ => "commonjs",
+            }
+            .to_string(),
+        }
+    }
+}
+
 impl PackageIdentity {
     /// The identity of the package rooted at `root`. `files` holds the path
     /// relative to `root` and the content hash of every analysed file.
@@ -52,19 +93,31 @@ impl PackageIdentity {
         conditions: &[&str],
         models: &str,
     ) -> Self {
-        let manifest = crate::repo_fs::read_file_with_limit(
-            &root.join("package.json"),
-            crate::repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-        )
-        .ok()
-        .and_then(|bytes| {
-            crate::bounded_json::from_slice::<serde_json::Value>(
-                &bytes,
-                crate::repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+        let manifest = read_manifest_json(root);
+        let entry = EntryConfig::from_manifest(&manifest, conditions);
+        Self::from_manifest_and_entry(&manifest, files, integrity, entry, models)
+    }
+
+    /// Like [`Self::read`], using a pre-constructed [`EntryConfig`] chosen
+    /// before traversal so identity matches the active entry configuration.
+    pub(crate) fn read_with_entry<'a>(
+        root: &Path,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        integrity: Option<&str>,
+        entry: EntryConfig,
+        models: &str,
+    ) -> Self {
+        let manifest = read_manifest_json(root);
+        Self::from_manifest_and_entry(&manifest, files, integrity, entry, models)
+    }
+
+    fn from_manifest_and_entry<'a>(
+        manifest: &serde_json::Value,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        integrity: Option<&str>,
+        entry: EntryConfig,
+        models: &str,
+    ) -> Self {
         let text = |field: &str| manifest.get(field).and_then(|value| value.as_str());
         let content = match integrity {
             Some(integrity) => format!("integrity:{integrity}"),
@@ -85,15 +138,7 @@ impl PackageIdentity {
             name: text("name").map(str::to_string),
             version: text("version").map(str::to_string),
             content,
-            entry: EntryConfig {
-                main: text("main").map(str::to_string),
-                conditions: conditions.iter().map(|name| name.to_string()).collect(),
-                module_format: match text("type") {
-                    Some("module") => "module",
-                    _ => "commonjs",
-                }
-                .to_string(),
-            },
+            entry,
             engine: env!("CARGO_PKG_VERSION").to_string(),
             schema: PACKAGE_GRAPH_SCHEMA,
             models: models.to_string(),

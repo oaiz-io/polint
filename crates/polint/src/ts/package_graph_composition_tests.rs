@@ -11,15 +11,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
-use crate::analysis_neutral::package_graph::{PackageGraph, install_of};
-use crate::analysis_neutral::points_to::facts::PointsToBudgetStatus;
+use crate::analysis_api::ImportSyntax;
+use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, PackageKernelOutput};
+use crate::analysis_neutral::package_graph::{EntryConfig, install_of};
+use crate::analysis_neutral::points_to::facts::{PointsToBudgetStatus, PointsToStatus};
+use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim, Inflow};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::analysis_neutral::solver::budget::SolverBudget;
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
-use crate::ts::points_to::package_graph::{StitchError, Stitched, Tree, export, stitch};
+use crate::ts::module_graph::selection::{
+    SelectionOpenReason, SelectionOutput, SelectionRoot, select_from_entries,
+};
+use crate::ts::module_graph::{TsLoaderProfile, TsResolverConfig};
+use crate::ts::points_to::package_graph::{
+    OpenImport, StitchError, StitchTimings, Stitched, Tree, TsPackageGraph, export,
+    export_with_entry, stitch, stitch_with_timings,
+};
 use crate::ts::points_to::{SiteAnswer, TsPointsToInputs, site_answers, solve_ts_points_to};
 
 const REFINED: &[&str] = &[
@@ -32,11 +41,281 @@ const REFINED: &[&str] = &[
     "references",
 ];
 
-/// The answer at one call site, with every node named portably.
+/// The typed answer at one call site, with every node named portably.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PortableAnswer {
-    claim: String,
-    targets: Vec<String>,
+    status: PointsToStatus,
+    claim: EdgeClaim,
+    targets: BTreeSet<String>,
+}
+
+impl PortableAnswer {
+    fn new(status: PointsToStatus, claim: EdgeClaim, targets: BTreeSet<String>) -> Self {
+        Self {
+            status,
+            claim: normalize_claim(claim),
+            targets,
+        }
+    }
+
+    fn legacy_claim_text(&self) -> String {
+        format!("{:?} {:?}", self.status, self.claim)
+    }
+
+    fn exact_targets(&self) -> BTreeSet<&str> {
+        if self.status == PointsToStatus::Present
+            && matches!(
+                self.claim,
+                EdgeClaim::Exact(_) | EdgeClaim::Complete | EdgeClaim::ExactOpen(..)
+            )
+        {
+            self.targets.iter().map(String::as_str).collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    fn conservative_targets(&self) -> BTreeSet<&str> {
+        if self.status != PointsToStatus::Present
+            || matches!(self.claim, EdgeClaim::Open(_) | EdgeClaim::Unassigned)
+        {
+            self.targets.iter().map(String::as_str).collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.status != PointsToStatus::Present
+            || matches!(
+                self.claim,
+                EdgeClaim::Open(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Unassigned
+            )
+    }
+
+    fn inflow(&self) -> Option<Inflow> {
+        match self.claim {
+            EdgeClaim::Open(inflow) | EdgeClaim::ExactOpen(_, inflow) => Some(inflow),
+            EdgeClaim::Exact(_) | EdgeClaim::Complete | EdgeClaim::Unassigned => None,
+        }
+    }
+
+    fn assumptions(&self) -> Vec<Assumption> {
+        match &self.claim {
+            EdgeClaim::Exact(assumptions) | EdgeClaim::ExactOpen(assumptions, _) => {
+                let mut sorted = assumptions.clone();
+                sorted.sort();
+                sorted
+            }
+            EdgeClaim::Complete | EdgeClaim::Open(_) | EdgeClaim::Unassigned => Vec::new(),
+        }
+    }
+}
+
+fn normalize_claim(claim: EdgeClaim) -> EdgeClaim {
+    match claim {
+        EdgeClaim::Exact(mut assumptions) => {
+            assumptions.sort();
+            EdgeClaim::Exact(assumptions)
+        }
+        EdgeClaim::ExactOpen(mut assumptions, inflow) => {
+            assumptions.sort();
+            EdgeClaim::ExactOpen(assumptions, inflow)
+        }
+        other => other,
+    }
+}
+
+/// Checks that no stitched answer makes a stronger or incomparable positive
+/// claim than the whole-program oracle at any call site.
+fn check_no_stronger(
+    whole: &BTreeMap<String, PortableAnswer>,
+    stitched: &BTreeMap<String, PortableAnswer>,
+) -> Result<(), String> {
+    for (site, s_ans) in stitched {
+        let Some(w_ans) = whole.get(site) else {
+            return Err(format!("stitched site `{site}` is missing from whole"));
+        };
+        check_site_no_stronger(site, w_ans, s_ans)?;
+    }
+    Ok(())
+}
+
+fn check_site_no_stronger(
+    site: &str,
+    whole: &PortableAnswer,
+    stitched: &PortableAnswer,
+) -> Result<(), String> {
+    if matches!(stitched.claim, EdgeClaim::Unassigned) {
+        return Ok(());
+    }
+    if stitched.status != PointsToStatus::Present {
+        return Ok(());
+    }
+    if whole.status != PointsToStatus::Present {
+        return Err(format!(
+            "{site}: stitched promoted unresolved/incomplete whole status {:?} ({:?}) to {:?} {:?}",
+            whole.status, whole.claim, stitched.status, stitched.claim
+        ));
+    }
+    let assumptions_preserved = |required: &[Assumption], present: &[Assumption]| -> bool {
+        let present_set = present.iter().copied().collect::<BTreeSet<_>>();
+        required.iter().all(|req| present_set.contains(req))
+    };
+    match (&whole.claim, &stitched.claim) {
+        (EdgeClaim::Unassigned, _) => Err(format!(
+            "{site}: stitched promoted Unassigned to {:?}",
+            stitched.claim
+        )),
+        (EdgeClaim::Exact(w_assump), EdgeClaim::Exact(s_assump)) => {
+            if stitched.targets != whole.targets {
+                return Err(format!(
+                    "{site}: stitched Exact targets {:?} differ from whole {:?}",
+                    stitched.targets, whole.targets
+                ));
+            }
+            if !assumptions_preserved(w_assump, s_assump) {
+                return Err(format!(
+                    "{site}: stitched Exact lost assumptions: whole={w_assump:?} stitched={s_assump:?}"
+                ));
+            }
+            Ok(())
+        }
+        (_, EdgeClaim::Exact(_)) => Err(format!(
+            "{site}: stitched promoted {:?} to Exact ({:?})",
+            whole.claim, stitched.claim
+        )),
+        (EdgeClaim::Complete, EdgeClaim::Complete) | (EdgeClaim::Exact(_), EdgeClaim::Complete) => {
+            if stitched.targets != whole.targets {
+                return Err(format!(
+                    "{site}: stitched Complete targets {:?} differ from whole {:?}",
+                    stitched.targets, whole.targets
+                ));
+            }
+            Ok(())
+        }
+        (_, EdgeClaim::Complete) => Err(format!(
+            "{site}: stitched promoted {:?} to Complete",
+            whole.claim
+        )),
+        (EdgeClaim::ExactOpen(w_assump, w_inflow), EdgeClaim::ExactOpen(s_assump, s_inflow)) => {
+            if stitched.targets != whole.targets {
+                return Err(format!(
+                    "{site}: stitched ExactOpen targets {:?} differ from whole {:?}",
+                    stitched.targets, whole.targets
+                ));
+            }
+            if w_inflow != s_inflow {
+                return Err(format!(
+                    "{site}: stitched ExactOpen inflow {s_inflow:?} differs from whole {w_inflow:?}"
+                ));
+            }
+            if !assumptions_preserved(w_assump, s_assump) {
+                return Err(format!(
+                    "{site}: stitched ExactOpen lost assumptions: whole={w_assump:?} stitched={s_assump:?}"
+                ));
+            }
+            Ok(())
+        }
+        (EdgeClaim::Exact(w_assump), EdgeClaim::ExactOpen(s_assump, _)) => {
+            if stitched.targets != whole.targets {
+                return Err(format!(
+                    "{site}: stitched ExactOpen targets {:?} differ from whole Exact {:?}",
+                    stitched.targets, whole.targets
+                ));
+            }
+            let required = w_assump
+                .iter()
+                .copied()
+                .filter(|a| *a != Assumption::NoInwardFlow)
+                .collect::<Vec<_>>();
+            if !assumptions_preserved(&required, s_assump) {
+                return Err(format!(
+                    "{site}: stitched ExactOpen lost whole Exact assumptions: whole={w_assump:?} stitched={s_assump:?}"
+                ));
+            }
+            Ok(())
+        }
+        (_, EdgeClaim::ExactOpen(..)) => Err(format!(
+            "{site}: stitched promoted {:?} to {:?}",
+            whole.claim, stitched.claim
+        )),
+        (EdgeClaim::Open(w_inflow), EdgeClaim::Open(s_inflow))
+        | (EdgeClaim::ExactOpen(_, w_inflow), EdgeClaim::Open(s_inflow)) => {
+            if w_inflow != s_inflow {
+                return Err(format!(
+                    "{site}: stitched Open({s_inflow:?}) is incomparable with whole {:?} ({w_inflow:?})",
+                    whole.claim
+                ));
+            }
+            if !stitched.targets.is_subset(&whole.targets) {
+                return Err(format!(
+                    "{site}: stitched Open has target(s) absent from whole: whole={:?} stitched={:?}",
+                    whole.targets, stitched.targets
+                ));
+            }
+            Ok(())
+        }
+        (EdgeClaim::Exact(_) | EdgeClaim::Complete, EdgeClaim::Open(_)) => {
+            if !stitched.targets.is_subset(&whole.targets) {
+                return Err(format!(
+                    "{site}: stitched Open has target(s) absent from whole closed set: whole={:?} stitched={:?}",
+                    whole.targets, stitched.targets
+                ));
+            }
+            Ok(())
+        }
+        (_, EdgeClaim::Unassigned) => unreachable!(),
+    }
+}
+
+fn assert_no_stronger(
+    whole: &BTreeMap<String, PortableAnswer>,
+    stitched: &BTreeMap<String, PortableAnswer>,
+) {
+    if let Err(err) = check_no_stronger(whole, stitched) {
+        panic!("stitched made a stronger or incomparable claim: {err}");
+    }
+}
+
+/// Strict, typed equality check between whole-program and stitched answers.
+fn assert_answers_equal(
+    whole: &BTreeMap<String, PortableAnswer>,
+    stitched: &BTreeMap<String, PortableAnswer>,
+) {
+    assert!(!whole.is_empty(), "expected non-empty call site answers");
+    assert_no_stronger(whole, stitched);
+    let whole_keys = whole.keys().collect::<BTreeSet<_>>();
+    let stitched_keys = stitched.keys().collect::<BTreeSet<_>>();
+    assert_eq!(
+        stitched_keys,
+        whole_keys,
+        "call site key sets differ: only_whole={:?}, only_stitched={:?}",
+        whole_keys.difference(&stitched_keys).collect::<Vec<_>>(),
+        stitched_keys.difference(&whole_keys).collect::<Vec<_>>(),
+    );
+    for (site, w_ans) in whole {
+        let s_ans = &stitched[site];
+        assert_eq!(s_ans.status, w_ans.status, "{site}: status differs");
+        assert_eq!(s_ans.is_open(), w_ans.is_open(), "{site}: openness differs");
+        assert_eq!(s_ans.inflow(), w_ans.inflow(), "{site}: inflow differs");
+        assert_eq!(
+            s_ans.assumptions(),
+            w_ans.assumptions(),
+            "{site}: assumptions differ"
+        );
+        assert_eq!(
+            s_ans.exact_targets(),
+            w_ans.exact_targets(),
+            "{site}: exact targets differ"
+        );
+        assert_eq!(
+            s_ans.conservative_targets(),
+            w_ans.conservative_targets(),
+            "{site}: conservative targets differ"
+        );
+        assert_eq!(s_ans, w_ans, "{site}: full typed answer differs");
+    }
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -90,13 +369,40 @@ fn run_excluding(root: &Path, exclude: &[&str]) -> KernelOutput {
     .expect("kernel should run")
 }
 
+fn run_package_excluding(root: &Path, exclude: &[&str]) -> PackageKernelOutput {
+    let mut loaded = load_config(root).expect("default config loads");
+    loaded.config.workspace.exclude = exclude.iter().map(|glob| glob.to_string()).collect();
+    loaded.respect_gitignore = false;
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+    AnalysisKernel::run_for_package_graph(KernelInput {
+        loaded: &loaded,
+        cache: &Cache::new("", false),
+        config_digest: "config",
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("package kernel should run")
+}
+
 /// The answers of analysing `root` as one program, keyed by call site.
 fn whole_program_answers(root: &Path) -> BTreeMap<String, PortableAnswer> {
     let output = run(root);
-    let db = &output.db;
+    whole_program_answers_from_db(&output.db)
+}
+
+fn whole_program_answers_from_db(
+    db: &impl crate::analysis_neutral::AnalysisHost,
+) -> BTreeMap<String, PortableAnswer> {
     let interner = db.stable_key_interner();
     let inputs = TsPointsToInputs::from_db(db);
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
+    assert_eq!(
+        result.points_to.budget_status,
+        PointsToBudgetStatus::WithinBudget,
+        "whole-program solve hit budget: {:?}",
+        result.points_to.budget_reasons
+    );
 
     let path_of = |file| {
         db.file(file)
@@ -131,6 +437,9 @@ fn whole_program_answers(root: &Path) -> BTreeMap<String, PortableAnswer> {
                 }
                 NodeKind::Callsite(id) => {
                     let site = callsites.get(&id)?;
+                    let _caller = functions
+                        .get(&site.caller)
+                        .expect("every call site must have a mapped caller function");
                     let (package, path) = path_of(site.file);
                     format!(
                         "{package}:{path}@{}..{}",
@@ -149,25 +458,32 @@ fn portable(
     answers: &[SiteAnswer],
     node_key: &BTreeMap<crate::analysis_neutral::ids::SemanticNodeId, String>,
 ) -> BTreeMap<String, PortableAnswer> {
-    answers
-        .iter()
-        .map(|answer| {
-            let site = node_key[&answer.callsite].clone();
-            let mut targets = answer
-                .targets
-                .iter()
-                .map(|target| node_key[target].clone())
-                .collect::<Vec<_>>();
-            targets.sort();
-            (
-                site,
-                PortableAnswer {
-                    claim: format!("{:?} {:?}", answer.status, answer.claim),
-                    targets,
-                },
-            )
-        })
-        .collect()
+    let mut map = BTreeMap::new();
+    for answer in answers {
+        let site = node_key
+            .get(&answer.callsite)
+            .unwrap_or_else(|| panic!("unmapped callsite node {:?}", answer.callsite))
+            .clone();
+        let targets = answer
+            .targets
+            .iter()
+            .map(|target| {
+                node_key
+                    .get(target)
+                    .unwrap_or_else(|| panic!("unmapped target node {target:?} at {site}"))
+                    .clone()
+            })
+            .collect::<BTreeSet<_>>();
+        let previous = map.insert(
+            site.clone(),
+            PortableAnswer::new(answer.status, answer.claim.clone(), targets),
+        );
+        assert!(
+            previous.is_none(),
+            "duplicate callsite key `{site}` in whole-program answers"
+        );
+    }
+    map
 }
 
 /// The package roots of a tree laid out like npm lays one out: the root
@@ -220,7 +536,7 @@ fn collect_modules(root: &Path, package: &Path, roots: &mut Vec<(String, PathBuf
 }
 
 /// One package graph per package of the staged fixture, named and rooted.
-fn fixture_graphs(root: &Path) -> Result<Vec<(String, PathBuf, PackageGraph)>, String> {
+fn fixture_graphs(root: &Path) -> Result<Vec<(String, PathBuf, TsPackageGraph)>, String> {
     package_roots(root)
         .into_iter()
         .map(|(name, package_root)| {
@@ -230,7 +546,7 @@ fn fixture_graphs(root: &Path) -> Result<Vec<(String, PathBuf, PackageGraph)>, S
         .collect()
 }
 
-fn tree_of(packages: &[(String, PathBuf, PackageGraph)]) -> Tree {
+fn tree_of(packages: &[(String, PathBuf, TsPackageGraph)]) -> Tree {
     let on_disk = packages
         .iter()
         .map(|(name, root, graph)| (name.as_str(), root.as_path(), graph))
@@ -238,16 +554,29 @@ fn tree_of(packages: &[(String, PathBuf, PackageGraph)]) -> Tree {
     Tree::on_disk(&on_disk)
 }
 
-fn named(packages: &[(String, PathBuf, PackageGraph)]) -> Vec<(&str, &PackageGraph)> {
+fn named(packages: &[(String, PathBuf, TsPackageGraph)]) -> Vec<(&str, &TsPackageGraph)> {
     packages
         .iter()
         .map(|(name, _, graph)| (name.as_str(), graph))
         .collect()
 }
 
-/// The answers of building one package graph per package and stitching them.
+/// The answers of building one package graph per package, round-tripping each
+/// through JSON, and stitching them.
 fn stitched_answers(root: &Path) -> Result<BTreeMap<String, PortableAnswer>, String> {
-    let packages = fixture_graphs(root)?;
+    let packages = fixture_graphs(root)?
+        .into_iter()
+        .map(|(name, package_root, graph)| {
+            let text = serde_json::to_string(&graph).map_err(|error| error.to_string())?;
+            let round_tripped: TsPackageGraph =
+                serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            assert_eq!(
+                round_tripped, graph,
+                "package graph JSON round-trip differs"
+            );
+            Ok((name, package_root, round_tripped))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let graphs = named(&packages);
     let stitched = stitch(&graphs, &tree_of(&packages)).map_err(|error| error.to_string())?;
     if !stitched.open_imports.is_empty() {
@@ -258,16 +587,20 @@ fn stitched_answers(root: &Path) -> Result<BTreeMap<String, PortableAnswer>, Str
 
 /// The package graph of the package rooted at `root`, analysed alone: the
 /// packages under its `node_modules` are other graphs.
-fn package_graph_of(root: &Path) -> Result<PackageGraph, String> {
-    let output = run_excluding(root, &["**/.git/**", "**/node_modules/**"]);
-    export(&output.db, root, None).map_err(|error| error.to_string())
+fn package_graph_of(root: &Path) -> Result<TsPackageGraph, String> {
+    let pkg = run_package_excluding(root, &["**/.git/**", "**/node_modules/**"]);
+    let capture = pkg
+        .ts_capture
+        .as_ref()
+        .ok_or_else(|| "missing TS value-flow capture for package graph export".to_string())?;
+    export(&pkg.output.db, capture, root, None).map_err(|error| error.to_string())
 }
 
 /// The stitched answers keyed like [`whole_program_answers`]: a node's
 /// portable key is its package with the key its own graph gives it.
 fn stitched_portable(
     stitched: &Stitched,
-    graphs: &[(&str, &PackageGraph)],
+    graphs: &[(&str, &TsPackageGraph)],
 ) -> BTreeMap<String, PortableAnswer> {
     let mut key_of = BTreeMap::new();
     for (name, graph) in graphs {
@@ -285,7 +618,12 @@ fn stitched_portable(
             );
         }
         for site in &graph.callsites {
-            let caller = functions[&site.caller];
+            let caller = functions.get(&site.caller).unwrap_or_else(|| {
+                panic!(
+                    "{name}: callsite node {} references missing caller {}",
+                    site.node, site.caller
+                )
+            });
             key_of.insert(
                 text(site.node),
                 format!(
@@ -297,26 +635,34 @@ fn stitched_portable(
             );
         }
     }
-    let key = |node: u32| key_of[&stitched.nodes[node as usize]].clone();
-    stitched
-        .sites
-        .iter()
-        .map(|site| {
-            let mut targets = site
-                .targets
-                .iter()
-                .map(|target| key(*target))
-                .collect::<Vec<_>>();
-            targets.sort();
-            (
-                key(site.callsite),
-                PortableAnswer {
-                    claim: format!("{:?} {:?}", site.status, site.claim),
-                    targets,
-                },
-            )
-        })
-        .collect()
+    let key = |node: u32| {
+        let qualified = stitched
+            .nodes
+            .get(node as usize)
+            .unwrap_or_else(|| panic!("stitched node index {node} out of bounds"));
+        key_of
+            .get(qualified)
+            .unwrap_or_else(|| panic!("unmapped stitched node `{qualified}`"))
+            .clone()
+    };
+    let mut map = BTreeMap::new();
+    for site in &stitched.sites {
+        let site_key = key(site.callsite);
+        let targets = site
+            .targets
+            .iter()
+            .map(|target| key(*target))
+            .collect::<BTreeSet<_>>();
+        let previous = map.insert(
+            site_key.clone(),
+            PortableAnswer::new(site.status, site.claim.clone(), targets),
+        );
+        assert!(
+            previous.is_none(),
+            "duplicate callsite key `{site_key}` in stitched answers"
+        );
+    }
+    map
 }
 
 #[test]
@@ -329,7 +675,7 @@ fn stitched_package_graphs_answer_as_the_whole_program() {
         "the whole program has call sites to compare"
     );
     let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
-    assert_eq!(stitched, whole);
+    assert_answers_equal(&whole, &stitched);
 }
 
 /// A dependency whose module calls through a namespace object it also
@@ -364,7 +710,7 @@ fn a_call_through_a_namespace_object_outside_code_holds_stitches_as_the_whole_pr
     );
     let whole = whole_program_answers(temp.path());
     let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
-    assert_eq!(stitched, whole);
+    assert_answers_equal(&whole, &stitched);
     let through_namespace = whole
         .values()
         .find(|answer| {
@@ -376,8 +722,8 @@ fn a_call_through_a_namespace_object_outside_code_holds_stitches_as_the_whole_pr
         .expect("the call through the namespace object has a target");
     assert_eq!(through_namespace.targets.len(), 1);
     assert!(
-        through_namespace.claim.contains("Exact("),
-        "the call claims {}",
+        matches!(through_namespace.claim, EdgeClaim::Exact(_)),
+        "the call claims {:?}",
         through_namespace.claim
     );
 }
@@ -447,8 +793,12 @@ fn an_exact_claim_that_assumes_no_outside_field_write_is_checked_at_the_stitch()
     let call = answer_reaching(&stitched, "step");
     assert_eq!(call.targets.len(), 1);
     assert!(
-        call.claim.contains("ExactOpen(") && call.claim.contains("NoOutsideFieldWrite"),
-        "the call claims {}",
+        matches!(
+            &call.claim,
+            EdgeClaim::ExactOpen(assumptions, _)
+                if assumptions.contains(&Assumption::NoOutsideFieldWrite)
+        ),
+        "the call claims {:?}",
         call.claim
     );
 
@@ -470,8 +820,8 @@ fn an_exact_claim_that_assumes_no_outside_field_write_is_checked_at_the_stitch()
         "{call:?}"
     );
     assert!(
-        !call.claim.contains("Exact"),
-        "the call still claims {}",
+        !matches!(call.claim, EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..)),
+        "the call still claims {:?}",
         call.claim
     );
 }
@@ -486,7 +836,7 @@ fn two_installs_of_one_package_stitch_as_the_whole_program() {
     copy_tree(&fixture("composition-versions"), temp.path());
     let whole = whole_program_answers(temp.path());
     let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
-    assert_eq!(stitched, whole);
+    assert_answers_equal(&whole, &stitched);
 
     let targets = whole
         .values()
@@ -677,7 +1027,7 @@ fn an_import_and_a_require_of_one_package_reach_the_files_of_their_modes() {
     .collect::<Vec<_>>();
     let graphs = named(&packages);
     let stitched = stitch(&graphs, &tree_of(&packages)).expect("stitch");
-    assert_eq!(stitched_portable(&stitched, &graphs), whole);
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
 
     let ends_with = |answer: &PortableAnswer, name: &str| {
         !answer.targets.is_empty()
@@ -698,12 +1048,18 @@ fn an_import_and_a_require_of_one_package_reach_the_files_of_their_modes() {
             .iter()
             .any(|target| target.ends_with("#requireRun"))
     );
-    assert!(esm.claim.contains("Open"), "main.mjs: {esm:?}");
+    assert!(
+        matches!(esm.claim, EdgeClaim::Open(_) | EdgeClaim::ExactOpen(..)),
+        "main.mjs: {esm:?}"
+    );
     let cjs = answer_in(&whole, ".:main.cjs", run(require));
     assert!(ends_with(cjs, "requireRun"), "main.cjs: {cjs:?}");
     let either = answer_in(&whole, ".:main.js", run(import));
     assert!(
-        !either.claim.contains("Exact") && !either.claim.contains("Complete"),
+        !matches!(
+            either.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+        ),
         "main.js: {either:?}"
     );
     assert!(
@@ -764,7 +1120,7 @@ fn a_package_whose_main_and_module_fields_differ_claims_neither_file_exactly() {
     .collect::<Vec<_>>();
     let graphs = named(&packages);
     let stitched = stitch(&graphs, &tree_of(&packages)).expect("stitch");
-    assert_eq!(stitched_portable(&stitched, &graphs), whole);
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
 
     // Each file a loader may run is a conservative target. A `require` of
     // `module.mjs` returns its namespace, whose `run` is undefined.
@@ -778,7 +1134,10 @@ fn a_package_whose_main_and_module_fields_differ_claims_neither_file_exactly() {
     ] {
         let answer = answer_in(&whole, &format!(".:{file}"), run(text));
         assert!(
-            !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+            !matches!(
+                answer.claim,
+                EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+            ),
             "{file}: {answer:?}"
         );
         for run in runs {
@@ -838,7 +1197,7 @@ fn dual_answers(
     .collect::<Vec<_>>();
     let graphs = named(&packages);
     let stitched = stitch(&graphs, &tree_of(&packages)).expect("stitch");
-    assert_eq!(stitched_portable(&stitched, &graphs), whole);
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
     let run = |text: &str| text.find("dual.run").expect("a run call");
     let answers = [("main.mjs", &import), ("main.cjs", &require)]
         .into_iter()
@@ -859,7 +1218,10 @@ fn assert_split(manifest: &str, specifier: &str, nested: &[(&str, &str)]) {
     let (answers, open) = dual_answers(manifest, specifier, nested);
     for (file, answer) in ["main.mjs", "main.cjs"].into_iter().zip(&answers) {
         assert!(
-            !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+            !matches!(
+                answer.claim,
+                EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+            ),
             "{file}: {answer:?}"
         );
         for run in ["#nodeRun", "#browserRun"] {
@@ -959,14 +1321,17 @@ fn a_condition_map_that_names_two_files_reaches_both_conservatively() {
     .collect::<Vec<_>>();
     let graphs = named(&packages);
     let stitched = stitch(&graphs, &tree_of(&packages)).expect("stitch");
-    assert_eq!(stitched_portable(&stitched, &graphs), whole);
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
     let answer = answer_in(
         &whole,
         ".:main.mjs",
         import.find("dual.run").expect("a call"),
     );
     assert!(
-        !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+        !matches!(
+            answer.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+        ),
         "{answer:?}"
     );
     let files = answer
@@ -1028,7 +1393,7 @@ fn an_exports_map_whose_conditions_name_one_file_links_the_import() {
     for answer in &answers {
         assert_eq!(
             answer.targets,
-            ["node_modules/dual:node.cjs@0..21#nodeRun"],
+            BTreeSet::from(["node_modules/dual:node.cjs@0..21#nodeRun".to_string()]),
             "{answer:?}"
         );
     }
@@ -1043,8 +1408,14 @@ fn a_declaration_only_condition_leaves_the_runtime_import_open() {
     );
     assert_eq!(open.len(), 2, "{open:?}");
     for answer in answers {
-        assert!(answer.claim.contains("Open"), "{answer:?}");
-        assert_eq!(answer.targets, ["node_modules/dual:node.cjs@0..21#nodeRun"]);
+        assert!(
+            matches!(answer.claim, EdgeClaim::Open(_) | EdgeClaim::ExactOpen(..)),
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.targets,
+            BTreeSet::from(["node_modules/dual:node.cjs@0..21#nodeRun".to_string()])
+        );
     }
 }
 
@@ -1079,7 +1450,10 @@ fn a_conditional_package_import_claims_neither_file_exactly() {
         import.find("dep.run").expect("a run call"),
     );
     assert!(
-        !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+        !matches!(
+            answer.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+        ),
         "{answer:?}"
     );
 }
@@ -1296,14 +1670,24 @@ fn tsconfig_chain_answer(links: usize) -> PortableAnswer {
 fn a_ten_thousand_link_tsconfig_extends_chain_finishes_with_an_unknown() {
     let short = tsconfig_chain_answer(64);
     assert_eq!(short.targets.len(), 1, "{short:?}");
-    assert!(short.targets[0].starts_with(".:f.ts@"), "{short:?}");
+    assert!(
+        short
+            .targets
+            .iter()
+            .next()
+            .is_some_and(|target| target.starts_with(".:f.ts@")),
+        "{short:?}"
+    );
     let long = tsconfig_chain_answer(10_000);
     assert!(
         long.targets.iter().all(|name| name.starts_with(".:f.ts@")),
         "{long:?}"
     );
     assert!(
-        !long.claim.contains("Exact") && !long.claim.contains("Complete"),
+        !matches!(
+            long.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+        ),
         "{long:?}"
     );
 }
@@ -1337,7 +1721,10 @@ fn a_ten_thousand_deep_exports_map_finishes_with_an_unknown() {
     let whole = whole_program_answers(temp.path());
     let answer = answer_in(&whole, ".:main.mjs", main.find("f()").expect("a call"));
     assert!(
-        !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+        !matches!(
+            answer.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+        ),
         "{answer:?}"
     );
     let packages = [
@@ -1355,7 +1742,10 @@ fn a_ten_thousand_deep_exports_map_finishes_with_an_unknown() {
         let stitched = stitched_portable(&stitched, &graphs);
         let answer = answer_in(&stitched, ".:main.mjs", main.find("f()").expect("a call"));
         assert!(
-            !answer.claim.contains("Exact") && !answer.claim.contains("Complete"),
+            !matches!(
+                answer.claim,
+                EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..) | EdgeClaim::Complete
+            ),
             "{answer:?}"
         );
     }
@@ -1479,7 +1869,7 @@ fn stitch_js_bench_trees() {
                 let graph = serde_json::from_str(&text).expect("parse package graph");
                 (name.clone(), root.clone(), graph)
             })
-            .collect::<Vec<(String, PathBuf, PackageGraph)>>();
+            .collect::<Vec<(String, PathBuf, TsPackageGraph)>>();
         let graphs = named(&stored);
         let stitched = stitch(&graphs, &tree_of(&stored)).expect("stitch");
         let stitch_ms = started.elapsed().as_millis();
@@ -1490,8 +1880,8 @@ fn stitch_js_bench_trees() {
                 .iter()
                 .map(|(site, answer)| {
                     let value = serde_json::json!({
-                        "claim": answer.claim,
-                        "targets": answer.targets,
+                        "claim": answer.legacy_claim_text(),
+                        "targets": answer.targets.iter().cloned().collect::<Vec<_>>(),
                     });
                     (site.clone(), value)
                 })
@@ -1568,13 +1958,18 @@ fn copies_of_a_factory_stitch_as_the_whole_program() {
     );
     let whole = whole_program_answers(temp.path());
     let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
-    assert_eq!(stitched, whole);
+    assert_answers_equal(&whole, &stitched);
     // `first()` reaches `one` alone. Outside code may call `wrap` itself, so
     // the site stays open.
     assert!(
-        whole
-            .values()
-            .any(|answer| answer.targets.len() == 1 && answer.targets[0].ends_with("#one")),
+        whole.values().any(|answer| {
+            answer.targets.len() == 1
+                && answer
+                    .targets
+                    .iter()
+                    .next()
+                    .is_some_and(|target| target.ends_with("#one"))
+        }),
         "{whole:?}"
     );
     assert!(
@@ -1583,4 +1978,1523 @@ fn copies_of_a_factory_stitch_as_the_whole_program() {
             && answer.targets.iter().any(|target| target.ends_with("#two"))),
         "{whole:?}"
     );
+}
+
+fn write_esm_pair(root: &Path, app_source: &str, dep_source: &str) {
+    write_files(
+        root,
+        &[
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+            ),
+            ("index.js", app_source),
+            (
+                "node_modules/a/package.json",
+                r#"{"name":"a","version":"1.0.0","type":"module","main":"index.js"}"#,
+            ),
+            ("node_modules/a/index.js", dep_source),
+        ],
+    );
+}
+
+#[test]
+fn strength_guard_rejects_stronger_and_incomparable_claims_and_accepts_controls() {
+    let site = ".:index.js@0..5".to_string();
+    let t_a = BTreeSet::from(["node_modules/a:index.js@0..10#a".to_string()]);
+    let t_b = BTreeSet::from(["node_modules/a:index.js@11..20#b".to_string()]);
+    let t_ab = BTreeSet::from([
+        "node_modules/a:index.js@0..10#a".to_string(),
+        "node_modules/a:index.js@11..20#b".to_string(),
+    ]);
+    let exact_assump = vec![
+        Assumption::NoInwardFlow,
+        Assumption::SealedBindings,
+        Assumption::WithinBudget,
+    ];
+    let exact_open_assump = vec![
+        Assumption::ExportNotRewritten,
+        Assumption::NoOutsideFieldWrite,
+        Assumption::PrototypeClosed,
+        Assumption::SealedBindings,
+        Assumption::WithinBudget,
+    ];
+    let map = |ans: PortableAnswer| BTreeMap::from([(site.clone(), ans)]);
+
+    // Fabricated invalid promotions / regressions:
+    // 1. Open -> ExactOpen (same target)
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Open(Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::ExactOpen(exact_open_assump.clone(), Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "Open -> ExactOpen must be rejected"
+    );
+    // 2. ExactOpen -> Exact (same target)
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::ExactOpen(exact_open_assump.clone(), Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Exact(exact_assump.clone()),
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "ExactOpen -> Exact must be rejected"
+    );
+    // 3. Unknown -> Complete
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Unknown,
+                EdgeClaim::Unassigned,
+                BTreeSet::new(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Complete,
+                t_ab.clone(),
+            )),
+        )
+        .is_err(),
+        "Unknown -> Complete must be rejected"
+    );
+    // 4. Omitted prerequisite assumption on Exact and ExactOpen
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Exact(exact_assump.clone()),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Exact(vec![Assumption::SealedBindings, Assumption::WithinBudget]),
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "omitted assumption on Exact must be rejected"
+    );
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::ExactOpen(exact_open_assump.clone(), Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::ExactOpen(vec![Assumption::WithinBudget], Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "omitted assumption on ExactOpen must be rejected"
+    );
+    // 5. Swapped singleton target
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Exact(exact_assump.clone()),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Exact(exact_assump.clone()),
+                t_b,
+            )),
+        )
+        .is_err(),
+        "swapped singleton target must be rejected"
+    );
+    // 6. Narrowed closed set
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Complete,
+                t_ab.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Complete,
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "narrowed closed set must be rejected"
+    );
+    // 7. Incomparable Open inflows (do not rank by enum order)
+    assert!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Open(Inflow::InwardParameter),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Open(Inflow::InwardThis),
+                t_a.clone(),
+            )),
+        )
+        .is_err(),
+        "incomparable Open inflow must be rejected"
+    );
+
+    // Equal controls pass
+    let equal_cases = [
+        PortableAnswer::new(
+            PointsToStatus::Present,
+            EdgeClaim::Exact(exact_assump),
+            t_a.clone(),
+        ),
+        PortableAnswer::new(PointsToStatus::Present, EdgeClaim::Complete, t_ab),
+        PortableAnswer::new(
+            PointsToStatus::Present,
+            EdgeClaim::ExactOpen(exact_open_assump.clone(), Inflow::EscapedObject),
+            t_a.clone(),
+        ),
+        PortableAnswer::new(
+            PointsToStatus::Present,
+            EdgeClaim::Open(Inflow::InwardParameter),
+            t_a.clone(),
+        ),
+        PortableAnswer::new(
+            PointsToStatus::Unknown,
+            EdgeClaim::Unassigned,
+            BTreeSet::new(),
+        ),
+    ];
+    for ans in equal_cases {
+        assert_eq!(check_no_stronger(&map(ans.clone()), &map(ans)), Ok(()));
+    }
+    // Strictly weaker control passes (ExactOpen -> Open with same inflow and subset targets)
+    assert_eq!(
+        check_no_stronger(
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::ExactOpen(exact_open_assump, Inflow::EscapedObject),
+                t_a.clone(),
+            )),
+            &map(PortableAnswer::new(
+                PointsToStatus::Present,
+                EdgeClaim::Open(Inflow::EscapedObject),
+                t_a,
+            )),
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn single_package_round_trip_matches_its_own_sites() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_files(
+        temp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"solo","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "index.js",
+                "function helper() { return 1; }\nexport function run(x) { helper(); x.go(); }\nexport class C { go() {} }\n",
+            ),
+        ],
+    );
+    let whole = whole_program_answers(temp.path());
+    let graph = package_graph_of(temp.path()).expect("export");
+    let json = serde_json::to_string(&graph).expect("serialize");
+    let restored: TsPackageGraph = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(restored, graph);
+    let graphs = [(".", &restored)];
+    let stitched = stitch(&graphs, &Tree::default()).expect("stitch solo");
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
+}
+
+#[test]
+fn stitch_does_not_reread_deleted_fixture_sources() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    stage(temp.path());
+    let whole = whole_program_answers(temp.path());
+    let packages = fixture_graphs(temp.path()).expect("package graphs");
+    let tree = tree_of(&packages);
+    // Delete all source files before stitching to prove no hidden reparse occurs.
+    for entry in std::fs::read_dir(temp.path()).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("remove dir");
+        } else {
+            std::fs::remove_file(&path).expect("remove file");
+        }
+    }
+    let graphs = named(&packages);
+    let stitched = stitch(&graphs, &tree).expect("stitch without sources on disk");
+    assert_answers_equal(&whole, &stitched_portable(&stitched, &graphs));
+}
+
+fn answer_span<'a>(
+    answers: &'a BTreeMap<String, PortableAnswer>,
+    file: &str,
+    start: usize,
+    end: usize,
+) -> &'a PortableAnswer {
+    let key = format!("{file}@{start}..{end}");
+    answers
+        .get(&key)
+        .unwrap_or_else(|| panic!("no call site at {key}: {answers:?}"))
+}
+
+#[test]
+fn outside_instance_methods_and_controls_stitch_as_whole_program() {
+    // Case 1a: leak + exported class
+    for app_source in [
+        "function run(x){ x.run(); } leak(run);\n",
+        "import \"a\";\nfunction run(x){ x.run(); } leak(run);\n",
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_esm_pair(temp.path(), app_source, "export class A { run(){} }\n");
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(
+            &whole,
+            ".:index.js",
+            app_source.find("x.run()").expect("x.run()"),
+        );
+        assert_eq!(call.status, PointsToStatus::Present, "{call:?}");
+        assert_eq!(
+            call.claim,
+            EdgeClaim::Open(Inflow::InwardParameter),
+            "{call:?}"
+        );
+        assert!(
+            call.targets
+                .iter()
+                .any(|t| t.contains("node_modules/a:index.js") && t.ends_with("#A.run")),
+            "whole must reach A.run: {call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+
+    // Case 1b: partial (exported local class B + foreign class A)
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app = "export class B { run(){} }\nfunction run(x){ x.run(); } leak(run);\n";
+        write_esm_pair(temp.path(), app, "export class A { run(){} }\n");
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(&whole, ".:index.js", app.find("x.run()").expect("x.run()"));
+        assert_eq!(
+            call.targets.len(),
+            2,
+            "whole must reach both A.run and B.run: {call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+
+    // Case 1c: OutsideValue, OpenResult, InwardThis
+    for (app, expected_inflow) in [
+        ("export function run(x){ x.run(); }\n", Inflow::OutsideValue),
+        (
+            "function f(x){ x.run(); } f(unknown());\n",
+            Inflow::OpenResult,
+        ),
+        (
+            "function f(x){ x.run(); } function g(){ f(this); } leak(g);\n",
+            Inflow::InwardThis,
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_esm_pair(temp.path(), app, "export class A { run(){} }\n");
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(&whole, ".:index.js", app.find("x.run()").expect("x.run()"));
+        assert_eq!(call.status, PointsToStatus::Present, "{call:?}");
+        assert_eq!(call.claim, EdgeClaim::Open(expected_inflow), "{call:?}");
+        assert!(
+            call.targets.iter().any(|t| t.ends_with("#A.run")),
+            "whole must reach A.run: {call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+
+    // Case 1d: Controls (hidden class, same-named free fn, different method name do NOT contribute;
+    // inherited method and prototype assignment DO contribute; multi-method requirement filters)
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app = "function run(x){ x.run(); } leak(run);\n";
+        let dep = "\
+class Hidden { run(){} }
+export function run(){}
+export class Other { stop(){} }
+class Base { run(){} }
+export class Sub extends Base {}
+export function Proto() {}
+Proto.prototype.run = function protoRun() {};
+";
+        write_esm_pair(temp.path(), app, dep);
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(&whole, ".:index.js", app.find("x.run()").expect("x.run()"));
+        let proto_start = dep.find("function protoRun() {}").expect("protoRun");
+        let proto_suffix = format!(
+            "#<polint:anonymous:{proto_start}:{}>",
+            proto_start + "function protoRun() {}".len()
+        );
+        assert!(
+            call.targets.iter().any(|t| t.ends_with(&proto_suffix)),
+            "{call:?}"
+        );
+        assert!(
+            call.targets.iter().any(|t| t.ends_with("#Base.run")),
+            "{call:?}"
+        );
+        assert_eq!(
+            call.targets.len(),
+            2,
+            "only Base.run and protoRun should contribute: {call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app = "function go(x){ x.run(); x.jump(); } leak(go);\n";
+        let dep = "\
+export class OnlyRun { run(){} }
+export class Both { run(){} jump(){} }
+";
+        write_esm_pair(temp.path(), app, dep);
+        let whole = whole_program_answers(temp.path());
+        let run_call = answer_in(&whole, ".:index.js", app.find("x.run()").expect("x.run()"));
+        let jump_call = answer_in(
+            &whole,
+            ".:index.js",
+            app.find("x.jump()").expect("x.jump()"),
+        );
+        assert_eq!(
+            run_call.targets.len(),
+            1,
+            "OnlyRun fails requirement: {run_call:?}"
+        );
+        assert!(
+            run_call.targets.iter().any(|t| t.ends_with("#Both.run")),
+            "{run_call:?}"
+        );
+        assert_eq!(jump_call.targets.len(), 1, "{jump_call:?}");
+        assert!(
+            jump_call.targets.iter().any(|t| t.ends_with("#Both.jump")),
+            "{jump_call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+}
+
+#[test]
+fn downstream_callback_through_outside_instance_stitches_as_whole_program() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app = "function run(x){ x.run(function cb(){}); } leak(run);\n";
+    let dep = "export class A { run(cb){ cb(); } }\n";
+    write_esm_pair(temp.path(), app, dep);
+    let whole = whole_program_answers(temp.path());
+    let first = answer_in(&whole, ".:index.js", app.find("x.run(").expect("x.run"));
+    let second = answer_in(
+        &whole,
+        "node_modules/a:index.js",
+        dep.find("cb()").expect("cb()"),
+    );
+    assert!(
+        first.targets.iter().any(|t| t.ends_with("#A.run")),
+        "{first:?}"
+    );
+    let cb_start = app.find("function cb(){}").expect("cb");
+    let cb_prefix = format!(
+        ".:index.js@{}..{}#",
+        cb_start,
+        cb_start + "function cb(){}".len()
+    );
+    assert!(
+        second.targets.iter().any(|t| t.starts_with(&cb_prefix)),
+        "{second:?}"
+    );
+    let stitched = stitched_answers(temp.path()).expect("stitch");
+    assert_answers_equal(&whole, &stitched);
+}
+
+#[test]
+fn empty_callable_set_preserves_present_open_status_at_stitch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app = "function run(x){ x.run()(); } leak(run);\n";
+    let dep = "export class A { run(){ return {}; } }\n";
+    write_esm_pair(temp.path(), app, dep);
+    let whole = whole_program_answers(temp.path());
+    let outer_start = app.find("x.run()()").expect("outer");
+    let outer = answer_span(
+        &whole,
+        ".:index.js",
+        outer_start,
+        outer_start + "x.run()()".len(),
+    );
+    assert_eq!(outer.status, PointsToStatus::Present, "{outer:?}");
+    assert_eq!(
+        outer.claim,
+        EdgeClaim::Open(Inflow::InwardParameter),
+        "{outer:?}"
+    );
+    assert!(outer.targets.is_empty(), "{outer:?}");
+    let stitched = stitched_answers(temp.path()).expect("stitch");
+    assert_answers_equal(&whole, &stitched);
+}
+
+#[test]
+fn primary_inflow_reason_propagates_across_packages_at_stitch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app = "function run(x){ x.run(); } leak(run);\n";
+    let dep = "export class A { run(){ this.t(); } t(){} }\n";
+    write_esm_pair(temp.path(), app, dep);
+    let whole = whole_program_answers(temp.path());
+    let inner = answer_in(
+        &whole,
+        "node_modules/a:index.js",
+        dep.find("this.t()").expect("this.t()"),
+    );
+    assert_eq!(inner.status, PointsToStatus::Present, "{inner:?}");
+    assert_eq!(
+        inner.claim,
+        EdgeClaim::Open(Inflow::InwardParameter),
+        "{inner:?}"
+    );
+    assert!(
+        inner.targets.iter().any(|t| t.ends_with("#A.t")),
+        "{inner:?}"
+    );
+    let stitched = stitched_answers(temp.path()).expect("stitch");
+    assert_answers_equal(&whole, &stitched);
+}
+
+#[test]
+fn dynamic_write_through_outside_instance_prevents_overstrong_exact_claim_at_stitch() {
+    // Positive case: computed write through outside instance A downgrades r.go() from ExactOpen to Open
+    let dep = "const r={go(){}}; leak(r); r.go(); export class A { constructor(){ this[0]=r; } }\n";
+    let app = "function w(x){ x[0][i]=0; } leak(w);\n";
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_esm_pair(temp.path(), app, dep);
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(
+            &whole,
+            "node_modules/a:index.js",
+            dep.find("r.go()").expect("r.go()"),
+        );
+        assert_eq!(call.status, PointsToStatus::Present, "{call:?}");
+        assert_eq!(
+            call.claim,
+            EdgeClaim::Open(Inflow::EscapedObject),
+            "{call:?}"
+        );
+        assert_eq!(call.targets.len(), 1, "{call:?}");
+        assert!(
+            call.targets
+                .iter()
+                .any(|t| t.starts_with("node_modules/a:index.js@9..15#")),
+            "{call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_no_stronger(&whole, &stitched);
+        assert_answers_equal(&whole, &stitched);
+    }
+
+    // Matching named fields on both sides also downgrades to Open(EscapedObject)
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let named_app = "function w(x){ x.box[i]=0; } leak(w);\n";
+        let named_dep =
+            "const r={go(){}}; leak(r); r.go(); export class A { constructor(){ this.box=r; } }\n";
+        write_esm_pair(temp.path(), named_app, named_dep);
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(
+            &whole,
+            "node_modules/a:index.js",
+            named_dep.find("r.go()").expect("r.go()"),
+        );
+        assert_eq!(
+            call.claim,
+            EdgeClaim::Open(Inflow::EscapedObject),
+            "{call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_no_stronger(&whole, &stitched);
+        assert_answers_equal(&whole, &stitched);
+    }
+
+    // Controls retain conditional exactness (ExactOpen) on both sides:
+    // 1. Removing the store
+    // 2. Hiding A
+    // 3. Reading a different field
+    for (ctrl_app, ctrl_dep) in [
+        ("function w(x){ return x[0]; } leak(w);\n", dep),
+        (
+            app,
+            "const r={go(){}}; leak(r); r.go(); class A { constructor(){ this[0]=r; } }\n",
+        ),
+        (
+            "function w(x){ x.other[i]=0; } leak(w);\n",
+            "const r={go(){}}; leak(r); r.go(); export class A { constructor(){ this.box=r; } }\n",
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_esm_pair(temp.path(), ctrl_app, ctrl_dep);
+        let whole = whole_program_answers(temp.path());
+        let call = answer_in(
+            &whole,
+            "node_modules/a:index.js",
+            ctrl_dep.find("r.go()").expect("r.go()"),
+        );
+        assert!(
+            matches!(call.claim, EdgeClaim::ExactOpen(_, Inflow::EscapedObject)),
+            "control must retain ExactOpen: {call:?}"
+        );
+        let stitched = stitched_answers(temp.path()).expect("stitch");
+        assert_answers_equal(&whole, &stitched);
+    }
+}
+
+#[test]
+fn outside_instance_and_dynamic_write_reach_sdk_call_graph_and_calls_views() {
+    use crate::sdk::__private::FactView;
+    use crate::sdk::prelude::{
+        CallEdgePrecision, CallGraph, CallGraphCallee, Calls, EventPattern, ReachQuery,
+    };
+
+    // Outside-instance method call: CallGraph::edges surfaces the conservative edge
+    // to A.run, and Calls::forbidden_reachable reaches a sink inside A.run from the
+    // exported caller.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app = "export function run(x){ x.run(); }\n";
+        let dep = "function dangerous(){} export class A { run(){ dangerous(); } }\n";
+        write_esm_pair(temp.path(), app, dep);
+        let output = run(temp.path());
+        let db = &output.db;
+
+        let graph = CallGraph::build(db);
+        let run_fn = db
+            .functions()
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run function");
+        let a_run = db
+            .functions()
+            .iter()
+            .find(|f| f.name == "A.run")
+            .expect("A.run method");
+        let matching_edges = graph
+            .edges()
+            .filter(|edge| {
+                edge.caller == run_fn.id && edge.callee == CallGraphCallee::Function(a_run.id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching_edges.len(),
+            1,
+            "expected one CallGraph edge to A.run"
+        );
+        assert_eq!(matching_edges[0].precision, CallEdgePrecision::Conservative);
+        assert!(
+            db.unresolved_calls().iter().any(|u| u.caller == run_fn.id),
+            "open call site must also appear in unresolved_calls"
+        );
+
+        let calls = Calls::build(db);
+        let violations =
+            calls.forbidden_reachable(ReachQuery::new(EventPattern::call("dangerous")));
+        assert!(
+            !violations.is_empty(),
+            "Calls::forbidden_reachable must reach dangerous() through the conservative A.run edge"
+        );
+    }
+
+    // Dynamic write through an outside-constructed instance: the receiver call site
+    // is downgraded to Conservative in CallGraph::edges (never Exact) and kept open.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app = "function w(x){ x[0][i]=0; } leak(w);\n";
+        let dep =
+            "const r={go(){}}; leak(r); r.go(); export class A { constructor(){ this[0]=r; } }\n";
+        write_esm_pair(temp.path(), app, dep);
+        let output = run(temp.path());
+        let db = &output.db;
+
+        let graph = CallGraph::build(db);
+        let dep_file = db
+            .files()
+            .iter()
+            .find(|f| f.relative_path == "node_modules/a/index.js")
+            .expect("dep file");
+        let r_go_offset = u32::try_from(dep.find("r.go()").expect("r.go()")).expect("offset fits");
+        let r_go_edges = graph
+            .edges()
+            .filter(|edge| edge.file == dep_file.id && edge.span.start_byte == r_go_offset)
+            .collect::<Vec<_>>();
+        assert!(
+            !r_go_edges.is_empty(),
+            "r.go() must still produce a conservative target edge"
+        );
+        assert!(
+            r_go_edges
+                .iter()
+                .all(|edge| edge.precision == CallEdgePrecision::Conservative),
+            "dynamic write must prevent Exact claim in CallGraph::edges: {r_go_edges:?}"
+        );
+        assert!(
+            db.unresolved_calls().iter().any(|u| {
+                db.call_sites().iter().any(|site| {
+                    site.id == u.site
+                        && site.file == dep_file.id
+                        && site.span.start_byte == r_go_offset
+                })
+            }),
+            "dynamic write must keep r.go() open in unresolved_calls"
+        );
+    }
+}
+
+struct ConfiguredTreeRun {
+    selection: SelectionOutput,
+    whole: BTreeMap<String, PortableAnswer>,
+    stitched: BTreeMap<String, PortableAnswer>,
+    whole_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    package_diagnostics: Vec<(String, Vec<crate::diagnostics::Diagnostic>)>,
+    open_imports: Vec<OpenImport>,
+    graphs: Vec<(String, PathBuf, TsPackageGraph)>,
+    selection_ms: u128,
+    whole_ms: u128,
+    packages_ms: u128,
+    deserialize_ms: u128,
+    link_ms: u128,
+    stitch_ms: u128,
+    stitch_timings: StitchTimings,
+    graph_bytes: usize,
+}
+
+fn run_configured_tree(
+    root: &Path,
+    seeds: &[SelectionRoot],
+    config: &TsResolverConfig,
+) -> ConfiguredTreeRun {
+    let sel_started = std::time::Instant::now();
+    let selection = select_from_entries(root, seeds, config).expect("entry selection succeeds");
+    let selection_ms = sel_started.elapsed().as_millis();
+    assert!(
+        !selection.whole_source_files.is_empty(),
+        "selection must produce at least one source file"
+    );
+
+    // Whole file set must equal the disjoint union of package source files.
+    let mut union_files = Vec::new();
+    for pkg in &selection.packages {
+        for rel in &pkg.source_files {
+            let full = if pkg.name == "." {
+                rel.clone()
+            } else {
+                format!("{}/{rel}", pkg.name)
+            };
+            union_files.push(full);
+        }
+    }
+    let unique_union: BTreeSet<_> = union_files.iter().cloned().collect();
+    assert_eq!(
+        union_files.len(),
+        unique_union.len(),
+        "package file partitions must be disjoint"
+    );
+    let expected_whole: BTreeSet<_> = selection.whole_source_files.iter().cloned().collect();
+    assert_eq!(
+        unique_union, expected_whole,
+        "whole source files must equal disjoint union of package source files"
+    );
+
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+
+    // Whole-program run over the exact selected paths.
+    let started = std::time::Instant::now();
+    let mut whole_loaded = load_config(&selection.root).expect("whole config loads");
+    whole_loaded.respect_gitignore = false;
+    let whole_out = AnalysisKernel::run_with_explicit_files(
+        KernelInput {
+            loaded: &whole_loaded,
+            cache: &Cache::new("", false),
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &plan,
+            parallel: false,
+        },
+        &selection.whole_source_files,
+        config.clone(),
+        false,
+    )
+    .expect("whole explicit kernel run");
+    let loaded_whole_paths: Vec<String> = whole_out
+        .output
+        .db
+        .files()
+        .iter()
+        .map(|f| f.relative_path.clone())
+        .collect();
+    assert_eq!(
+        loaded_whole_paths, selection.whole_source_files,
+        "whole kernel must load exact selected source set"
+    );
+    let whole = whole_program_answers_from_db(&whole_out.output.db);
+    let whole_ms = started.elapsed().as_millis();
+
+    // Per-package runs over each package's exact selected paths, with JSON round-trip.
+    let pkg_started = std::time::Instant::now();
+    let conditions = config.entry_conditions();
+    let mut graphs = Vec::new();
+    let mut package_diagnostics = Vec::new();
+    let mut graph_bytes = 0usize;
+    let mut deserialize_ms = 0u128;
+    for pkg in &selection.packages {
+        if pkg.source_files.is_empty() {
+            continue;
+        }
+        let entry = EntryConfig::read(&pkg.root, &conditions);
+        let mut pkg_loaded = load_config(&pkg.root).expect("package config loads");
+        pkg_loaded.respect_gitignore = false;
+        let pkg_out = AnalysisKernel::run_with_explicit_files(
+            KernelInput {
+                loaded: &pkg_loaded,
+                cache: &Cache::new("", false),
+                config_digest: "config",
+                rule_digest: "rules",
+                plan: &plan,
+                parallel: false,
+            },
+            &pkg.source_files,
+            config.clone(),
+            true,
+        )
+        .expect("package explicit kernel run");
+        let loaded_pkg_paths: Vec<String> = pkg_out
+            .output
+            .db
+            .files()
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .collect();
+        assert_eq!(
+            loaded_pkg_paths, pkg.source_files,
+            "package {} must load exact selected files",
+            pkg.name
+        );
+        let capture = pkg_out
+            .ts_capture
+            .as_ref()
+            .expect("package build captures TS value flows");
+        let graph = export_with_entry(&pkg_out.output.db, capture, &pkg.root, None, entry)
+            .expect("export package graph");
+        assert!(
+            graph.identity.content.starts_with("files:"),
+            "partial selection must use selected-files content digest: {}",
+            graph.identity.content
+        );
+        let json = serde_json::to_string(&graph).expect("serialize package graph");
+        graph_bytes += json.len();
+        let deser_started = std::time::Instant::now();
+        let restored: TsPackageGraph =
+            serde_json::from_str(&json).expect("deserialize package graph");
+        deserialize_ms += deser_started.elapsed().as_millis();
+        assert_eq!(restored, graph);
+        package_diagnostics.push((pkg.name.clone(), pkg_out.output.diagnostics));
+        graphs.push((pkg.name.clone(), pkg.root.clone(), restored));
+    }
+    let packages_ms = pkg_started
+        .elapsed()
+        .as_millis()
+        .saturating_sub(deserialize_ms);
+
+    let link_started = std::time::Instant::now();
+    let refs: Vec<(&str, &Path, &TsPackageGraph)> = graphs
+        .iter()
+        .map(|(name, root, graph)| (name.as_str(), root.as_path(), graph))
+        .collect();
+    let tree = Tree::from_selection(&selection, &refs);
+    let link_ms = link_started.elapsed().as_millis();
+    let stitch_started = std::time::Instant::now();
+    let named_graphs = named(&graphs);
+    let (stitched_raw, stitch_timings) =
+        stitch_with_timings(&named_graphs, &tree).expect("stitch configured tree");
+    let stitched = stitched_portable(&stitched_raw, &named_graphs);
+    let stitch_ms = stitch_started.elapsed().as_millis();
+
+    ConfiguredTreeRun {
+        selection,
+        whole,
+        stitched,
+        whole_diagnostics: whole_out.output.diagnostics,
+        package_diagnostics,
+        open_imports: stitched_raw.open_imports,
+        graphs,
+        selection_ms,
+        whole_ms,
+        packages_ms,
+        deserialize_ms,
+        link_ms,
+        stitch_ms,
+        stitch_timings,
+        graph_bytes,
+    }
+}
+
+#[test]
+fn entry_driven_selection_respects_conditions_modes_cycles_and_excludes_unreferenced_siblings() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, body).expect("write");
+    };
+
+    // Root ESM app importing:
+    // - `dual` (conditional exports with import/require/custom/main + re-export/dynamic-import cycle + nested subpath with own manifest + unreferenced sibling)
+    // - `order` (`default` precedes `import` in exports)
+    // - `dual/denied` (not exported in `exports`)
+    // - dynamic non-literal import
+    // - `dup` and `mid` (two installs of `dup`)
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+    );
+    let app_src = r#"
+import { entryFn } from "dual";
+import { ordered } from "order";
+import { a } from "dup";
+import { b } from "mid";
+import * as denied from "dual/denied";
+export function probe(x, name) {
+    x.run();
+    entryFn();
+    ordered();
+    a();
+    b();
+    void denied;
+    return import(name);
+}
+"#;
+    write("src/entry.mjs", app_src);
+
+    // Package `dual`:
+    // - `import` -> `./alpha-esm.mjs`, `require` -> `./omega-cjs.cjs`, `worker` -> `./worker-branch.mjs`, `main` -> `./legacy-main.js`
+    // - `./alpha-esm.mjs` re-exports from `./cycle-b.mjs` which dynamically imports `./alpha-esm.mjs`,
+    //   and also reaches `./cjs-bridge.cjs` which calls `require("dual")` (taking require branch -> `./omega-cjs.cjs`)
+    //   and `require("dual/sub")` (subpath with its own `sub/package.json` redirect to `./nested-real.cjs`).
+    // - `./unreferenced-sibling.mjs` defines `export class Shadow { run(){} }` which must NOT be selected!
+    write(
+        "node_modules/dual/package.json",
+        r#"{
+  "name": "dual",
+  "version": "1.0.0",
+  "main": "./legacy-main.js",
+  "exports": {
+    ".": {
+      "worker": "./worker-branch.mjs",
+      "import": "./alpha-esm.mjs",
+      "require": "./omega-cjs.cjs"
+    },
+    "./sub": "./sub/package.json",
+    "./sub-entry": "./sub"
+  }
+}"#,
+    );
+    write(
+        "node_modules/dual/alpha-esm.mjs",
+        r#"
+export { entryFn } from "./cycle-b.mjs";
+import "./cjs-bridge.cjs";
+export class ReachableEsm { run() {} }
+"#,
+    );
+    write(
+        "node_modules/dual/cycle-b.mjs",
+        r#"
+export function entryFn() { return import("./alpha-esm.mjs"); }
+"#,
+    );
+    write(
+        "node_modules/dual/cjs-bridge.cjs",
+        r#"
+const fromReq = require("dual");
+const sub = require("./sub");
+module.exports = { fromReq, sub };
+"#,
+    );
+    write(
+        "node_modules/dual/omega-cjs.cjs",
+        r#"
+class ReachableCjs { run() {} }
+module.exports = { ReachableCjs };
+"#,
+    );
+    write(
+        "node_modules/dual/worker-branch.mjs",
+        r#"
+export function entryFn() {}
+export class WorkerOnly { run() {} }
+"#,
+    );
+    write(
+        "node_modules/dual/legacy-main.js",
+        r#"
+class LegacyMain { run() {} }
+module.exports = { LegacyMain };
+"#,
+    );
+    write(
+        "node_modules/dual/sub/package.json",
+        r#"{"name":"dual-sub","main":"./nested-real.cjs"}"#,
+    );
+    write(
+        "node_modules/dual/sub/nested-real.cjs",
+        r#"
+class SubTarget { run() {} }
+module.exports = { SubTarget };
+"#,
+    );
+    write(
+        "node_modules/dual/unreferenced-sibling.mjs",
+        r#"
+export class UnreferencedSibling { run() {} }
+"#,
+    );
+
+    // Package `order`: `default` key precedes `import` key -> `default` wins under key order.
+    write(
+        "node_modules/order/package.json",
+        r#"{
+  "name": "order",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "default": "./first-default.mjs",
+      "import": "./second-import.mjs"
+    }
+  }
+}"#,
+    );
+    write(
+        "node_modules/order/first-default.mjs",
+        "export function ordered() {}\n",
+    );
+    write(
+        "node_modules/order/second-import.mjs",
+        "export function ordered() {} export class WrongOrder { run() {} }\n",
+    );
+
+    // Two installs of `dup`: top-level `node_modules/dup` and nested `node_modules/mid/node_modules/dup`.
+    write(
+        "node_modules/dup/package.json",
+        r#"{"name":"dup","version":"1.0.0","type":"module","exports":"./v1.mjs"}"#,
+    );
+    write("node_modules/dup/v1.mjs", "export function a() {}\n");
+    write(
+        "node_modules/mid/package.json",
+        r#"{"name":"mid","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/mid/index.mjs",
+        r#"import { v2 } from "dup"; export function b() { return v2(); }"#,
+    );
+    write(
+        "node_modules/mid/node_modules/dup/package.json",
+        r#"{"name":"dup","version":"2.0.0","type":"module","exports":"./v2.mjs"}"#,
+    );
+    write(
+        "node_modules/mid/node_modules/dup/v2.mjs",
+        "export function v2() {}\n",
+    );
+
+    // 1. Node profile: selects alpha-esm, cycle-b, cjs-bridge, omega-cjs (via require),
+    //    sub/nested-real.cjs (via nested manifest), order/first-default.mjs (`default` precedes `import`),
+    //    and both installs of `dup`. Excludes legacy-main, worker-branch, unreferenced-sibling, second-import.
+    let node_cfg = TsResolverConfig::Configured(TsLoaderProfile::node());
+    let node_run = run_configured_tree(
+        root,
+        &[SelectionRoot::File("src/entry.mjs".to_string())],
+        &node_cfg,
+    );
+    assert_no_stronger(&node_run.whole, &node_run.stitched);
+    assert_answers_equal(&node_run.whole, &node_run.stitched);
+
+    let expected_node_files: Vec<String> = vec![
+        "node_modules/dual/alpha-esm.mjs".into(),
+        "node_modules/dual/cjs-bridge.cjs".into(),
+        "node_modules/dual/cycle-b.mjs".into(),
+        "node_modules/dual/omega-cjs.cjs".into(),
+        "node_modules/dual/sub/nested-real.cjs".into(),
+        "node_modules/dup/v1.mjs".into(),
+        "node_modules/mid/index.mjs".into(),
+        "node_modules/mid/node_modules/dup/v2.mjs".into(),
+        "node_modules/order/first-default.mjs".into(),
+        "src/entry.mjs".into(),
+    ];
+    assert_eq!(node_run.selection.whole_source_files, expected_node_files);
+
+    // Check exact package owners (`install_of`), including two distinct installs of `dup`.
+    let pkg_map: BTreeMap<&str, &[String]> = node_run
+        .selection
+        .packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.source_files.as_slice()))
+        .collect();
+    assert_eq!(pkg_map["."], &["src/entry.mjs"]);
+    assert_eq!(
+        pkg_map["node_modules/dual"],
+        &[
+            "alpha-esm.mjs",
+            "cjs-bridge.cjs",
+            "cycle-b.mjs",
+            "omega-cjs.cjs",
+            "sub/nested-real.cjs",
+        ]
+    );
+    assert_eq!(pkg_map["node_modules/dup"], &["v1.mjs"]);
+    assert_eq!(pkg_map["node_modules/mid"], &["index.mjs"]);
+    assert_eq!(pkg_map["node_modules/mid/node_modules/dup"], &["v2.mjs"]);
+    assert_eq!(pkg_map["node_modules/order"], &["first-default.mjs"]);
+
+    // Denied subpath and unresolved dynamic expression are recorded as open issues.
+    assert!(node_run.selection.issues.iter().any(|issue| {
+        issue.specifier == "dual/denied"
+            && matches!(issue.reason, SelectionOpenReason::ResolverError(_))
+    }));
+    assert!(node_run.selection.issues.iter().any(|issue| {
+        issue.reason == SelectionOpenReason::DynamicExpression
+            && issue.syntax == ImportSyntax::DynamicImport
+    }));
+
+    // Unreferenced sibling must NOT offer a method to `x.run()`, whereas ReachableEsm does.
+    let probe_call = answer_in(
+        &node_run.whole,
+        ".:src/entry.mjs",
+        app_src.find("x.run()").expect("x.run()"),
+    );
+    assert!(
+        probe_call
+            .targets
+            .iter()
+            .any(|t| t.ends_with("#ReachableEsm.run")),
+        "reachable method must appear: {probe_call:?}"
+    );
+    assert!(
+        probe_call
+            .targets
+            .iter()
+            .all(|t| !t.contains("unreferenced-sibling")
+                && !t.contains("legacy-main")
+                && !t.contains("worker-branch")
+                && !t.contains("second-import")),
+        "unselected files must not contribute methods: {probe_call:?}"
+    );
+    // Verify that ordinary full discovery (without entry selection) WOULD have included the sibling!
+    let full_whole = whole_program_answers(root);
+    let full_probe = answer_in(
+        &full_whole,
+        ".:src/entry.mjs",
+        app_src.find("x.run()").expect("x.run()"),
+    );
+    assert!(
+        full_probe
+            .targets
+            .iter()
+            .any(|t| t.contains("unreferenced-sibling")),
+        "control: full discovery includes the unreferenced sibling: {full_probe:?}"
+    );
+
+    // 2. Switching condition set (`["worker", "default"]`) changes the chosen path,
+    //    recorded `EntryConfig.conditions`, and content hash!
+    let worker_cfg =
+        TsResolverConfig::Configured(TsLoaderProfile::with_conditions(&["worker", "default"]));
+    let worker_run = run_configured_tree(
+        root,
+        &[SelectionRoot::File("src/entry.mjs".to_string())],
+        &worker_cfg,
+    );
+    assert_no_stronger(&worker_run.whole, &worker_run.stitched);
+    assert_answers_equal(&worker_run.whole, &worker_run.stitched);
+    assert!(
+        worker_run
+            .selection
+            .whole_source_files
+            .contains(&"node_modules/dual/worker-branch.mjs".to_string())
+    );
+    assert!(
+        !worker_run
+            .selection
+            .whole_source_files
+            .contains(&"node_modules/dual/alpha-esm.mjs".to_string())
+    );
+    let dual_node_graph = node_run
+        .graphs
+        .iter()
+        .find(|(n, _, _)| n == "node_modules/dual")
+        .map(|(_, _, g)| g)
+        .expect("dual node graph");
+    let dual_worker_graph = worker_run
+        .graphs
+        .iter()
+        .find(|(n, _, _)| n == "node_modules/dual")
+        .map(|(_, _, g)| g)
+        .expect("dual worker graph");
+    assert_eq!(
+        dual_node_graph.identity.entry.conditions,
+        vec!["import", "require", "node", "default"]
+    );
+    assert_eq!(
+        dual_worker_graph.identity.entry.conditions,
+        vec!["import", "require", "worker", "default"]
+    );
+    assert_ne!(
+        dual_node_graph.identity.content, dual_worker_graph.identity.content,
+        "different subsets must have distinct content hashes"
+    );
+
+    // 3. Unknown-loader (`Conservative`) union follows all viable condition leaves and retains splits.
+    let unknown_run = run_configured_tree(
+        root,
+        &[SelectionRoot::File("src/entry.mjs".to_string())],
+        &TsResolverConfig::Conservative,
+    );
+    assert_no_stronger(&unknown_run.whole, &unknown_run.stitched);
+    assert_answers_equal(&unknown_run.whole, &unknown_run.stitched);
+    assert!(
+        !unknown_run.selection.split_requests.is_empty(),
+        "conservative selection must retain split requests"
+    );
+    assert!(
+        unknown_run
+            .selection
+            .whole_source_files
+            .contains(&"node_modules/dual/worker-branch.mjs".to_string())
+            && unknown_run
+                .selection
+                .whole_source_files
+                .contains(&"node_modules/dual/alpha-esm.mjs".to_string()),
+        "conservative selection must include all viable conditional branches: {:?}",
+        unknown_run.selection.whole_source_files
+    );
+
+    // 4. PackageEntry seed resolves via `exports` before `main` and honors requested mode.
+    let dual_root = root.join("node_modules/dual");
+    let esm_seed = select_from_entries(
+        &dual_root,
+        &[SelectionRoot::PackageEntry {
+            subpath: None,
+            syntax: ImportSyntax::Import,
+        }],
+        &node_cfg,
+    )
+    .expect("package entry import seed");
+    assert!(
+        esm_seed
+            .whole_source_files
+            .contains(&"alpha-esm.mjs".to_string())
+            && !esm_seed
+                .whole_source_files
+                .contains(&"legacy-main.js".to_string()),
+        "PackageEntry import seed must follow exports before main: {:?}",
+        esm_seed.whole_source_files
+    );
+    let cjs_seed = select_from_entries(
+        &dual_root,
+        &[SelectionRoot::PackageEntry {
+            subpath: None,
+            syntax: ImportSyntax::Require,
+        }],
+        &node_cfg,
+    )
+    .expect("package entry require seed");
+    assert_eq!(cjs_seed.whole_source_files, vec!["omega-cjs.cjs"]);
+}
+
+/// Real pinned public trees (`axios` under the Node loader profile and
+/// `popular-public-packages` under the without-node profile) prepared by
+/// `tests/js-analysis-bench/prepare_composition_trees.py`.
+#[test]
+#[ignore = "requires prepared public trees via POLINT_COMPOSITION_AXIOS_ROOT and POLINT_COMPOSITION_POPULAR_ROOT"]
+fn configured_public_trees_compose() {
+    let axios_root = PathBuf::from(
+        std::env::var("POLINT_COMPOSITION_AXIOS_ROOT")
+            .expect("POLINT_COMPOSITION_AXIOS_ROOT must be set"),
+    );
+    let popular_root = PathBuf::from(
+        std::env::var("POLINT_COMPOSITION_POPULAR_ROOT")
+            .expect("POLINT_COMPOSITION_POPULAR_ROOT must be set"),
+    );
+    assert!(
+        axios_root.is_dir(),
+        "axios root does not exist: {}",
+        axios_root.display()
+    );
+    assert!(
+        popular_root.is_dir(),
+        "popular-public-packages root does not exist: {}",
+        popular_root.display()
+    );
+
+    let summarize = |label: &str, run: &ConfiguredTreeRun| {
+        let mut exact_edges = 0usize;
+        let mut conservative_edges = 0usize;
+        let mut open_sites = 0usize;
+        for answer in run.whole.values() {
+            match answer.claim {
+                EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(_, _) | EdgeClaim::Complete => {
+                    exact_edges += answer.targets.len();
+                }
+                EdgeClaim::Open(_) => {
+                    conservative_edges += answer.targets.len();
+                }
+                EdgeClaim::Unassigned => {}
+            }
+            if !matches!(answer.claim, EdgeClaim::Exact(_) | EdgeClaim::Complete) {
+                open_sites += 1;
+            }
+        }
+        println!(
+            "{label}: files={} data={} installed_pkgs={} js_pkgs={} sites={} exact={} conservative={} open_sites={} open_imports={} selection_ms={} whole_ms={} packages_ms={} deserialize_ms={} link_ms={} stitch_ms={} (restore={} project={} sort_remap={} solve={}) graph_bytes={}",
+            run.selection.whole_source_files.len(),
+            run.selection.whole_data_files.len(),
+            run.selection.packages.len(),
+            run.graphs.len(),
+            run.whole.len(),
+            exact_edges,
+            conservative_edges,
+            open_sites,
+            run.open_imports.len(),
+            run.selection_ms,
+            run.whole_ms,
+            run.packages_ms,
+            run.deserialize_ms,
+            run.link_ms,
+            run.stitch_ms,
+            run.stitch_timings.restore_ms,
+            run.stitch_timings.project_ms,
+            run.stitch_timings.sort_remap_ms,
+            run.stitch_timings.solve_ms,
+            run.graph_bytes,
+        );
+    };
+
+    let is_expected_cfg_dominance_note = |diag: &crate::diagnostics::Diagnostic| {
+        diag.rule_id == "polint/resource-budget"
+            && diag
+                .evidence
+                .iter()
+                .any(|e| e.label == "budget" && e.value == "cfg_dominance_pairs")
+    };
+    let assert_clean_diagnostics = |label: &str, run: &ConfiguredTreeRun| {
+        let unexpected_whole: Vec<_> = run
+            .whole_diagnostics
+            .iter()
+            .filter(|d| !is_expected_cfg_dominance_note(d))
+            .collect();
+        assert!(
+            unexpected_whole.is_empty(),
+            "{label}: unexpected whole diagnostics: {unexpected_whole:?}"
+        );
+        for (pkg, diags) in &run.package_diagnostics {
+            let unexpected: Vec<_> = diags
+                .iter()
+                .filter(|d| !is_expected_cfg_dominance_note(d))
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "{label}: unexpected diagnostics in package {pkg}: {unexpected:?}"
+            );
+        }
+    };
+
+    let has_foreign_conservative_target = |answers: &BTreeMap<String, PortableAnswer>| {
+        answers.iter().any(|(site, answer)| {
+            if !matches!(answer.claim, EdgeClaim::Open(_)) {
+                return false;
+            }
+            let Some((caller_pkg, _)) = site.split_once(':') else {
+                return false;
+            };
+            answer.targets.iter().any(|target| {
+                target
+                    .split_once(':')
+                    .is_some_and(|(target_pkg, _)| target_pkg != caller_pkg)
+            })
+        })
+    };
+
+    // 1. axios public ESM entry under Node loader profile.
+    let axios_run = run_configured_tree(
+        &axios_root,
+        &[SelectionRoot::PackageEntry {
+            subpath: None,
+            syntax: ImportSyntax::Import,
+        }],
+        &TsResolverConfig::Configured(TsLoaderProfile::node()),
+    );
+    summarize("axios-node", &axios_run);
+    assert_clean_diagnostics("axios-node", &axios_run);
+    assert!(
+        !axios_run.whole.is_empty(),
+        "axios answers must not be empty"
+    );
+    assert!(
+        axios_run
+            .selection
+            .whole_source_files
+            .contains(&"index.js".to_string()),
+        "axios ESM entry must select index.js"
+    );
+    assert!(
+        !axios_run
+            .selection
+            .whole_source_files
+            .contains(&"dist/node/axios.cjs".to_string()),
+        "axios ESM entry must not select dist/node/axios.cjs"
+    );
+    assert_eq!(
+        axios_run.selection.whole_data_files,
+        vec!["node_modules/mime-db/db.json".to_string()],
+        "axios JSON data input must stay distinct from TS/JS sources"
+    );
+    assert_eq!(
+        axios_run.selection.whole_source_files.len(),
+        131,
+        "axios selected TS/JS source file count"
+    );
+    assert_eq!(
+        axios_run.selection.packages.len(),
+        27,
+        "axios selected package count"
+    );
+    assert_no_stronger(&axios_run.whole, &axios_run.stitched);
+    assert_answers_equal(&axios_run.whole, &axios_run.stitched);
+    assert!(
+        has_foreign_conservative_target(&axios_run.whole),
+        "axios must exercise cross-package conservative foreign methods"
+    );
+    for issue in &axios_run.selection.issues {
+        let accounted = matches!(issue.reason, SelectionOpenReason::Builtin(_))
+            || (issue.reason == SelectionOpenReason::Unresolved
+                && issue.specifier == "supports-color")
+            || matches!(
+                &issue.reason,
+                SelectionOpenReason::Refused(detail)
+                    if detail.contains("tsconfig.json") && detail.contains("@ljharb/tsconfig")
+            );
+        assert!(accounted, "axios unaccounted selection issue: {issue:?}");
+    }
+
+    // 2. popular-public-packages static ESM entry under without-node profile.
+    let popular_run = run_configured_tree(
+        &popular_root,
+        &[SelectionRoot::File("main.js".to_string())],
+        &TsResolverConfig::Configured(TsLoaderProfile::without_node()),
+    );
+    summarize("popular-without-node", &popular_run);
+    assert_clean_diagnostics("popular-without-node", &popular_run);
+    assert!(
+        !popular_run.whole.is_empty(),
+        "popular-public-packages answers must not be empty"
+    );
+    assert!(
+        popular_run
+            .selection
+            .whole_source_files
+            .contains(&"main.js".to_string()),
+        "popular-public-packages must include main.js"
+    );
+    let mutation_rel = "node_modules/@tanstack/query-core/build/modern/mutation.js";
+    assert!(
+        popular_run
+            .selection
+            .whole_source_files
+            .contains(&mutation_rel.to_string()),
+        "popular-public-packages must include {mutation_rel}"
+    );
+    assert_eq!(
+        popular_run.selection.whole_source_files.len(),
+        2576,
+        "popular-public-packages selected TS/JS source file count"
+    );
+    assert_eq!(
+        popular_run.selection.packages.len(),
+        119,
+        "popular-public-packages selected package count"
+    );
+    assert!(
+        popular_run.selection.issues.is_empty(),
+        "popular-public-packages unaccounted selection issues: {:?}",
+        popular_run.selection.issues
+    );
+    assert_no_stronger(&popular_run.whole, &popular_run.stitched);
+    assert_answers_equal(&popular_run.whole, &popular_run.stitched);
+    assert!(
+        has_foreign_conservative_target(&popular_run.whole),
+        "popular-public-packages must exercise cross-package conservative foreign methods"
+    );
+
+    // Verify the two conservative `canStart` sites in `@tanstack/query-core/build/modern/mutation.js`
+    // remain exercised and conservative (never exact) on both whole and stitched.
+    let mutation_src =
+        std::fs::read_to_string(popular_root.join(mutation_rel)).expect("read mutation.js");
+    let can_start_offsets: Vec<usize> = mutation_src
+        .match_indices("canStart()")
+        .map(|(idx, _)| {
+            // Walk back to the start of the receiver expression on the same line (e.g. `this.#retryer.canStart()`).
+            let line_start = mutation_src[..idx].rfind('\n').map_or(0, |n| n + 1);
+            let prefix = &mutation_src[line_start..idx];
+            prefix
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '#')))
+                .map_or(line_start, |p| line_start + p + 1)
+        })
+        .collect();
+    assert_eq!(
+        can_start_offsets.len(),
+        2,
+        "expected two canStart() call sites in mutation.js"
+    );
+    for offset in can_start_offsets {
+        let answer = answer_in(
+            &popular_run.whole,
+            "node_modules/@tanstack/query-core:build/modern/mutation.js",
+            offset,
+        );
+        assert_eq!(
+            answer.status,
+            PointsToStatus::Present,
+            "canStart() site must have Present status: {answer:?}"
+        );
+        assert!(
+            matches!(answer.claim, EdgeClaim::Open(_)),
+            "canStart() site must remain conservative (never exact): {answer:?}"
+        );
+    }
 }

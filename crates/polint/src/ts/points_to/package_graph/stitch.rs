@@ -3,36 +3,47 @@
 //!
 //! The steps:
 //!
-//! 1. Refuse a graph whose solve its budget cut short: it is not a fixed point.
-//! 2. Name every node by its package and its text, so the graphs share no node.
-//!    A package is one install: two versions of one package in a tree are two
-//!    packages with two names.
-//! 3. Link each import the tree resolves to the module value of the file it
-//!    names: beside the open value the import holds alone, it copies that
-//!    file's module place. The open value stays, because each package was
-//!    described with the other as outside code, as the whole program is
-//!    lowered too. An import the tree does not resolve is reported.
-//! 4. Widen each value-flow guard to the widest function of the union.
-//! 5. Solve the union from nothing and answer every call site again: every
-//!    claim is derived from the union, so no claim of a graph alone carries
-//!    over.
+//! 1. Refuse a graph whose solve its budget cut short or whose boundary is
+//!    invalid.
+//! 2. Name every node by its package and its text (`<package>\0<text>`), so
+//!    the graphs share no node. A package is one install: two versions of one
+//!    package in a tree are two packages with two names.
+//! 3. Restore each package's pre-projection base constraints and collect every
+//!    file's pre-copy TS value flows in whole-relative path order.
+//! 4. Replay the shared TS description, factory-copying, and value-flow
+//!    projection across the joined files once, feeding cross-package import
+//!    links beside open sources.
+//! 5. Sort final qualified node texts, remap nodes, re-index callsite
+//!    precision/evidence keys, invocations, read-only objects, signatures, and
+//!    function copies, solve fresh, and refuse an over-budget union solve.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use super::super::{TsPointsToCallsite, TsPointsToInputs, object_for_node, var_for_node};
-use super::super::{invocations, read_only_objects, site_answers, solve_ts_points_to};
+use foldhash::{HashMap, HashMapExt, HashSet};
+
+use super::super::{
+    TsPointsToCallsite, TsPointsToInputs, callsite_constraint_info, invocations, object_for_node,
+    read_only_objects, site_answers, solve_ts_points_to, var_for_node,
+};
+use super::TsPackageGraph;
 use crate::analysis_api::ImportSyntax;
 use crate::analysis_neutral::ids::{SemanticConstraintId, SemanticNodeId};
-use crate::analysis_neutral::package_graph::{
-    ConstraintEntry, ImportEntry, ModuleValue, PackageGraph, SiteEntry,
+use crate::analysis_neutral::package_graph::{ConstraintEntry, ModuleValue, SiteEntry};
+use crate::analysis_neutral::points_to::facts::{
+    PointsToBudgetStatus, PointsToPrecision, PointsToStatus,
 };
 use crate::analysis_neutral::points_to::solver::{PointsToSignature, SignaturePlace};
+use crate::analysis_neutral::semantic_graph::build::{
+    write_constraint_key, write_node_key_from_identity,
+};
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::solver::budget::SolverBudget;
 use crate::internal_core::StableKeyInterner;
-
-/// The key prefix of the calls the value flow does not describe.
-const GUARD_KEY: &str = "value_flow_guard:";
+use crate::ts::semantic_graph_build::{
+    FunctionHandle, TsRequestResolution, ValueFlowFileInput, ValueFlowProjectionHost,
+    project_value_flows_shared, should_retain_base_constraint,
+};
 
 /// Where the imports of a program lead: for each package, importing file,
 /// specifier and syntax, the files of other packages the import may name.
@@ -59,9 +70,21 @@ impl Tree {
     /// named by the package whose root holds the file most closely. A file
     /// in no package, or in the importing one, is left out, and so is an
     /// import that names one file and has none left.
-    pub(crate) fn on_disk(packages: &[(&str, &std::path::Path, &PackageGraph)]) -> Self {
+    pub(crate) fn on_disk(packages: &[(&str, &std::path::Path, &TsPackageGraph)]) -> Self {
+        Self::on_disk_with_config(
+            packages,
+            &crate::ts::module_graph::TsResolverConfig::Conservative,
+        )
+    }
+
+    /// Like [`Self::on_disk`], resolving imports under an explicit
+    /// [`crate::ts::module_graph::TsResolverConfig`].
+    pub(crate) fn on_disk_with_config(
+        packages: &[(&str, &std::path::Path, &TsPackageGraph)],
+        config: &crate::ts::module_graph::TsResolverConfig,
+    ) -> Self {
         use crate::ts::module_graph::DiskTarget;
-        let resolver = crate::ts::module_graph::DiskResolver::new();
+        let resolver = crate::ts::module_graph::DiskResolver::with_config(config);
         let mut tree = Self::default();
         for (name, root, graph) in packages {
             for import in &graph.boundary.imports {
@@ -74,43 +97,127 @@ impl Tree {
                     Some(DiskTarget::Alternatives(files)) => (files, true),
                     None => continue,
                 };
-                let files = files
-                    .iter()
-                    .filter_map(|resolved| {
-                        let (target, root) = packages
-                            .iter()
-                            .filter(|(_, root, _)| resolved.starts_with(root))
-                            .max_by_key(|(_, root, _)| root.components().count())
-                            .map(|(target, root, _)| (*target, *root))?;
-                        let inner = resolved.strip_prefix(root).ok()?;
-                        (target != *name).then(|| {
-                            let inner = inner
-                                .components()
-                                .map(|part| part.as_os_str().to_string_lossy())
-                                .collect::<Vec<_>>()
-                                .join("/");
-                            (target.to_string(), inner)
-                        })
-                    })
-                    .collect::<BTreeSet<_>>();
-                if files.is_empty() && !alternatives {
-                    continue;
-                }
-                tree.links.insert(
-                    (
-                        (*name).to_string(),
-                        import.file.clone(),
-                        import.specifier.clone(),
-                        import.syntax,
-                    ),
-                    Link {
-                        files,
-                        alternatives,
-                    },
+                Self::insert_resolved_paths(
+                    &mut tree,
+                    packages,
+                    name,
+                    import,
+                    &files,
+                    alternatives,
                 );
             }
         }
         tree
+    }
+
+    /// Builds a [`Tree`] reusing the pre-resolved request map from
+    /// [`crate::ts::module_graph::selection::SelectionOutput`], falling back to
+    /// `DiskResolver::with_config(&selection.resolver_config)` only for any
+    /// request not present in `selection.resolved_requests`.
+    pub(crate) fn from_selection(
+        selection: &crate::ts::module_graph::selection::SelectionOutput,
+        packages: &[(&str, &std::path::Path, &TsPackageGraph)],
+    ) -> Self {
+        use crate::ts::module_graph::DiskTarget;
+        use crate::ts::module_graph::selection::SelectedRequestTarget;
+
+        let mut fallback_resolver: Option<crate::ts::module_graph::DiskResolver> = None;
+        let mut tree = Self::default();
+        for (name, root, graph) in packages {
+            for import in &graph.boundary.imports {
+                let whole_rel = if *name == "." {
+                    import.file.clone()
+                } else {
+                    format!("{name}/{}", import.file)
+                };
+                let (files, alternatives) = match selection.resolved_requests.get(&(
+                    whole_rel,
+                    import.specifier.clone(),
+                    import.syntax,
+                )) {
+                    Some(SelectedRequestTarget::File(rel)) => {
+                        (vec![selection.root.join(rel)], false)
+                    }
+                    Some(SelectedRequestTarget::Alternatives(rels)) => (
+                        rels.iter().map(|rel| selection.root.join(rel)).collect(),
+                        true,
+                    ),
+                    Some(SelectedRequestTarget::Open(
+                        crate::ts::module_graph::selection::SelectionOpenReason::Refused(_),
+                    )) => (Vec::new(), true),
+                    Some(SelectedRequestTarget::Open(_)) => continue,
+                    None => {
+                        let resolver = fallback_resolver.get_or_insert_with(|| {
+                            crate::ts::module_graph::DiskResolver::with_config(
+                                &selection.resolver_config,
+                            )
+                        });
+                        match resolver.resolve(
+                            &root.join(&import.file),
+                            &import.specifier,
+                            import.syntax,
+                        ) {
+                            Some(DiskTarget::File(file)) => (vec![file], false),
+                            Some(DiskTarget::Alternatives(files)) => (files, true),
+                            None => continue,
+                        }
+                    }
+                };
+                Self::insert_resolved_paths(
+                    &mut tree,
+                    packages,
+                    name,
+                    import,
+                    &files,
+                    alternatives,
+                );
+            }
+        }
+        tree
+    }
+
+    fn insert_resolved_paths(
+        tree: &mut Self,
+        packages: &[(&str, &std::path::Path, &TsPackageGraph)],
+        name: &str,
+        import: &crate::analysis_neutral::package_graph::ImportEntry,
+        resolved_paths: &[std::path::PathBuf],
+        alternatives: bool,
+    ) {
+        let files = resolved_paths
+            .iter()
+            .filter_map(|resolved| {
+                let (target, root) = packages
+                    .iter()
+                    .filter(|(_, root, _)| resolved.starts_with(root))
+                    .max_by_key(|(_, root, _)| root.components().count())
+                    .map(|(target, root, _)| (*target, *root))?;
+                let inner = resolved.strip_prefix(root).ok()?;
+                (target != name).then(|| {
+                    let inner = inner
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    (target.to_string(), inner)
+                })
+            })
+            .collect::<BTreeSet<_>>();
+        if files.is_empty() && !alternatives {
+            return;
+        }
+        tree.links.insert(
+            (
+                name.to_string(),
+                import.file.clone(),
+                import.specifier.clone(),
+                import.syntax,
+            ),
+            Link {
+                files,
+                alternatives,
+            },
+        );
     }
 }
 
@@ -139,16 +246,198 @@ pub(crate) enum StitchError {
         package: String,
         events: Vec<String>,
     },
+    #[error("the stitched union solve was cut short by its budget: {events:?}")]
+    UnionBudgetExceeded { events: Vec<String> },
     #[error("two package graphs are named `{0}`")]
     DuplicatePackage(String),
+    #[error("package `{package}` has an invalid boundary: {reason}")]
+    InvalidBoundary { package: String, reason: String },
+}
+
+#[derive(Default)]
+struct SignatureNodes {
+    params: BTreeMap<usize, SemanticNodeId>,
+    rest: Option<SemanticNodeId>,
+    this: Option<SemanticNodeId>,
+    ret: Option<SemanticNodeId>,
+}
+
+struct StitchProjectionHost {
+    nodes: Vec<Arc<str>>,
+    node_index: HashMap<Arc<str>, SemanticNodeId>,
+    constraints: Vec<ConstraintEntry>,
+    signatures: BTreeMap<SemanticNodeId, SignatureNodes>,
+    scratch: String,
+    local_scratch: String,
+}
+
+impl StitchProjectionHost {
+    fn intern_qualified_identity(
+        &mut self,
+        owner: &str,
+        node_kind: &str,
+        identity: &str,
+    ) -> SemanticNodeId {
+        write_node_key_from_identity(&mut self.local_scratch, node_kind, identity);
+        self.scratch.clear();
+        self.scratch
+            .reserve(owner.len() + 1 + self.local_scratch.len());
+        self.scratch.push_str(owner);
+        self.scratch.push('\0');
+        self.scratch.push_str(&self.local_scratch);
+        if let Some(&id) = self.node_index.get(self.scratch.as_str()) {
+            return id;
+        }
+        let id = SemanticNodeId(self.nodes.len() as u64);
+        let qualified: Arc<str> = Arc::from(self.scratch.as_str());
+        self.nodes.push(Arc::clone(&qualified));
+        self.node_index.insert(qualified, id);
+        id
+    }
+}
+
+impl ValueFlowProjectionHost for StitchProjectionHost {
+    fn base_constraint_len(&self) -> usize {
+        self.constraints.len()
+    }
+
+    fn base_constraint_kind(&self, at: usize) -> &ConstraintKind {
+        &self.constraints[at].kind
+    }
+
+    fn base_constraint_entry(&self, at: usize) -> (&ConstraintKind, String) {
+        let entry = &self.constraints[at];
+        (&entry.kind, entry.key.clone())
+    }
+
+    fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId {
+        self.intern_qualified_identity(owner, "value_flow", identity)
+    }
+
+    fn intern_function_param(
+        &mut self,
+        owner: &str,
+        function: &FunctionHandle,
+        position: u8,
+    ) -> SemanticNodeId {
+        let node = self.intern_qualified_identity(
+            owner,
+            "function_param",
+            &format!("{}#{position}", function.key),
+        );
+        self.signatures
+            .entry(function.node)
+            .or_default()
+            .params
+            .insert(usize::from(position), node);
+        node
+    }
+
+    fn intern_function_rest(&mut self, owner: &str, function: &FunctionHandle) -> SemanticNodeId {
+        let node = self.intern_qualified_identity(owner, "function_rest", &function.key);
+        self.signatures.entry(function.node).or_default().rest = Some(node);
+        node
+    }
+
+    fn apply_projection_changes(
+        &mut self,
+        added: Vec<(usize, SemanticNodeId, String)>,
+        moved: Vec<(usize, SemanticNodeId, String)>,
+        named: &HashSet<SemanticNodeId>,
+        returns: &HashSet<SemanticNodeId>,
+        pending: Vec<(String, ConstraintKind, String)>,
+    ) {
+        let mut places = BTreeMap::new();
+        let mut place_of = |host: &mut Self, site: SemanticNodeId| {
+            *places.entry(site).or_insert_with(|| {
+                let qualified = Arc::clone(&host.nodes[site.0 as usize]);
+                let (owner, local) = qualified
+                    .split_once('\0')
+                    .expect("stitched node text is `<package>\\0<local>`");
+                host.intern_value_flow_place(owner, &format!("shared#{local}"))
+            })
+        };
+        let mut extra = Vec::with_capacity(added.len() + moved.len());
+        for (at, site, key) in added {
+            let place = place_of(self, site);
+            let mut entry = self.constraints[at].clone();
+            match &mut entry.kind {
+                ConstraintKind::CopyEdge { dst, .. }
+                | ConstraintKind::Alloc { dst, .. }
+                | ConstraintKind::FieldLoad { dst, .. } => *dst = place,
+                _ => continue,
+            }
+            entry.key = format!("{key}#shared");
+            extra.push(entry);
+        }
+        for (at, site, key) in moved {
+            let place = place_of(self, site);
+            let entry = &mut self.constraints[at];
+            let ConstraintKind::CallConstraint {
+                callsite, callee, ..
+            } = &mut entry.kind
+            else {
+                continue;
+            };
+            *callsite = place;
+            if let Some(callee) = *callee {
+                extra.push(ConstraintEntry {
+                    kind: ConstraintKind::CallConstraint {
+                        callsite: site,
+                        callee: Some(callee),
+                        receiver: None,
+                        arguments: Vec::new(),
+                        spread_from: None,
+                        result: None,
+                    },
+                    key: format!("{key}#site"),
+                    ..entry.clone()
+                });
+            }
+        }
+        self.constraints.extend(extra);
+        self.constraints.retain(|entry| {
+            should_retain_base_constraint(&entry.kind, entry.precision, named, returns)
+        });
+        let mut key_buf = String::new();
+        self.constraints.reserve(pending.len());
+        for (owner, kind, local_identity) in pending {
+            key_buf.clear();
+            write_constraint_key(&mut key_buf, &kind, &local_identity, None);
+            self.constraints.push(ConstraintEntry {
+                kind,
+                status: PointsToStatus::Present,
+                precision: PointsToPrecision::FlowInsensitive,
+                key: node_text(&owner, &key_buf),
+            });
+        }
+    }
+}
+
+/// Stage timings of a [`stitch`] call, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StitchTimings {
+    pub(crate) restore_ms: u128,
+    pub(crate) project_ms: u128,
+    pub(crate) sort_remap_ms: u128,
+    pub(crate) solve_ms: u128,
+    pub(crate) total_ms: u128,
 }
 
 /// Stitches `graphs`, each named by its package, along the links of `tree`.
 /// The answer does not depend on the order of `graphs`.
 pub(crate) fn stitch(
-    graphs: &[(&str, &PackageGraph)],
+    graphs: &[(&str, &TsPackageGraph)],
     tree: &Tree,
 ) -> Result<Stitched, StitchError> {
+    stitch_with_timings(graphs, tree).map(|(stitched, _)| stitched)
+}
+
+/// Like [`stitch`], also returning per-stage timings.
+pub(crate) fn stitch_with_timings(
+    graphs: &[(&str, &TsPackageGraph)],
+    tree: &Tree,
+) -> Result<(Stitched, StitchTimings), StitchError> {
     let mut graphs = graphs.to_vec();
     graphs.sort_by_key(|(name, _)| *name);
     if let Some(pair) = graphs.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -164,40 +453,43 @@ pub(crate) fn stitch(
         });
     }
 
-    let texts = graphs
-        .iter()
-        .flat_map(|(name, graph)| graph.nodes.iter().map(move |text| node_text(name, text)))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let index = texts
-        .iter()
-        .enumerate()
-        .map(|(at, text)| (text.as_str(), at as u64))
-        .collect::<BTreeMap<_, _>>();
-    // The global node of each graph's node numbers.
-    let global = graphs
-        .iter()
-        .map(|(name, graph)| {
-            graph
-                .nodes
-                .iter()
-                .map(|text| SemanticNodeId(index[node_text(name, text).as_str()]))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+    let t0 = std::time::Instant::now();
+    let total_nodes: usize = graphs.iter().map(|(_, graph)| graph.nodes.len()).sum();
+    let mut initial_texts: Vec<Arc<str>> = Vec::with_capacity(total_nodes);
+    let mut node_index = HashMap::with_capacity(total_nodes);
+    let mut global = Vec::with_capacity(graphs.len());
+    let mut scratch = String::new();
+    for (name, graph) in &graphs {
+        let mut map = Vec::with_capacity(graph.nodes.len());
+        for text in &graph.nodes {
+            scratch.clear();
+            scratch.reserve(name.len() + 1 + text.len());
+            scratch.push_str(name);
+            scratch.push('\0');
+            scratch.push_str(text);
+            let id = if let Some(&existing) = node_index.get(scratch.as_str()) {
+                existing
+            } else {
+                let id = SemanticNodeId(initial_texts.len() as u64);
+                let qualified: Arc<str> = Arc::from(scratch.as_str());
+                initial_texts.push(Arc::clone(&qualified));
+                node_index.insert(qualified, id);
+                id
+            };
+            map.push(id);
+        }
+        global.push(map);
+    }
     let by_name = graphs
         .iter()
         .enumerate()
         .map(|(at, (name, _))| (*name, at))
         .collect::<BTreeMap<_, _>>();
 
-    // The open copy of each linked import, and the places it is linked to.
-    let mut links = BTreeMap::<_, Vec<SemanticNodeId>>::new();
+    // Report open imports just as before.
     let mut open_imports = Vec::new();
-    for (at, (name, graph)) in graphs.iter().enumerate() {
+    for (name, graph) in &graphs {
         for import in &graph.boundary.imports {
-            let node = |number: u32| global[at][number as usize];
             let open = |reason| OpenImport {
                 package: (*name).to_string(),
                 file: import.file.clone(),
@@ -217,61 +509,280 @@ pub(crate) fn stitch(
             if link.alternatives {
                 open_imports.push(open("no_single_target"));
             }
-            let sources = links
-                .entry((node(import.place), node(import.open)))
-                .or_default();
             for (target, file) in &link.files {
-                match link_source(&graphs, &by_name, &global, target, file, import.value) {
-                    Ok(source) => sources.extend(source),
-                    Err(reason) => open_imports.push(open(reason)),
+                if let Err(reason) = link_source(&graphs, &by_name, target, file, import.value) {
+                    open_imports.push(open(reason));
                 }
             }
         }
     }
-    let guard_arguments = graphs
-        .iter()
-        .map(|(_, graph)| graph.boundary.guard_arguments)
-        .max()
-        .unwrap_or(0);
 
-    let mut entries = Vec::new();
+    // Restore pre-projection base constraints and signatures from every graph.
+    let total_base: usize = graphs
+        .iter()
+        .map(|(_, g)| {
+            g.boundary.language.base.surviving.len() + g.boundary.language.base.displaced.len()
+        })
+        .sum();
+    let mut base_constraints = Vec::with_capacity(total_base);
+    let mut signatures = BTreeMap::<SemanticNodeId, SignatureNodes>::new();
     for (at, (name, graph)) in graphs.iter().enumerate() {
-        for constraint in &graph.constraints {
-            let mut kind = constraint.kind.clone();
-            kind.remap_nodes(|node| global[at][ConstraintEntry::node(node) as usize]);
-            if let ConstraintKind::CopyEdge { dst, src } = kind {
-                for (link, &source) in links.get(&(dst, src)).into_iter().flatten().enumerate() {
-                    entries.push(ConstraintEntry {
-                        kind: ConstraintKind::CopyEdge { dst, src: source },
-                        status: constraint.status,
-                        precision: constraint.precision,
-                        key: node_text(name, &format!("{}#link#{link}", constraint.key)),
-                    });
+        let node = |number: u32| -> Result<SemanticNodeId, StitchError> {
+            global[at]
+                .get(number as usize)
+                .copied()
+                .ok_or_else(|| StitchError::InvalidBoundary {
+                    package: (*name).to_string(),
+                    reason: format!("node index {number} out of bounds"),
+                })
+        };
+        let base = &graph.boundary.language.base;
+        let mut prev_idx: Option<u32> = None;
+        for &idx in &base.surviving {
+            if prev_idx.is_some_and(|prev| idx <= prev) {
+                return Err(StitchError::InvalidBoundary {
+                    package: (*name).to_string(),
+                    reason: format!("surviving base constraint index {idx} is not strictly sorted"),
+                });
+            }
+            prev_idx = Some(idx);
+            let mut entry = graph
+                .constraints
+                .get(idx as usize)
+                .ok_or_else(|| StitchError::InvalidBoundary {
+                    package: (*name).to_string(),
+                    reason: format!(
+                        "surviving base constraint index {idx} out of bounds ({})",
+                        graph.constraints.len()
+                    ),
+                })?
+                .clone();
+            let mut failed = None;
+            entry.kind.remap_nodes(|id| {
+                let number = ConstraintEntry::node(id);
+                match node(number) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        if failed.is_none() {
+                            failed = Some(error);
+                        }
+                        id
+                    }
                 }
+            });
+            if let Some(error) = failed {
+                return Err(error);
             }
-            if constraint.key.starts_with(GUARD_KEY)
-                && let ConstraintKind::CallConstraint {
-                    receiver: Some(open),
-                    arguments,
-                    ..
-                } = &mut kind
-            {
-                *arguments = vec![*open; usize::from(guard_arguments)];
+            entry.key = node_text(name, &entry.key);
+            base_constraints.push(entry);
+        }
+        for displaced in &base.displaced {
+            let mut entry = displaced.clone();
+            let mut failed = None;
+            entry.kind.remap_nodes(|id| {
+                let number = ConstraintEntry::node(id);
+                match node(number) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        if failed.is_none() {
+                            failed = Some(error);
+                        }
+                        id
+                    }
+                }
+            });
+            if let Some(error) = failed {
+                return Err(error);
             }
-            entries.push(ConstraintEntry {
-                kind,
-                status: constraint.status,
-                precision: constraint.precision,
-                key: node_text(name, &constraint.key),
+            entry.key = node_text(name, &entry.key);
+            base_constraints.push(entry);
+        }
+        for signature in &graph.signatures {
+            let fn_node = node(signature.function)?;
+            let sig = signatures.entry(fn_node).or_default();
+            for &(position, param) in &signature.params {
+                sig.params.insert(position, node(param)?);
+            }
+            if let Some(rest) = signature.rest {
+                sig.rest = Some(node(rest)?);
+            }
+            if let Some(this) = signature.this {
+                sig.this = Some(node(this)?);
+            }
+            if let Some(ret) = signature.ret {
+                sig.ret = Some(node(ret)?);
+            }
+        }
+    }
+
+    // Order every package file identically to whole-program relative path order.
+    let mut ordered_files = Vec::new();
+    for (pkg_idx, (name, graph)) in graphs.iter().enumerate() {
+        for (file_idx, file) in graph.boundary.language.files.iter().enumerate() {
+            let whole_path = if *name == "." {
+                file.path.clone()
+            } else {
+                format!("{name}/{}", file.path)
+            };
+            ordered_files.push((whole_path, pkg_idx, file_idx));
+        }
+    }
+    ordered_files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut joined_index = BTreeMap::<(&str, &str), usize>::new();
+    for (joined, &(_, pkg_idx, file_idx)) in ordered_files.iter().enumerate() {
+        let (pkg_name, graph) = graphs[pkg_idx];
+        let file = &graph.boundary.language.files[file_idx];
+        joined_index.insert((pkg_name, file.path.as_str()), joined);
+    }
+
+    let is_lowered = |joined: usize| {
+        let (_, pkg_idx, file_idx) = &ordered_files[joined];
+        graphs[*pkg_idx].1.boundary.language.files[*file_idx]
+            .flows
+            .lowered
+    };
+
+    let mut file_inputs = Vec::with_capacity(ordered_files.len());
+    for &(_, pkg_idx, file_idx) in &ordered_files {
+        let (pkg_name, graph) = graphs[pkg_idx];
+        let file = &graph.boundary.language.files[file_idx];
+        if file.requests.len() != file.flows.requests.len() {
+            return Err(StitchError::InvalidBoundary {
+                package: pkg_name.to_string(),
+                reason: format!(
+                    "file `{}` has {} request resolutions for {} flow requests",
+                    file.path,
+                    file.requests.len(),
+                    file.flows.requests.len()
+                ),
             });
         }
+        let node = |number: u32| -> Result<SemanticNodeId, StitchError> {
+            global[pkg_idx]
+                .get(number as usize)
+                .copied()
+                .ok_or_else(|| StitchError::InvalidBoundary {
+                    package: pkg_name.to_string(),
+                    reason: format!("node index {number} out of bounds in `{}`", file.path),
+                })
+        };
+        let mut req_targets = Vec::with_capacity(file.flows.requests.len());
+        let mut req_links = Vec::with_capacity(file.flows.requests.len());
+        for (req_idx, flow_req) in file.flows.requests.iter().enumerate() {
+            match &file.requests[req_idx] {
+                TsRequestResolution::Local(local_target) => {
+                    let target = joined_index
+                        .get(&(pkg_name, local_target.as_str()))
+                        .copied();
+                    req_targets.push(target);
+                    req_links.push(Vec::new());
+                }
+                TsRequestResolution::Open { alternatives } => {
+                    req_targets.push(None);
+                    let mut linked = BTreeSet::new();
+                    for alt in alternatives {
+                        if let Some(&target) = joined_index.get(&(pkg_name, alt.as_str()))
+                            && is_lowered(target)
+                        {
+                            linked.insert(target);
+                        }
+                    }
+                    let key = (
+                        pkg_name.to_string(),
+                        file.path.clone(),
+                        flow_req.specifier.to_string(),
+                        flow_req.syntax,
+                    );
+                    if let Some(link) = tree.links.get(&key) {
+                        for (target_pkg, target_file) in &link.files {
+                            if let Some(&target) =
+                                joined_index.get(&(target_pkg.as_str(), target_file.as_str()))
+                                && is_lowered(target)
+                            {
+                                linked.insert(target);
+                            }
+                        }
+                    }
+                    req_links.push(linked.into_iter().collect());
+                }
+            }
+        }
+        let mut functions = BTreeMap::<_, Vec<FunctionHandle>>::new();
+        for f in &file.functions {
+            let fn_node = node(f.node)?;
+            let fn_key = Arc::<str>::from(graph.nodes[f.node as usize].as_str());
+            functions.entry(f.span).or_default().push(FunctionHandle {
+                node: fn_node,
+                this: node(f.this)?,
+                ret: node(f.ret)?,
+                key: fn_key,
+                function_id: None,
+            });
+        }
+        let mut callsites = BTreeMap::<_, Vec<SemanticNodeId>>::new();
+        let mut all_sites = Vec::with_capacity(file.callsites.len());
+        for site in &file.callsites {
+            let site_node = node(site.node)?;
+            callsites.entry(site.span).or_default().push(site_node);
+            all_sites.push((
+                site.span,
+                site_node,
+                Arc::<str>::from(site.site_key.as_str()),
+            ));
+        }
+        file_inputs.push(ValueFlowFileInput {
+            owner: pkg_name,
+            path: file.path.as_str(),
+            flows: &file.flows,
+            requests: req_targets,
+            links: req_links,
+            functions,
+            callsites,
+            all_sites,
+        });
     }
-    entries.sort();
-    entries.dedup();
+
+    let t_restore = t0.elapsed().as_millis();
+    let mut host = StitchProjectionHost {
+        nodes: initial_texts,
+        node_index,
+        constraints: base_constraints,
+        signatures,
+        scratch,
+        local_scratch: String::new(),
+    };
+    project_value_flows_shared(&mut host, file_inputs);
+    let t_project = t0.elapsed().as_millis().saturating_sub(t_restore);
+
+    // Sort all final qualified node texts and remap every node reference so the
+    // stitched result is completely independent of input graph order.
+    let mut order = (0..host.nodes.len()).collect::<Vec<_>>();
+    order.sort_unstable_by(|&a, &b| host.nodes[a].cmp(&host.nodes[b]));
+    let mut remap = vec![SemanticNodeId(0); host.nodes.len()];
+    let mut final_texts = Vec::with_capacity(host.nodes.len());
+    for (new_idx, old_idx) in order.into_iter().enumerate() {
+        remap[old_idx] = SemanticNodeId(new_idx as u64);
+        final_texts.push(host.nodes[old_idx].to_string());
+    }
+    let remap_node = |id: SemanticNodeId| remap[id.0 as usize];
+
+    for entry in &mut host.constraints {
+        entry.kind.remap_nodes(remap_node);
+    }
+    // Single unstable sort matching `SemanticGraphOutput::normalized` stable-key
+    // order while keeping identical rows adjacent for deduplication.
+    host.constraints
+        .sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
+    host.constraints.dedup();
+    let t_sort_remap = t0
+        .elapsed()
+        .as_millis()
+        .saturating_sub(t_restore + t_project);
 
     let interner = StableKeyInterner::default();
-    let key_of = |node: SemanticNodeId| interner.intern(texts[node.0 as usize].as_str());
-    let constraints = entries
+    let key_of = |node: SemanticNodeId| interner.intern(final_texts[node.0 as usize].as_str());
+    let constraints = host
+        .constraints
         .into_iter()
         .enumerate()
         .map(|(at, entry)| ConstraintFact {
@@ -282,6 +793,8 @@ pub(crate) fn stitch(
             stable_key: interner.intern(entry.key),
         })
         .collect::<Vec<_>>();
+
+    let by_callsite = callsite_constraint_info(&constraints);
     let mut inputs = TsPointsToInputs {
         invocations: invocations(&constraints),
         outside_read_only: read_only_objects(&constraints),
@@ -289,7 +802,7 @@ pub(crate) fn stitch(
         ..TsPointsToInputs::default()
     };
     for (at, (name, graph)) in graphs.iter().enumerate() {
-        let node = |number: u32| global[at][number as usize];
+        let node = |number: u32| remap_node(global[at][number as usize]);
         for function in &graph.functions {
             let function = node(function.node);
             inputs
@@ -298,38 +811,57 @@ pub(crate) fn stitch(
         }
         for site in &graph.callsites {
             let callsite = node(site.node);
+            let (constraint_stable_key, precision) =
+                by_callsite.get(&callsite).copied().unwrap_or_else(|| {
+                    (
+                        interner.intern(node_text(name, &site.constraint)),
+                        PointsToPrecision::FlowInsensitive,
+                    )
+                });
             inputs.callsites.push(TsPointsToCallsite {
                 caller_node: node(site.caller),
                 callsite_node: callsite,
                 callsite_stable_key: key_of(callsite),
-                constraint_stable_key: interner.intern(node_text(name, &site.constraint)),
-                precision: site.precision,
+                constraint_stable_key,
+                precision,
             });
         }
-        for signature in &graph.signatures {
-            let place = |number: u32| SignaturePlace {
-                var: var_for_node(node(number)),
-                stable_key: key_of(node(number)),
-            };
-            inputs.signatures.insert(
-                object_for_node(node(signature.function)),
-                PointsToSignature {
-                    params: signature
-                        .params
-                        .iter()
-                        .map(|(position, number)| (*position, place(*number)))
-                        .collect(),
-                    rest: signature.rest.map(place),
-                    this: signature.this.map(place),
-                    ret: signature.ret.map(place),
-                },
-            );
-        }
+    }
+    for (fn_node, sig) in host.signatures {
+        let fn_node = remap_node(fn_node);
+        let place = |id: SemanticNodeId| {
+            let mapped = remap_node(id);
+            SignaturePlace {
+                var: var_for_node(mapped),
+                stable_key: key_of(mapped),
+            }
+        };
+        inputs.signatures.insert(
+            object_for_node(fn_node),
+            PointsToSignature {
+                params: sig
+                    .params
+                    .into_iter()
+                    .map(|(position, id)| (position, place(id)))
+                    .collect(),
+                rest: sig.rest.map(place),
+                this: sig.this.map(place),
+                ret: sig.ret.map(place),
+            },
+        );
     }
     inputs.add_copies(|node| Some(key_of(node)));
     inputs.callsites.sort_by_key(|site| site.callsite_node);
 
+    let t_before_solve = t0.elapsed().as_millis();
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
+    if result.points_to.budget_status != PointsToBudgetStatus::WithinBudget
+        || !result.points_to.budget_reasons.is_empty()
+    {
+        return Err(StitchError::UnionBudgetExceeded {
+            events: result.points_to.budget_reasons.into_iter().collect(),
+        });
+    }
     let number = |node: SemanticNodeId| u32::try_from(node.0).expect("node count fits u32");
     let sites = site_answers(&inputs, &result)
         .into_iter()
@@ -344,31 +876,38 @@ pub(crate) fn stitch(
                 .collect(),
         })
         .collect();
+    let t_total = t0.elapsed().as_millis();
+    let t_solve = t_total.saturating_sub(t_before_solve);
     open_imports.sort();
     open_imports.dedup();
-    Ok(Stitched {
-        nodes: texts,
-        sites,
-        open_imports,
-    })
+    Ok((
+        Stitched {
+            nodes: final_texts,
+            sites,
+            open_imports,
+        },
+        StitchTimings {
+            restore_ms: t_restore,
+            project_ms: t_project,
+            sort_remap_ms: t_sort_remap,
+            solve_ms: t_solve,
+            total_ms: t_total,
+        },
+    ))
 }
 
 fn node_text(package: &str, text: &str) -> String {
     format!("{package}\0{text}")
 }
 
-/// The global place an import of `value` is linked to in `file` of the
-/// package `target`: `Ok(None)` when the file holds no place for the value,
-/// so the import receives nothing from it, and the reason when it cannot be
-/// linked.
+/// Checks whether the target package graph exists for an import link.
 fn link_source(
-    graphs: &[(&str, &PackageGraph)],
+    graphs: &[(&str, &TsPackageGraph)],
     by_name: &BTreeMap<&str, usize>,
-    global: &[Vec<SemanticNodeId>],
     target: &str,
     file: &str,
     value: ModuleValue,
-) -> Result<Option<SemanticNodeId>, &'static str> {
+) -> Result<Option<u32>, &'static str> {
     let Some(&at) = by_name.get(target) else {
         return Err("missing_package_graph");
     };
@@ -380,5 +919,5 @@ fn link_source(
         ModuleValue::Module => modules[found].module,
         ModuleValue::Namespace => modules[found].namespace,
     };
-    Ok(place.map(|number| global[at][number as usize]))
+    Ok(place)
 }

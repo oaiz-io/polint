@@ -761,6 +761,105 @@ pub(crate) fn load_analysis_files_scoped_with_deferred_metadata(
     Ok((db, diagnostics))
 }
 
+/// Loads an explicit set of repository-relative file paths into an [`AnalysisDb`]
+/// without walking the repository, preserving normal root containment, symlink
+/// checks, language classification, file-size limits, UTF-8 validation, and
+/// deterministic path ordering.
+pub(crate) fn load_explicit_analysis_files(
+    config: &LoadedConfig,
+    relative_paths: &[String],
+    defer_metadata: bool,
+) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
+    let jobs = crate::jobs::resolved_job_count();
+    let canonical_root = config.root.canonicalize().map_err(|error| {
+        anyhow!(
+            "failed to canonicalize root {} for explicit file load: {error}",
+            config.root.display()
+        )
+    })?;
+    let mut unique = BTreeSet::<&str>::new();
+    for path in relative_paths {
+        unique.insert(path.as_str());
+    }
+
+    let mut validated = Vec::with_capacity(unique.len());
+    let mut diagnostics = Vec::new();
+    for relative_path in unique {
+        if !is_strict_repo_relative_path(relative_path) {
+            return Err(anyhow!(
+                "explicit analysis path `{relative_path}` is not a strict relative path"
+            ));
+        }
+        let logical = config.root.join(relative_path);
+        let canonical = fs::canonicalize(&logical).map_err(|error| {
+            anyhow!(
+                "explicit analysis path `{relative_path}` could not be resolved under {}: {error}",
+                config.root.display()
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(anyhow!(
+                "explicit analysis path `{relative_path}` escapes root {}",
+                config.root.display()
+            ));
+        }
+        if !canonical.is_file() {
+            return Err(anyhow!(
+                "explicit analysis path `{relative_path}` is not a regular file"
+            ));
+        }
+        if Language::from_path(Path::new(relative_path)) == Language::Unknown {
+            continue;
+        }
+        validated.push(ValidatedChangedFile {
+            file: DiscoveredFile {
+                path: logical,
+                relative_path: relative_path.to_string(),
+            },
+            read_path: canonical,
+        });
+    }
+
+    let outcomes = if validated.len() <= 1 || jobs <= 1 {
+        validated
+            .into_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        validated
+            .into_par_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let mut db = AnalysisDb::new();
+    if defer_metadata {
+        db.defer_syntax_fact_metadata();
+    }
+    db.reserve_files(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            } => {
+                db.add_source_file(
+                    file.path,
+                    file.relative_path,
+                    language,
+                    source,
+                    content_hash,
+                );
+            }
+            SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
+        }
+    }
+
+    Ok((db, diagnostics))
+}
+
 /// Result of attempting the zero-discovery changed-only source load for
 /// eligible `ChangedFiles`-only `polint review` runs.
 pub(crate) enum ChangedOnlyLoadResult {

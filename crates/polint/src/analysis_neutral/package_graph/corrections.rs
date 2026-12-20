@@ -124,8 +124,8 @@ pub(crate) const RECORDING_MAX_BYTES: u64 = 256 * 1_048_576;
 /// the package root. `run` names the recording and `driver` the program that
 /// ran it. Each edge is anchored to a call site and a function of the graph
 /// by the benchmark's matching rule: see [`Spans`].
-pub(crate) fn observed_corrections(
-    graph: &PackageGraph,
+pub(crate) fn observed_corrections<L>(
+    graph: &PackageGraph<L>,
     calls: &str,
     run: &str,
     driver: &str,
@@ -238,7 +238,7 @@ struct Spans<'a> {
 }
 
 impl<'a> Spans<'a> {
-    fn new(graph: &'a PackageGraph) -> Self {
+    fn new<L>(graph: &'a PackageGraph<L>) -> Self {
         let functions = graph
             .functions
             .iter()
@@ -361,8 +361,8 @@ pub(crate) enum CorrectedTier {
 /// A package graph as the engine wrote it, with the edges the correction
 /// layer adds beside its answers.
 #[derive(Debug, Serialize)]
-pub(crate) struct CorrectedGraph<'a> {
-    pub(crate) graph: &'a PackageGraph,
+pub(crate) struct CorrectedGraph<'a, L = ()> {
+    pub(crate) graph: &'a PackageGraph<L>,
     pub(crate) corrections: Vec<CorrectedEdge>,
 }
 
@@ -389,10 +389,10 @@ pub(crate) struct ApplyReport {
 /// The graph itself is not changed. A correction applies to a graph of the
 /// package it names; it is stale when its anchor or its target is not in
 /// the graph with the same text.
-pub(crate) fn apply<'a>(
-    graph: &'a PackageGraph,
+pub(crate) fn apply<'a, L>(
+    graph: &'a PackageGraph<L>,
     corrections: &[Correction],
-) -> (CorrectedGraph<'a>, ApplyReport) {
+) -> (CorrectedGraph<'a, L>, ApplyReport) {
     let functions = FunctionIndex::new(graph);
     let sites = graph
         .callsites
@@ -461,7 +461,7 @@ struct FunctionIndex<'a> {
 }
 
 impl<'a> FunctionIndex<'a> {
-    fn new(graph: &'a PackageGraph) -> Self {
+    fn new<L>(graph: &'a PackageGraph<L>) -> Self {
         let mut index = Self {
             exact: BTreeMap::new(),
             by_text: BTreeMap::new(),

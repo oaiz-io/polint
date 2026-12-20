@@ -17,11 +17,11 @@ use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 
 /// The version of the stored form. It changes whenever a field changes.
-pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 3;
+pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 4;
 
 /// The call graph of one package version, its constraints and its boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PackageGraph {
+pub(crate) struct PackageGraph<L = ()> {
     pub(crate) identity: PackageIdentity,
     /// The stable text of every node; a node's number is its position.
     pub(crate) nodes: Vec<String>,
@@ -36,7 +36,7 @@ pub(crate) struct PackageGraph {
     /// The answer of the package's own solve at each call site: its internal
     /// edges and whether the site is complete or open.
     pub(crate) sites: Vec<SiteEntry>,
-    pub(crate) boundary: Boundary,
+    pub(crate) boundary: Boundary<L>,
     pub(crate) budget: BudgetEntry,
 }
 
@@ -96,7 +96,7 @@ pub(crate) struct SiteEntry {
 
 /// What the package reads from other packages and offers them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Boundary {
+pub(crate) struct Boundary<L = ()> {
     /// Each import whose module the package does not hold, sorted.
     pub(crate) imports: Vec<ImportEntry>,
     /// The places holding each file's module values, sorted by file.
@@ -105,6 +105,9 @@ pub(crate) struct Boundary {
     /// open value: as many as the most any function of the package declares.
     /// A stitch fills that many for the union of the packages.
     pub(crate) guard_arguments: u8,
+    /// Language-specific boundary inputs required to compose package graphs
+    /// without losing cross-package interactions.
+    pub(crate) language: L,
 }
 
 /// Which value of a module an import receives.

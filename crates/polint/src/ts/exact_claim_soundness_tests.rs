@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
+use crate::analysis_kernel::{AnalysisKernel, KernelInput, PackageKernelOutput};
 use crate::analysis_neutral::calls::facts::ClaimTier;
 use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
@@ -30,11 +30,11 @@ const REFINED: &[&str] = &[
     "references",
 ];
 
-fn run(root: &Path) -> KernelOutput {
+fn run(root: &Path) -> PackageKernelOutput {
     let mut loaded = load_config(root).expect("default config loads");
     loaded.respect_gitignore = false;
     let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
-    AnalysisKernel::run(KernelInput {
+    AnalysisKernel::run_for_package_graph(KernelInput {
         loaded: &loaded,
         cache: &Cache::new("", false),
         config_digest: "config",
@@ -70,8 +70,8 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
     let start = u32::try_from(source.rfind(site).expect("the site is in the source"))
         .expect("small source");
     let end = start + u32::try_from(site.len()).expect("small site");
-    let output = run(temp.path());
-    let db = &output.db;
+    let pkg = run(temp.path());
+    let db = &pkg.output.db;
     let file = db
         .files()
         .iter()
@@ -127,7 +127,8 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
         }
     }
 
-    let graph = export(db, temp.path(), None).expect("the package graph exports");
+    let capture = pkg.ts_capture.as_ref().expect("TS value-flow capture");
+    let graph = export(db, capture, temp.path(), None).expect("the package graph exports");
     let graph_function = graph
         .functions
         .iter()
@@ -874,13 +875,13 @@ fn a_refused_resolution_config_names_the_input_and_leaves_the_call_open() {
     let at_limit = format!("{alias}{}", " ".repeat(limit - alias.len()));
     write("tsconfig.json", &at_limit);
     let control = run(root);
-    assert!(control.db.call_targets().iter().any(|target| {
+    assert!(control.output.db.call_targets().iter().any(|target| {
         target.target_function.is_some() && target.precision.tier() == ClaimTier::Exact
     }));
 
     let assert_open = |input: &str, reason: &str| {
         let output = run(root);
-        let db = &output.db;
+        let db = &output.output.db;
         assert!(!db.unresolved_calls().is_empty(), "{input}: {reason}");
         assert!(
             db.call_targets()
@@ -937,8 +938,8 @@ fn conservative_targets_in(files: &[(&str, &str)], site: &str) -> BTreeSet<Strin
     let start = u32::try_from(source.rfind(site).expect("the site is in the source"))
         .expect("small source");
     let end = start + u32::try_from(site.len()).expect("small site");
-    let output = run(temp.path());
-    let db = &output.db;
+    let pkg = run(temp.path());
+    let db = &pkg.output.db;
     let file_path = db
         .files()
         .iter()

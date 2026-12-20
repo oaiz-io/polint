@@ -2228,7 +2228,8 @@ impl Lowerer<'_> {
                     // A dynamic import yields a promise, not the namespace itself.
                     // Keep the open call result too: a callable export named
                     // `then` can change what awaiting this promise produces.
-                    let module = self.request(path.value.as_str(), ImportSyntax::Import, true);
+                    let module =
+                        self.request(path.value.as_str(), ImportSyntax::DynamicImport, true);
                     self.flows.rows.push(FlowRow::Alloc {
                         dst: result,
                         object: FlowObject::Site(flow_span(import.span)),

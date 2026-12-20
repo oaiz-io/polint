@@ -254,6 +254,7 @@ jobs:
               "eval::bench::gate::tests::semantic_store_boundary::real_store_enabled_measurement_passes_locked_boundary",
               "eval::fact_rows_dump::tests::dump_fact_rows",
               "eval::js_bench::tests::dump_js_bench_facts",
+              "ts::package_graph_composition_tests::configured_public_trees_compose",
               "ts::package_graph_composition_tests::stitch_js_bench_trees",
           )
           for name in required_ignored:
@@ -550,6 +551,37 @@ jobs:
         run: python3 tests/js-analysis-bench/held_out_guard_test.py
       - name: bench report self-test
         run: python3 tests/js-analysis-bench/selftest.py
+
+  package-graph-composition:
+    name: package graph composition (real public trees)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-graph-composition-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: prepare pinned public trees
+        run: |
+          python3 tests/js-analysis-bench/prepare_composition_trees.py \
+            --out "${RUNNER_TEMP}/composition-trees" \
+            >> "${GITHUB_ENV}"
+      - name: verify ignored composition test exists
+        run: |
+          cargo test -p polint --lib --release --all-features --locked -- --ignored --list \
+            | grep -Fx "ts::package_graph_composition_tests::configured_public_trees_compose: test"
+      - name: run configured public-tree composition parity check
+        run: |
+          set -euo pipefail
+          out="$(cargo test -p polint --lib --release --all-features --locked \
+            ts::package_graph_composition_tests::configured_public_trees_compose \
+            -- --exact --ignored --test-threads=1 --nocapture)"
+          printf '%s\n' "${out}"
+          grep -Fq "test result: ok. 1 passed; 0 failed;" <<<"${out}"
 
   # ── Artifact / smoke tests ─────────────────────────────────────────────────
 
