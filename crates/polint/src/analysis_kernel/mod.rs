@@ -924,7 +924,7 @@ impl AnalysisKernel {
 
     /// Runs the kernel over an explicit set of root-relative file paths with an
     /// explicit TS/JS resolver configuration, without walking the repository.
-    #[cfg_attr(not(all(test, feature = "lang-typescript")), allow(dead_code))]
+    #[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
     pub(crate) fn run_with_explicit_files(
         input: KernelInput<'_>,
         explicit_paths: &[String],
@@ -1071,8 +1071,44 @@ impl AnalysisKernel {
         } else {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
+        #[cfg(feature = "lang-typescript")]
+        let (configured_paths, effective_ts_resolver_config) = if explicit_paths.is_none() {
+            let selection_config =
+                crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                    &input.loaded.config.languages.ts,
+                )?;
+            let selected_paths = if selection_config.is_entry_driven() {
+                Some(
+                    crate::ts::module_graph::selection::select_from_entries(
+                        &input.loaded.root,
+                        &selection_config.seeds,
+                        &selection_config.resolver,
+                    )?
+                    .whole_source_files,
+                )
+            } else {
+                None
+            };
+            let resolver =
+                if ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative {
+                    selection_config.resolver
+                } else {
+                    ts_resolver_config
+                };
+            (selected_paths, resolver)
+        } else {
+            (None, ts_resolver_config)
+        };
+        #[cfg(not(feature = "lang-typescript"))]
+        let (configured_paths, effective_ts_resolver_config): (
+            Option<Vec<String>>,
+            crate::ts::module_graph::TsResolverConfig,
+        ) = (None, ts_resolver_config);
+        let effective_explicit_paths = explicit_paths.or(configured_paths.as_deref());
+
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
             rule_check
+                && effective_explicit_paths.is_none()
                 && !input.cache.semantic_store_enabled()
                 && input.loaded.config.path_contexts.pairs.is_empty()
                 && !input.plan.requests_per_point_domain_facts()
@@ -1088,6 +1124,7 @@ impl AnalysisKernel {
             changed_only = eligible_changed_only_changeset.is_some(),
             syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
+            entry_selected = configured_paths.is_some(),
             "analysis kernel pipeline gate"
         );
 
@@ -1096,7 +1133,7 @@ impl AnalysisKernel {
                 .iter()
                 .any(|id| crate::analysis_plan::is_syntax_provider(id));
         let load = || -> anyhow::Result<(AnalysisDb, Vec<Diagnostic>)> {
-            if let Some(paths) = explicit_paths {
+            if let Some(paths) = effective_explicit_paths {
                 return crate::fs::load_explicit_analysis_files(
                     input.loaded,
                     paths,
@@ -1218,7 +1255,7 @@ impl AnalysisKernel {
             syntax_level_rule_check,
             disposable_shallow_check,
             capture_ts_package_flows,
-            ts_resolver_config,
+            effective_ts_resolver_config,
             &mut diagnostics,
             analysis_cache,
         )?;

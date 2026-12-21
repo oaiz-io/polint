@@ -144,9 +144,18 @@ fn dump_tree(
     }
     if package_graph.is_some() || recording.is_some() {
         let capture = ts_package_capture
-            .as_ref()
             .ok_or_else(|| anyhow::anyhow!("package graph capture missing from kernel output"))?;
-        let graph = crate::ts::points_to::package_graph::export(&db, capture, tree, None)?;
+        let resolver_conditions =
+            crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                &loaded.config.languages.ts,
+            )?
+            .resolver
+            .entry_conditions();
+        let entry =
+            crate::analysis_neutral::package_graph::EntryConfig::read(tree, &resolver_conditions);
+        let graph = crate::ts::points_to::package_graph::export_with_entry(
+            &db, capture, tree, None, entry,
+        )?;
         if let Some(path) = package_graph {
             let mut text = serde_json::to_string(&graph)?;
             text.push('\n');

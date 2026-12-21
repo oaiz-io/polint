@@ -2219,7 +2219,18 @@ impl ModeResolvers {
     ) -> ModeResolution {
         match syntax {
             ImportSyntax::Require => self.resolve_in(importer, specifier, LoadMode::Require),
-            ImportSyntax::DynamicImport => self.resolve_in(importer, specifier, LoadMode::Import),
+            ImportSyntax::DynamicImport => {
+                let import = self.resolve_in(importer, specifier, LoadMode::Import);
+                if matches!(self.kind, ModeResolverKind::Configured { .. })
+                    || self.runs_as_module(importer)
+                {
+                    return import;
+                }
+                join(
+                    import,
+                    self.resolve_in(importer, specifier, LoadMode::Require),
+                )
+            }
             ImportSyntax::Import => {
                 let import = self.resolve_in(importer, specifier, LoadMode::Import);
                 if self.runs_as_module(importer) {

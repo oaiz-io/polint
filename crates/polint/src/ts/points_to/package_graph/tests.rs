@@ -59,7 +59,7 @@ fn exported(root: &Path, threads: usize) -> String {
         .expect("thread pool builds");
     pool.install(|| {
         let pkg = run(root, threads > 1);
-        let capture = pkg.ts_capture.as_ref().expect("TS value-flow capture");
+        let capture = pkg.ts_capture.expect("TS value-flow capture");
         let graph = export(&pkg.output.db, capture, root, None).expect("package graph exports");
         serde_json::to_string_pretty(&graph).expect("package graph serializes")
     })
@@ -83,6 +83,29 @@ fn the_graph_does_not_depend_on_where_the_package_is_checked_out() {
     stage(first.path());
     stage(&moved);
     assert_eq!(exported(first.path(), 1), exported(&moved, 1));
+
+    // Also verify moved-checkout determinism for the TsBoundary payload
+    // (per-file flows, local request paths, surviving and displaced base constraints).
+    let factories_a = tempfile::tempdir().expect("temp dir");
+    let factories_b = tempfile::tempdir().expect("temp dir");
+    let moved_factories = factories_b.path().join("nested").join("dir");
+    stage_factories(factories_a.path());
+    stage_factories(&moved_factories);
+    let json_a = exported(factories_a.path(), 1);
+    let json_b = exported(&moved_factories, 1);
+    assert_eq!(json_a, json_b);
+    let parsed: TsPackageGraph = serde_json::from_str(&json_a).expect("parse graph");
+    assert!(
+        !parsed.boundary.language.files.is_empty()
+            && !parsed.boundary.language.base.surviving.is_empty()
+            && !parsed.boundary.language.base.displaced.is_empty(),
+        "factory graph must carry non-empty TsBoundary payload"
+    );
+    assert!(
+        !json_a.contains(factories_a.path().to_string_lossy().as_ref())
+            && !json_b.contains(moved_factories.to_string_lossy().as_ref()),
+        "serialized TsBoundary must not leak checkout paths"
+    );
 }
 
 #[test]
@@ -115,7 +138,7 @@ fn the_graph_answers_every_call_site_it_holds() {
     let dir = tempfile::tempdir().expect("temp dir");
     stage(dir.path());
     let pkg = run(dir.path(), false);
-    let capture = pkg.ts_capture.as_ref().expect("TS value-flow capture");
+    let capture = pkg.ts_capture.expect("TS value-flow capture");
     let graph = export(&pkg.output.db, capture, dir.path(), None).expect("package graph exports");
     assert!(!graph.functions.is_empty());
     assert!(!graph.constraints.is_empty());
@@ -140,6 +163,7 @@ fn the_graph_answers_every_call_site_it_holds() {
 /// from a prototype module. The calls in `main.js` reach those methods only
 /// through the summary of what each factory returns.
 fn stage_factories(into: &Path) {
+    std::fs::create_dir_all(into).expect("create staged directory");
     std::fs::write(
         into.join("package.json"),
         r#"{"name":"factories","main":"main.js"}"#,
@@ -237,7 +261,10 @@ fn base_constraints_restore_matches_captured_pre_projection_set() {
     stage_factories(dir.path());
     let pkg = run(dir.path(), false);
     let db = &pkg.output.db;
-    let capture = pkg.ts_capture.as_ref().expect("TS value-flow capture");
+    let capture = pkg.ts_capture.expect("TS value-flow capture");
+    let surviving_base = capture.surviving_base.clone();
+    let displaced_base = capture.displaced_base.clone();
+    let node_keys = capture.node_keys.clone();
     let graph = export(db, capture, dir.path(), None).expect("export");
 
     // Reconstruct the actual pre-projection set directly from capture's surviving + displaced rows.
@@ -248,15 +275,14 @@ fn base_constraints_restore_matches_captured_pre_projection_set() {
         .enumerate()
         .map(|(i, text)| (text.as_str(), i as u32))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let mut expected = capture
-        .surviving_base
+    let mut expected = surviving_base
         .iter()
-        .chain(capture.displaced_base.iter())
+        .chain(displaced_base.iter())
         .filter(|c| !matches!(c.kind, ConstraintKind::TypeConstraint { .. }))
         .map(|c| {
             let mut kind = c.kind.clone();
             kind.remap_nodes(|id| {
-                let text = interner.resolve(capture.node_keys[id.0 as usize]);
+                let text = interner.resolve(node_keys[id.0 as usize]);
                 crate::analysis_neutral::ids::SemanticNodeId(u64::from(node_number[text.as_ref()]))
             });
             ConstraintEntry {
@@ -301,7 +327,7 @@ export function run() { return bound(...tail); }
     )
     .expect("write index.js");
     let pkg = run(dir.path(), false);
-    let capture = pkg.ts_capture.as_ref().expect("capture");
+    let capture = pkg.ts_capture.expect("capture");
     let graph = export(&pkg.output.db, capture, dir.path(), None).expect("export");
     let text = serde_json::to_string(&graph).expect("serialize");
     let restored: TsPackageGraph = serde_json::from_str(&text).expect("deserialize");

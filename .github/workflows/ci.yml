@@ -567,9 +567,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: prepare pinned public trees
         run: |
-          python3 tests/js-analysis-bench/prepare_composition_trees.py \
-            --out "${RUNNER_TEMP}/composition-trees" \
-            >> "${GITHUB_ENV}"
+          set -euo pipefail
+          env_out="$(python3 tests/js-analysis-bench/prepare_composition_trees.py \
+            --out "${RUNNER_TEMP}/composition-trees")"
+          line_count="$(printf '%s\n' "${env_out}" | wc -l | tr -d ' ')"
+          if [[ "${line_count}" != "2" ]]; then
+            echo "expected exactly 2 environment lines from prepare_composition_trees.py, got ${line_count}:" >&2
+            printf '%s\n' "${env_out}" >&2
+            exit 1
+          fi
+          printf '%s\n' "${env_out}" | grep -Eq '^POLINT_COMPOSITION_AXIOS_ROOT=/.+$'
+          printf '%s\n' "${env_out}" | grep -Eq '^POLINT_COMPOSITION_POPULAR_ROOT=/.+$'
+          printf '%s\n' "${env_out}" >> "${GITHUB_ENV}"
       - name: verify ignored composition test exists
         run: |
           cargo test -p polint --lib --release --all-features --locked -- --ignored --list \

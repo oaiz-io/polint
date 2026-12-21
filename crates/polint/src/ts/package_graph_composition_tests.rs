@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis_api::ImportSyntax;
 use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, PackageKernelOutput};
-use crate::analysis_neutral::package_graph::{EntryConfig, install_of};
+use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::{PointsToBudgetStatus, PointsToStatus};
 use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim, Inflow};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
@@ -26,8 +26,9 @@ use crate::ts::module_graph::selection::{
 };
 use crate::ts::module_graph::{TsLoaderProfile, TsResolverConfig};
 use crate::ts::points_to::package_graph::{
-    OpenImport, StitchError, StitchTimings, Stitched, Tree, TsPackageGraph, export,
-    export_with_entry, stitch, stitch_with_timings,
+    OpenImport, StitchError, StitchTimings, Stitched, Tree, TsPackageGraph,
+    build_selected_package_graphs, export, stitch, stitch_with_budget_and_timings,
+    stitch_with_timings,
 };
 use crate::ts::points_to::{SiteAnswer, TsPointsToInputs, site_answers, solve_ts_points_to};
 
@@ -185,7 +186,7 @@ fn check_site_no_stronger(
             "{site}: stitched promoted {:?} to Exact ({:?})",
             whole.claim, stitched.claim
         )),
-        (EdgeClaim::Complete, EdgeClaim::Complete) | (EdgeClaim::Exact(_), EdgeClaim::Complete) => {
+        (EdgeClaim::Complete, EdgeClaim::Complete) => {
             if stitched.targets != whole.targets {
                 return Err(format!(
                     "{site}: stitched Complete targets {:?} differ from whole {:?}",
@@ -195,7 +196,7 @@ fn check_site_no_stronger(
             Ok(())
         }
         (_, EdgeClaim::Complete) => Err(format!(
-            "{site}: stitched promoted {:?} to Complete",
+            "{site}: stitched promoted or dropped assumptions from {:?} to Complete",
             whole.claim
         )),
         (EdgeClaim::ExactOpen(w_assump, w_inflow), EdgeClaim::ExactOpen(s_assump, s_inflow)) => {
@@ -397,10 +398,11 @@ fn whole_program_answers_from_db(
     let interner = db.stable_key_interner();
     let inputs = TsPointsToInputs::from_db(db);
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
-    assert_eq!(
+    assert!(
+        result.points_to.budget_status == PointsToBudgetStatus::WithinBudget
+            && result.points_to.budget_reasons.is_empty(),
+        "whole-program solve hit budget: status={:?} reasons={:?}",
         result.points_to.budget_status,
-        PointsToBudgetStatus::WithinBudget,
-        "whole-program solve hit budget: {:?}",
         result.points_to.budget_reasons
     );
 
@@ -464,16 +466,17 @@ fn portable(
             .get(&answer.callsite)
             .unwrap_or_else(|| panic!("unmapped callsite node {:?}", answer.callsite))
             .clone();
-        let targets = answer
-            .targets
-            .iter()
-            .map(|target| {
-                node_key
-                    .get(target)
-                    .unwrap_or_else(|| panic!("unmapped target node {target:?} at {site}"))
-                    .clone()
-            })
-            .collect::<BTreeSet<_>>();
+        let mut targets = BTreeSet::new();
+        for target in &answer.targets {
+            let target_key = node_key
+                .get(target)
+                .unwrap_or_else(|| panic!("unmapped target node {target:?} at {site}"))
+                .clone();
+            assert!(
+                targets.insert(target_key.clone()),
+                "duplicate portable target key `{target_key}` at {site} in whole-program answers"
+            );
+        }
         let previous = map.insert(
             site.clone(),
             PortableAnswer::new(answer.status, answer.claim.clone(), targets),
@@ -591,7 +594,6 @@ fn package_graph_of(root: &Path) -> Result<TsPackageGraph, String> {
     let pkg = run_package_excluding(root, &["**/.git/**", "**/node_modules/**"]);
     let capture = pkg
         .ts_capture
-        .as_ref()
         .ok_or_else(|| "missing TS value-flow capture for package graph export".to_string())?;
     export(&pkg.output.db, capture, root, None).map_err(|error| error.to_string())
 }
@@ -648,11 +650,14 @@ fn stitched_portable(
     let mut map = BTreeMap::new();
     for site in &stitched.sites {
         let site_key = key(site.callsite);
-        let targets = site
-            .targets
-            .iter()
-            .map(|target| key(*target))
-            .collect::<BTreeSet<_>>();
+        let mut targets = BTreeSet::new();
+        for target in &site.targets {
+            let target_key = key(*target);
+            assert!(
+                targets.insert(target_key.clone()),
+                "duplicate portable target key `{target_key}` at {site_key} in stitched answers"
+            );
+        }
         let previous = map.insert(
             site_key.clone(),
             PortableAnswer::new(site.status, site.claim.clone(), targets),
@@ -1759,13 +1764,107 @@ fn the_stitch_refuses_a_graph_its_budget_cut_short() {
     let tree = tree_of(&packages);
     packages[1].2.budget.status = PointsToBudgetStatus::BudgetExceeded;
     packages[1].2.budget.events = vec!["iterations".to_string()];
+    // Also reject BudgetExceeded status even when events are empty.
+    packages[1].2.budget.events.clear();
     assert_eq!(
         stitch(&named(&packages), &tree),
         Err(StitchError::BudgetExceeded {
             package: "node_modules/liba".to_string(),
-            events: vec!["iterations".to_string()],
+            events: Vec::new(),
         })
     );
+}
+
+#[test]
+fn the_stitch_refuses_union_budget_exceeded_and_invalid_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    stage(temp.path());
+    let packages = fixture_graphs(temp.path()).expect("package graphs");
+    let tree = tree_of(&packages);
+
+    // Tight union solver budget must surface StitchError::UnionBudgetExceeded.
+    let mut tiny = SolverBudget::default();
+    tiny.points_to.max_steps = 1;
+    let err = stitch_with_budget_and_timings(&named(&packages), &tree, &tiny)
+        .expect_err("tiny budget must fail union solve");
+    assert!(
+        matches!(err, StitchError::UnionBudgetExceeded { ref events } if !events.is_empty()),
+        "expected UnionBudgetExceeded with reasons, got {err:?}"
+    );
+
+    // Out-of-bounds node indices in functions, callsites, and TsFileBoundary
+    // must return InvalidBoundary rather than panicking.
+    for mutate in [
+        (|g: &mut TsPackageGraph| {
+            g.functions[0].node = u32::MAX;
+        }) as fn(&mut TsPackageGraph),
+        |g| {
+            g.callsites[0].caller = u32::MAX;
+        },
+        |g| {
+            g.callsites[0].node = u32::MAX;
+        },
+        |g| {
+            g.boundary.language.files[0].functions[0].node = u32::MAX;
+        },
+        |g| {
+            g.boundary.language.files[0].callsites[0].node = u32::MAX;
+        },
+    ] {
+        let mut bad = packages.clone();
+        mutate(&mut bad[0].2);
+        let err = stitch(&named(&bad), &tree).expect_err("out-of-bounds node must fail");
+        assert!(
+            matches!(err, StitchError::InvalidBoundary { .. }),
+            "expected InvalidBoundary, got {err:?}"
+        );
+    }
+
+    // Duplicate function and callsite spans in a file boundary are handled
+    // conservatively and deterministically without panicking.
+    let mut dup_span = packages;
+    if let Some(first_fn) = dup_span[0].2.boundary.language.files[0]
+        .functions
+        .first()
+        .cloned()
+    {
+        dup_span[0].2.boundary.language.files[0]
+            .functions
+            .push(first_fn);
+    }
+    if let Some(first_site) = dup_span[0].2.boundary.language.files[0]
+        .callsites
+        .first()
+        .cloned()
+    {
+        dup_span[0].2.boundary.language.files[0]
+            .callsites
+            .push(first_site);
+    }
+    let stitched = stitch(&named(&dup_span), &tree).expect("duplicate spans must not panic");
+    assert!(!stitched.sites.is_empty());
+}
+
+#[test]
+fn check_no_stronger_rejects_exact_to_complete_assumption_drop() {
+    let mut whole = BTreeMap::new();
+    let mut stitched = BTreeMap::new();
+    let target = BTreeSet::from(["node_modules/a:index.js@0..10#f".to_string()]);
+    whole.insert(
+        ".:index.js@0..3".to_string(),
+        PortableAnswer::new(
+            PointsToStatus::Present,
+            EdgeClaim::Exact(vec![Assumption::NoOutsideFieldWrite]),
+            target.clone(),
+        ),
+    );
+    stitched.insert(
+        ".:index.js@0..3".to_string(),
+        PortableAnswer::new(PointsToStatus::Present, EdgeClaim::Complete, target),
+    );
+    let err = check_no_stronger(&whole, &stitched)
+        .expect_err("Exact -> Complete drops assumptions and must be rejected");
+    assert!(err.contains("Complete"), "{err}");
 }
 
 #[test]
@@ -2629,6 +2728,22 @@ fn outside_instance_and_dynamic_write_reach_sdk_call_graph_and_calls_views() {
             !violations.is_empty(),
             "Calls::forbidden_reachable must reach dangerous() through the conservative A.run edge"
         );
+        // Verify a violation actually traverses the cross-package edge from
+        // `run` in `index.js` through `A.run` to `dangerous`, not merely a
+        // direct path starting inside `A.run`.
+        let traverses_outside_edge = violations.iter().any(|violation| {
+            violation.file() == "index.js"
+                || violation.evidence().iter().any(|(label, value)| {
+                    label == "path"
+                        && value.contains("run")
+                        && value.contains("A.run")
+                        && value.contains("dangerous")
+                })
+        });
+        assert!(
+            traverses_outside_edge,
+            "expected violation traversing index.js run -> A.run -> dangerous, got {violations:?}"
+        );
     }
 
     // Dynamic write through an outside-constructed instance: the receiver call site
@@ -2699,9 +2814,12 @@ fn run_configured_tree(
     seeds: &[SelectionRoot],
     config: &TsResolverConfig,
 ) -> ConfiguredTreeRun {
-    let sel_started = std::time::Instant::now();
-    let selection = select_from_entries(root, seeds, config).expect("entry selection succeeds");
-    let selection_ms = sel_started.elapsed().as_millis();
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+
+    // Production multi-package entry-driven selection, per-package build, and linking.
+    let build = build_selected_package_graphs(root, seeds, config, &plan, false)
+        .expect("build selected package graphs");
+    let selection = build.selection;
     assert!(
         !selection.whole_source_files.is_empty(),
         "selection must produce at least one source file"
@@ -2730,8 +2848,6 @@ fn run_configured_tree(
         unique_union, expected_whole,
         "whole source files must equal disjoint union of package source files"
     );
-
-    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
 
     // Whole-program run over the exact selected paths.
     let started = std::time::Instant::now();
@@ -2765,83 +2881,32 @@ fn run_configured_tree(
     let whole = whole_program_answers_from_db(&whole_out.output.db);
     let whole_ms = started.elapsed().as_millis();
 
-    // Per-package runs over each package's exact selected paths, with JSON round-trip.
-    let pkg_started = std::time::Instant::now();
-    let conditions = config.entry_conditions();
-    let mut graphs = Vec::new();
-    let mut package_diagnostics = Vec::new();
+    // Verify JSON round-trip and partial-selection content digest on every built package graph.
+    let mut graphs = Vec::with_capacity(build.packages.len());
+    let mut package_diagnostics = Vec::with_capacity(build.packages.len());
     let mut graph_bytes = 0usize;
     let mut deserialize_ms = 0u128;
-    for pkg in &selection.packages {
-        if pkg.source_files.is_empty() {
-            continue;
-        }
-        let entry = EntryConfig::read(&pkg.root, &conditions);
-        let mut pkg_loaded = load_config(&pkg.root).expect("package config loads");
-        pkg_loaded.respect_gitignore = false;
-        let pkg_out = AnalysisKernel::run_with_explicit_files(
-            KernelInput {
-                loaded: &pkg_loaded,
-                cache: &Cache::new("", false),
-                config_digest: "config",
-                rule_digest: "rules",
-                plan: &plan,
-                parallel: false,
-            },
-            &pkg.source_files,
-            config.clone(),
-            true,
-        )
-        .expect("package explicit kernel run");
-        let loaded_pkg_paths: Vec<String> = pkg_out
-            .output
-            .db
-            .files()
-            .iter()
-            .map(|f| f.relative_path.clone())
-            .collect();
-        assert_eq!(
-            loaded_pkg_paths, pkg.source_files,
-            "package {} must load exact selected files",
-            pkg.name
-        );
-        let capture = pkg_out
-            .ts_capture
-            .as_ref()
-            .expect("package build captures TS value flows");
-        let graph = export_with_entry(&pkg_out.output.db, capture, &pkg.root, None, entry)
-            .expect("export package graph");
+    for pkg in build.packages {
         assert!(
-            graph.identity.content.starts_with("files:"),
+            pkg.graph.identity.content.starts_with("files:"),
             "partial selection must use selected-files content digest: {}",
-            graph.identity.content
+            pkg.graph.identity.content
         );
-        let json = serde_json::to_string(&graph).expect("serialize package graph");
+        let json = serde_json::to_string(&pkg.graph).expect("serialize package graph");
         graph_bytes += json.len();
         let deser_started = std::time::Instant::now();
         let restored: TsPackageGraph =
             serde_json::from_str(&json).expect("deserialize package graph");
         deserialize_ms += deser_started.elapsed().as_millis();
-        assert_eq!(restored, graph);
-        package_diagnostics.push((pkg.name.clone(), pkg_out.output.diagnostics));
-        graphs.push((pkg.name.clone(), pkg.root.clone(), restored));
+        assert_eq!(restored, pkg.graph);
+        package_diagnostics.push((pkg.name.clone(), pkg.diagnostics));
+        graphs.push((pkg.name, pkg.root, restored));
     }
-    let packages_ms = pkg_started
-        .elapsed()
-        .as_millis()
-        .saturating_sub(deserialize_ms);
 
-    let link_started = std::time::Instant::now();
-    let refs: Vec<(&str, &Path, &TsPackageGraph)> = graphs
-        .iter()
-        .map(|(name, root, graph)| (name.as_str(), root.as_path(), graph))
-        .collect();
-    let tree = Tree::from_selection(&selection, &refs);
-    let link_ms = link_started.elapsed().as_millis();
     let stitch_started = std::time::Instant::now();
     let named_graphs = named(&graphs);
     let (stitched_raw, stitch_timings) =
-        stitch_with_timings(&named_graphs, &tree).expect("stitch configured tree");
+        stitch_with_timings(&named_graphs, &build.tree).expect("stitch configured tree");
     let stitched = stitched_portable(&stitched_raw, &named_graphs);
     let stitch_ms = stitch_started.elapsed().as_millis();
 
@@ -2853,11 +2918,11 @@ fn run_configured_tree(
         package_diagnostics,
         open_imports: stitched_raw.open_imports,
         graphs,
-        selection_ms,
+        selection_ms: build.selection_ms,
         whole_ms,
-        packages_ms,
+        packages_ms: build.packages_ms,
         deserialize_ms,
-        link_ms,
+        link_ms: build.link_ms,
         stitch_ms,
         stitch_timings,
         graph_bytes,
@@ -3237,6 +3302,354 @@ export class UnreferencedSibling { run() {} }
     assert_eq!(cjs_seed.whole_source_files, vec!["omega-cjs.cjs"]);
 }
 
+#[test]
+fn dynamic_import_in_non_esm_joins_require_under_conservative_and_import_only_under_configured() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, body).expect("write");
+    };
+    write("package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    write(
+        "node_modules/dual/package.json",
+        r#"{
+  "name": "dual",
+  "version": "1.0.0",
+  "exports": {
+    ".": {
+      "import": "./esm.mjs",
+      "require": "./cjs.cjs"
+    }
+  }
+}"#,
+    );
+    write("node_modules/dual/esm.mjs", "export function go() {}\n");
+    write(
+        "node_modules/dual/cjs.cjs",
+        "exports.go = function go() {};\n",
+    );
+    let main_src = "export async function load() { const m = await import('dual'); m.go(); }\n";
+    write("src/main.ts", main_src);
+
+    // Default Conservative resolver joins both import and require targets for
+    // dynamic import in a non-ESM `.ts` file (preserving CJS transpile safety).
+    let conservative = select_from_entries(
+        root,
+        &[SelectionRoot::File("src/main.ts".to_string())],
+        &TsResolverConfig::Conservative,
+    )
+    .expect("conservative selection");
+    assert!(
+        conservative
+            .whole_source_files
+            .contains(&"node_modules/dual/esm.mjs".to_string())
+            && conservative
+                .whole_source_files
+                .contains(&"node_modules/dual/cjs.cjs".to_string()),
+        "conservative dynamic import in non-ESM .ts must join import and require targets: {:?}",
+        conservative.whole_source_files
+    );
+    // Verify DB resolved_imports under Conservative carries both ESM and CJS targets,
+    // preventing an exact claim on `m.go()`.
+    let conservative_out = run(root);
+    let module_paths = conservative_out
+        .db
+        .module_nodes()
+        .iter()
+        .filter_map(|node| {
+            let file = node.file?;
+            let rel = conservative_out.db.file(file)?.relative_path.clone();
+            Some((node.id, rel))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let dual_import_ids = conservative_out
+        .db
+        .imports()
+        .iter()
+        .filter(|import| import.path == "dual")
+        .map(|import| import.id)
+        .collect::<BTreeSet<_>>();
+    let conservative_targets: BTreeSet<String> = conservative_out
+        .db
+        .resolved_imports()
+        .iter()
+        .filter(|ri| dual_import_ids.contains(&ri.import))
+        .flat_map(|ri| {
+            ri.target_node
+                .into_iter()
+                .chain(ri.alternatives.iter().copied())
+        })
+        .filter_map(|node_id| module_paths.get(&node_id).cloned())
+        .collect();
+    assert_eq!(
+        conservative_targets,
+        BTreeSet::from([
+            "node_modules/dual/cjs.cjs".to_string(),
+            "node_modules/dual/esm.mjs".to_string(),
+        ]),
+        "conservative DB resolved_imports must retain both ESM and CJS targets"
+    );
+    let whole_conservative = whole_program_answers_from_db(&conservative_out.db);
+    let packages_conservative = fixture_graphs(root).expect("conservative package graphs");
+    let graphs_conservative = named(&packages_conservative);
+    let stitched_raw = stitch(&graphs_conservative, &tree_of(&packages_conservative))
+        .expect("conservative stitch");
+    assert!(
+        stitched_raw
+            .open_imports
+            .iter()
+            .any(|o| o.specifier == "dual" && o.reason == "no_single_target"),
+        "conservative dynamic import in non-ESM .ts must report no_single_target split: {:?}",
+        stitched_raw.open_imports
+    );
+    let stitched_conservative = stitched_portable(&stitched_raw, &graphs_conservative);
+    assert_answers_equal(&whole_conservative, &stitched_conservative);
+    let call_conservative = answer_in(
+        &whole_conservative,
+        ".:src/main.ts",
+        main_src.find("m.go()").expect("m.go()"),
+    );
+    assert!(
+        matches!(call_conservative.claim, EdgeClaim::Open(_)),
+        "conservative split dynamic import must remain Open (never Exact): {call_conservative:?}"
+    );
+
+    // Configured Node profile resolves dynamic import strictly in import mode.
+    let node_cfg = TsResolverConfig::Configured(TsLoaderProfile::node());
+    let configured = run_configured_tree(
+        root,
+        &[SelectionRoot::File("src/main.ts".to_string())],
+        &node_cfg,
+    );
+    assert_eq!(
+        configured.selection.whole_source_files,
+        vec![
+            "node_modules/dual/esm.mjs".to_string(),
+            "src/main.ts".to_string()
+        ],
+        "configured Node profile must follow import-only branch for dynamic import"
+    );
+    assert_answers_equal(&configured.whole, &configured.stitched);
+}
+
+#[test]
+fn mixed_import_and_ts_import_equals_select_and_compose_both_targets() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, body).expect("write");
+    };
+    write("package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    write("src/a.ts", "export function alpha() {}\n");
+    write(
+        "node_modules/b/package.json",
+        r#"{"name":"b","version":"1.0.0","main":"index.cjs"}"#,
+    );
+    write(
+        "node_modules/b/index.cjs",
+        "function beta() {} module.exports = beta;\n",
+    );
+    let main_src = "\
+import { alpha } from './a';
+import beta = require('b');
+export function run() {
+    alpha();
+    beta();
+}
+";
+    write("src/main.ts", main_src);
+
+    let node_cfg = TsResolverConfig::Configured(TsLoaderProfile::node());
+    let configured = run_configured_tree(
+        root,
+        &[SelectionRoot::File("src/main.ts".to_string())],
+        &node_cfg,
+    );
+    assert_eq!(
+        configured.selection.whole_source_files,
+        vec![
+            "node_modules/b/index.cjs".to_string(),
+            "src/a.ts".to_string(),
+            "src/main.ts".to_string(),
+        ],
+        "mixed static import and TS import-equals must select both targets"
+    );
+    assert_answers_equal(&configured.whole, &configured.stitched);
+    let beta_call = answer_in(
+        &configured.whole,
+        ".:src/main.ts",
+        main_src.find("beta()").expect("beta()"),
+    );
+    assert!(
+        beta_call
+            .targets
+            .iter()
+            .any(|t| t.contains("node_modules/b:index.cjs") && t.ends_with("#beta")),
+        "mixed import-equals call must reach beta(): {beta_call:?}"
+    );
+}
+
+#[test]
+fn entry_selection_works_through_production_rule_check_and_sdk_views() {
+    use crate::sdk::__private::FactView;
+    use crate::sdk::prelude::{CallGraph, CallGraphCallee, SourceFiles};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, body).expect("write");
+    };
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+    );
+    write(
+        "src/entry.mjs",
+        "import { go } from 'dual';\nexport function entry(x) { go(); x.run(); }\n",
+    );
+    write(
+        "node_modules/dual/package.json",
+        r#"{
+  "name": "dual",
+  "version": "1.0.0",
+  "exports": {
+    ".": {
+      "worker": "./worker.mjs",
+      "import": "./esm.mjs"
+    }
+  }
+}"#,
+    );
+    write(
+        "node_modules/dual/esm.mjs",
+        "export function go() {} export class EsmOnly { run() {} }\n",
+    );
+    write(
+        "node_modules/dual/worker.mjs",
+        "export function go() {} export class WorkerOnly { run() {} }\n",
+    );
+    write(
+        "node_modules/dual/unused.mjs",
+        "export class UnusedSibling { run() {} }\n",
+    );
+
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+
+    // 1. Default `.polint.toml` without `[languages.ts]` entry settings keeps ordinary full discovery.
+    let default_loaded = {
+        let mut cfg = load_config(root).expect("default config loads");
+        cfg.config.workspace.exclude = vec!["**/.git/**".into()];
+        cfg.respect_gitignore = false;
+        cfg
+    };
+    let default_hash = crate::cache::keys::config_hash(&default_loaded);
+    let default_out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &default_loaded,
+        cache: &Cache::new("", false),
+        config_digest: &default_hash,
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("default rule check runs");
+    let default_files = SourceFiles::build(&default_out.db)
+        .iter()
+        .map(|f| f.relative_path.to_string())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        default_files.contains("node_modules/dual/unused.mjs"),
+        "no-entry default discovery must stay unchanged: {default_files:?}"
+    );
+
+    // 2. Production `.polint.toml` with `[languages.ts] entries + loader = "node"` narrows
+    //    `AnalysisKernel::run_for_rule_check` and SDK `SourceFiles` / `CallGraph` views.
+    write(
+        ".polint.toml",
+        "[languages.ts]\nentries = [\"src/entry.mjs\"]\nloader = \"node\"\n",
+    );
+    let node_loaded = load_config(root).expect("node config loads");
+    let node_hash = crate::cache::keys::config_hash(&node_loaded);
+    assert_ne!(
+        default_hash, node_hash,
+        "entry selection config must participate in deterministic config_hash"
+    );
+    let node_out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &node_loaded,
+        cache: &Cache::new("", false),
+        config_digest: &node_hash,
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("entry-selected rule check runs");
+    let node_files = SourceFiles::build(&node_out.db)
+        .iter()
+        .map(|f| f.relative_path.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        node_files,
+        vec![
+            "node_modules/dual/esm.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ]
+    );
+    let node_graph = CallGraph::build(&node_out.db);
+    let callee_names = node_graph
+        .edges()
+        .filter_map(|edge| match edge.callee {
+            CallGraphCallee::Function(id) => node_out
+                .db
+                .functions()
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.to_string()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(
+        callee_names.contains("EsmOnly.run")
+            && !callee_names.contains("WorkerOnly.run")
+            && !callee_names.contains("UnusedSibling.run"),
+        "SDK CallGraph view must reflect entry-selected Node profile: {callee_names:?}"
+    );
+
+    // 3. Switching `[languages.ts] conditions = ["worker", "default"]` changes both
+    //    `config_hash` and the analyzed branch served by SDK views.
+    write(
+        ".polint.toml",
+        "[languages.ts]\nentries = [\"src/entry.mjs\"]\nconditions = [\"worker\", \"default\"]\n",
+    );
+    let worker_loaded = load_config(root).expect("worker config loads");
+    let worker_hash = crate::cache::keys::config_hash(&worker_loaded);
+    assert_ne!(node_hash, worker_hash);
+    let worker_out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &worker_loaded,
+        cache: &Cache::new("", false),
+        config_digest: &worker_hash,
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("worker entry-selected rule check runs");
+    let worker_files = SourceFiles::build(&worker_out.db)
+        .iter()
+        .map(|f| f.relative_path.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        worker_files,
+        vec![
+            "node_modules/dual/worker.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ]
+    );
+}
+
 /// Real pinned public trees (`axios` under the Node loader profile and
 /// `popular-public-packages` under the without-node profile) prepared by
 /// `tests/js-analysis-bench/prepare_composition_trees.py`.
@@ -3262,34 +3675,70 @@ fn configured_public_trees_compose() {
         popular_root.display()
     );
 
+    let paths_sha256 = |paths: &[String]| -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        for path in paths {
+            hasher.update(path.as_bytes());
+            hasher.update(b"\n");
+        }
+        format!("{:x}", hasher.finalize())
+    };
+
     let summarize = |label: &str, run: &ConfiguredTreeRun| {
-        let mut exact_edges = 0usize;
-        let mut conservative_edges = 0usize;
-        let mut open_sites = 0usize;
+        // Legacy report.py convention counts Complete targets in exact and
+        // Open/Unassigned targets in conservative; refined_calls serves Complete
+        // individual edges as conservative. Report both explicitly.
+        let mut legacy_exact = 0usize;
+        let mut legacy_conservative = 0usize;
+        let mut served_exact = 0usize;
+        let mut served_conservative = 0usize;
+        let mut complete_targets = 0usize;
+        let mut cond_open_sites = 0usize;
+        let mut uncond_open_sites = 0usize;
         for answer in run.whole.values() {
-            match answer.claim {
-                EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(_, _) | EdgeClaim::Complete => {
-                    exact_edges += answer.targets.len();
+            legacy_exact += answer.exact_targets().len();
+            legacy_conservative += answer.conservative_targets().len();
+            if answer.status == PointsToStatus::Present {
+                match answer.claim {
+                    EdgeClaim::Exact(_) => {
+                        served_exact += answer.targets.len();
+                    }
+                    EdgeClaim::ExactOpen(_, _) => {
+                        served_exact += answer.targets.len();
+                        cond_open_sites += 1;
+                    }
+                    EdgeClaim::Complete => {
+                        complete_targets += answer.targets.len();
+                        served_conservative += answer.targets.len();
+                    }
+                    EdgeClaim::Open(_) | EdgeClaim::Unassigned => {
+                        served_conservative += answer.targets.len();
+                        uncond_open_sites += 1;
+                    }
                 }
-                EdgeClaim::Open(_) => {
-                    conservative_edges += answer.targets.len();
-                }
-                EdgeClaim::Unassigned => {}
-            }
-            if !matches!(answer.claim, EdgeClaim::Exact(_) | EdgeClaim::Complete) {
-                open_sites += 1;
+            } else {
+                served_conservative += answer.targets.len();
+                uncond_open_sites += 1;
             }
         }
+        let legacy_open_sites = cond_open_sites + uncond_open_sites;
         println!(
-            "{label}: files={} data={} installed_pkgs={} js_pkgs={} sites={} exact={} conservative={} open_sites={} open_imports={} selection_ms={} whole_ms={} packages_ms={} deserialize_ms={} link_ms={} stitch_ms={} (restore={} project={} sort_remap={} solve={}) graph_bytes={}",
+            "{label}: files={} paths_sha256={} data={} installed_pkgs={} js_pkgs={} sites={} legacy_exact={} legacy_conservative={} served_exact={} served_conservative={} complete_targets={} legacy_open_sites={} (cond_open={} uncond_open={}) open_imports={} selection_ms={} whole_ms={} packages_ms={} deserialize_ms={} link_ms={} stitch_ms={} (restore={} project={} sort_remap={} solve={}) graph_bytes={}",
             run.selection.whole_source_files.len(),
+            paths_sha256(&run.selection.whole_source_files),
             run.selection.whole_data_files.len(),
             run.selection.packages.len(),
             run.graphs.len(),
             run.whole.len(),
-            exact_edges,
-            conservative_edges,
-            open_sites,
+            legacy_exact,
+            legacy_conservative,
+            served_exact,
+            served_conservative,
+            complete_targets,
+            legacy_open_sites,
+            cond_open_sites,
+            uncond_open_sites,
             run.open_imports.len(),
             run.selection_ms,
             run.whole_ms,
@@ -3305,6 +3754,10 @@ fn configured_public_trees_compose() {
         );
     };
 
+    // CFG dominance pair budgets bound intra-procedural CFG post-dominator
+    // construction and do not feed or truncate the points-to solver (whose own
+    // budget is checked strictly via WithinBudget + empty budget_reasons on the
+    // whole side and StitchError::BudgetExceeded / UnionBudgetExceeded on stitch).
     let is_expected_cfg_dominance_note = |diag: &crate::diagnostics::Diagnostic| {
         diag.rule_id == "polint/resource-budget"
             && diag
@@ -3332,22 +3785,6 @@ fn configured_public_trees_compose() {
                 "{label}: unexpected diagnostics in package {pkg}: {unexpected:?}"
             );
         }
-    };
-
-    let has_foreign_conservative_target = |answers: &BTreeMap<String, PortableAnswer>| {
-        answers.iter().any(|(site, answer)| {
-            if !matches!(answer.claim, EdgeClaim::Open(_)) {
-                return false;
-            }
-            let Some((caller_pkg, _)) = site.split_once(':') else {
-                return false;
-            };
-            answer.targets.iter().any(|target| {
-                target
-                    .split_once(':')
-                    .is_some_and(|(target_pkg, _)| target_pkg != caller_pkg)
-            })
-        })
     };
 
     // 1. axios public ESM entry under Node loader profile.
@@ -3394,12 +3831,68 @@ fn configured_public_trees_compose() {
         27,
         "axios selected package count"
     );
+    assert_eq!(
+        paths_sha256(&axios_run.selection.whole_source_files),
+        "a58c4bfc12be4335cbd8560f3373b9f34eb34dec58c36098df6d2d18d45ec7ab",
+        "axios sorted selected TS/JS source file set digest"
+    );
+    assert_eq!(
+        axios_run.whole.len(),
+        2998,
+        "axios selected call site count"
+    );
+    let axios_destroy = axios_run
+        .whole
+        .get(".:lib/adapters/http.js@48242..48266")
+        .expect("axios http.js destroy witness call site must exist");
+    assert_eq!(axios_destroy.status, PointsToStatus::Present);
+    assert_eq!(
+        axios_destroy.claim,
+        EdgeClaim::Open(Inflow::InwardParameter),
+        "axios destroy witness must be Open(InwardParameter): {axios_destroy:?}"
+    );
+    assert_eq!(
+        axios_destroy.targets,
+        BTreeSet::from([
+            "node_modules/agent-base:dist/src/index.js@7583..7669#Agent.destroy".to_string(),
+            "node_modules/combined-stream:lib/combined_stream.js@3771..3824#<polint:anonymous:3771:3824>"
+                .to_string(),
+        ]),
+        "axios destroy witness must reach both foreign destroy methods"
+    );
+    assert_eq!(
+        axios_run.open_imports.len(),
+        66,
+        "axios stitched open_imports count"
+    );
+    let axios_builtins: BTreeSet<&str> = BTreeSet::from([
+        "assert", "crypto", "events", "fs", "http", "http2", "https", "net", "path", "stream",
+        "tls", "tty", "url", "util", "zlib",
+    ]);
+    let axios_refused_tsconfig_pkgs: BTreeSet<&str> = BTreeSet::from([
+        "node_modules/call-bind-apply-helpers",
+        "node_modules/dunder-proto",
+        "node_modules/es-set-tostringtag",
+        "node_modules/get-proto",
+        "node_modules/gopd",
+        "node_modules/has-symbols",
+        "node_modules/hasown",
+        "node_modules/math-intrinsics",
+    ]);
+    for open in &axios_run.open_imports {
+        let accounted = (open.reason == "unlinked_import"
+            && (axios_builtins.contains(open.specifier.as_str())
+                || (open.package == "node_modules/debug" && open.specifier == "supports-color")
+                || (open.package == "node_modules/mime-db" && open.specifier == "./db.json")))
+            || (open.reason == "no_single_target"
+                && axios_refused_tsconfig_pkgs.contains(open.package.as_str()));
+        assert!(
+            accounted,
+            "axios unaccounted stitched open_import: {open:?}"
+        );
+    }
     assert_no_stronger(&axios_run.whole, &axios_run.stitched);
     assert_answers_equal(&axios_run.whole, &axios_run.stitched);
-    assert!(
-        has_foreign_conservative_target(&axios_run.whole),
-        "axios must exercise cross-package conservative foreign methods"
-    );
     for issue in &axios_run.selection.issues {
         let accounted = matches!(issue.reason, SelectionOpenReason::Builtin(_))
             || (issue.reason == SelectionOpenReason::Unresolved
@@ -3454,15 +3947,26 @@ fn configured_public_trees_compose() {
         "popular-public-packages unaccounted selection issues: {:?}",
         popular_run.selection.issues
     );
+    assert_eq!(
+        paths_sha256(&popular_run.selection.whole_source_files),
+        "8d134f9f70fa7bc2e9a28966f1404a26614bb32e9db8bee29402f19cfb43f263",
+        "popular-public-packages sorted selected TS/JS source file set digest"
+    );
+    assert_eq!(
+        popular_run.whole.len(),
+        14547,
+        "popular-public-packages selected call site count"
+    );
+    assert!(
+        popular_run.open_imports.is_empty(),
+        "popular-public-packages stitched open imports must be empty: {:?}",
+        popular_run.open_imports
+    );
     assert_no_stronger(&popular_run.whole, &popular_run.stitched);
     assert_answers_equal(&popular_run.whole, &popular_run.stitched);
-    assert!(
-        has_foreign_conservative_target(&popular_run.whole),
-        "popular-public-packages must exercise cross-package conservative foreign methods"
-    );
 
     // Verify the two conservative `canStart` sites in `@tanstack/query-core/build/modern/mutation.js`
-    // remain exercised and conservative (never exact) on both whole and stitched.
+    // remain exercised with Open(EscapedObject) and the singleton retryer target on both whole and stitched.
     let mutation_src =
         std::fs::read_to_string(popular_root.join(mutation_rel)).expect("read mutation.js");
     let can_start_offsets: Vec<usize> = mutation_src
@@ -3492,9 +3996,18 @@ fn configured_public_trees_compose() {
             PointsToStatus::Present,
             "canStart() site must have Present status: {answer:?}"
         );
-        assert!(
-            matches!(answer.claim, EdgeClaim::Open(_)),
-            "canStart() site must remain conservative (never exact): {answer:?}"
+        assert_eq!(
+            answer.claim,
+            EdgeClaim::Open(Inflow::EscapedObject),
+            "canStart() site must be Open(EscapedObject): {answer:?}"
+        );
+        assert_eq!(
+            answer.targets,
+            BTreeSet::from([
+                "node_modules/@tanstack/query-core:build/modern/retryer.js@3272..3325#<polint:anonymous:3272:3325>"
+                    .to_string(),
+            ]),
+            "canStart() must have the exact singleton retryer target"
         );
     }
 }

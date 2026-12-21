@@ -305,9 +305,12 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
         &self.constraints[at].kind
     }
 
-    fn base_constraint_entry(&self, at: usize) -> (&ConstraintKind, String) {
-        let entry = &self.constraints[at];
-        (&entry.kind, entry.key.clone())
+    fn base_constraint_key(&self, at: usize) -> String {
+        self.constraints[at].key.clone()
+    }
+
+    fn needs_constraint_owners(&self) -> bool {
+        true
     }
 
     fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId {
@@ -345,7 +348,8 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
         moved: Vec<(usize, SemanticNodeId, String)>,
         named: &HashSet<SemanticNodeId>,
         returns: &HashSet<SemanticNodeId>,
-        pending: Vec<(String, ConstraintKind, String)>,
+        pending: Vec<(ConstraintKind, String)>,
+        pending_owners: Vec<&str>,
     ) {
         let mut places = BTreeMap::new();
         let mut place_of = |host: &mut Self, site: SemanticNodeId| {
@@ -400,15 +404,16 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
             should_retain_base_constraint(&entry.kind, entry.precision, named, returns)
         });
         let mut key_buf = String::new();
+        debug_assert_eq!(pending.len(), pending_owners.len());
         self.constraints.reserve(pending.len());
-        for (owner, kind, local_identity) in pending {
+        for ((kind, local_identity), owner) in pending.into_iter().zip(pending_owners) {
             key_buf.clear();
             write_constraint_key(&mut key_buf, &kind, &local_identity, None);
             self.constraints.push(ConstraintEntry {
                 kind,
                 status: PointsToStatus::Present,
                 precision: PointsToPrecision::FlowInsensitive,
-                key: node_text(&owner, &key_buf),
+                key: node_text(owner, &key_buf),
             });
         }
     }
@@ -438,15 +443,23 @@ pub(crate) fn stitch_with_timings(
     graphs: &[(&str, &TsPackageGraph)],
     tree: &Tree,
 ) -> Result<(Stitched, StitchTimings), StitchError> {
+    stitch_with_budget_and_timings(graphs, tree, &SolverBudget::default())
+}
+
+/// Like [`stitch_with_timings`], using an explicit [`SolverBudget`] for the union solve.
+pub(crate) fn stitch_with_budget_and_timings(
+    graphs: &[(&str, &TsPackageGraph)],
+    tree: &Tree,
+    budget: &SolverBudget,
+) -> Result<(Stitched, StitchTimings), StitchError> {
     let mut graphs = graphs.to_vec();
     graphs.sort_by_key(|(name, _)| *name);
     if let Some(pair) = graphs.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(StitchError::DuplicatePackage(pair[0].0.to_string()));
     }
-    if let Some((name, graph)) = graphs
-        .iter()
-        .find(|(_, graph)| !graph.budget.events.is_empty())
-    {
+    if let Some((name, graph)) = graphs.iter().find(|(_, graph)| {
+        graph.budget.status != PointsToBudgetStatus::WithinBudget || !graph.budget.events.is_empty()
+    }) {
         return Err(StitchError::BudgetExceeded {
             package: (*name).to_string(),
             events: graph.budget.events.clone(),
@@ -642,6 +655,14 @@ pub(crate) fn stitch_with_timings(
             .lowered
     };
 
+    let link_lookup = tree
+        .links
+        .iter()
+        .map(|((pkg, file, spec, syntax), link)| {
+            ((pkg.as_str(), file.as_str(), spec.as_str(), *syntax), link)
+        })
+        .collect::<HashMap<_, _>>();
+
     let mut file_inputs = Vec::with_capacity(ordered_files.len());
     for &(_, pkg_idx, file_idx) in &ordered_files {
         let (pkg_name, graph) = graphs[pkg_idx];
@@ -687,13 +708,12 @@ pub(crate) fn stitch_with_timings(
                             linked.insert(target);
                         }
                     }
-                    let key = (
-                        pkg_name.to_string(),
-                        file.path.clone(),
-                        flow_req.specifier.to_string(),
+                    if let Some(link) = link_lookup.get(&(
+                        pkg_name,
+                        file.path.as_str(),
+                        flow_req.specifier.as_ref(),
                         flow_req.syntax,
-                    );
-                    if let Some(link) = tree.links.get(&key) {
+                    )) {
                         for (target_pkg, target_file) in &link.files {
                             if let Some(&target) =
                                 joined_index.get(&(target_pkg.as_str(), target_file.as_str()))
@@ -710,7 +730,18 @@ pub(crate) fn stitch_with_timings(
         let mut functions = BTreeMap::<_, Vec<FunctionHandle>>::new();
         for f in &file.functions {
             let fn_node = node(f.node)?;
-            let fn_key = Arc::<str>::from(graph.nodes[f.node as usize].as_str());
+            let fn_text =
+                graph
+                    .nodes
+                    .get(f.node as usize)
+                    .ok_or_else(|| StitchError::InvalidBoundary {
+                        package: pkg_name.to_string(),
+                        reason: format!(
+                            "function node index {} out of bounds in `{}`",
+                            f.node, file.path
+                        ),
+                    })?;
+            let fn_key = Arc::<str>::from(fn_text.as_str());
             functions.entry(f.span).or_default().push(FunctionHandle {
                 node: fn_node,
                 this: node(f.this)?,
@@ -780,7 +811,11 @@ pub(crate) fn stitch_with_timings(
         .saturating_sub(t_restore + t_project);
 
     let interner = StableKeyInterner::default();
-    let key_of = |node: SemanticNodeId| interner.intern(final_texts[node.0 as usize].as_str());
+    let node_keys = final_texts
+        .iter()
+        .map(|text| interner.intern(text.as_str()))
+        .collect::<Vec<_>>();
+    let key_of = |node: SemanticNodeId| node_keys[node.0 as usize];
     let constraints = host
         .constraints
         .into_iter()
@@ -802,15 +837,25 @@ pub(crate) fn stitch_with_timings(
         ..TsPointsToInputs::default()
     };
     for (at, (name, graph)) in graphs.iter().enumerate() {
-        let node = |number: u32| remap_node(global[at][number as usize]);
+        let node = |number: u32, label: &str| -> Result<SemanticNodeId, StitchError> {
+            global[at]
+                .get(number as usize)
+                .copied()
+                .map(remap_node)
+                .ok_or_else(|| StitchError::InvalidBoundary {
+                    package: (*name).to_string(),
+                    reason: format!("{label} node index {number} out of bounds"),
+                })
+        };
         for function in &graph.functions {
-            let function = node(function.node);
+            let function = node(function.node, "function")?;
             inputs
                 .callable_objects
                 .insert(object_for_node(function), (function, key_of(function)));
         }
         for site in &graph.callsites {
-            let callsite = node(site.node);
+            let callsite = node(site.node, "callsite")?;
+            let caller = node(site.caller, "callsite caller")?;
             let (constraint_stable_key, precision) =
                 by_callsite.get(&callsite).copied().unwrap_or_else(|| {
                     (
@@ -819,7 +864,7 @@ pub(crate) fn stitch_with_timings(
                     )
                 });
             inputs.callsites.push(TsPointsToCallsite {
-                caller_node: node(site.caller),
+                caller_node: caller,
                 callsite_node: callsite,
                 callsite_stable_key: key_of(callsite),
                 constraint_stable_key,
@@ -854,7 +899,7 @@ pub(crate) fn stitch_with_timings(
     inputs.callsites.sort_by_key(|site| site.callsite_node);
 
     let t_before_solve = t0.elapsed().as_millis();
-    let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
+    let result = solve_ts_points_to(&interner, &inputs, budget);
     if result.points_to.budget_status != PointsToBudgetStatus::WithinBudget
         || !result.points_to.budget_reasons.is_empty()
     {

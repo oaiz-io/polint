@@ -26,7 +26,7 @@ use oxc_ast::ast::{
     ImportOrExportKind, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild,
     JSXElement, JSXExpression, JSXFragment, MethodDefinition, MethodDefinitionKind,
     ModuleExportName, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, RegExpLiteral,
-    Statement, TemplateLiteral, VariableDeclarator,
+    Statement, TSImportEqualsDeclaration, TSModuleReference, TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan;
@@ -640,6 +640,22 @@ pub(crate) fn visit_ts_module_requests<'a>(
     impl<'a, F: FnMut(&'a str, oxc_span::Span, ImportSyntax)> oxc_ast_visit::Visit<'a>
         for RequestVisitor<F>
     {
+        fn visit_ts_import_equals_declaration(
+            &mut self,
+            declaration: &TSImportEqualsDeclaration<'a>,
+        ) {
+            if let TSModuleReference::ExternalModuleReference(reference) =
+                &declaration.module_reference
+            {
+                (self.on_request)(
+                    reference.expression.value.as_str(),
+                    reference.expression.span,
+                    ImportSyntax::Require,
+                );
+            }
+            oxc_ast_visit::walk::walk_ts_import_equals_declaration(self, declaration);
+        }
+
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
             if call
                 .callee

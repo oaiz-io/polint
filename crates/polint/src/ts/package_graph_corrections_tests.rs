@@ -60,7 +60,6 @@ fn package_graph_of(root: &Path) -> TsPackageGraph {
     .expect("kernel should run");
     let capture = output
         .ts_capture
-        .as_ref()
         .expect("package graph run captures TS value flows");
     export(&output.output.db, capture, root, None).expect("export the package graph")
 }

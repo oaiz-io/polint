@@ -16,10 +16,113 @@ use crate::analysis_api::ImportSyntax;
 use crate::analysis_neutral::package_graph::install_of;
 use crate::internal_core::Language;
 use crate::ts::DYNAMIC_IMPORT_SPECIFIER;
-use crate::ts::module_graph::{DiskResolution, DiskResolver, TsResolverConfig};
+use crate::ts::module_graph::{DiskResolution, DiskResolver, TsLoaderProfile, TsResolverConfig};
 use crate::ts::parse::parse_ts_source;
 use crate::ts::repo_fs::{TOPOLOGY_MANIFEST_MAX_BYTES, normalize_path};
 use crate::ts::visit_ts_module_requests;
+
+/// Entry-driven TS/JS selection and loader configuration parsed from
+/// `[languages.ts]`.
+///
+/// When no entry or loader keys are configured, selection stays inactive and
+/// `AnalysisKernel` uses ordinary repository discovery with
+/// [`TsResolverConfig::Conservative`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TsSelectionConfig {
+    pub(crate) seeds: Vec<SelectionRoot>,
+    pub(crate) resolver: TsResolverConfig,
+}
+
+impl TsSelectionConfig {
+    pub(crate) fn is_entry_driven(&self) -> bool {
+        !self.seeds.is_empty()
+    }
+
+    /// Parses optional `[languages.ts]` selection settings:
+    /// - `entries = ["src/main.ts", ...]` -> [`SelectionRoot::File`]
+    /// - `package_entries = [".", "require:.", "./sub", ...]` -> [`SelectionRoot::PackageEntry`]
+    /// - `loader = "conservative" | "node" | "without_node"`
+    /// - `conditions = ["node", "default"]` (mutually exclusive with `loader`)
+    pub(crate) fn from_settings(settings: &BTreeMap<String, toml::Value>) -> Result<Self> {
+        let mut seeds = Vec::new();
+        if let Some(value) = settings.get("entries") {
+            let items = parse_non_empty_string_list(value, "entries")?;
+            for entry in items {
+                seeds.push(SelectionRoot::File(entry));
+            }
+        }
+        if let Some(value) = settings.get("package_entries") {
+            let items = parse_non_empty_string_list(value, "package_entries")?;
+            for entry in items {
+                seeds.push(parse_package_entry_seed(&entry)?);
+            }
+        }
+        let loader = settings.get("loader");
+        let conditions = settings.get("conditions");
+        if loader.is_some() && conditions.is_some() {
+            bail!(
+                "`[languages.ts] loader` and `[languages.ts] conditions` cannot both be set; choose one."
+            );
+        }
+        let resolver = if let Some(value) = loader {
+            let name = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("`[languages.ts] loader` must be a string."))?;
+            match name {
+                "conservative" => TsResolverConfig::Conservative,
+                "node" => TsResolverConfig::Configured(TsLoaderProfile::node()),
+                "without_node" => TsResolverConfig::Configured(TsLoaderProfile::without_node()),
+                other => bail!(
+                    "`[languages.ts] loader` must be one of `conservative`, `node`, or `without_node`; got `{other}`."
+                ),
+            }
+        } else if let Some(value) = conditions {
+            let items = parse_non_empty_string_list(value, "conditions")?;
+            let refs = items.iter().map(String::as_str).collect::<Vec<_>>();
+            TsResolverConfig::Configured(TsLoaderProfile::with_conditions(&refs))
+        } else {
+            TsResolverConfig::Conservative
+        };
+        Ok(Self { seeds, resolver })
+    }
+}
+
+fn parse_non_empty_string_list(value: &toml::Value, key: &str) -> Result<Vec<String>> {
+    let Some(array) = value.as_array() else {
+        bail!("`[languages.ts] {key}` must be an array of strings.");
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(text) = item.as_str() else {
+            bail!("`[languages.ts] {key}` must be an array of strings.");
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("`[languages.ts] {key}` entries must be non-empty strings.");
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_package_entry_seed(raw: &str) -> Result<SelectionRoot> {
+    let (syntax, spec) = if let Some(rest) = raw.strip_prefix("import:") {
+        (ImportSyntax::Import, rest.trim())
+    } else if let Some(rest) = raw.strip_prefix("require:") {
+        (ImportSyntax::Require, rest.trim())
+    } else {
+        (ImportSyntax::Import, raw.trim())
+    };
+    if spec.is_empty() {
+        bail!("`[languages.ts] package_entries` item `{raw}` has an empty subpath.");
+    }
+    let subpath = if spec == "." {
+        None
+    } else {
+        Some(spec.to_string())
+    };
+    Ok(SelectionRoot::PackageEntry { subpath, syntax })
+}
 
 /// A starting point for entry-driven file selection.
 #[derive(Debug, Clone, PartialEq, Eq)]

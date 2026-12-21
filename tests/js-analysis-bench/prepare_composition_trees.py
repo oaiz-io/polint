@@ -141,6 +141,7 @@ def prepare_popular(out_dir: Path) -> Path:
             str(npm_cache),
         ],
         cwd=popular_root,
+        stdout=sys.stderr,
         check=True,
     )
     return popular_root

@@ -106,7 +106,7 @@ pub(crate) fn restore_base_constraints(
 /// registry integrity value of the package tarball, when the caller knows it.
 pub(crate) fn export(
     db: &impl AnalysisHost,
-    capture: &TsValueFlowProjectionCapture,
+    capture: TsValueFlowProjectionCapture,
     root: &Path,
     integrity: Option<&str>,
 ) -> anyhow::Result<TsPackageGraph> {
@@ -120,7 +120,7 @@ pub(crate) fn export(
 /// hashes the selected source files rather than a whole-tarball integrity.
 pub(crate) fn export_with_entry(
     db: &impl AnalysisHost,
-    capture: &TsValueFlowProjectionCapture,
+    capture: TsValueFlowProjectionCapture,
     root: &Path,
     integrity: Option<&str>,
     entry: EntryConfig,
@@ -144,11 +144,13 @@ pub(crate) fn export_with_entry(
             .copied()
             .ok_or_else(|| anyhow::anyhow!("captured node key {:?} missing from semantic DB", key))
     };
-    let remap_captured_constraint =
-        |constraint: &ConstraintFact| -> anyhow::Result<ConstraintFact> {
-            let mut remapped = constraint.clone();
+    let surviving_base = capture
+        .surviving_base
+        .into_iter()
+        .filter(|constraint| !matches!(constraint.kind, ConstraintKind::TypeConstraint { .. }))
+        .map(|mut constraint| -> anyhow::Result<ConstraintFact> {
             let mut failed = None;
-            remapped
+            constraint
                 .kind
                 .remap_nodes(|node| match resolve_captured(node) {
                     Ok(mapped) => mapped,
@@ -162,33 +164,47 @@ pub(crate) fn export_with_entry(
             if let Some(error) = failed {
                 return Err(error);
             }
-            Ok(remapped)
-        };
-
-    let surviving_base = capture
-        .surviving_base
-        .iter()
-        .filter(|constraint| !matches!(constraint.kind, ConstraintKind::TypeConstraint { .. }))
-        .map(remap_captured_constraint)
+            Ok(constraint)
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let displaced_base = capture
         .displaced_base
-        .iter()
+        .into_iter()
         .filter(|constraint| !matches!(constraint.kind, ConstraintKind::TypeConstraint { .. }))
-        .map(remap_captured_constraint)
+        .map(|mut constraint| -> anyhow::Result<ConstraintFact> {
+            let mut failed = None;
+            constraint
+                .kind
+                .remap_nodes(|node| match resolve_captured(node) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        if failed.is_none() {
+                            failed = Some(error);
+                        }
+                        node
+                    }
+                });
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            Ok(constraint)
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     struct ResolvedFileNodes {
+        path: String,
+        flows: TsValueFlows,
+        requests: Vec<TsRequestResolution>,
         functions: Vec<(FlowSpan, SemanticNodeId, SemanticNodeId, SemanticNodeId)>,
         callsites: Vec<(FlowSpan, SemanticNodeId, String)>,
     }
     let resolved_files = capture
         .files
-        .iter()
+        .into_iter()
         .map(|file| -> anyhow::Result<ResolvedFileNodes> {
             let functions = file
                 .functions
-                .iter()
+                .into_iter()
                 .map(|function| {
                     Ok((
                         function.span,
@@ -200,16 +216,13 @@ pub(crate) fn export_with_entry(
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let callsites = file
                 .callsites
-                .iter()
-                .map(|site| {
-                    Ok((
-                        site.span,
-                        resolve_captured(site.node)?,
-                        site.site_key.clone(),
-                    ))
-                })
+                .into_iter()
+                .map(|site| Ok((site.span, resolve_captured(site.node)?, site.site_key)))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Ok(ResolvedFileNodes {
+                path: file.path,
+                flows: file.flows,
+                requests: file.requests,
                 functions,
                 callsites,
             })
@@ -407,14 +420,12 @@ pub(crate) fn export_with_entry(
     displaced.sort();
     displaced.dedup();
 
-    let file_boundaries = capture
-        .files
-        .iter()
-        .zip(resolved_files)
-        .map(|(captured, resolved)| TsFileBoundary {
-            path: captured.path.clone(),
-            flows: captured.flows.clone(),
-            requests: captured.requests.clone(),
+    let file_boundaries = resolved_files
+        .into_iter()
+        .map(|resolved| TsFileBoundary {
+            path: resolved.path,
+            flows: resolved.flows,
+            requests: resolved.requests,
             functions: resolved
                 .functions
                 .into_iter()
@@ -629,9 +640,132 @@ fn signature_places(
     places
 }
 
+/// One exported package graph produced from an entry-driven tree selection.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct SelectedPackageGraph {
+    pub(crate) name: String,
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) graph: TsPackageGraph,
+    pub(crate) diagnostics: Vec<crate::diagnostics::Diagnostic>,
+}
+
+/// Package graphs and cross-package link tree built from an entry-driven
+/// selection over a repository root.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct SelectedTreeBuild {
+    pub(crate) selection: crate::ts::module_graph::selection::SelectionOutput,
+    pub(crate) packages: Vec<SelectedPackageGraph>,
+    pub(crate) tree: Tree,
+    pub(crate) selection_ms: u128,
+    pub(crate) packages_ms: u128,
+    pub(crate) link_ms: u128,
+}
+
+/// Builds one [`TsPackageGraph`] per JS/TS-bearing package reached from `seeds`
+/// under `config`, plus the cross-package [`Tree`] derived from that selection.
+///
+/// Uses the same explicit-file [`crate::analysis_kernel::AnalysisKernel`] and
+/// [`export_with_entry`] path for every selected package.
+#[cfg(feature = "lang-typescript")]
+#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
+pub(crate) fn build_selected_package_graphs(
+    root: &Path,
+    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
+    config: &crate::ts::module_graph::TsResolverConfig,
+    plan: &crate::analysis_plan::AnalysisPlan,
+    parallel: bool,
+) -> anyhow::Result<SelectedTreeBuild> {
+    use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+    use crate::cache::Cache;
+    use crate::config::load_config;
+    use crate::ts::module_graph::selection::select_from_entries;
+
+    let sel_started = std::time::Instant::now();
+    let selection = select_from_entries(root, seeds, config)?;
+    let selection_ms = sel_started.elapsed().as_millis();
+    if selection.whole_source_files.is_empty() {
+        anyhow::bail!("entry selection produced no TS/JS source files");
+    }
+
+    let pkg_started = std::time::Instant::now();
+    let conditions = config.entry_conditions();
+    let mut packages = Vec::new();
+    for pkg in &selection.packages {
+        if pkg.source_files.is_empty() {
+            continue;
+        }
+        let entry = EntryConfig::read(&pkg.root, &conditions);
+        let mut pkg_loaded = load_config(&pkg.root)?;
+        pkg_loaded.respect_gitignore = false;
+        let pkg_out = AnalysisKernel::run_with_explicit_files(
+            KernelInput {
+                loaded: &pkg_loaded,
+                cache: &Cache::new("", false),
+                config_digest: "config",
+                rule_digest: "rules",
+                plan,
+                parallel,
+            },
+            &pkg.source_files,
+            config.clone(),
+            true,
+        )?;
+        let capture = pkg_out
+            .ts_capture
+            .ok_or_else(|| anyhow::anyhow!("package build missing TS value-flow capture"))?;
+        let graph = export_with_entry(&pkg_out.output.db, capture, &pkg.root, None, entry)?;
+        packages.push(SelectedPackageGraph {
+            name: pkg.name.clone(),
+            root: pkg.root.clone(),
+            graph,
+            diagnostics: pkg_out.output.diagnostics,
+        });
+    }
+    let packages_ms = pkg_started.elapsed().as_millis();
+
+    let link_started = std::time::Instant::now();
+    let refs = packages
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), pkg.root.as_path(), &pkg.graph))
+        .collect::<Vec<_>>();
+    let tree = Tree::from_selection(&selection, &refs);
+    let link_ms = link_started.elapsed().as_millis();
+
+    Ok(SelectedTreeBuild {
+        selection,
+        packages,
+        tree,
+        selection_ms,
+        packages_ms,
+        link_ms,
+    })
+}
+
+/// Builds and stitches every package graph reached from `seeds` under `config`.
+#[cfg(feature = "lang-typescript")]
+#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
+pub(crate) fn stitch_selected_tree(
+    root: &Path,
+    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
+    config: &crate::ts::module_graph::TsResolverConfig,
+    plan: &crate::analysis_plan::AnalysisPlan,
+    parallel: bool,
+) -> anyhow::Result<(SelectedTreeBuild, Stitched, StitchTimings)> {
+    let build = build_selected_package_graphs(root, seeds, config, plan, parallel)?;
+    let named = build
+        .packages
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), &pkg.graph))
+        .collect::<Vec<_>>();
+    let (stitched, timings) =
+        stitch_with_timings(&named, &build.tree).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok((build, stitched, timings))
+}
+
 mod stitch;
 pub(crate) use stitch::{
-    OpenImport, StitchError, StitchTimings, Stitched, Tree, stitch, stitch_with_timings,
+    OpenImport, StitchError, StitchTimings, Stitched, Tree, stitch, stitch_with_budget_and_timings,
+    stitch_with_timings,
 };
 
 // The tests export a TS/JS fixture, which only the TypeScript frontend reads.
