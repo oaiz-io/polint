@@ -856,6 +856,187 @@ pub(crate) fn load_explicit_analysis_files(
             SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
         }
     }
+    if !config.config.path_contexts.pairs.is_empty() {
+        let rel_paths: Vec<String> = db.files().iter().map(|f| f.relative_path.clone()).collect();
+        let path_ix = PathContextIndex::build(&config.config.path_contexts, &rel_paths);
+        db.set_path_contexts(path_ix);
+    }
+
+    Ok((db, diagnostics))
+}
+
+#[cfg(feature = "lang-typescript")]
+fn is_ts_js_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    )
+}
+
+#[cfg(feature = "lang-typescript")]
+fn is_generic_node_modules_exclude_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim().trim_start_matches("./");
+    matches!(
+        trimmed,
+        "node_modules" | "node_modules/**" | "**/node_modules" | "**/node_modules/**"
+    )
+}
+
+/// Loads normally discovered non-TS/JS files alongside explicitly entry-selected
+/// TS/JS files into one deterministic [`AnalysisDb`].
+///
+/// Non-TS/JS languages keep ordinary repository discovery, `.gitignore`,
+/// `[workspace] include`/`exclude`, and `scope` filtering. Entry-selected TS/JS
+/// files are validated for strict repo-relative paths, root/symlink containment,
+/// file-size limits, optional rule `scope`, and any non-`node_modules`
+/// `[workspace] exclude` patterns (omitted selected files emit `polint/scope`
+/// diagnostics).
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn load_analysis_files_with_ts_selection(
+    config: &LoadedConfig,
+    scope: Option<&DiscoveryScope>,
+    selected_ts_paths: &[String],
+    defer_metadata: bool,
+) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
+    let jobs = crate::jobs::resolved_job_count();
+    let (discovered, _) = discover_files_scoped_with_jobs_and_stats(config, scope, jobs)?;
+
+    let canonical_root = config.root.canonicalize().map_err(|error| {
+        anyhow!(
+            "failed to canonicalize root {} for entry-selected file load: {error}",
+            config.root.display()
+        )
+    })?;
+
+    let non_node_modules_excludes: Vec<String> = config
+        .config
+        .workspace
+        .exclude
+        .iter()
+        .filter(|pattern| !is_generic_node_modules_exclude_pattern(pattern))
+        .cloned()
+        .collect();
+    let ts_exclude_set = if non_node_modules_excludes.is_empty() {
+        None
+    } else {
+        Some(crate::config::build_glob_set(&non_node_modules_excludes)?)
+    };
+
+    let mut unique_ts = BTreeSet::<&str>::new();
+    for path in selected_ts_paths {
+        unique_ts.insert(path.as_str());
+    }
+
+    let mut entries = Vec::with_capacity(discovered.len() + unique_ts.len());
+    for file in discovered {
+        if !is_ts_js_language(Language::from_path(&file.path)) {
+            let read_path = file.path.clone();
+            entries.push(ValidatedChangedFile { file, read_path });
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut dot_slash_scratch = String::new();
+    for relative_path in unique_ts {
+        if !is_strict_repo_relative_path(relative_path) {
+            return Err(anyhow!(
+                "selected TS/JS analysis path `{relative_path}` is not a strict relative path"
+            ));
+        }
+        if !is_ts_js_language(Language::from_path(Path::new(relative_path))) {
+            continue;
+        }
+        if let Some(exclude) = ts_exclude_set.as_ref()
+            && matches_any_with_scratch(exclude, relative_path, &mut dot_slash_scratch)
+        {
+            diagnostics.push(
+                Diagnostic::info(
+                    "polint/scope".to_string(),
+                    relative_path.to_string(),
+                    TextRange::point(1, 1),
+                    format!(
+                        "Entry-selected TS/JS file `{relative_path}` was omitted by `[workspace] exclude`."
+                    ),
+                )
+                .with_evidence("selection_filter", "workspace_exclude"),
+            );
+            continue;
+        }
+        if let Some(scope) = scope
+            && !matches_any_with_scratch(&scope.glob_set, relative_path, &mut dot_slash_scratch)
+        {
+            continue;
+        }
+        let logical = config.root.join(relative_path);
+        let canonical = fs::canonicalize(&logical).map_err(|error| {
+            anyhow!(
+                "selected TS/JS analysis path `{relative_path}` could not be resolved under {}: {error}",
+                config.root.display()
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(anyhow!(
+                "selected TS/JS analysis path `{relative_path}` escapes root {}",
+                config.root.display()
+            ));
+        }
+        if !canonical.is_file() {
+            return Err(anyhow!(
+                "selected TS/JS analysis path `{relative_path}` is not a regular file"
+            ));
+        }
+        entries.push(ValidatedChangedFile {
+            file: DiscoveredFile {
+                path: logical,
+                relative_path: relative_path.to_string(),
+            },
+            read_path: canonical,
+        });
+    }
+
+    entries.sort_by(|left, right| left.file.relative_path.cmp(&right.file.relative_path));
+
+    let outcomes = if entries.len() <= 1 || jobs <= 1 {
+        entries
+            .into_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        entries
+            .into_par_iter()
+            .map(read_validated_changed_source)
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let mut db = AnalysisDb::new();
+    if defer_metadata {
+        db.defer_syntax_fact_metadata();
+    }
+    db.reserve_files(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            SourceReadOutcome::Loaded {
+                file,
+                language,
+                source,
+                content_hash,
+            } => {
+                db.add_source_file(
+                    file.path,
+                    file.relative_path,
+                    language,
+                    source,
+                    content_hash,
+                );
+            }
+            SourceReadOutcome::Skipped(diagnostic) => diagnostics.push(*diagnostic),
+        }
+    }
+    if !config.config.path_contexts.pairs.is_empty() {
+        let rel_paths: Vec<String> = db.files().iter().map(|f| f.relative_path.clone()).collect();
+        let path_ix = PathContextIndex::build(&config.config.path_contexts, &rel_paths);
+        db.set_path_contexts(path_ix);
+    }
 
     Ok((db, diagnostics))
 }

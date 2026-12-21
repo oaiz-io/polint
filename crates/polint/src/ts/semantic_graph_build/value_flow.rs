@@ -32,6 +32,7 @@ use crate::internal_core::{FileId, FunctionId, ModuleNodeId, StableKeyId, Stable
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
     Capture, Described, ExternalOrigin, Obj, Token, describe_or_copy, describe_program,
+    find_factory_reaching,
 };
 use crate::ts::constraints::{
     CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
@@ -288,25 +289,85 @@ pub(crate) fn project_value_flows_shared(
     // A package's graph knows the calls of its own files alone, so only
     // those run copies: the program then answers as the stitch of its
     // packages' graphs.
-    let copying = describe_or_copy(
-        &orig_flows,
-        |file, span| nodes[file].function(span).is_some(),
-        request_target,
-        |mut reaching| {
-            reaching.retain(|reach| file_owners[reach.file] == file_owners[reach.factory_file]);
-            for reach in &mut reaching {
-                let pkg = file_owners[reach.factory_file];
-                reach
-                    .callable_args
-                    .retain(|&(_, fn_file, _)| file_owners[fn_file as usize] == pkg);
-            }
-            let copied = copy_factories(&orig_flows, &reaching, &file_owners);
-            copied.any().then_some(copied)
-        },
-    );
-    let (described_alone, copied) = match copying {
-        Ok(described) => (Some(described), Copied::none(orig_flows.len())),
-        Err(copied) => (None, copied),
+    // Factories are copied for each call site the solve finds them called
+    // from, and the program is solved again with the copies.
+    // A package's graph knows the calls of its own files alone, so only
+    // those run copies: the program then answers as the stitch of its
+    // packages' graphs.
+    //
+    // Because `request_target` only links same-package files and factory
+    // propagation stops before cross-package outside-instance expansion,
+    // multi-package runs can detect same-package factory reaches solely within
+    // packages that actually define a factory, avoiding a full-tree first pass.
+    let multi_package = file_owners
+        .first()
+        .is_some_and(|first| file_owners.iter().any(|owner| owner != first));
+    let has_factories = orig_flows.iter().any(|flows| !flows.factories.is_empty());
+    let (described_alone, copied) = if multi_package && has_factories {
+        use rayon::prelude::*;
+        let mut by_owner = BTreeMap::<&str, Vec<usize>>::new();
+        for (file_index, &owner) in file_owners.iter().enumerate() {
+            by_owner.entry(owner).or_default().push(file_index);
+        }
+        let factory_groups = by_owner
+            .into_values()
+            .filter(|group| group.iter().any(|&i| !orig_flows[i].factories.is_empty()))
+            .collect::<Vec<_>>();
+        let group_reaches: Vec<Vec<crate::ts::constraints::copies::Reaching>> = factory_groups
+            .par_iter()
+            .map(|group| {
+                let local_flows: Vec<&TsValueFlows> =
+                    group.iter().map(|&global| orig_flows[global]).collect();
+                let global_to_local: HashMap<usize, usize> = group
+                    .iter()
+                    .enumerate()
+                    .map(|(local, &global)| (global, local))
+                    .collect();
+                let mut local_reaching = find_factory_reaching(
+                    &local_flows,
+                    |local_file, span| nodes[group[local_file]].function(span).is_some(),
+                    |local_file, req| {
+                        request_target(group[local_file], req)
+                            .and_then(|global| global_to_local.get(&global).copied())
+                    },
+                );
+                for reach in &mut local_reaching {
+                    reach.file = group[reach.file];
+                    reach.factory_file = group[reach.factory_file];
+                    for (_, fn_file, _) in &mut reach.callable_args {
+                        *fn_file = group[*fn_file as usize] as u32;
+                    }
+                }
+                local_reaching
+            })
+            .collect();
+        let mut reaching = BTreeSet::new();
+        for group in group_reaches {
+            reaching.extend(group);
+        }
+        let reaching = reaching.into_iter().collect::<Vec<_>>();
+        let copied = copy_factories(&orig_flows, &reaching, &file_owners);
+        (None, copied)
+    } else {
+        match describe_or_copy(
+            &orig_flows,
+            |file, span| nodes[file].function(span).is_some(),
+            request_target,
+            |mut reaching| {
+                reaching.retain(|reach| file_owners[reach.file] == file_owners[reach.factory_file]);
+                for reach in &mut reaching {
+                    let pkg = file_owners[reach.factory_file];
+                    reach
+                        .callable_args
+                        .retain(|&(_, fn_file, _)| file_owners[fn_file as usize] == pkg);
+                }
+                let copied = copy_factories(&orig_flows, &reaching, &file_owners);
+                copied.any().then_some(copied)
+            },
+        ) {
+            Ok(described) => (Some(described), Copied::none(orig_flows.len())),
+            Err(copied) => (None, copied),
+        }
     };
     let flows = orig_flows
         .iter()

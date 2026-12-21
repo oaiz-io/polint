@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt, HashSet};
+use rayon::prelude::*;
 
 use super::super::{
     TsPointsToCallsite, TsPointsToInputs, callsite_constraint_info, invocations, object_for_node,
@@ -403,19 +404,22 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
         self.constraints.retain(|entry| {
             should_retain_base_constraint(&entry.kind, entry.precision, named, returns)
         });
-        let mut key_buf = String::new();
         debug_assert_eq!(pending.len(), pending_owners.len());
-        self.constraints.reserve(pending.len());
-        for ((kind, local_identity), owner) in pending.into_iter().zip(pending_owners) {
-            key_buf.clear();
-            write_constraint_key(&mut key_buf, &kind, &local_identity, None);
-            self.constraints.push(ConstraintEntry {
-                kind,
-                status: PointsToStatus::Present,
-                precision: PointsToPrecision::FlowInsensitive,
-                key: node_text(owner, &key_buf),
-            });
-        }
+        let pending_entries: Vec<ConstraintEntry> = pending
+            .into_par_iter()
+            .zip(pending_owners.into_par_iter())
+            .map(|((kind, local_identity), owner)| {
+                let mut key_buf = String::new();
+                write_constraint_key(&mut key_buf, &kind, &local_identity, None);
+                ConstraintEntry {
+                    kind,
+                    status: PointsToStatus::Present,
+                    precision: PointsToPrecision::FlowInsensitive,
+                    key: node_text(owner, &key_buf),
+                }
+            })
+            .collect();
+        self.constraints.extend(pending_entries);
     }
 }
 
@@ -788,7 +792,7 @@ pub(crate) fn stitch_with_budget_and_timings(
     // Sort all final qualified node texts and remap every node reference so the
     // stitched result is completely independent of input graph order.
     let mut order = (0..host.nodes.len()).collect::<Vec<_>>();
-    order.sort_unstable_by(|&a, &b| host.nodes[a].cmp(&host.nodes[b]));
+    order.par_sort_unstable_by(|&a, &b| host.nodes[a].cmp(&host.nodes[b]));
     let mut remap = vec![SemanticNodeId(0); host.nodes.len()];
     let mut final_texts = Vec::with_capacity(host.nodes.len());
     for (new_idx, old_idx) in order.into_iter().enumerate() {
@@ -797,13 +801,13 @@ pub(crate) fn stitch_with_budget_and_timings(
     }
     let remap_node = |id: SemanticNodeId| remap[id.0 as usize];
 
-    for entry in &mut host.constraints {
-        entry.kind.remap_nodes(remap_node);
-    }
+    host.constraints
+        .par_iter_mut()
+        .for_each(|entry| entry.kind.remap_nodes(remap_node));
     // Single unstable sort matching `SemanticGraphOutput::normalized` stable-key
     // order while keeping identical rows adjacent for deduplication.
     host.constraints
-        .sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
+        .par_sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
     host.constraints.dedup();
     let t_sort_remap = t0
         .elapsed()
@@ -811,21 +815,25 @@ pub(crate) fn stitch_with_budget_and_timings(
         .saturating_sub(t_restore + t_project);
 
     let interner = StableKeyInterner::default();
-    let node_keys = final_texts
-        .iter()
-        .map(|text| interner.intern(text.as_str()))
-        .collect::<Vec<_>>();
+    let node_keys = interner.intern_batch(&final_texts);
     let key_of = |node: SemanticNodeId| node_keys[node.0 as usize];
+    let constraint_keys: Vec<&str> = host
+        .constraints
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    let interned_constraint_keys = interner.intern_batch(&constraint_keys);
     let constraints = host
         .constraints
         .into_iter()
+        .zip(interned_constraint_keys)
         .enumerate()
-        .map(|(at, entry)| ConstraintFact {
+        .map(|(at, (entry, stable_key))| ConstraintFact {
             id: SemanticConstraintId(at as u64),
             kind: entry.kind,
             status: entry.status,
             precision: entry.precision,
-            stable_key: interner.intern(entry.key),
+            stable_key,
         })
         .collect::<Vec<_>>();
 

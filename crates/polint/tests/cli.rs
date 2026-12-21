@@ -17890,3 +17890,166 @@ right_after_ctx = "_test.go"
     let pc_report: serde_json::Value = serde_json::from_str(&pc_stdout).expect("parse json");
     assert_eq!(diagnostics_for_rule(&pc_report, "review/pack-a").len(), 1);
 }
+
+#[test]
+fn ts_entry_selection_mixed_go_ts_cli_check_uses_public_sdk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["**/*"]
+exclude = ["**/node_modules/**", "**/generated/**"]
+
+[rules]
+paths = [".polint/rules"]
+
+[languages.ts]
+entries = ["src/entry.mjs"]
+loader = "node"
+"#,
+    );
+    write_file(
+        &root.join("package.json"),
+        r#"{"name":"mixed-cli-app","type":"module"}"#,
+    );
+    write_file(
+        &root.join("node_modules/dual/package.json"),
+        r#"{"name":"dual","exports":{".":{"node":"./esm.mjs","default":"./fallback.mjs"}}}"#,
+    );
+    write_file(
+        &root.join("node_modules/dual/esm.mjs"),
+        "export function target() { return 1; }\n",
+    );
+    write_file(
+        &root.join("node_modules/dual/fallback.mjs"),
+        "export function target() { return 2; }\n",
+    );
+    write_file(
+        &root.join("cmd/main.go"),
+        "package main\n\nfunc main() {}\n",
+    );
+    write_file(
+        &root.join("generated/blocked.mjs"),
+        "export function blocked() { return 0; }\n",
+    );
+    write_file(
+        &root.join("src/unreachable.mjs"),
+        "export function unreachableFn() { return 0; }\n",
+    );
+    write_file(
+        &root.join("src/entry.mjs"),
+        "import { target } from 'dual';\n\
+         import { blocked } from '../generated/blocked.mjs';\n\
+         export function run(dyn) { import(dyn); return target() + blocked(); }\n",
+    );
+    write_phase41_rule_pack(
+        root,
+        r#"use std::process::ExitCode;
+use polint::runner;
+mod rule;
+fn main() -> ExitCode {
+    runner::run_cli(vec![rule::report_selected_surface()])
+}
+"#,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/report-selected-surface",
+    description = "Reports loaded files and resolved cross-package calls",
+    severity = "warn"
+)]
+pub(crate) fn report_selected_surface(
+    ctx: &mut RuleCtx<'_>,
+    sources: SourceFiles<'_>,
+    functions: Functions<'_>,
+    graph: CallGraph<'_>,
+) -> RuleResult {
+    for file in sources.iter() {
+        ctx.report(
+            Diagnostic::warning(
+                ctx.rule_id(),
+                file.relative_path.as_str(),
+                DiagnosticRange::point(1, 1),
+                format!("loaded {}", file.relative_path),
+            )
+            .with_evidence("kind", "source"),
+        );
+    }
+    for edge in graph.edges() {
+        let CallGraphCallee::Function(callee_id) = edge.callee else {
+            continue;
+        };
+        let (Some(caller), Some(callee)) = (
+            functions.iter().find(|f| f.id == edge.caller),
+            functions.iter().find(|f| f.id == callee_id),
+        ) else {
+            continue;
+        };
+        ctx.report(
+            Diagnostic::warning(
+                ctx.rule_id(),
+                ctx.file_path(caller.file),
+                caller.span.diagnostic_range(),
+                format!("{} -> {}", caller.name, callee.name),
+            )
+            .with_evidence("kind", "edge")
+            .with_evidence("callee_file", ctx.file_path(callee.file)),
+        );
+    }
+    Ok(())
+}
+"#,
+    );
+
+    let output = polint_cmd()
+        .current_dir(root)
+        .args(["check", "--format", "json", "--fail-on", "none"])
+        .assert()
+        .success();
+    let report = stdout_json(output);
+
+    let rule_diags = diagnostics_for_rule(&report, "local/report-selected-surface");
+    let mut loaded_files: Vec<String> = rule_diags
+        .iter()
+        .filter(|d| diagnostic_has_evidence(d, "kind", "source"))
+        .filter_map(|d| d["file"].as_str().map(str::to_string))
+        .collect();
+    loaded_files.sort();
+    assert_eq!(
+        loaded_files,
+        vec![
+            "cmd/main.go".to_string(),
+            "node_modules/dual/esm.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ],
+        "CLI check must preserve Go discovery, select reachable TS/JS entry + dep, and exclude unreachable/blocked TS files; full report: {report}"
+    );
+
+    assert!(
+        rule_diags.iter().any(|d| {
+            d["file"] == "src/entry.mjs"
+                && d["message"] == "run -> target"
+                && diagnostic_has_evidence(d, "callee_file", "node_modules/dual/esm.mjs")
+        }),
+        "CLI check must serve cross-package CallGraph edge through public SDK; full report: {report}"
+    );
+
+    let scope_diags = diagnostics_for_rule(&report, "polint/scope");
+    assert!(
+        scope_diags.iter().any(|d| {
+            d["file"] == "generated/blocked.mjs"
+                && diagnostic_has_evidence(d, "selection_filter", "workspace_exclude")
+        }),
+        "CLI check must emit polint/scope diagnostic for workspace-excluded selected TS file; scope diags: {scope_diags:?}"
+    );
+    assert!(
+        scope_diags.iter().any(|d| {
+            d["file"] == "src/entry.mjs"
+                && diagnostic_has_evidence(d, "selection_issue", "dynamic_expression")
+        }),
+        "CLI check must emit polint/scope diagnostic for open selection issue; scope diags: {scope_diags:?}"
+    );
+}

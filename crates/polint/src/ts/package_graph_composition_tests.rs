@@ -1760,17 +1760,42 @@ fn a_ten_thousand_deep_exports_map_finishes_with_an_unknown() {
 fn the_stitch_refuses_a_graph_its_budget_cut_short() {
     let temp = tempfile::tempdir().expect("tempdir");
     stage(temp.path());
-    let mut packages = fixture_graphs(temp.path()).expect("package graphs");
+    let packages = fixture_graphs(temp.path()).expect("package graphs");
     let tree = tree_of(&packages);
-    packages[1].2.budget.status = PointsToBudgetStatus::BudgetExceeded;
-    packages[1].2.budget.events = vec!["iterations".to_string()];
-    // Also reject BudgetExceeded status even when events are empty.
-    packages[1].2.budget.events.clear();
+
+    // 1. BudgetExceeded with recorded events.
+    let mut with_events = packages.clone();
+    with_events[1].2.budget.status = PointsToBudgetStatus::BudgetExceeded;
+    with_events[1].2.budget.events = vec!["iterations".to_string()];
     assert_eq!(
-        stitch(&named(&packages), &tree),
+        stitch(&named(&with_events), &tree),
+        Err(StitchError::BudgetExceeded {
+            package: "node_modules/liba".to_string(),
+            events: vec!["iterations".to_string()],
+        })
+    );
+
+    // 2. BudgetExceeded even when events are empty.
+    let mut empty_events = packages.clone();
+    empty_events[1].2.budget.status = PointsToBudgetStatus::BudgetExceeded;
+    empty_events[1].2.budget.events.clear();
+    assert_eq!(
+        stitch(&named(&empty_events), &tree),
         Err(StitchError::BudgetExceeded {
             package: "node_modules/liba".to_string(),
             events: Vec::new(),
+        })
+    );
+
+    // 3. WithinBudget status with non-empty budget events must also be refused.
+    let mut events_only = packages;
+    events_only[1].2.budget.status = PointsToBudgetStatus::WithinBudget;
+    events_only[1].2.budget.events = vec!["indirection_depth".to_string()];
+    assert_eq!(
+        stitch(&named(&events_only), &tree),
+        Err(StitchError::BudgetExceeded {
+            package: "node_modules/liba".to_string(),
+            events: vec!["indirection_depth".to_string()],
         })
     );
 }
@@ -1821,7 +1846,8 @@ fn the_stitch_refuses_union_budget_exceeded_and_invalid_boundaries() {
     }
 
     // Duplicate function and callsite spans in a file boundary are handled
-    // conservatively and deterministically without panicking.
+    // conservatively and deterministically without panicking or over-claiming.
+    let whole = whole_program_answers(temp.path());
     let mut dup_span = packages;
     if let Some(first_fn) = dup_span[0].2.boundary.language.files[0]
         .functions
@@ -1841,8 +1867,17 @@ fn the_stitch_refuses_union_budget_exceeded_and_invalid_boundaries() {
             .callsites
             .push(first_site);
     }
-    let stitched = stitch(&named(&dup_span), &tree).expect("duplicate spans must not panic");
-    assert!(!stitched.sites.is_empty());
+    let dup_named = named(&dup_span);
+    let stitched = stitch(&dup_named, &tree).expect("duplicate spans must not panic");
+    let stitched_repeat =
+        stitch(&dup_named, &tree).expect("repeated duplicate spans stitch must succeed");
+    assert_eq!(stitched.sites.len(), whole.len());
+    assert_eq!(
+        stitched.sites, stitched_repeat.sites,
+        "duplicate spans must stitch deterministically"
+    );
+    let portable = stitched_portable(&stitched, &dup_named);
+    assert_no_stronger(&whole, &portable);
 }
 
 #[test]
@@ -2728,21 +2763,30 @@ fn outside_instance_and_dynamic_write_reach_sdk_call_graph_and_calls_views() {
             !violations.is_empty(),
             "Calls::forbidden_reachable must reach dangerous() through the conservative A.run edge"
         );
-        // Verify a violation actually traverses the cross-package edge from
-        // `run` in `index.js` through `A.run` to `dangerous`, not merely a
-        // direct path starting inside `A.run`.
+        // Verify a violation actually traverses the cross-package conservative
+        // edge from root `run` (in `index.js`) through `A.run` to `dangerous`
+        // (depth 2), not merely the direct depth-1 `A.run -> dangerous` edge.
         let traverses_outside_edge = violations.iter().any(|violation| {
-            violation.file() == "index.js"
-                || violation.evidence().iter().any(|(label, value)| {
-                    label == "path"
-                        && value.contains("run")
-                        && value.contains("A.run")
-                        && value.contains("dangerous")
-                })
+            let has_root = violation
+                .evidence()
+                .iter()
+                .any(|(label, value)| label == "root" && value == "run");
+            let has_path = violation
+                .evidence()
+                .iter()
+                .any(|(label, value)| label == "path" && value == "run -> A.run -> dangerous");
+            let has_depth = violation
+                .evidence()
+                .iter()
+                .any(|(label, value)| label == "depth" && value == "2");
+            has_root
+                && has_path
+                && has_depth
+                && violation.precision() == crate::sdk::policy::PolicyPrecision::Conservative
         });
         assert!(
             traverses_outside_edge,
-            "expected violation traversing index.js run -> A.run -> dangerous, got {violations:?}"
+            "expected conservative depth-2 violation with root=run and path='run -> A.run -> dangerous', got {violations:?}"
         );
     }
 
@@ -3650,6 +3694,313 @@ fn entry_selection_works_through_production_rule_check_and_sdk_views() {
     );
 }
 
+#[test]
+fn entry_selection_preserves_non_ts_discovery_honors_excludes_and_surfaces_issues() {
+    use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+    use crate::analysis_plan::AnalysisPlan;
+    use crate::cache::Cache;
+    use crate::config::load_config;
+    use crate::sdk::__private::FactView;
+    use crate::sdk::prelude::SourceFiles;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let write = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(full, body).expect("write");
+    };
+
+    write("package.json", r#"{"name":"mixed-app","type":"module"}"#);
+    write(
+        "node_modules/dual/package.json",
+        r#"{"name":"dual","exports":{".":{"node":"./esm.mjs","default":"./fallback.mjs"}}}"#,
+    );
+    write(
+        "node_modules/dual/esm.mjs",
+        "export function target() { return 1; }\n",
+    );
+    write(
+        "node_modules/dual/fallback.mjs",
+        "export function target() { return 2; }\n",
+    );
+    write("cmd/main.go", "package main\nfunc main() {}\n");
+    write(
+        "generated/blocked.mjs",
+        "export function gen() { return 3; }\n",
+    );
+    write(
+        "src/unreachable.mjs",
+        "export function dead() { return 4; }\n",
+    );
+    write(
+        "src/entry.mjs",
+        "import { target } from 'dual';\n\
+         import { gen } from '../generated/blocked.mjs';\n\
+         import { missing } from './does-not-exist.mjs';\n\
+         export function run(dyn) { import(dyn); return target() + gen() + missing(); }\n",
+    );
+    write(
+        ".polint.toml",
+        r#"
+[workspace]
+include = ["**/*"]
+exclude = ["**/node_modules/**", "**/generated/**"]
+
+[languages.ts]
+entries = ["src/entry.mjs"]
+loader = "node"
+"#,
+    );
+
+    let loaded = load_config(root).expect("load config");
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+    let hash = crate::cache::keys::config_hash(&loaded);
+    let out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &Cache::new("", false),
+        config_digest: &hash,
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("mixed workspace run succeeds");
+
+    let files = SourceFiles::build(&out.db)
+        .iter()
+        .map(|f| f.relative_path.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        vec![
+            "cmd/main.go".to_string(),
+            "node_modules/dual/esm.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ],
+        "non-TS discovery must remain intact while TS uses entry selection and honors non-node_modules workspace excludes"
+    );
+
+    let scope_diags: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule_id == "polint/scope")
+        .collect();
+    assert!(
+        scope_diags.iter().any(|d| {
+            d.file == "generated/blocked.mjs"
+                && d.evidence
+                    .iter()
+                    .any(|ev| ev.label == "selection_filter" && ev.value == "workspace_exclude")
+        }),
+        "excluded selected TS file must emit polint/scope diagnostic, got {scope_diags:?}"
+    );
+    assert!(
+        scope_diags.iter().any(|d| {
+            d.file == "src/entry.mjs"
+                && d.evidence
+                    .iter()
+                    .any(|ev| ev.label == "selection_issue" && ev.value == "unresolved")
+                && d.evidence
+                    .iter()
+                    .any(|ev| ev.label == "specifier" && ev.value == "./does-not-exist.mjs")
+        }),
+        "unresolved selection import must emit polint/scope diagnostic, got {scope_diags:?}"
+    );
+    assert!(
+        scope_diags.iter().any(|d| {
+            d.file == "src/entry.mjs"
+                && d.evidence
+                    .iter()
+                    .any(|ev| ev.label == "selection_issue" && ev.value == "dynamic_expression")
+        }),
+        "dynamic expression import must emit polint/scope diagnostic, got {scope_diags:?}"
+    );
+}
+
+#[test]
+fn ts_selection_config_validation_and_defaults() {
+    use crate::ts::module_graph::TsLoaderProfile;
+    use crate::ts::module_graph::selection::{SelectionRoot, TsSelectionConfig};
+
+    let parse = |toml_body: &str| {
+        let table: BTreeMap<String, toml::Value> = toml::from_str(toml_body).expect("valid toml");
+        TsSelectionConfig::from_settings(&table)
+    };
+
+    let default_cfg = parse("").expect("empty settings valid");
+    assert!(!default_cfg.is_entry_driven());
+    assert_eq!(default_cfg.resolver, TsResolverConfig::Conservative);
+
+    let valid = parse(
+        r#"
+entries = ["src/a.ts"]
+package_entries = [".", "./sub", "import:.", "require:./cjs"]
+loader = "without_node"
+"#,
+    )
+    .expect("valid selection settings");
+    assert!(valid.is_entry_driven());
+    assert_eq!(
+        valid.resolver,
+        TsResolverConfig::Configured(TsLoaderProfile::without_node())
+    );
+    assert_eq!(valid.seeds.len(), 5);
+    assert!(matches!(valid.seeds[0], SelectionRoot::File(_)));
+
+    assert!(
+        parse("loader = \"node\"\nconditions = [\"node\"]\n").is_err(),
+        "loader and conditions together must fail"
+    );
+    assert!(
+        parse("loader = \"browser\"\n").is_err(),
+        "unknown loader must fail"
+    );
+    assert!(
+        parse("loader = 42\n").is_err(),
+        "non-string loader must fail"
+    );
+    assert!(
+        parse("entries = \"src/a.ts\"\n").is_err(),
+        "non-array entries must fail"
+    );
+    assert!(
+        parse("entries = [\"\"]\n").is_err(),
+        "empty entry string must fail"
+    );
+    assert!(
+        parse("package_entries = [\"import:\"]\n").is_err(),
+        "empty package_entries subpath must fail"
+    );
+    assert!(
+        parse("conditions = [\"   \"]\n").is_err(),
+        "blank condition must fail"
+    );
+}
+
+#[test]
+fn entry_selection_cache_invalidates_across_entry_and_condition_changes() {
+    use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+    use crate::analysis_plan::AnalysisPlan;
+    use crate::cache::Cache;
+    use crate::config::load_config;
+    use crate::sdk::__private::FactView;
+    use crate::sdk::prelude::{CallGraph, CallGraphCallee, Functions, SourceFiles};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let root = temp.path();
+    let write = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(full, body).expect("write");
+    };
+
+    write("package.json", r#"{"name":"cached-app","type":"module"}"#);
+    write(
+        "node_modules/dual/package.json",
+        r#"{"name":"dual","exports":{".":{"node":"./node.mjs","worker":"./worker.mjs","default":"./default.mjs"}}}"#,
+    );
+    write(
+        "node_modules/dual/node.mjs",
+        "export function target() { return 1; }\n",
+    );
+    write(
+        "node_modules/dual/worker.mjs",
+        "export function target() { return 2; }\n",
+    );
+    write(
+        "node_modules/dual/default.mjs",
+        "export function target() { return 3; }\n",
+    );
+    write(
+        "src/entry.mjs",
+        "import { target } from 'dual';\nexport function main() { return target(); }\n",
+    );
+    write("src/alt.mjs", "export function altOnly() { return 9; }\n");
+
+    let cache = Cache::new(cache_dir.path().to_string_lossy().into_owned(), true);
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+
+    let run_once = |toml_cfg: &str| -> (Vec<String>, Vec<String>) {
+        write(".polint.toml", toml_cfg);
+        let loaded = load_config(root).expect("load config");
+        let hash = crate::cache::keys::config_hash(&loaded);
+        let out = AnalysisKernel::run_for_rule_check(KernelInput {
+            loaded: &loaded,
+            cache: &cache,
+            config_digest: &hash,
+            rule_digest: "rules",
+            plan: &plan,
+            parallel: false,
+        })
+        .expect("cached run succeeds");
+        let file_by_id: BTreeMap<_, _> = SourceFiles::build(&out.db)
+            .iter()
+            .map(|f| (f.id, f.relative_path.to_string()))
+            .collect();
+        let files = file_by_id.values().cloned().collect::<Vec<_>>();
+        let fns = Functions::build(&out.db);
+        let cg = CallGraph::build(&out.db);
+        let targets = cg
+            .edges()
+            .filter_map(|e| match e.callee {
+                CallGraphCallee::Function(id) => fns.iter().find(|f| f.id == id).map(|f| {
+                    let path = file_by_id
+                        .get(&f.file)
+                        .map(String::as_str)
+                        .unwrap_or("<missing>");
+                    format!("{path}:{}", f.name)
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (files, targets)
+    };
+
+    let (files1, targets1) =
+        run_once("[languages.ts]\nentries = [\"src/entry.mjs\"]\nloader = \"node\"\n");
+    assert_eq!(
+        files1,
+        vec![
+            "node_modules/dual/node.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ]
+    );
+    assert!(
+        targets1
+            .iter()
+            .any(|t| t == "node_modules/dual/node.mjs:target"),
+        "node run must resolve call edge to node.mjs:target, got {targets1:?}"
+    );
+
+    // Re-running with worker conditions against the SAME enabled cache must invalidate
+    // and load worker.mjs instead of serving stale node.mjs facts.
+    let (files2, targets2) = run_once(
+        "[languages.ts]\nentries = [\"src/entry.mjs\"]\nconditions = [\"worker\", \"default\"]\n",
+    );
+    assert_eq!(
+        files2,
+        vec![
+            "node_modules/dual/worker.mjs".to_string(),
+            "src/entry.mjs".to_string(),
+        ]
+    );
+    assert!(
+        targets2
+            .iter()
+            .any(|t| t == "node_modules/dual/worker.mjs:target"),
+        "worker run must resolve call edge to worker.mjs:target, got {targets2:?}"
+    );
+
+    // Switching entries against the SAME enabled cache must invalidate cleanly.
+    let (files3, _) = run_once("[languages.ts]\nentries = [\"src/alt.mjs\"]\nloader = \"node\"\n");
+    assert_eq!(files3, vec!["src/alt.mjs".to_string()]);
+}
+
 /// Real pinned public trees (`axios` under the Node loader profile and
 /// `popular-public-packages` under the without-node profile) prepared by
 /// `tests/js-analysis-bench/prepare_composition_trees.py`.
@@ -3722,9 +4073,9 @@ fn configured_public_trees_compose() {
                 uncond_open_sites += 1;
             }
         }
-        let legacy_open_sites = cond_open_sites + uncond_open_sites;
+        let total_open_sites = cond_open_sites + uncond_open_sites;
         println!(
-            "{label}: files={} paths_sha256={} data={} installed_pkgs={} js_pkgs={} sites={} legacy_exact={} legacy_conservative={} served_exact={} served_conservative={} complete_targets={} legacy_open_sites={} (cond_open={} uncond_open={}) open_imports={} selection_ms={} whole_ms={} packages_ms={} deserialize_ms={} link_ms={} stitch_ms={} (restore={} project={} sort_remap={} solve={}) graph_bytes={}",
+            "{label}: files={} paths_sha256={} data={} installed_pkgs={} js_pkgs={} sites={} legacy_exact={} legacy_conservative={} served_exact={} served_conservative={} complete_targets={} report_open_sites={} cond_open_sites={} total_open_sites={} open_imports={} selection_ms={} whole_ms={} packages_ms={} deserialize_ms={} link_ms={} stitch_ms={} (restore={} project={} sort_remap={} solve={}) graph_bytes={}",
             run.selection.whole_source_files.len(),
             paths_sha256(&run.selection.whole_source_files),
             run.selection.whole_data_files.len(),
@@ -3736,9 +4087,9 @@ fn configured_public_trees_compose() {
             served_exact,
             served_conservative,
             complete_targets,
-            legacy_open_sites,
-            cond_open_sites,
             uncond_open_sites,
+            cond_open_sites,
+            total_open_sites,
             run.open_imports.len(),
             run.selection_ms,
             run.whole_ms,

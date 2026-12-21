@@ -710,6 +710,22 @@ pub(crate) fn build_selected_package_graphs(
             config.clone(),
             true,
         )?;
+        let loaded_pkg_paths: Vec<String> = pkg_out
+            .output
+            .db
+            .files()
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .collect();
+        if loaded_pkg_paths != pkg.source_files {
+            anyhow::bail!(
+                "package `{}` loaded {} file(s) ({loaded_pkg_paths:?}) instead of expected {} selected file(s) ({:?})",
+                pkg.name,
+                loaded_pkg_paths.len(),
+                pkg.source_files.len(),
+                pkg.source_files
+            );
+        }
         let capture = pkg_out
             .ts_capture
             .ok_or_else(|| anyhow::anyhow!("package build missing TS value-flow capture"))?;

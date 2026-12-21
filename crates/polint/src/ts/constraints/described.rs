@@ -161,6 +161,23 @@ pub(crate) fn describe_program(
     solve.resolve(has_node, request_target)
 }
 
+/// Finds every call site reaching a factory in `files` after propagation
+/// (before prototype walks or outside-instance expansion).
+pub(crate) fn find_factory_reaching(
+    files: &[&TsValueFlows],
+    has_node: impl Fn(usize, FlowSpan) -> bool,
+    request_target: impl Fn(usize, u32) -> Option<usize>,
+) -> Vec<Reaching> {
+    let mut solve = Solve::new(files, &[]);
+    solve.seed(&has_node, &request_target);
+    let factories = solve.factory_tokens();
+    if factories.is_empty() {
+        return Vec::new();
+    }
+    solve.propagate();
+    solve.collect_factory_reaching(&factories)
+}
+
 /// Describes the program as [`describe_program`] does without copies, unless
 /// `copy` makes copies of the factories (see [`TsValueFlows::factories`]) for
 /// the call sites found to reach them; it then returns what `copy` made, and
@@ -178,74 +195,11 @@ pub(crate) fn describe_or_copy<T>(
 ) -> Result<Vec<Described>, T> {
     let mut solve = Solve::new(files, &[]);
     solve.seed(&has_node, &request_target);
-    let factories = files
-        .iter()
-        .enumerate()
-        .flat_map(|(file, flows)| {
-            flows
-                .factories
-                .iter()
-                .map(move |extent| Token::Function(file as u32, extent.span))
-        })
-        .filter_map(|token| solve.tokens.binary_search(&token).ok())
-        .map(|rank| rank as Tok)
-        .collect::<HashSet<_>>();
+    let factories = solve.factory_tokens();
     if !factories.is_empty() {
         solve.propagate();
-        let mut reaching = BTreeSet::new();
-        for (file, flows) in files.iter().enumerate() {
-            if !flows.lowered {
-                continue;
-            }
-            for call in &flows.calls {
-                if call.model.is_some()
-                    || matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim)
-                {
-                    continue;
-                }
-                let Some(&node) = solve.index.get(&(file, call.callee)) else {
-                    continue;
-                };
-                let mut factory_hits = Vec::new();
-                for token in solve.sets[node].iter() {
-                    if factories.contains(&token)
-                        && let Token::Function(factory_file, factory) = solve.tokens[token as usize]
-                    {
-                        factory_hits.push((factory_file as usize, factory));
-                    }
-                }
-                if factory_hits.is_empty() {
-                    continue;
-                }
-                let mut callable_args = Vec::new();
-                let mut collect_arg = |slot: usize, arg: FlowVar| {
-                    let Some(&arg_node) = solve.index.get(&(file, arg)) else {
-                        return;
-                    };
-                    for token in solve.sets[arg_node].iter() {
-                        if let Token::Function(fn_file, fn_span) = solve.tokens[token as usize] {
-                            callable_args.push((slot, fn_file, fn_span));
-                        }
-                    }
-                };
-                if let Some(receiver) = call.receiver {
-                    collect_arg(0, receiver);
-                }
-                for (arg_index, &arg) in call.arguments.iter().enumerate() {
-                    collect_arg(arg_index + 1, arg);
-                }
-                for (factory_file, factory) in factory_hits {
-                    reaching.insert(Reaching {
-                        file,
-                        site: call.site,
-                        factory_file,
-                        factory,
-                        callable_args: callable_args.clone(),
-                    });
-                }
-            }
-        }
-        if let Some(copies) = copy(reaching.into_iter().collect()) {
+        let reaching = solve.collect_factory_reaching(&factories);
+        if let Some(copies) = copy(reaching) {
             return Err(copies);
         }
     }
@@ -2501,14 +2455,92 @@ impl<'a> Solve<'a> {
     /// and each escaped object whose prototype chain reaches that object,
     /// the object itself included (`exports.a = function () { this.b() }`).
     /// Says whether `this` of any function grew.
+    fn factory_tokens(&self) -> HashSet<Tok> {
+        self.files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, flows)| {
+                flows
+                    .factories
+                    .iter()
+                    .map(move |extent| Token::Function(file as u32, extent.span))
+            })
+            .filter_map(|token| self.tokens.binary_search(&token).ok())
+            .map(|rank| rank as Tok)
+            .collect()
+    }
+
+    fn collect_factory_reaching(&self, factories: &HashSet<Tok>) -> Vec<Reaching> {
+        let mut reaching = BTreeSet::new();
+        for (file, flows) in self.files.iter().enumerate() {
+            if !flows.lowered {
+                continue;
+            }
+            for call in &flows.calls {
+                if call.model.is_some()
+                    || matches!(call.callee, FlowVar::Open | FlowVar::Sink | FlowVar::Prim)
+                {
+                    continue;
+                }
+                let Some(&node) = self.index.get(&(file, call.callee)) else {
+                    continue;
+                };
+                let mut factory_hits = Vec::new();
+                for token in self.sets[node].iter() {
+                    if factories.contains(&token)
+                        && let Token::Function(factory_file, factory) = self.tokens[token as usize]
+                    {
+                        factory_hits.push((factory_file as usize, factory));
+                    }
+                }
+                if factory_hits.is_empty() {
+                    continue;
+                }
+                let mut callable_args = Vec::new();
+                let mut collect_arg = |slot: usize, arg: FlowVar| {
+                    let Some(&arg_node) = self.index.get(&(file, arg)) else {
+                        return;
+                    };
+                    for token in self.sets[arg_node].iter() {
+                        if let Token::Function(fn_file, fn_span) = self.tokens[token as usize] {
+                            callable_args.push((slot, fn_file, fn_span));
+                        }
+                    }
+                };
+                if let Some(receiver) = call.receiver {
+                    collect_arg(0, receiver);
+                }
+                for (arg_index, &arg) in call.arguments.iter().enumerate() {
+                    collect_arg(arg_index + 1, arg);
+                }
+                for (factory_file, factory) in factory_hits {
+                    reaching.insert(Reaching {
+                        file,
+                        site: call.site,
+                        factory_file,
+                        factory,
+                        callable_args: callable_args.clone(),
+                    });
+                }
+            }
+        }
+        reaching.into_iter().collect()
+    }
+
     fn receive_outside(&mut self) -> bool {
         if self.outside.is_empty() && self.held_outside.is_empty() {
             return false;
         }
         // Every object on the prototype chain of each receiver outside code
         // holds, the receiver itself included, with the receivers that
-        // inherit it.
-        let mut inheritors = BTreeMap::<Tok, Vec<Tok>>::new();
+        // inherit it. Reuse scratch buffers across receivers to avoid
+        // repeated per-instance set and vector allocations.
+        let mut inheritors = HashMap::<Tok, Vec<Tok>>::new();
+        let mut holder_order = Vec::<Tok>::new();
+        let mut seen = HashSet::<Tok>::new();
+        let mut seen_order = Vec::<Tok>::new();
+        let mut frontier = Vec::<Tok>::new();
+        let mut next = Vec::<Tok>::new();
         for index in 0..self.outside.len() + self.held_outside.len() {
             let instance = match index.checked_sub(self.outside.len()) {
                 None => self.outside[index],
@@ -2517,14 +2549,19 @@ impl<'a> Solve<'a> {
                     None => continue,
                 },
             };
-            let mut seen = BTreeSet::from([instance]);
-            let mut frontier = vec![instance];
+            seen.clear();
+            seen_order.clear();
+            frontier.clear();
+            seen.insert(instance);
+            seen_order.push(instance);
+            frontier.push(instance);
             for _ in 0..16 {
-                let mut next = Vec::new();
-                for token in frontier {
+                next.clear();
+                for &token in &frontier {
                     if let Some(&link) = self.slots.get(&(token, self.proto)) {
                         for parent in self.sets[link].iter() {
                             if parent != UNKNOWN && parent != PRIM && seen.insert(parent) {
+                                seen_order.push(parent);
                                 next.push(parent);
                             }
                         }
@@ -2533,27 +2570,40 @@ impl<'a> Solve<'a> {
                 if next.is_empty() {
                     break;
                 }
-                frontier = next;
+                std::mem::swap(&mut frontier, &mut next);
             }
-            for token in seen {
-                inheritors.entry(token).or_default().push(instance);
+            for &token in &seen_order {
+                match inheritors.entry(token) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(instance);
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        holder_order.push(token);
+                        entry.insert(vec![instance]);
+                    }
+                }
             }
         }
+        holder_order.sort_unstable();
         let mut grew = false;
-        for (holder, instances) in inheritors {
+        let mut methods = Vec::<(u32, FlowSpan)>::new();
+        for holder in holder_order {
+            let instances = &inheritors[&holder];
             for at in 0..self.slots_of[holder as usize].len() {
                 let slot = self.slots_of[holder as usize][at];
                 if self.chain_link[slot] {
                     continue;
                 }
-                let methods: Vec<(u32, FlowSpan)> = self.sets[slot]
-                    .iter()
-                    .filter_map(|token| match self.tokens[token as usize] {
-                        Token::Function(file, span) => Some((file, span)),
-                        _ => None,
-                    })
-                    .collect();
-                for (file, span) in methods {
+                methods.clear();
+                for token in self.sets[slot].iter() {
+                    if let Token::Function(file, span) = self.tokens[token as usize] {
+                        methods.push((file, span));
+                    }
+                }
+                if methods.is_empty() {
+                    continue;
+                }
+                for &(file, span) in &methods {
                     let Some(&this) = self.index.get(&(file as usize, FlowVar::This(span))) else {
                         continue;
                     };
@@ -2561,7 +2611,7 @@ impl<'a> Solve<'a> {
                     if !self.sets[this].contains(UNKNOWN) {
                         continue;
                     }
-                    for &instance in &instances {
+                    for &instance in instances {
                         grew |= self.receive(file, span, instance);
                     }
                 }
@@ -4526,7 +4576,7 @@ impl<'a> Solve<'a> {
         }
     }
 
-    fn finish(&mut self) -> Vec<Described> {
+    fn settle_and_bound_calls(&mut self) -> effects::Projections {
         self.accessors = self
             .fields
             .iter()
@@ -4586,9 +4636,13 @@ impl<'a> Solve<'a> {
             }
             self.run();
         }
+        self.bound_calls();
+        projections
+    }
+
+    fn finalize_descriptions(&mut self, projections: effects::Projections) -> Vec<Described> {
         let plain = self.plain_unknown_nodes(&projections.dynamic);
         drop(projections);
-        self.bound_calls();
         if !self.collections.is_empty() {
             for (file, flows) in self.files.iter().enumerate() {
                 for row in &flows.rows {

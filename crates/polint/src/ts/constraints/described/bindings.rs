@@ -226,65 +226,71 @@ impl Solve<'_> {
         request_target: impl Fn(usize, u32) -> Option<usize>,
     ) -> Vec<Described> {
         let (files, substitutions) = (self.files, self.substitutions);
-        let descriptions = self.finish();
+        let projections = self.settle_and_bound_calls();
         // A binding that only changes an unused receiver cannot affect
         // propagation. Preserve its evidence for the projected call without
         // rebuilding all of the local parameter links.
-        let reconnect = descriptions.iter().enumerate().any(|(file, description)| {
-            description.bound_inputs.iter().any(|(&index, inputs)| {
-                let call = &files[file].calls[index];
-                let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
-                let same_arguments = inputs.open_from.is_none()
-                    && inputs.spread_from == call.spread_from
-                    && inputs.positions.len() == call.arguments.len()
-                    && inputs
-                        .positions
-                        .iter()
-                        .zip(&call.arguments)
-                        .all(|(sources, &arg)| {
-                            sources.len() == 1
-                                && sources.contains(&(Self::var_file(file, arg), arg))
-                        });
-                if same_arguments {
-                    return inputs.receivers.iter().any(|&(target, _, _)| {
-                        let Token::Function(origin, span) = target else {
-                            return true;
-                        };
-                        let Some(&node) = self.index.get(&(origin as usize, FlowVar::This(span)))
-                        else {
-                            return true;
-                        };
-                        !self.successors[node].is_empty()
-                            || !self.loads_by_base[node].is_empty()
-                            || !self.stores_by_base[node].is_empty()
-                            || !self.calls_by_callee[node].is_empty()
-                            || !self.calls_by_callee[callee]
+        let reconnect =
+            self.descriptions
+                .iter()
+                .enumerate()
+                .any(|(file, description)| {
+                    description.bound_inputs.iter().any(|(&index, inputs)| {
+                        let call = &files[file].calls[index];
+                        let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
+                        let same_arguments = inputs.open_from.is_none()
+                            && inputs.spread_from == call.spread_from
+                            && inputs.positions.len() == call.arguments.len()
+                            && inputs.positions.iter().zip(&call.arguments).all(
+                                |(sources, &arg)| {
+                                    sources.len() == 1
+                                        && sources.contains(&(Self::var_file(file, arg), arg))
+                                },
+                            );
+                        if same_arguments {
+                            return inputs.receivers.iter().any(|&(target, _, _)| {
+                                let Token::Function(origin, span) = target else {
+                                    return true;
+                                };
+                                let Some(&node) =
+                                    self.index.get(&(origin as usize, FlowVar::This(span)))
+                                else {
+                                    return true;
+                                };
+                                !self.successors[node].is_empty()
+                                    || !self.loads_by_base[node].is_empty()
+                                    || !self.stores_by_base[node].is_empty()
+                                    || !self.calls_by_callee[node].is_empty()
+                                    || !self.calls_by_callee[callee]
+                                        .iter()
+                                        .all(|c| c.copies.is_empty())
+                            });
+                        }
+                        !inputs.receivers.is_empty()
+                            || inputs.open_from.is_none()
+                            || inputs
+                                .positions
                                 .iter()
-                                .all(|c| c.copies.is_empty())
-                    });
-                }
-                !inputs.receivers.is_empty()
-                    || inputs.open_from.is_none()
-                    || inputs
-                        .positions
-                        .iter()
-                        .flatten()
-                        .any(|&(origin, _)| origin != file && origin != usize::MAX)
-                    || self.sets[callee]
-                        .iter()
-                        .any(|id| matches!(self.tokens[id as usize], Token::Function(..)))
-            })
-        });
-        drop(self);
+                                .flatten()
+                                .any(|&(origin, _)| origin != file && origin != usize::MAX)
+                            || self.sets[callee]
+                                .iter()
+                                .any(|id| matches!(self.tokens[id as usize], Token::Function(..)))
+                    })
+                });
         if !reconnect {
-            return descriptions;
+            return self.finalize_descriptions(projections);
         }
         // A captured callback can itself be a bound dispatcher. Rebuild
-        // parameter links until no further argument sources appear.
-        let mut recovered: Vec<_> = descriptions
-            .into_iter()
-            .map(|description| description.bound_inputs)
+        // parameter links until no further argument sources appear, and
+        // finalize descriptions only once the loop converges.
+        let mut recovered: Vec<_> = self
+            .descriptions
+            .iter_mut()
+            .map(|description| std::mem::take(&mut description.bound_inputs))
             .collect();
+        drop(projections);
+        drop(self);
         let mut revised = HashSet::new();
         let mut result = loop {
             let mut solve = Self::new(files, substitutions);
@@ -340,9 +346,9 @@ impl Solve<'_> {
                 }
             }
             solve.run();
-            let mut result = solve.finish();
+            let projections = solve.settle_and_bound_calls();
             let mut changed = false;
-            for (file, description) in result.iter_mut().enumerate() {
+            for (file, description) in solve.descriptions.iter_mut().enumerate() {
                 let bindings = &mut recovered[file];
                 // A provisional prefix can belong to a different callee.
                 // Discard it on the first revision. If the same site keeps
@@ -379,7 +385,7 @@ impl Solve<'_> {
                 }
             }
             if !changed {
-                break result;
+                break solve.finalize_descriptions(projections);
             }
         };
         for (file, bindings) in recovered.into_iter().enumerate() {

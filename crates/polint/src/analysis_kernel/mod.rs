@@ -169,6 +169,84 @@ fn rule_scope_narrower_than_analysis(plan: &AnalysisPlan, db: &AnalysisDb) -> Ve
         .collect()
 }
 
+#[cfg(feature = "lang-typescript")]
+fn ts_selection_issue_diagnostics(
+    issues: &[crate::ts::module_graph::selection::SelectionIssue],
+) -> Vec<Diagnostic> {
+    use crate::ts::module_graph::selection::SelectionOpenReason;
+    let mut rows = issues
+        .iter()
+        .map(|issue| {
+            let (reason_code, detail) = match &issue.reason {
+                SelectionOpenReason::Builtin(name) => {
+                    ("builtin", format!("Node built-in `{name}`"))
+                }
+                SelectionOpenReason::DynamicExpression => (
+                    "dynamic_expression",
+                    "non-literal dynamic import expression".to_string(),
+                ),
+                SelectionOpenReason::Unresolved => (
+                    "unresolved",
+                    format!("unresolved module specifier `{}`", issue.specifier),
+                ),
+                SelectionOpenReason::UnsupportedFile(ext) => (
+                    "unsupported_file",
+                    format!("unsupported file `{ext}` for `{}`", issue.specifier),
+                ),
+                SelectionOpenReason::OutsideRoot => (
+                    "outside_root",
+                    format!("target for `{}` escapes repository root", issue.specifier),
+                ),
+                SelectionOpenReason::Refused(detail) => {
+                    ("refused", format!("refused input ({detail})"))
+                }
+                SelectionOpenReason::ResolverError(detail) => (
+                    "resolver_error",
+                    format!("resolver error for `{}` ({detail})", issue.specifier),
+                ),
+                SelectionOpenReason::PartialParse => (
+                    "partial_parse",
+                    "file parsed with syntax errors; module requests may be incomplete".to_string(),
+                ),
+                SelectionOpenReason::TooLarge => (
+                    "too_large",
+                    "file exceeds maximum source read limit and was not traversed".to_string(),
+                ),
+            };
+            let syntax = match issue.syntax {
+                crate::analysis_api::ImportSyntax::Import => "import",
+                crate::analysis_api::ImportSyntax::Require => "require",
+                crate::analysis_api::ImportSyntax::DynamicImport => "dynamic_import",
+            };
+            (
+                issue.importer.clone(),
+                issue.specifier.clone(),
+                syntax,
+                reason_code,
+                detail,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows.dedup();
+    rows.into_iter()
+        .map(|(importer, specifier, syntax, reason_code, detail)| {
+            let mut diag = Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                importer.clone(),
+                crate::diagnostics::TextRange::point(1, 1),
+                format!("TS/JS entry selection left `{importer}` open ({detail})."),
+            )
+            .with_evidence("selection_issue", reason_code)
+            .with_evidence("syntax", syntax);
+            if !specifier.is_empty() {
+                diag = diag.with_evidence("specifier", specifier);
+            }
+            diag
+        })
+        .collect()
+}
+
 fn log_loaded_source_files(db: &AnalysisDb) {
     if !tracing::enabled!(target: "polint::kernel", tracing::Level::INFO) {
         return;
@@ -1072,43 +1150,45 @@ impl AnalysisKernel {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
         #[cfg(feature = "lang-typescript")]
-        let (configured_paths, effective_ts_resolver_config) = if explicit_paths.is_none() {
-            let selection_config =
-                crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
-                    &input.loaded.config.languages.ts,
-                )?;
-            let selected_paths = if selection_config.is_entry_driven() {
-                Some(
-                    crate::ts::module_graph::selection::select_from_entries(
+        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config) =
+            if explicit_paths.is_none() {
+                let selection_config =
+                    crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                        &input.loaded.config.languages.ts,
+                    )?;
+                let (selected_paths, sel_diags) = if selection_config.is_entry_driven() {
+                    let selected = crate::ts::module_graph::selection::select_from_entries(
                         &input.loaded.root,
                         &selection_config.seeds,
                         &selection_config.resolver,
-                    )?
-                    .whole_source_files,
-                )
-            } else {
-                None
-            };
-            let resolver =
-                if ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative {
+                    )?;
+                    let diags = ts_selection_issue_diagnostics(&selected.issues);
+                    (Some(selected.whole_source_files), diags)
+                } else {
+                    (None, Vec::new())
+                };
+                let resolver = if ts_resolver_config
+                    == crate::ts::module_graph::TsResolverConfig::Conservative
+                {
                     selection_config.resolver
                 } else {
                     ts_resolver_config
                 };
-            (selected_paths, resolver)
-        } else {
-            (None, ts_resolver_config)
-        };
+                (selected_paths, sel_diags, resolver)
+            } else {
+                (None, Vec::new(), ts_resolver_config)
+            };
         #[cfg(not(feature = "lang-typescript"))]
-        let (configured_paths, effective_ts_resolver_config): (
+        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config): (
             Option<Vec<String>>,
+            Vec<Diagnostic>,
             crate::ts::module_graph::TsResolverConfig,
-        ) = (None, ts_resolver_config);
-        let effective_explicit_paths = explicit_paths.or(configured_paths.as_deref());
+        ) = (None, Vec::new(), ts_resolver_config);
 
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
             rule_check
-                && effective_explicit_paths.is_none()
+                && explicit_paths.is_none()
+                && configured_ts_paths.is_none()
                 && !input.cache.semantic_store_enabled()
                 && input.loaded.config.path_contexts.pairs.is_empty()
                 && !input.plan.requests_per_point_domain_facts()
@@ -1124,7 +1204,7 @@ impl AnalysisKernel {
             changed_only = eligible_changed_only_changeset.is_some(),
             syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
-            entry_selected = configured_paths.is_some(),
+            entry_selected = configured_ts_paths.is_some(),
             "analysis kernel pipeline gate"
         );
 
@@ -1133,10 +1213,19 @@ impl AnalysisKernel {
                 .iter()
                 .any(|id| crate::analysis_plan::is_syntax_provider(id));
         let load = || -> anyhow::Result<(AnalysisDb, Vec<Diagnostic>)> {
-            if let Some(paths) = effective_explicit_paths {
+            if let Some(paths) = explicit_paths {
                 return crate::fs::load_explicit_analysis_files(
                     input.loaded,
                     paths,
+                    syntax_level_rule_check,
+                );
+            }
+            #[cfg(feature = "lang-typescript")]
+            if let Some(ts_paths) = configured_ts_paths.as_deref() {
+                return crate::fs::load_analysis_files_with_ts_selection(
+                    input.loaded,
+                    rule_scope.as_ref(),
+                    ts_paths,
                     syntax_level_rule_check,
                 );
             }
@@ -1222,6 +1311,7 @@ impl AnalysisKernel {
             db.enable_deep_rule_check_fast_path();
         }
         let mut diagnostics = load_diagnostics;
+        diagnostics.extend(selection_diagnostics);
         diagnostics.extend(scope_diagnostics);
         debug_assert_eq!(
             scheduled_order(),
