@@ -2232,11 +2232,14 @@ where
     if noclobber {
         file.persist_noclobber(target)
             .map_err(|_| RepoFileReadError::Persist)?;
+    } else if expected.is_some() {
+        file.persist(target)
+            .map_err(|_| RepoFileReadError::Persist)?;
     } else {
         // On Windows, replacing a target file that a concurrent reader or
         // writer briefly holds open can fail with ERROR_ACCESS_DENIED (5) or
-        // ERROR_SHARING_VIOLATION (32). Retry the same prepared temp file with
-        // bounded backoff before giving up.
+        // ERROR_SHARING_VIOLATION (32). Retry unconditional writes with the
+        // same prepared temp file and bounded backoff before giving up.
         let mut pending = file;
         let mut attempt = 0u32;
         loop {

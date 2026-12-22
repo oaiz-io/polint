@@ -749,31 +749,40 @@ pub(crate) fn validate_ts_package_graph(
                     site.site_key, file.path
                 )));
             }
-            if !graph.nodes[site.node as usize].contains(&site.site_key) {
+            let expected_node_key =
+                crate::analysis_neutral::semantic_graph::build::node_key_from_identity(
+                    "callsite",
+                    &site.site_key,
+                );
+            if graph.nodes[site.node as usize] != expected_node_key {
                 return Err(invalid(format!(
-                    "file `{}` callsite node {} text does not match site_key `{}`",
+                    "file `{}` callsite node {} text does not equal canonical key for site_key `{}`",
                     file.path, site.node, site.site_key
                 )));
             }
-            if let Some(canon_site) = callsites_by_node.get(&site.node) {
-                let canon_path = function_paths[&canon_site.caller];
-                if canon_path != file.path {
-                    return Err(invalid(format!(
-                        "file `{}` replay callsite node {} belongs to `{canon_path}`",
-                        file.path, site.node
-                    )));
-                }
-                if (canon_site.start, canon_site.end) != site.span {
-                    return Err(invalid(format!(
-                        "file `{}` replay callsite node {} span {}..{} disagrees with canonical {}..{}",
-                        file.path,
-                        site.node,
-                        site.span.0,
-                        site.span.1,
-                        canon_site.start,
-                        canon_site.end
-                    )));
-                }
+            let Some(canon_site) = callsites_by_node.get(&site.node) else {
+                return Err(invalid(format!(
+                    "file `{}` replay callsite node {} missing from canonical callsites table",
+                    file.path, site.node
+                )));
+            };
+            let canon_path = function_paths[&canon_site.caller];
+            if canon_path != file.path {
+                return Err(invalid(format!(
+                    "file `{}` replay callsite node {} belongs to `{canon_path}`",
+                    file.path, site.node
+                )));
+            }
+            if (canon_site.start, canon_site.end) != site.span {
+                return Err(invalid(format!(
+                    "file `{}` replay callsite node {} span {}..{} disagrees with canonical {}..{}",
+                    file.path,
+                    site.node,
+                    site.span.0,
+                    site.span.1,
+                    canon_site.start,
+                    canon_site.end
+                )));
             }
         }
     }
@@ -1126,10 +1135,50 @@ mod tests {
         ));
 
         // 15. Mismatched function signature return slot must be refused.
-        let mut bad_ret = base;
+        let mut bad_ret = base.clone();
         let f0 = &mut bad_ret.boundary.language.files[0].functions[0];
         f0.ret = f0.this;
         let bytes = reseal_unchecked(&bad_ret, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 16. Replay callsite row with no canonical callsite entry must be
+        // refused on both encode and resealed read.
+        let mut orphan_site = base.clone();
+        let removed = orphan_site.callsites.pop().expect("canonical callsite");
+        assert_eq!(
+            orphan_site.sites.pop().expect("site").callsite,
+            removed.node
+        );
+        assert!(
+            orphan_site.boundary.language.files[0]
+                .callsites
+                .iter()
+                .any(|s| s.node == removed.node)
+        );
+        assert!(matches!(
+            encode_ts_package_graph(&orphan_site, &key),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+        let bytes = reseal_unchecked(&orphan_site, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 17. Truncated replay callsite site_key (non-empty prefix of node
+        // text) must be refused on both encode and resealed read.
+        let mut truncated_key = base;
+        let site0 = &mut truncated_key.boundary.language.files[0].callsites[0];
+        let popped = site0.site_key.pop();
+        assert!(popped.is_some() && !site0.site_key.is_empty());
+        assert!(matches!(
+            encode_ts_package_graph(&truncated_key, &key),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+        let bytes = reseal_unchecked(&truncated_key, &key);
         assert!(matches!(
             decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
             Err(PackageGraphCodecError::InvalidGraph(_))

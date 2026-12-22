@@ -144,7 +144,10 @@ impl PackageGraphStore for LocalPackageGraphStore {
             for attempt in 0..8u64 {
                 match verified_dir.read_file_with_limit(&file_name, MAX_OBJECT_BYTES) {
                     Ok(result) => return Ok(result),
-                    Err(crate::repo_fs::RepoFileReadError::Open) if attempt < 7 => {
+                    Err(
+                        crate::repo_fs::RepoFileReadError::Read
+                        | crate::repo_fs::RepoFileReadError::Metadata,
+                    ) if attempt < 7 => {
                         std::thread::sleep(std::time::Duration::from_millis(attempt + 1));
                     }
                     Err(error) => {
