@@ -5,6 +5,8 @@ mod conditions;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod conditions_differential_tests;
 mod formats;
+#[cfg(feature = "lang-typescript")]
+pub(crate) mod selection;
 use crate::analysis_api::{
     FactDatabase, ImportSyntax, ModuleEdgeKind, ResolutionPrecision, ResolutionStatus, SourceFile,
     UnresolvedReason,
@@ -91,12 +93,104 @@ fn intern_module_graph_stable_key(
     })
 }
 
+/// Explicit loader configuration for TS/JS module resolution when the
+/// application's target runtime/loader is known.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TsLoaderProfile {
+    /// Shared export conditions applied after the request's load mode
+    /// (`"import"` or `"require"`), e.g. `["node", "default"]` or `["default"]`.
+    pub(crate) shared_conditions: Vec<String>,
+    /// `package.json` main fields in precedence order when `exports` is absent.
+    pub(crate) main_fields: Vec<String>,
+    /// `package.json` alias fields (e.g. `[["browser"]]` for browser loaders).
+    pub(crate) alias_fields: Vec<Vec<String>>,
+}
+
+impl TsLoaderProfile {
+    /// Node.js loader profile: `["node", "default"]`, `main_fields: ["main"]`.
+    pub(crate) fn node() -> Self {
+        Self::with_conditions(&["node", "default"])
+    }
+
+    /// Generic loader profile without the `"node"` condition: `["default"]`,
+    /// `main_fields: ["main"]`.
+    pub(crate) fn without_node() -> Self {
+        Self::with_conditions(&["default"])
+    }
+
+    /// Loader profile with custom shared export conditions and `main_fields: ["main"]`.
+    pub(crate) fn with_conditions(shared: &[&str]) -> Self {
+        Self {
+            shared_conditions: shared.iter().map(|c| (*c).to_string()).collect(),
+            main_fields: vec!["main".into()],
+            alias_fields: Vec::new(),
+        }
+    }
+
+    /// Conditions passed to `oxc_resolver` for a single load mode (`"import"` or `"require"`).
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn conditions_for_mode(&self, mode: &str) -> Vec<String> {
+        let mut out = vec![mode.to_string()];
+        for cond in &self.shared_conditions {
+            if !matches!(cond.as_str(), "import" | "require") && !out.iter().any(|c| c == cond) {
+                out.push(cond.clone());
+            }
+        }
+        out
+    }
+
+    /// Conditions recorded in [`crate::analysis_neutral::package_graph::EntryConfig`].
+    pub(crate) fn entry_conditions(&self) -> Vec<String> {
+        let mut out = vec!["import".to_string(), "require".to_string()];
+        for cond in &self.shared_conditions {
+            if !out.iter().any(|c| c == cond) {
+                out.push(cond.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Resolution policy for TS/JS module specifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TsResolverConfig {
+    /// Unspecified loader: conservative join across Node, bundler, browser,
+    /// and all reachable conditional export/import leaves.
+    #[default]
+    Conservative,
+    /// Known loader profile: resolve with exact request mode plus shared
+    /// conditions and the configured `main_fields` / `alias_fields`.
+    Configured(TsLoaderProfile),
+}
+
+impl TsResolverConfig {
+    /// Conditions recorded in [`crate::analysis_neutral::package_graph::EntryConfig`].
+    pub(crate) fn entry_conditions(&self) -> Vec<String> {
+        match self {
+            Self::Conservative => EXPORT_CONDITIONS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            Self::Configured(profile) => profile.entry_conditions(),
+        }
+    }
+}
+
 #[cfg(not(feature = "lang-typescript"))]
 pub struct TsResolverContext;
 
 #[cfg(not(feature = "lang-typescript"))]
 impl TsResolverContext {
     pub fn new(_root: &Path, _db: &dyn FactDatabase, _owner_module: Option<ModuleNodeId>) -> Self {
+        Self
+    }
+
+    pub(crate) fn with_config(
+        _root: &Path,
+        _db: &dyn FactDatabase,
+        _owner_module: Option<ModuleNodeId>,
+        _config: &TsResolverConfig,
+    ) -> Self {
         Self
     }
 }
@@ -122,6 +216,15 @@ pub struct TsResolverContext {
 #[cfg(feature = "lang-typescript")]
 impl TsResolverContext {
     pub fn new(root: &Path, db: &dyn FactDatabase, owner_module: Option<ModuleNodeId>) -> Self {
+        Self::with_config(root, db, owner_module, &TsResolverConfig::Conservative)
+    }
+
+    pub(crate) fn with_config(
+        root: &Path,
+        db: &dyn FactDatabase,
+        owner_module: Option<ModuleNodeId>,
+        config: &TsResolverConfig,
+    ) -> Self {
         #[cfg(test)]
         RESOLVER_CONTEXT_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
 
@@ -140,7 +243,7 @@ impl TsResolverContext {
             .collect();
 
         Self {
-            resolver: ModeResolvers::new(),
+            resolver: ModeResolvers::with_config(config),
             path_aliases_by_config_dir: collect_ts_path_aliases(&root, db),
             root,
             file_by_absolute_normalized_path,
@@ -1850,12 +1953,22 @@ struct LoaderResolvers {
     browser: Resolver,
 }
 
-/// The resolvers of the two modes a file loads in, under Node and under a
-/// bundler, sharing one cache.
+#[cfg(feature = "lang-typescript")]
+enum ModeResolverKind {
+    Conservative {
+        import: Box<LoaderResolvers>,
+        require: Box<LoaderResolvers>,
+    },
+    Configured {
+        import: Box<Resolver>,
+        require: Box<Resolver>,
+    },
+}
+
+/// The resolvers of the two modes a file loads in, sharing one cache.
 #[cfg(feature = "lang-typescript")]
 pub(crate) struct ModeResolvers {
-    import: LoaderResolvers,
-    require: LoaderResolvers,
+    kind: ModeResolverKind,
     /// Reads the module format of an importing file.
     format: Resolver,
     /// The `package.json` files read for their `exports` and `imports` maps,
@@ -1972,37 +2085,85 @@ impl Found {
 }
 
 #[cfg(feature = "lang-typescript")]
+fn resolve_with_refusal_recording(
+    resolver: &Resolver,
+    importer: &Path,
+    specifier: &str,
+) -> Result<oxc_resolver::Resolution, ResolveError> {
+    let outcome = resolver.resolve_file(importer, specifier);
+    if let Err(error) = &outcome {
+        match error {
+            ResolveError::Json(error) => {
+                RefusedInput::new(&error.path, &error.message).record();
+            }
+            ResolveError::TsconfigNotFound(path) | ResolveError::TsconfigSelfReference(path) => {
+                RefusedInput::new(path, error).record();
+            }
+            ResolveError::TsconfigCircularExtend(_) | ResolveError::Recursion => {
+                RefusedInput::new(importer, error).record();
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+#[cfg(feature = "lang-typescript")]
 impl ModeResolvers {
     pub(crate) fn new() -> Self {
-        let node = Resolver::new_with_file_system(
+        Self::with_config(&TsResolverConfig::Conservative)
+    }
+
+    pub(crate) fn with_config(config: &TsResolverConfig) -> Self {
+        let base = Resolver::new_with_file_system(
             BoundedFs::new(),
             resolve_options(mode_conditions("import")),
         );
-        let loaders = |mode: LoadMode| {
-            let conditions = || mode_conditions(mode.condition());
-            let fields =
-                |fields: &[&str]| fields.iter().map(|field| (*field).to_string()).collect();
-            LoaderResolvers {
-                node: node.clone_with_options(resolve_options(conditions())),
-                bundled: node.clone_with_options(ResolveOptions {
-                    main_fields: fields(BUNDLER_MAIN_FIELDS),
-                    ..resolve_options(conditions())
-                }),
-                browser: node.clone_with_options(ResolveOptions {
-                    main_fields: fields(BROWSER_MAIN_FIELDS),
-                    // The object form of the field replaces files of the package.
-                    alias_fields: vec![vec!["browser".into()]],
-                    ..resolve_options(conditions())
-                }),
+        let kind = match config {
+            TsResolverConfig::Conservative => {
+                let loaders = |mode: LoadMode| {
+                    let conditions = || mode_conditions(mode.condition());
+                    let fields =
+                        |fields: &[&str]| fields.iter().map(|field| (*field).to_string()).collect();
+                    LoaderResolvers {
+                        node: base.clone_with_options(resolve_options(conditions())),
+                        bundled: base.clone_with_options(ResolveOptions {
+                            main_fields: fields(BUNDLER_MAIN_FIELDS),
+                            ..resolve_options(conditions())
+                        }),
+                        browser: base.clone_with_options(ResolveOptions {
+                            main_fields: fields(BROWSER_MAIN_FIELDS),
+                            // The object form of the field replaces files of the package.
+                            alias_fields: vec![vec!["browser".into()]],
+                            ..resolve_options(conditions())
+                        }),
+                    }
+                };
+                ModeResolverKind::Conservative {
+                    import: Box::new(loaders(LoadMode::Import)),
+                    require: Box::new(loaders(LoadMode::Require)),
+                }
+            }
+            TsResolverConfig::Configured(profile) => {
+                let for_mode = |mode: LoadMode| {
+                    base.clone_with_options(ResolveOptions {
+                        main_fields: profile.main_fields.clone(),
+                        alias_fields: profile.alias_fields.clone(),
+                        ..resolve_options(profile.conditions_for_mode(mode.condition()))
+                    })
+                };
+                ModeResolverKind::Configured {
+                    import: Box::new(for_mode(LoadMode::Import)),
+                    require: Box::new(for_mode(LoadMode::Require)),
+                }
             }
         };
-        let format = node.clone_with_options(ResolveOptions {
+        let format = base.clone_with_options(ResolveOptions {
             module_type: true,
             ..resolve_options(mode_conditions("import"))
         });
         Self {
-            import: loaders(LoadMode::Import),
-            require: loaders(LoadMode::Require),
+            kind,
             format,
             manifests: Mutex::new(BTreeMap::new()),
             configs: BoundedFs::new(),
@@ -2011,14 +2172,14 @@ impl ModeResolvers {
     }
 
     /// Resolves `specifier`, written with `syntax` in the file `importer`. A
-    /// `require` loads in require mode. Import syntax loads in import mode
-    /// where the importer runs as an ES module (`.mjs`, `.mts`, or a `.js`
+    /// `require` loads in require mode. A dynamic `import(...)` loads in import
+    /// mode regardless of module format. Static import syntax loads in import
+    /// mode where the importer runs as an ES module (`.mjs`, `.mts`, or a `.js`
     /// or `.ts` file of a `"type": "module"` package); elsewhere a compiler
     /// may turn it into a `require`, so both modes must give one answer.
-    /// Node and a bundler must give one answer too: Node loads a package's
-    /// `main` where it has no `exports`, a bundler its `module` or `browser`,
-    /// and every condition of an `exports` or `imports` map a loader may
-    /// select must name one file.
+    /// Under the conservative (unspecified-loader) policy, Node, bundler, and
+    /// browser loaders and every reachable condition branch must agree. Under
+    /// a configured loader profile, only that profile's resolver runs.
     fn resolve(
         &self,
         importer: &Path,
@@ -2033,23 +2194,54 @@ impl ModeResolvers {
         })
     }
 
+    /// Resolves `specifier` from `importer` using an explicit `LoadMode`
+    /// (bypassing `runs_as_module`, for seeding a package entry from its
+    /// `package.json` or parent directory).
+    fn resolve_explicit_mode(
+        &self,
+        importer: &Path,
+        specifier: &str,
+        mode: LoadMode,
+    ) -> (ModeResolution, Option<RefusedInput>) {
+        RefusedInput::capture(|| {
+            if let Some(refusal) = self.config_issue(importer) {
+                refusal.record();
+            }
+            self.resolve_in(importer, specifier, mode)
+        })
+    }
+
     fn resolve_modes(
         &self,
         importer: &Path,
         specifier: &str,
         syntax: ImportSyntax,
     ) -> ModeResolution {
-        if syntax == ImportSyntax::Require {
-            return self.resolve_in(importer, specifier, LoadMode::Require);
+        match syntax {
+            ImportSyntax::Require => self.resolve_in(importer, specifier, LoadMode::Require),
+            ImportSyntax::DynamicImport => {
+                let import = self.resolve_in(importer, specifier, LoadMode::Import);
+                if matches!(self.kind, ModeResolverKind::Configured { .. })
+                    || self.runs_as_module(importer)
+                {
+                    return import;
+                }
+                join(
+                    import,
+                    self.resolve_in(importer, specifier, LoadMode::Require),
+                )
+            }
+            ImportSyntax::Import => {
+                let import = self.resolve_in(importer, specifier, LoadMode::Import);
+                if self.runs_as_module(importer) {
+                    return import;
+                }
+                join(
+                    import,
+                    self.resolve_in(importer, specifier, LoadMode::Require),
+                )
+            }
         }
-        let import = self.resolve_in(importer, specifier, LoadMode::Import);
-        if self.runs_as_module(importer) {
-            return import;
-        }
-        join(
-            import,
-            self.resolve_in(importer, specifier, LoadMode::Require),
-        )
     }
 
     fn config_issue(&self, importer: &Path) -> Option<RefusedInput> {
@@ -2076,12 +2268,29 @@ impl ModeResolvers {
             .clone()
     }
 
-    /// The answer every loader gives `specifier` in `mode`, or `Split`.
+    /// The answer in `mode`: single configured resolver or conservative join.
     fn resolve_in(&self, importer: &Path, specifier: &str, mode: LoadMode) -> ModeResolution {
-        self.resolve_alternatives(importer, specifier, mode, &mut BTreeSet::new())
+        match &self.kind {
+            ModeResolverKind::Conservative { import, require } => {
+                let loaders = match mode {
+                    LoadMode::Import => import,
+                    LoadMode::Require => require,
+                };
+                self.resolve_alternatives(loaders, importer, specifier, mode, &mut BTreeSet::new())
+            }
+            ModeResolverKind::Configured { import, require } => {
+                let resolver = match mode {
+                    LoadMode::Import => import,
+                    LoadMode::Require => require,
+                };
+                ModeResolution::One(resolve_with_refusal_recording(
+                    resolver, importer, specifier,
+                ))
+            }
+        }
     }
 
-    /// [`Self::resolve_in`], where `seen` holds the importers and specifiers
+    /// Conservative resolution where `seen` holds the importers and specifiers
     /// already followed. Where an `exports` or `imports` map governs the
     /// specifier, its answer is every file a target of the map may give
     /// under any conditions, with the files the loaders named; a loader that
@@ -2093,35 +2302,15 @@ impl ModeResolvers {
     /// cannot make the walk deep or long.
     fn resolve_alternatives(
         &self,
+        loaders: &LoaderResolvers,
         importer: &Path,
         specifier: &str,
         mode: LoadMode,
         seen: &mut BTreeSet<(PathBuf, String)>,
     ) -> ModeResolution {
         seen.insert((importer.to_path_buf(), specifier.to_string()));
-        let loaders = match mode {
-            LoadMode::Import => &self.import,
-            LoadMode::Require => &self.require,
-        };
-        let resolve = |resolver: &Resolver| {
-            let outcome = resolver.resolve_file(importer, specifier);
-            if let Err(error) = &outcome {
-                match error {
-                    ResolveError::Json(error) => {
-                        RefusedInput::new(&error.path, &error.message).record()
-                    }
-                    ResolveError::TsconfigNotFound(path)
-                    | ResolveError::TsconfigSelfReference(path) => {
-                        RefusedInput::new(path, error).record()
-                    }
-                    ResolveError::TsconfigCircularExtend(_) | ResolveError::Recursion => {
-                        RefusedInput::new(importer, error).record()
-                    }
-                    _ => {}
-                }
-            }
-            outcome
-        };
+        let resolve =
+            |resolver: &Resolver| resolve_with_refusal_recording(resolver, importer, specifier);
         let answer = join(
             agree(resolve(&loaders.node), resolve(&loaders.bundled)),
             ModeResolution::One(resolve(&loaders.browser)),
@@ -2161,7 +2350,7 @@ impl ModeResolvers {
                 found.open = true;
                 break;
             }
-            match self.resolve_alternatives(&importer, &target, mode, seen) {
+            match self.resolve_alternatives(loaders, &importer, &target, mode, seen) {
                 ModeResolution::One(Ok(resolution)) => found.add(resolution),
                 ModeResolution::One(Err(_)) => found.open = true,
                 ModeResolution::Split(paths) => {
@@ -2305,6 +2494,10 @@ impl DiskResolver {
         Self(ModeResolvers::new())
     }
 
+    pub(crate) fn with_config(config: &TsResolverConfig) -> Self {
+        Self(ModeResolvers::with_config(config))
+    }
+
     /// The files `specifier` may name when the file `importer` imports it
     /// with `syntax`: the one file every way of loading it names, or each
     /// file one of them names. `None` where it names no file.
@@ -2314,27 +2507,102 @@ impl DiskResolver {
         specifier: &str,
         syntax: ImportSyntax,
     ) -> Option<DiskTarget> {
-        let (resolution, refusal) = self.0.resolve(importer, specifier, syntax);
-        let resolution = if refusal.is_some() {
-            ModeResolution::Split(resolution.into_paths())
-        } else {
-            resolution
-        };
-        match resolution {
-            ModeResolution::One(Ok(resolution)) => {
-                normalize_path(resolution.path()).map(DiskTarget::File)
+        match self.resolve_detailed(importer, specifier, syntax) {
+            DiskResolution::File(path) => Some(DiskTarget::File(path)),
+            DiskResolution::Alternatives { paths, .. } => Some(DiskTarget::Alternatives(paths)),
+            DiskResolution::Refused(_) => Some(DiskTarget::Alternatives(Vec::new())),
+            DiskResolution::Builtin(_) | DiskResolution::NotFound | DiskResolution::Error(_) => {
+                None
             }
-            ModeResolution::One(Err(_)) => None,
-            ModeResolution::Split(paths) => Some(DiskTarget::Alternatives(
-                paths
+        }
+    }
+
+    /// Detailed resolution preserving builtin, refusal, split, and error distinctions.
+    pub(crate) fn resolve_detailed(
+        &self,
+        importer: &Path,
+        specifier: &str,
+        syntax: ImportSyntax,
+    ) -> DiskResolution {
+        let (resolution, refusal) = self.0.resolve(importer, specifier, syntax);
+        Self::classify_resolution(resolution, refusal)
+    }
+
+    /// Detailed resolution with an explicit mode (ignoring `runs_as_module`).
+    pub(crate) fn resolve_explicit_mode(
+        &self,
+        importer: &Path,
+        specifier: &str,
+        syntax: ImportSyntax,
+    ) -> DiskResolution {
+        let mode = match syntax {
+            ImportSyntax::Require => LoadMode::Require,
+            ImportSyntax::Import | ImportSyntax::DynamicImport => LoadMode::Import,
+        };
+        let (resolution, refusal) = self.0.resolve_explicit_mode(importer, specifier, mode);
+        Self::classify_resolution(resolution, refusal)
+    }
+
+    fn classify_resolution(
+        resolution: ModeResolution,
+        refusal: Option<RefusedInput>,
+    ) -> DiskResolution {
+        let refusal_detail = refusal
+            .as_ref()
+            .map(|r| format!("{}: {}", r.path.display(), r.reason));
+        if let Some(detail) = refusal_detail {
+            let paths: Vec<PathBuf> = resolution
+                .into_paths()
+                .iter()
+                .filter_map(|path| normalize_path(path))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return if paths.is_empty() {
+                DiskResolution::Refused(detail)
+            } else {
+                DiskResolution::Alternatives {
+                    paths,
+                    refusal: Some(detail),
+                }
+            };
+        }
+        match resolution {
+            ModeResolution::One(Ok(resolution)) => normalize_path(resolution.path())
+                .map_or(DiskResolution::NotFound, DiskResolution::File),
+            ModeResolution::One(Err(ResolveError::Builtin { resolved, .. })) => {
+                DiskResolution::Builtin(resolved)
+            }
+            ModeResolution::One(Err(
+                ResolveError::NotFound(_) | ResolveError::MatchedAliasNotFound(_, _),
+            )) => DiskResolution::NotFound,
+            ModeResolution::One(Err(error)) => DiskResolution::Error(error.to_string()),
+            ModeResolution::Split(paths) => DiskResolution::Alternatives {
+                paths: paths
                     .iter()
                     .filter_map(|path| normalize_path(path))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),
-            )),
+                refusal: None,
+            },
         }
     }
+}
+
+/// Detailed outcome of resolving a specifier on disk.
+#[cfg(feature = "lang-typescript")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DiskResolution {
+    File(PathBuf),
+    Alternatives {
+        paths: Vec<PathBuf>,
+        refusal: Option<String>,
+    },
+    Builtin(String),
+    NotFound,
+    Refused(String),
+    Error(String),
 }
 
 /// Where an import resolved on disk leads.

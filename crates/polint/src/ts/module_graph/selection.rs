@@ -1,0 +1,749 @@
+//! Entry-driven TS/JS file selection over the module resolver.
+//!
+//! Starting from explicit application files or public package-entry requests,
+//! walks reachable modules deterministically using [`DiskResolver`] and
+//! [`crate::ts::visit_ts_module_requests`]. Keeps TS/JS sources separate from
+//! JSON/data resolution inputs, enforces root and symlink containment, and
+//! partitions selected files by package install owner via [`install_of`].
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use oxc_allocator::Allocator;
+
+use crate::analysis_api::ImportSyntax;
+use crate::analysis_neutral::package_graph::install_of;
+use crate::internal_core::Language;
+use crate::ts::DYNAMIC_IMPORT_SPECIFIER;
+use crate::ts::module_graph::{DiskResolution, DiskResolver, TsLoaderProfile, TsResolverConfig};
+use crate::ts::parse::parse_ts_source;
+use crate::ts::repo_fs::{TOPOLOGY_MANIFEST_MAX_BYTES, normalize_path};
+use crate::ts::visit_ts_module_requests;
+
+/// Entry-driven TS/JS selection and loader configuration parsed from
+/// `[languages.ts]`.
+///
+/// When no entry or loader keys are configured, selection stays inactive and
+/// `AnalysisKernel` uses ordinary repository discovery with
+/// [`TsResolverConfig::Conservative`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TsSelectionConfig {
+    pub(crate) seeds: Vec<SelectionRoot>,
+    pub(crate) resolver: TsResolverConfig,
+}
+
+impl TsSelectionConfig {
+    pub(crate) fn is_entry_driven(&self) -> bool {
+        !self.seeds.is_empty()
+    }
+
+    /// Parses optional `[languages.ts]` selection settings:
+    /// - `entries = ["src/main.ts", ...]` -> [`SelectionRoot::File`]
+    /// - `package_entries = [".", "require:.", "./sub", ...]` -> [`SelectionRoot::PackageEntry`]
+    /// - `loader = "conservative" | "node" | "without_node"`
+    /// - `conditions = ["node", "default"]` (mutually exclusive with `loader`)
+    pub(crate) fn from_settings(settings: &BTreeMap<String, toml::Value>) -> Result<Self> {
+        let mut seeds = Vec::new();
+        if let Some(value) = settings.get("entries") {
+            let items = parse_non_empty_string_list(value, "entries")?;
+            for entry in items {
+                seeds.push(SelectionRoot::File(entry));
+            }
+        }
+        if let Some(value) = settings.get("package_entries") {
+            let items = parse_non_empty_string_list(value, "package_entries")?;
+            for entry in items {
+                seeds.push(parse_package_entry_seed(&entry)?);
+            }
+        }
+        let loader = settings.get("loader");
+        let conditions = settings.get("conditions");
+        if loader.is_some() && conditions.is_some() {
+            bail!(
+                "`[languages.ts] loader` and `[languages.ts] conditions` cannot both be set; choose one."
+            );
+        }
+        let resolver = if let Some(value) = loader {
+            let name = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("`[languages.ts] loader` must be a string."))?;
+            match name {
+                "conservative" => TsResolverConfig::Conservative,
+                "node" => TsResolverConfig::Configured(TsLoaderProfile::node()),
+                "without_node" => TsResolverConfig::Configured(TsLoaderProfile::without_node()),
+                other => bail!(
+                    "`[languages.ts] loader` must be one of `conservative`, `node`, or `without_node`; got `{other}`."
+                ),
+            }
+        } else if let Some(value) = conditions {
+            let items = parse_non_empty_string_list(value, "conditions")?;
+            let refs = items.iter().map(String::as_str).collect::<Vec<_>>();
+            TsResolverConfig::Configured(TsLoaderProfile::with_conditions(&refs))
+        } else {
+            TsResolverConfig::Conservative
+        };
+        Ok(Self { seeds, resolver })
+    }
+}
+
+fn parse_non_empty_string_list(value: &toml::Value, key: &str) -> Result<Vec<String>> {
+    let Some(array) = value.as_array() else {
+        bail!("`[languages.ts] {key}` must be an array of strings.");
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(text) = item.as_str() else {
+            bail!("`[languages.ts] {key}` must be an array of strings.");
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("`[languages.ts] {key}` entries must be non-empty strings.");
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_package_entry_seed(raw: &str) -> Result<SelectionRoot> {
+    let (syntax, spec) = if let Some(rest) = raw.strip_prefix("import:") {
+        (ImportSyntax::Import, rest.trim())
+    } else if let Some(rest) = raw.strip_prefix("require:") {
+        (ImportSyntax::Require, rest.trim())
+    } else {
+        (ImportSyntax::Import, raw.trim())
+    };
+    if spec.is_empty() {
+        bail!("`[languages.ts] package_entries` item `{raw}` has an empty subpath.");
+    }
+    let subpath = if spec == "." {
+        None
+    } else {
+        Some(spec.to_string())
+    };
+    Ok(SelectionRoot::PackageEntry { subpath, syntax })
+}
+
+/// A starting point for entry-driven file selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectionRoot {
+    /// An explicit application file path relative to the tree root.
+    File(String),
+    /// A public entry of the root package (`subpath: None` selects `"."`),
+    /// resolved in the given syntax mode (`Import` / `DynamicImport` -> import
+    /// mode, `Require` -> require mode), respecting `exports` before `main`.
+    PackageEntry {
+        subpath: Option<String>,
+        syntax: ImportSyntax,
+    },
+}
+
+/// Why a request or file encountered during selection could not be followed
+/// as a single TS/JS source inside the tree root.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SelectionOpenReason {
+    Builtin(String),
+    DynamicExpression,
+    Unresolved,
+    UnsupportedFile(String),
+    OutsideRoot,
+    Refused(String),
+    ResolverError(String),
+    PartialParse,
+    TooLarge,
+}
+
+/// One open or diagnostic item recorded during entry-driven selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectionIssue {
+    pub(crate) importer: String,
+    pub(crate) specifier: String,
+    pub(crate) syntax: ImportSyntax,
+    pub(crate) reason: SelectionOpenReason,
+}
+
+/// Resolved target of a single `(importer, specifier, syntax)` request from
+/// selection, with paths normalized relative to the tree root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectedRequestTarget {
+    File(String),
+    Alternatives(Vec<String>),
+    Open(SelectionOpenReason),
+}
+
+/// Files selected for one package install inside the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedPackage {
+    /// Package install key (`"."` for the tree root, `"node_modules/a"`, etc.).
+    pub(crate) name: String,
+    /// Normalized root directory of this package install on disk.
+    pub(crate) root: PathBuf,
+    /// Sorted TS/JS source paths relative to `self.root`.
+    pub(crate) source_files: Vec<String>,
+    /// Sorted JSON data files reached inside this package, relative to `self.root`.
+    pub(crate) data_files: Vec<String>,
+}
+
+/// Result of walking reachable TS/JS modules from one or more [`SelectionRoot`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectionOutput {
+    /// Normalized tree root directory.
+    pub(crate) root: PathBuf,
+    /// Resolver configuration used for the walk.
+    pub(crate) resolver_config: TsResolverConfig,
+    /// Sorted TS/JS source paths relative to `self.root` (whole-program union).
+    pub(crate) whole_source_files: Vec<String>,
+    /// Sorted JSON data files reached relative to `self.root`.
+    pub(crate) whole_data_files: Vec<String>,
+    /// Selected files partitioned by install owner (`install_of`), sorted by name.
+    pub(crate) packages: Vec<SelectedPackage>,
+    /// Pre-resolved request targets keyed by `(importer_rel, specifier, syntax)`.
+    pub(crate) resolved_requests: BTreeMap<(String, String, ImportSyntax), SelectedRequestTarget>,
+    /// Split requests encountered during selection.
+    pub(crate) split_requests: Vec<(String, String, ImportSyntax, Vec<String>)>,
+    /// Open, unresolved, builtin, unsupported, refused, or partially-parsed inputs.
+    pub(crate) issues: Vec<SelectionIssue>,
+    /// Total bytes of TS/JS source files read during selection.
+    pub(crate) bytes_read: u64,
+}
+
+/// Selects reachable TS/JS files starting from `seeds` inside `root` under
+/// `config`.
+pub(crate) fn select_from_entries(
+    root: &Path,
+    seeds: &[SelectionRoot],
+    config: &TsResolverConfig,
+) -> Result<SelectionOutput> {
+    if seeds.is_empty() {
+        bail!("entry selection requires at least one seed");
+    }
+    let norm_root = normalize_path(root)
+        .with_context(|| format!("failed to normalize selection root {}", root.display()))?;
+    let canonical_root = std::fs::canonicalize(&norm_root)
+        .with_context(|| format!("failed to canonicalize selection root {}", root.display()))?;
+    let resolver = DiskResolver::with_config(config);
+
+    let mut visited_sources = BTreeSet::<String>::new();
+    let mut data_files = BTreeSet::<String>::new();
+    let mut queue = VecDeque::<String>::new();
+    let mut resolved_requests =
+        BTreeMap::<(String, String, ImportSyntax), SelectedRequestTarget>::new();
+    let mut split_requests = Vec::<(String, String, ImportSyntax, Vec<String>)>::new();
+    let mut issues = Vec::<SelectionIssue>::new();
+    let mut bytes_read = 0_u64;
+
+    // Enqueue initial seeds.
+    for seed in seeds {
+        match seed {
+            SelectionRoot::File(rel) => {
+                let cleaned = normalize_seed_relative(rel)?;
+                let abs = normalize_path(&norm_root.join(&cleaned))
+                    .ok_or_else(|| anyhow::anyhow!("invalid selection seed path `{rel}`"))?;
+                if !abs.starts_with(&norm_root) {
+                    bail!("selection seed `{rel}` escapes root");
+                }
+                let canonical = std::fs::canonicalize(&abs).with_context(|| {
+                    format!(
+                        "selection seed `{cleaned}` does not exist under {}",
+                        norm_root.display()
+                    )
+                })?;
+                if !canonical.starts_with(&canonical_root) {
+                    bail!("selection seed `{cleaned}` escapes root through symlink");
+                }
+                if !canonical.is_file() {
+                    bail!("selection seed `{cleaned}` is not a regular file");
+                }
+                let Some(rel_path) = relative_string(&norm_root, &abs) else {
+                    bail!("selection seed `{rel}` is not relative to root");
+                };
+                if !Language::from_path(&abs).is_ts_family() {
+                    bail!("selection seed `{rel_path}` is not a TS/JS source file");
+                }
+                if visited_sources.insert(rel_path.clone()) {
+                    queue.push_back(rel_path);
+                }
+            }
+            SelectionRoot::PackageEntry { subpath, syntax } => {
+                let resolution =
+                    resolve_package_entry(&norm_root, subpath.as_deref(), *syntax, &resolver)?;
+                let spec_label = subpath.as_deref().unwrap_or(".").to_string();
+                match resolution {
+                    DiskResolution::File(path) => {
+                        let Some(rel_path) = accept_target(
+                            &norm_root,
+                            &canonical_root,
+                            &path,
+                            "package.json",
+                            &spec_label,
+                            *syntax,
+                            &mut visited_sources,
+                            &mut data_files,
+                            &mut queue,
+                            &mut issues,
+                        ) else {
+                            bail!(
+                                "package entry `{spec_label}` resolved to an unusable target {}",
+                                path.display()
+                            );
+                        };
+                        if !Language::from_path(&norm_root.join(&rel_path)).is_ts_family() {
+                            bail!(
+                                "package entry `{spec_label}` resolved to non-TS/JS `{rel_path}`"
+                            );
+                        }
+                    }
+                    DiskResolution::Alternatives { paths, refusal } => {
+                        if let Some(detail) = refusal {
+                            issues.push(SelectionIssue {
+                                importer: "package.json".to_string(),
+                                specifier: spec_label.clone(),
+                                syntax: *syntax,
+                                reason: SelectionOpenReason::Refused(detail),
+                            });
+                        }
+                        let mut accepted = Vec::new();
+                        for path in paths {
+                            if let Some(rel_path) = accept_target(
+                                &norm_root,
+                                &canonical_root,
+                                &path,
+                                "package.json",
+                                &spec_label,
+                                *syntax,
+                                &mut visited_sources,
+                                &mut data_files,
+                                &mut queue,
+                                &mut issues,
+                            ) {
+                                accepted.push(rel_path);
+                            }
+                        }
+                        if accepted.is_empty() {
+                            bail!("package entry `{spec_label}` resolved to no usable target");
+                        }
+                        split_requests.push((
+                            "package.json".to_string(),
+                            spec_label,
+                            *syntax,
+                            accepted,
+                        ));
+                    }
+                    DiskResolution::Builtin(name) => {
+                        bail!("package entry `{spec_label}` resolved to builtin `{name}`");
+                    }
+                    DiskResolution::NotFound => {
+                        bail!(
+                            "package entry `{spec_label}` not found in {}",
+                            norm_root.display()
+                        );
+                    }
+                    DiskResolution::Refused(detail) => {
+                        bail!("package entry `{spec_label}` refused: {detail}");
+                    }
+                    DiskResolution::Error(detail) => {
+                        bail!("package entry `{spec_label}` failed to resolve: {detail}");
+                    }
+                }
+            }
+        }
+    }
+
+    // BFS walk over reachable TS/JS files.
+    while let Some(importer_rel) = queue.pop_front() {
+        let importer_abs = norm_root.join(&importer_rel);
+        let source = match crate::repo_fs::read_file_to_string_with_limit(
+            &importer_abs,
+            crate::fs::SOURCE_FILE_MAX_BYTES,
+        ) {
+            Ok(source) => source,
+            Err(crate::repo_fs::RepoFileReadError::TooLarge { .. }) => {
+                issues.push(SelectionIssue {
+                    importer: importer_rel,
+                    specifier: String::new(),
+                    syntax: ImportSyntax::Import,
+                    reason: SelectionOpenReason::TooLarge,
+                });
+                continue;
+            }
+            Err(error) => {
+                issues.push(SelectionIssue {
+                    importer: importer_rel,
+                    specifier: String::new(),
+                    syntax: ImportSyntax::Import,
+                    reason: SelectionOpenReason::Refused(error.to_string()),
+                });
+                continue;
+            }
+        };
+        bytes_read = bytes_read.saturating_add(source.len() as u64);
+
+        let allocator = Allocator::default();
+        let parsed = parse_ts_source(&allocator, &importer_abs, &source);
+        if !parsed.errors.is_empty() || parsed.is_catastrophic() {
+            issues.push(SelectionIssue {
+                importer: importer_rel.clone(),
+                specifier: String::new(),
+                syntax: ImportSyntax::Import,
+                reason: SelectionOpenReason::PartialParse,
+            });
+        }
+
+        let mut requests = Vec::<(String, ImportSyntax)>::new();
+        visit_ts_module_requests(parsed.program(), |specifier, _span, syntax| {
+            requests.push((specifier.to_string(), syntax));
+        });
+        if requests.is_empty() {
+            let mut fallback = parsed
+                .raw
+                .module_record
+                .requested_modules
+                .iter()
+                .flat_map(|(path, entries)| {
+                    entries
+                        .iter()
+                        .map(move |entry| (entry.span.start, path.as_str()))
+                })
+                .collect::<Vec<_>>();
+            fallback.sort_by_key(|(start, _)| *start);
+            for (_, path) in fallback {
+                requests.push((path.to_string(), ImportSyntax::Import));
+            }
+        }
+
+        // Deduplicate within this importer while preserving deterministic first-seen order.
+        let mut seen_in_file = BTreeSet::<(String, ImportSyntax)>::new();
+        for (specifier, syntax) in requests {
+            if !seen_in_file.insert((specifier.clone(), syntax)) {
+                continue;
+            }
+            let request_key = (importer_rel.clone(), specifier.clone(), syntax);
+            if specifier == DYNAMIC_IMPORT_SPECIFIER {
+                issues.push(SelectionIssue {
+                    importer: importer_rel.clone(),
+                    specifier,
+                    syntax,
+                    reason: SelectionOpenReason::DynamicExpression,
+                });
+                resolved_requests.insert(
+                    request_key,
+                    SelectedRequestTarget::Open(SelectionOpenReason::DynamicExpression),
+                );
+                continue;
+            }
+
+            match resolver.resolve_detailed(&importer_abs, &specifier, syntax) {
+                DiskResolution::File(path) => {
+                    if let Some(target_rel) = accept_target(
+                        &norm_root,
+                        &canonical_root,
+                        &path,
+                        &importer_rel,
+                        &specifier,
+                        syntax,
+                        &mut visited_sources,
+                        &mut data_files,
+                        &mut queue,
+                        &mut issues,
+                    ) {
+                        resolved_requests
+                            .insert(request_key, SelectedRequestTarget::File(target_rel));
+                    } else {
+                        let reason = issues
+                            .last()
+                            .map(|issue| issue.reason.clone())
+                            .unwrap_or(SelectionOpenReason::Unresolved);
+                        resolved_requests.insert(request_key, SelectedRequestTarget::Open(reason));
+                    }
+                }
+                DiskResolution::Alternatives { paths, refusal } => {
+                    if let Some(detail) = refusal {
+                        issues.push(SelectionIssue {
+                            importer: importer_rel.clone(),
+                            specifier: specifier.clone(),
+                            syntax,
+                            reason: SelectionOpenReason::Refused(detail),
+                        });
+                    }
+                    let mut accepted = Vec::new();
+                    for path in paths {
+                        if let Some(target_rel) = accept_target(
+                            &norm_root,
+                            &canonical_root,
+                            &path,
+                            &importer_rel,
+                            &specifier,
+                            syntax,
+                            &mut visited_sources,
+                            &mut data_files,
+                            &mut queue,
+                            &mut issues,
+                        ) {
+                            accepted.push(target_rel);
+                        }
+                    }
+                    accepted.sort();
+                    accepted.dedup();
+                    split_requests.push((
+                        importer_rel.clone(),
+                        specifier.clone(),
+                        syntax,
+                        accepted.clone(),
+                    ));
+                    resolved_requests
+                        .insert(request_key, SelectedRequestTarget::Alternatives(accepted));
+                }
+                DiskResolution::Builtin(name) => {
+                    let reason = SelectionOpenReason::Builtin(name);
+                    issues.push(SelectionIssue {
+                        importer: importer_rel.clone(),
+                        specifier,
+                        syntax,
+                        reason: reason.clone(),
+                    });
+                    resolved_requests.insert(request_key, SelectedRequestTarget::Open(reason));
+                }
+                DiskResolution::NotFound => {
+                    issues.push(SelectionIssue {
+                        importer: importer_rel.clone(),
+                        specifier,
+                        syntax,
+                        reason: SelectionOpenReason::Unresolved,
+                    });
+                    resolved_requests.insert(
+                        request_key,
+                        SelectedRequestTarget::Open(SelectionOpenReason::Unresolved),
+                    );
+                }
+                DiskResolution::Refused(detail) => {
+                    let reason = SelectionOpenReason::Refused(detail);
+                    issues.push(SelectionIssue {
+                        importer: importer_rel.clone(),
+                        specifier,
+                        syntax,
+                        reason: reason.clone(),
+                    });
+                    resolved_requests.insert(request_key, SelectedRequestTarget::Open(reason));
+                }
+                DiskResolution::Error(detail) => {
+                    let reason = SelectionOpenReason::ResolverError(detail);
+                    issues.push(SelectionIssue {
+                        importer: importer_rel.clone(),
+                        specifier,
+                        syntax,
+                        reason: reason.clone(),
+                    });
+                    resolved_requests.insert(request_key, SelectedRequestTarget::Open(reason));
+                }
+            }
+        }
+    }
+
+    // Partition selected files by package install owner.
+    let whole_source_files: Vec<String> = visited_sources.into_iter().collect();
+    let whole_data_files: Vec<String> = data_files.into_iter().collect();
+    let mut by_package = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
+    for rel in &whole_source_files {
+        let (pkg, pkg_rel) = split_package_path(rel);
+        by_package.entry(pkg).or_default().0.push(pkg_rel);
+    }
+    for rel in &whole_data_files {
+        let (pkg, pkg_rel) = split_package_path(rel);
+        by_package.entry(pkg).or_default().1.push(pkg_rel);
+    }
+    let packages = by_package
+        .into_iter()
+        .map(|(name, (mut source_files, mut data_files))| {
+            source_files.sort();
+            data_files.sort();
+            let pkg_root = if name == "." {
+                norm_root.clone()
+            } else {
+                norm_root.join(&name)
+            };
+            SelectedPackage {
+                name,
+                root: pkg_root,
+                source_files,
+                data_files,
+            }
+        })
+        .collect();
+
+    Ok(SelectionOutput {
+        root: norm_root,
+        resolver_config: config.clone(),
+        whole_source_files,
+        whole_data_files,
+        packages,
+        resolved_requests,
+        split_requests,
+        issues,
+        bytes_read,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal selection helper updating the walk state in one place."
+)]
+fn accept_target(
+    norm_root: &Path,
+    canonical_root: &Path,
+    resolved_abs: &Path,
+    importer_rel: &str,
+    specifier: &str,
+    syntax: ImportSyntax,
+    visited_sources: &mut BTreeSet<String>,
+    data_files: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+    issues: &mut Vec<SelectionIssue>,
+) -> Option<String> {
+    let Some(norm_target) = normalize_path(resolved_abs) else {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::OutsideRoot,
+        });
+        return None;
+    };
+    let Some(rel_path) = relative_string(norm_root, &norm_target) else {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::OutsideRoot,
+        });
+        return None;
+    };
+    let Ok(canonical_target) = std::fs::canonicalize(&norm_target) else {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::Unresolved,
+        });
+        return None;
+    };
+    if !canonical_target.starts_with(canonical_root) {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::OutsideRoot,
+        });
+        return None;
+    }
+    if !canonical_target.is_file() {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::Unresolved,
+        });
+        return None;
+    }
+
+    if Language::from_path(&norm_target).is_ts_family() {
+        if visited_sources.insert(rel_path.clone()) {
+            queue.push_back(rel_path.clone());
+        }
+        return Some(rel_path);
+    }
+    if norm_target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        data_files.insert(rel_path.clone());
+        return Some(rel_path);
+    }
+
+    issues.push(SelectionIssue {
+        importer: importer_rel.to_string(),
+        specifier: specifier.to_string(),
+        syntax,
+        reason: SelectionOpenReason::UnsupportedFile(rel_path),
+    });
+    None
+}
+
+fn resolve_package_entry(
+    norm_root: &Path,
+    subpath: Option<&str>,
+    syntax: ImportSyntax,
+    resolver: &DiskResolver,
+) -> Result<DiskResolution> {
+    let manifest_path = norm_root.join("package.json");
+    let manifest =
+        crate::repo_fs::read_file_with_limit(&manifest_path, TOPOLOGY_MANIFEST_MAX_BYTES)
+            .ok()
+            .and_then(|bytes| {
+                crate::bounded_json::from_slice::<serde_json::Value>(
+                    &bytes,
+                    TOPOLOGY_MANIFEST_MAX_BYTES,
+                )
+                .ok()
+            });
+    let clean_subpath = subpath
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".");
+    let has_exports = manifest
+        .as_ref()
+        .and_then(|m| m.get("exports"))
+        .is_some_and(|v| !v.is_null());
+    let pkg_name = manifest
+        .as_ref()
+        .and_then(|m| m.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+
+    if has_exports && let Some(name) = pkg_name {
+        let specifier = match clean_subpath {
+            None => name.to_string(),
+            Some(sub) => {
+                let trimmed = sub.strip_prefix("./").unwrap_or(sub);
+                format!("{name}/{trimmed}")
+            }
+        };
+        return Ok(resolver.resolve_explicit_mode(&manifest_path, &specifier, syntax));
+    }
+
+    let specifier = match clean_subpath {
+        None => ".".to_string(),
+        Some(sub) => {
+            if sub.starts_with("./") {
+                sub.to_string()
+            } else {
+                format!("./{sub}")
+            }
+        }
+    };
+    Ok(resolver.resolve_explicit_mode(&manifest_path, &specifier, syntax))
+}
+
+fn normalize_seed_relative(rel: &str) -> Result<String> {
+    let trimmed = rel.trim().trim_start_matches("./");
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        bail!("selection seed `{rel}` must be a non-empty relative path");
+    }
+    Ok(trimmed.replace('\\', "/"))
+}
+
+fn relative_string(root: &Path, path: &Path) -> Option<String> {
+    let stripped = path.strip_prefix(root).ok()?;
+    let parts = stripped
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn split_package_path(tree_rel: &str) -> (String, String) {
+    let (pkg, pkg_rel) = install_of(tree_rel);
+    (pkg.to_string(), pkg_rel.to_string())
+}

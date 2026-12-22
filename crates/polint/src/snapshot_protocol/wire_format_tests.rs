@@ -23,7 +23,7 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use super::SNAPSHOT_PROTOCOL_VERSION;
 
 /// The protocol version the pins below were taken at.
-const PINNED_PROTOCOL_VERSION: u32 = 2;
+const PINNED_PROTOCOL_VERSION: u32 = 3;
 
 const WIRE_FORMAT_CHANGED: &str =
     "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin";
@@ -227,7 +227,7 @@ mod sections {
         ("SEC_FILE_METRICS", "0dd115115cb4c0fbbd6997fda5dfa2a8"),
         ("SEC_FUNCTION_METRICS", "e7dd4c9fa593162aa6e17b7cc55ec520"),
         ("SEC_COMPLEXITY_METRICS", "402b346bf9ed37413aa64d569d10e51d"),
-        ("SEC_IMPORTS", "0a34c71c17cc013fbc93e5c2c1191431"),
+        ("SEC_IMPORTS", "547c4ed511b6b93316a6855184fc8b6a"),
         ("SEC_RESOLVED_IMPORTS", "2ab21990400d6511cc8c358b2b73bd21"),
         ("SEC_MODULE_NODES", "5a5eb8c7e83b3dbb0391c92c4770ab50"),
         ("SEC_MODULE_EDGES", "64501ad40bee661223cfcff725e0c319"),
@@ -401,7 +401,11 @@ mod sections {
             })
             .collect();
 
-        let syntaxes = every(vec![ImportSyntax::Import, ImportSyntax::Require]);
+        let syntaxes = every(vec![
+            ImportSyntax::Import,
+            ImportSyntax::Require,
+            ImportSyntax::DynamicImport,
+        ]);
         let imports = (0..rows(&[n, syntaxes.len()]))
             .map(|i| {
                 ImportFact::new(
@@ -1391,8 +1395,8 @@ mod messages {
         ("engine/Violations", "f005e96d660282529bc762e98ae139ad"),
         ("engine/Outcomes", "fa410b286cfa15a308009623d2246a86"),
         ("engine/Flows", "10b11ae40f0142293332090ec485275f"),
-        ("host-info/Embedded", "c3fc9fdb319b3e26e47a75e0861d78b6"),
-        ("host-info/ThinSdk", "d5f9a91ff7e6d3d06ee287dec9b8f87f"),
+        ("host-info/Embedded", "1e88ab06630eda07db5deca165e84d5f"),
+        ("host-info/ThinSdk", "d8eb9363392f2532adac37b58fd1cad3"),
     ];
 
     fn evidence() -> StructuredEvidenceV1 {

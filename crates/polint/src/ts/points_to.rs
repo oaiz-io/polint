@@ -72,16 +72,7 @@ impl TsPointsToInputs {
                 _ => {}
             }
         }
-        let mut by_callsite = foldhash::HashMap::default();
-        for constraint in db.semantic_constraints() {
-            if let ConstraintKind::CallConstraint { callsite, .. } = constraint.kind {
-                let (key, precision) = by_callsite
-                    .entry(callsite)
-                    .or_insert((constraint.stable_key, constraint.precision));
-                *precision = (*precision).max(constraint.precision);
-                *key = constraint.stable_key;
-            }
-        }
+        let by_callsite = callsite_constraint_info(db.semantic_constraints());
         let callsites = db
             .call_sites()
             .iter()
@@ -198,6 +189,24 @@ impl TsPointsToInputs {
             self.signatures.insert(object, signature);
         }
     }
+}
+
+/// Indexes the weakest call precision and final call-constraint stable key per
+/// call site from the final semantic constraints.
+pub(crate) fn callsite_constraint_info(
+    constraints: &[ConstraintFact],
+) -> foldhash::HashMap<SemanticNodeId, (StableKeyId, PointsToPrecision)> {
+    let mut by_callsite = foldhash::HashMap::default();
+    for constraint in constraints {
+        if let ConstraintKind::CallConstraint { callsite, .. } = constraint.kind {
+            let (key, precision) = by_callsite
+                .entry(callsite)
+                .or_insert((constraint.stable_key, constraint.precision));
+            *precision = (*precision).max(constraint.precision);
+            *key = constraint.stable_key;
+        }
+    }
+    by_callsite
 }
 
 /// The object tokens of the objects `constraints` mark as ones no code

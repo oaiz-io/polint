@@ -244,6 +244,70 @@ discovered-file set and the text of each project's `tsconfig.json` together with
 everything it extends or references. Editing `strict`, `paths` or `include`
 therefore invalidates the entry, even though it moves no TypeScript source.
 
+### Entry-driven TS/JS selection and loader profiles
+
+By default, polint discovers TS/JS files through ordinary workspace walking and
+resolves imports with a conservative loader policy that joins Node, bundler,
+browser, and conditional export branches. When you want TS/JS analysis to start
+from explicit application or package entrypoints and follow only reachable
+modules (including reachable dependencies under `node_modules`) under a known
+runtime loader, configure the optional selection keys under `[languages.ts]`:
+
+```toml
+[languages.ts]
+entries = ["src/main.ts"]
+# package_entries = [".", "require:./cjs"]
+loader = "node"
+# conditions = ["worker", "default"]
+```
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `entries` | array of repo-relative paths | unset | Seeds TS/JS module discovery from explicit source files. |
+| `package_entries` | array of package entry specs | unset | Seeds TS/JS discovery from the root `package.json` (`"."`, `"./subpath"`, `"import:..."`, or `"require:..."`; defaults to `import` mode and respects `exports` before `main`). |
+| `loader` | `"conservative"`, `"node"`, or `"without_node"` | `"conservative"` | Selects the TS/JS module resolver profile. Mutually exclusive with `conditions`. |
+| `conditions` | array of export condition names | unset | Configures a custom loader profile with the listed shared export conditions (plus the request's `"import"` / `"require"` mode) and `main_fields = ["main"]`. Mutually exclusive with `loader`. |
+
+#### Narrowing, mixed-language, and workspace-protection behavior
+
+- **TS/JS-only narrowing.** Setting `entries` or `package_entries` replaces
+  ordinary workspace discovery for **TS/JS files only**. Non-TS languages (such
+  as Go) continue to use normal workspace discovery, `.gitignore`, and
+  `[workspace]` include/exclude rules unchanged.
+- **Unreachable TS/JS files are omitted.** TS/JS files not reached from the
+  configured seeds (such as unimported test files or build scripts) are not
+  loaded into TS/JS views.
+- **Dependencies and workspace protections.** Entry selection follows imports
+  into reachable dependencies under `node_modules/`, while keeping strict root
+  and symlink containment, the 16 MiB per-file read limit, and every
+  non-`node_modules` `[workspace] exclude` pattern active (so patterns such as
+  `**/.git/**`, `**/vendor/**`, `**/target/**`, or custom excludes like
+  `**/generated/**` are never bypassed). A selected TS/JS file filtered by a
+  non-`node_modules` `[workspace] exclude` pattern is skipped and reported via a
+  `polint/scope` diagnostic.
+- **Selection problems are reported.** Unresolved imports, non-literal dynamic
+  `import(expr)` calls, Node built-ins, unsupported file kinds, refused config or
+  path reads, partial parses, and oversized files encountered while walking
+  entries are surfaced as `polint/scope` informational diagnostics alongside any
+  open edges in the call graph rather than silently hidden.
+
+#### Loader profile limits and cache semantics
+
+- `loader = "node"` resolves with shared conditions `["node", "default"]` and
+  `main_fields = ["main"]`; `loader = "without_node"` uses `["default"]` and
+  `main_fields = ["main"]`. Additional conditions such as `"module-sync"` or
+  `"node-addons"` can be passed explicitly via `conditions = [...]`.
+- Under a configured loader profile (`loader = "node" | "without_node"` or
+  `conditions = [...]`), dynamic `import(...)` resolves strictly in `import`
+  mode, while a static `import` in a file that is not proven to execute as an ES
+  module (for example a `.ts` or `.js` file without `"type": "module"`) still
+  conservatively joins `import` and `require` modes to remain safe under
+  CommonJS transpilation.
+- All `[languages.ts]` settings participate in deterministic cache digests
+  (`config_hash` and `InputSnapshot`), and non-conservative loader profiles
+  bypass the shared module-graph layer cache so changing `entries`,
+  `package_entries`, `loader`, or `conditions` never serves stale results.
+
 ## Inspect and test local rules
 
 Use `polint inspect rule` to inspect registered repo-local rules before running

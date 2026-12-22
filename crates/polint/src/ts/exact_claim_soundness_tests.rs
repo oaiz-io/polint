@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
+use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, PackageKernelOutput};
 use crate::analysis_neutral::calls::facts::ClaimTier;
 use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
@@ -43,6 +43,21 @@ fn run(root: &Path) -> KernelOutput {
         parallel: false,
     })
     .expect("kernel should run")
+}
+
+fn run_for_package_graph(root: &Path) -> PackageKernelOutput {
+    let mut loaded = load_config(root).expect("default config loads");
+    loaded.respect_gitignore = false;
+    let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
+    AnalysisKernel::run_for_package_graph(KernelInput {
+        loaded: &loaded,
+        cache: &Cache::new("", false),
+        config_digest: "config",
+        rule_digest: "rules",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("package kernel should run")
 }
 
 /// The exact targets every answer gives the last call site whose text is `site`
@@ -127,7 +142,10 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
         }
     }
 
-    let graph = export(db, temp.path(), None).expect("the package graph exports");
+    let pkg = run_for_package_graph(temp.path());
+    let capture = pkg.ts_capture.expect("TS value-flow capture");
+    let graph =
+        export(&pkg.output.db, capture, temp.path(), None).expect("the package graph exports");
     let graph_function = graph
         .functions
         .iter()

@@ -244,23 +244,38 @@ impl StableKeyInterner {
 
     /// Interns a slice of keys in order under a single write lock, pre-reserving
     /// backing storage so bulk callers avoid repeated lock traffic and table
-    /// rehashes.
+    /// rehashes. Large batches pre-hash and box strings in parallel while
+    /// preserving exact deterministic insertion order.
     #[cfg(feature = "engine")]
-    pub(crate) fn intern_batch<S: AsRef<str>>(&self, keys: &[S]) -> Vec<StableKeyId> {
+    pub(crate) fn intern_batch<S: AsRef<str> + Sync>(&self, keys: &[S]) -> Vec<StableKeyId> {
         if keys.is_empty() {
             return Vec::new();
         }
         if self.parent.is_some() {
             return keys.iter().map(|key| self.intern(key.as_ref())).collect();
         }
+        let prepared: Vec<(u64, Arc<str>)> = if keys.len() >= 4096 {
+            use rayon::prelude::*;
+            keys.par_iter()
+                .map(|key| {
+                    let text = key.as_ref();
+                    (key_hash(text), Arc::from(text))
+                })
+                .collect()
+        } else {
+            keys.iter()
+                .map(|key| {
+                    let text = key.as_ref();
+                    (key_hash(text), Arc::from(text))
+                })
+                .collect()
+        };
         let mut state = self.write();
-        state.keys.reserve(keys.len());
-        state.ids.reserve(keys.len());
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            let text = key.as_ref();
-            let hash = key_hash(text);
-            out.push(state.intern_str(0, hash, text));
+        state.keys.reserve(prepared.len());
+        state.ids.reserve(prepared.len());
+        let mut out = Vec::with_capacity(prepared.len());
+        for (hash, arc) in prepared {
+            out.push(state.intern_arc(0, hash, arc));
         }
         out
     }

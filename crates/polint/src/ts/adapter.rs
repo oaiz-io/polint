@@ -26,7 +26,7 @@ use oxc_ast::ast::{
     ImportOrExportKind, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild,
     JSXElement, JSXExpression, JSXFragment, MethodDefinition, MethodDefinitionKind,
     ModuleExportName, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, RegExpLiteral,
-    Statement, TemplateLiteral, VariableDeclarator,
+    Statement, TSImportEqualsDeclaration, TSModuleReference, TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan;
@@ -41,7 +41,7 @@ use crate::ts::parse::{parse_ts_source, source_type};
 /// binary format, which carries no field names: any change to the cached
 /// TypeScript fact types (a field added, removed or reordered) changes this name,
 /// or an old entry decodes into the wrong fields.
-const TS_CACHE_SCHEMA: &str = "ts-facts-v37";
+const TS_CACHE_SCHEMA: &str = "ts-facts-v38";
 const TS_PROVIDER_ID: &str = "polint.ts.syntax";
 const TS_SYNTAX_LAYER_SCHEMA: &str = "ts-syntax-layer-v34";
 const TS_SHARD_OUTPUT_DOMAIN: &str = "ts-syntax-shard-output-v1";
@@ -592,56 +592,70 @@ fn span_from_oxc(db: &dyn FactDatabase, file: FileId, span: oxc_span::Span) -> S
     indexed_span(db, file, span.start as usize, span.end as usize)
 }
 
-fn extract_imports_and_exports(
-    db: &mut dyn FactDatabase,
-    file: FileId,
-    source: &str,
-    language: Language,
-    program: &Program<'_>,
+/// Visits every static import, re-export, literal `require(...)`, and dynamic
+/// `import(...)` request in `program` in deterministic AST order.
+///
+/// Non-literal dynamic imports are reported with [`DYNAMIC_IMPORT_SPECIFIER`]
+/// so callers retain unresolved dynamic requests explicitly.
+pub(crate) fn visit_ts_module_requests<'a>(
+    program: &'a Program<'a>,
+    mut on_request: impl FnMut(&'a str, oxc_span::Span, ImportSyntax),
 ) {
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(declaration) => {
-                let span = span_from_oxc(db, file, declaration.source.span);
-                push_module_import(db, file, declaration.source.value.as_str(), span, language);
+                on_request(
+                    declaration.source.value.as_str(),
+                    declaration.source.span,
+                    ImportSyntax::Import,
+                );
             }
             Statement::ExportAllDeclaration(declaration) => {
-                let span = span_from_oxc(db, file, declaration.source.span);
-                push_module_import(db, file, declaration.source.value.as_str(), span, language);
+                on_request(
+                    declaration.source.value.as_str(),
+                    declaration.source.span,
+                    ImportSyntax::Import,
+                );
             }
             Statement::ExportNamedDeclaration(declaration) => {
                 if let Some(module_source) = &declaration.source {
-                    let span = span_from_oxc(db, file, module_source.span);
-                    push_module_import(db, file, module_source.value.as_str(), span, language);
+                    on_request(
+                        module_source.value.as_str(),
+                        module_source.span,
+                        ImportSyntax::Import,
+                    );
                 }
             }
             _ => {}
         }
     }
-    extract_commonjs_require_imports(db, file, source, language, program);
-}
 
-fn extract_commonjs_require_imports(
-    db: &mut dyn FactDatabase,
-    file: FileId,
-    source: &str,
-    language: Language,
-    program: &Program<'_>,
-) {
-    let ctx = TsAstCtx {
-        file,
-        source,
-        language,
-    };
     // Use the AST walk for the entire program. Imports in JSX handlers,
     // defaults and computed destinations must participate in the same
     // module resolution as imports in ordinary function bodies.
-    struct Imports<'db, 'src> {
-        db: &'db mut dyn FactDatabase,
-        ctx: TsAstCtx<'src>,
+    struct RequestVisitor<F> {
+        on_request: F,
     }
 
-    impl<'a> oxc_ast_visit::Visit<'a> for Imports<'_, '_> {
+    impl<'a, F: FnMut(&'a str, oxc_span::Span, ImportSyntax)> oxc_ast_visit::Visit<'a>
+        for RequestVisitor<F>
+    {
+        fn visit_ts_import_equals_declaration(
+            &mut self,
+            declaration: &TSImportEqualsDeclaration<'a>,
+        ) {
+            if let TSModuleReference::ExternalModuleReference(reference) =
+                &declaration.module_reference
+            {
+                (self.on_request)(
+                    reference.expression.value.as_str(),
+                    reference.expression.span,
+                    ImportSyntax::Require,
+                );
+            }
+            oxc_ast_visit::walk::walk_ts_import_equals_declaration(self, declaration);
+        }
+
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
             if call
                 .callee
@@ -649,42 +663,42 @@ fn extract_commonjs_require_imports(
                 .is_some_and(|id| id.name == "require")
                 && let Some(Argument::StringLiteral(path)) = call.arguments.first()
             {
-                let span = span_from_oxc(self.db, self.ctx.file, path.span);
-                push_require_import(
-                    self.db,
-                    self.ctx.file,
-                    path.value.as_str(),
-                    span,
-                    self.ctx.language,
-                );
+                (self.on_request)(path.value.as_str(), path.span, ImportSyntax::Require);
             }
             oxc_ast_visit::walk::walk_call_expression(self, call);
         }
 
         fn visit_import_expression(&mut self, import: &oxc_ast::ast::ImportExpression<'a>) {
-            push_dynamic_import_expression(self.db, self.ctx, import);
+            match &import.source {
+                Expression::StringLiteral(path) => {
+                    (self.on_request)(path.value.as_str(), path.span, ImportSyntax::DynamicImport);
+                }
+                _ => {
+                    (self.on_request)(
+                        DYNAMIC_IMPORT_SPECIFIER,
+                        import.span,
+                        ImportSyntax::DynamicImport,
+                    );
+                }
+            }
             oxc_ast_visit::walk::walk_import_expression(self, import);
         }
     }
 
-    Imports { db, ctx }.visit_program(program);
+    RequestVisitor { on_request }.visit_program(program);
 }
 
-fn push_dynamic_import_expression(
+fn extract_imports_and_exports(
     db: &mut dyn FactDatabase,
-    ctx: TsAstCtx<'_>,
-    import_expression: &oxc_ast::ast::ImportExpression<'_>,
+    file: FileId,
+    _source: &str,
+    language: Language,
+    program: &Program<'_>,
 ) {
-    match &import_expression.source {
-        Expression::StringLiteral(path) => {
-            let span = span_from_oxc(db, ctx.file, path.span);
-            push_module_import(db, ctx.file, path.value.as_str(), span, ctx.language);
-        }
-        _ => {
-            let span = span_from_oxc(db, ctx.file, import_expression.span);
-            push_module_import(db, ctx.file, DYNAMIC_IMPORT_SPECIFIER, span, ctx.language);
-        }
-    }
+    visit_ts_module_requests(program, |specifier, raw_span, syntax| {
+        let span = span_from_oxc(db, file, raw_span);
+        push_import_written(db, file, specifier, span, language, syntax);
+    });
 }
 
 fn push_module_import(
@@ -695,16 +709,6 @@ fn push_module_import(
     language: Language,
 ) {
     push_import_written(db, file, path, span, language, ImportSyntax::Import);
-}
-
-fn push_require_import(
-    db: &mut dyn FactDatabase,
-    file: FileId,
-    path: &str,
-    span: Span,
-    language: Language,
-) {
-    push_import_written(db, file, path, span, language, ImportSyntax::Require);
 }
 
 fn push_import_written(

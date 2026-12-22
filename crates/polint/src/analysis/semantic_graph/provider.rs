@@ -9,8 +9,8 @@ use crate::analysis::adaptation::store::AdaptationModelStore;
 use crate::analysis::adaptation::validate::ValidationUniverse;
 use crate::analysis::semantic_graph::store::{SEMANTIC_GRAPH_PROVIDER_ID, SemanticGraphOutput};
 use crate::analysis::semantic_graph::{
-    build_semantic_graph_with_ts_direct_binding_collection,
-    build_semantic_graph_with_ts_direct_binding_collection_and_adaptation_models,
+    TsValueFlowProjectionCapture,
+    build_semantic_graph_with_ts_direct_binding_collection_and_capture,
     collect_ts_direct_binding_collection,
 };
 use crate::analysis_api::{ProviderExecution, ProviderFailureReason, ProviderFailureStage};
@@ -48,12 +48,13 @@ fn project_go_semantic_facts(
     );
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct SemanticGraphProviderRunOutput {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) cache_stats: CacheStats,
     pub(crate) output_digest: Option<Digest>,
     pub(crate) execution: ProviderExecution,
+    pub(crate) ts_package_capture: Option<TsValueFlowProjectionCapture>,
 }
 
 /// `polint.semantic_graph` provider entry point (D-16/D-17).
@@ -121,6 +122,7 @@ pub(crate) fn derive_semantic_graph_with_cache_stats(
 /// [`derive_semantic_graph_with_cache_stats`], projecting the Go semantic
 /// sidecar's call constraints only when `go_points_to` is set; see
 /// `analysis_kernel::provider::go_points_to_requested`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn derive_semantic_graph_with_go_points_to(
     db: &mut AnalysisDb,
@@ -141,6 +143,51 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     semantic_mir_output_digest: Digest,
     go_semantic_output_digest: Digest,
     go_points_to: bool,
+) -> SemanticGraphProviderRunOutput {
+    derive_semantic_graph_with_options(
+        db,
+        loaded,
+        adaptation_budget,
+        input_snapshot,
+        manifest,
+        calls_output_digest,
+        identity_output_digest,
+        abstract_domains_output_digest,
+        entrypoints_output_digest,
+        reachability_output_digest,
+        type_value_alias_output_digest,
+        symbol_output_digest,
+        module_topology_output_digest,
+        go_syntax_output_digest,
+        ts_syntax_output_digest,
+        semantic_mir_output_digest,
+        go_semantic_output_digest,
+        go_points_to,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_semantic_graph_with_options(
+    db: &mut AnalysisDb,
+    loaded: &LoadedConfig,
+    adaptation_budget: AdaptationModelBudget,
+    input_snapshot: &InputSnapshot,
+    manifest: &ProviderManifest,
+    calls_output_digest: Digest,
+    identity_output_digest: Digest,
+    abstract_domains_output_digest: Digest,
+    entrypoints_output_digest: Digest,
+    reachability_output_digest: Digest,
+    type_value_alias_output_digest: Digest,
+    symbol_output_digest: Digest,
+    module_topology_output_digest: Digest,
+    go_syntax_output_digest: Digest,
+    ts_syntax_output_digest: Digest,
+    semantic_mir_output_digest: Digest,
+    go_semantic_output_digest: Digest,
+    go_points_to: bool,
+    capture_ts_package_flows: bool,
 ) -> SemanticGraphProviderRunOutput {
     let project_go: fn(
         &AnalysisDb,
@@ -188,27 +235,34 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     } else {
         ts_direct_binding_output_digest(ts_direct_bindings.output(), interner)
     };
-    let base_output = build_semantic_graph_with_ts_direct_binding_collection(
+    let mut base_capture = capture_ts_package_flows.then(TsValueFlowProjectionCapture::default);
+    let base_output = build_semantic_graph_with_ts_direct_binding_collection_and_capture(
         db,
         &ts_direct_bindings,
+        &AdaptationModelStore::default(),
         project_go,
         excluded_language,
+        base_capture.as_mut(),
     )
     .normalized(interner);
     checkpoint("build_normalize");
     let adaptation_models =
         collect_adaptation_model_input(interner, loaded, &base_output, adaptation_budget);
-    let output = if adaptation_models.store.accepted().is_empty() {
-        base_output
+    let (output, mut selected_capture) = if adaptation_models.store.accepted().is_empty() {
+        (base_output, base_capture)
     } else {
-        build_semantic_graph_with_ts_direct_binding_collection_and_adaptation_models(
+        let mut model_capture =
+            capture_ts_package_flows.then(TsValueFlowProjectionCapture::default);
+        let output = build_semantic_graph_with_ts_direct_binding_collection_and_capture(
             db,
             &ts_direct_bindings,
             &adaptation_models.store,
             project_go,
             excluded_language,
+            model_capture.as_mut(),
         )
-        .normalized(interner)
+        .normalized(interner);
+        (output, model_capture)
     };
 
     checkpoint("adaptation_models");
@@ -216,7 +270,19 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
     // consumed object/property facts deterministic and digest-visible without
     // promoting a public object-model provider surface. The digest below
     // reads them from the database.
-    if let Err(error) = db.replace_ts_object_model_facts(ts_direct_bindings.into_object_model()) {
+    let object_model = if let Some(capture) = selected_capture.as_mut() {
+        let (object_model, moved_flows) = ts_direct_bindings.into_object_model_and_value_flows();
+        let mut flows_by_file = moved_flows.into_iter().collect::<BTreeMap<_, _>>();
+        for file in &mut capture.files {
+            if let Some(flows) = flows_by_file.remove(&file.file_id) {
+                file.flows = flows;
+            }
+        }
+        object_model
+    } else {
+        ts_direct_bindings.into_object_model()
+    };
+    if let Err(error) = db.replace_ts_object_model_facts(object_model) {
         return object_model_rejected(error, cache_stats);
     }
     // Step: digest over the stored stable KEYS (never dense IDs — see
@@ -263,6 +329,7 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
                 cache_stats,
                 output_digest: Some(output_digest),
                 execution: Default::default(),
+                ts_package_capture: selected_capture,
             }
         }
         Err(error) => SemanticGraphProviderRunOutput {
@@ -277,6 +344,7 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
                 stage: ProviderFailureStage::Validation,
                 reason: ProviderFailureReason::ValidationRejected,
             },
+            ts_package_capture: None,
         },
     }
 }
@@ -294,6 +362,7 @@ fn object_model_rejected(
             stage: ProviderFailureStage::Validation,
             reason: ProviderFailureReason::ValidationRejected,
         },
+        ts_package_capture: None,
     }
 }
 

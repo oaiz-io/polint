@@ -101,27 +101,31 @@ fn dump_tree(
     let rule_digest = crate::cache::keys::rule_hash(&[], None, &BTreeMap::new());
     let cache = crate::cache::Cache::default_for_repo(tree, false);
     let plan = crate::analysis_plan::AnalysisPlan::from_capability_names(capabilities);
-    let output = crate::analysis_kernel::AnalysisKernel::run_for_rule_check(
-        crate::analysis_kernel::KernelInput {
-            loaded: &loaded,
-            cache: &cache,
-            config_digest: &config_digest,
-            rule_digest: &rule_digest,
-            plan: &plan,
-            parallel: true,
-        },
-    )?;
-    let mut document = Dump::new(&output.db).document(capabilities);
+    let kernel_input = crate::analysis_kernel::KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &config_digest,
+        rule_digest: &rule_digest,
+        plan: &plan,
+        parallel: true,
+    };
+    let (db, diagnostics, ts_package_capture) = if package_graph.is_some() || recording.is_some() {
+        let pkg = crate::analysis_kernel::AnalysisKernel::run_for_package_graph(kernel_input)?;
+        (pkg.output.db, pkg.output.diagnostics, pkg.ts_capture)
+    } else {
+        let output = crate::analysis_kernel::AnalysisKernel::run_for_rule_check(kernel_input)?;
+        (output.db, output.diagnostics, None)
+    };
+    let mut document = Dump::new(&db).document(capabilities);
     // Whether the TypeScript type tier ran is part of the result: a typed run
     // whose sidecar could not start must read as that, not as a typed answer.
     document.set(
         "ts_types",
         json!({
-            "callsites": output.db.ts_type_callsites().len(),
-            "callees": output.db.ts_type_callees().len(),
+            "callsites": db.ts_type_callsites().len(),
+            "callees": db.ts_type_callees().len(),
             "diagnostics": sorted(
-                output
-                    .diagnostics
+                diagnostics
                     .iter()
                     .filter(|diagnostic| diagnostic.rule_id == "polint/ts-types")
                     .map(|diagnostic| json!(diagnostic.message)),
@@ -129,17 +133,29 @@ fn dump_tree(
         }),
     );
     if with_census {
-        document.set("syntax_census", syntax_census(&output.db));
+        document.set("syntax_census", syntax_census(&db));
     }
     if let Some(path) = solver_input {
         crate::ts::points_to::write_solver_input(
             path,
-            &output.db.stable_key_interner(),
-            &crate::ts::points_to::TsPointsToInputs::from_db(&output.db),
+            &db.stable_key_interner(),
+            &crate::ts::points_to::TsPointsToInputs::from_db(&db),
         )?;
     }
     if package_graph.is_some() || recording.is_some() {
-        let graph = crate::ts::points_to::package_graph::export(&output.db, tree, None)?;
+        let capture = ts_package_capture
+            .ok_or_else(|| anyhow::anyhow!("package graph capture missing from kernel output"))?;
+        let resolver_conditions =
+            crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                &loaded.config.languages.ts,
+            )?
+            .resolver
+            .entry_conditions();
+        let entry =
+            crate::analysis_neutral::package_graph::EntryConfig::read(tree, &resolver_conditions);
+        let graph = crate::ts::points_to::package_graph::export_with_entry(
+            &db, capture, tree, None, entry,
+        )?;
         if let Some(path) = package_graph {
             let mut text = serde_json::to_string(&graph)?;
             text.push('\n');
@@ -161,7 +177,7 @@ fn dump_tree(
 /// added edges are listed with the graph's node numbers as `apply` returns
 /// them.
 fn corrections_document(
-    graph: &crate::analysis_neutral::package_graph::PackageGraph,
+    graph: &crate::ts::points_to::package_graph::TsPackageGraph,
     recording: &Recording<'_>,
 ) -> anyhow::Result<Value> {
     use crate::analysis_neutral::package_graph::corrections::{

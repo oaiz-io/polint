@@ -169,6 +169,84 @@ fn rule_scope_narrower_than_analysis(plan: &AnalysisPlan, db: &AnalysisDb) -> Ve
         .collect()
 }
 
+#[cfg(feature = "lang-typescript")]
+fn ts_selection_issue_diagnostics(
+    issues: &[crate::ts::module_graph::selection::SelectionIssue],
+) -> Vec<Diagnostic> {
+    use crate::ts::module_graph::selection::SelectionOpenReason;
+    let mut rows = issues
+        .iter()
+        .map(|issue| {
+            let (reason_code, detail) = match &issue.reason {
+                SelectionOpenReason::Builtin(name) => {
+                    ("builtin", format!("Node built-in `{name}`"))
+                }
+                SelectionOpenReason::DynamicExpression => (
+                    "dynamic_expression",
+                    "non-literal dynamic import expression".to_string(),
+                ),
+                SelectionOpenReason::Unresolved => (
+                    "unresolved",
+                    format!("unresolved module specifier `{}`", issue.specifier),
+                ),
+                SelectionOpenReason::UnsupportedFile(ext) => (
+                    "unsupported_file",
+                    format!("unsupported file `{ext}` for `{}`", issue.specifier),
+                ),
+                SelectionOpenReason::OutsideRoot => (
+                    "outside_root",
+                    format!("target for `{}` escapes repository root", issue.specifier),
+                ),
+                SelectionOpenReason::Refused(detail) => {
+                    ("refused", format!("refused input ({detail})"))
+                }
+                SelectionOpenReason::ResolverError(detail) => (
+                    "resolver_error",
+                    format!("resolver error for `{}` ({detail})", issue.specifier),
+                ),
+                SelectionOpenReason::PartialParse => (
+                    "partial_parse",
+                    "file parsed with syntax errors; module requests may be incomplete".to_string(),
+                ),
+                SelectionOpenReason::TooLarge => (
+                    "too_large",
+                    "file exceeds maximum source read limit and was not traversed".to_string(),
+                ),
+            };
+            let syntax = match issue.syntax {
+                crate::analysis_api::ImportSyntax::Import => "import",
+                crate::analysis_api::ImportSyntax::Require => "require",
+                crate::analysis_api::ImportSyntax::DynamicImport => "dynamic_import",
+            };
+            (
+                issue.importer.clone(),
+                issue.specifier.clone(),
+                syntax,
+                reason_code,
+                detail,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows.dedup();
+    rows.into_iter()
+        .map(|(importer, specifier, syntax, reason_code, detail)| {
+            let mut diag = Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                importer.clone(),
+                crate::diagnostics::TextRange::point(1, 1),
+                format!("TS/JS entry selection left `{importer}` open ({detail})."),
+            )
+            .with_evidence("selection_issue", reason_code)
+            .with_evidence("syntax", syntax);
+            if !specifier.is_empty() {
+                diag = diag.with_evidence("specifier", specifier);
+            }
+            diag
+        })
+        .collect()
+}
+
 fn log_loaded_source_files(db: &AnalysisDb) {
     if !tracing::enabled!(target: "polint::kernel", tracing::Level::INFO) {
         return;
@@ -252,6 +330,7 @@ struct ScheduledProviderResults {
     provider_tracker: ProviderOutcomeTracker,
     provider_telemetry: Vec<incremental::ProviderTelemetry>,
     provider_outputs: Vec<incremental::ProviderOutputMeta>,
+    ts_package_capture: Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
 }
 
 /// `syntax_level_rule_check` marks a rule check whose enabled providers stay
@@ -269,12 +348,16 @@ fn run_scheduled_providers<'a>(
     enabled_providers: &std::collections::BTreeSet<&'static str>,
     syntax_level_rule_check: bool,
     disposable_shallow_check: bool,
+    capture_ts_package_flows: bool,
+    ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
     diagnostics: &mut Vec<Diagnostic>,
     analysis_cache: crate::cache::analysis_cache_adapter::SharedAnalysisCache,
 ) -> anyhow::Result<ScheduledProviderResults> {
     let mut provider_outputs = Vec::new();
     let mut upstream_digests = std::collections::BTreeMap::new();
     let capability_support = input.plan.support_view().clone();
+    let conservative_resolver =
+        ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative;
     let host_scope = crate::analysis_kernel::host::ProviderHostSessionScope::install_lazy(
         crate::analysis_kernel::host::KernelHostSession {
             cache: input.cache.clone(),
@@ -284,6 +367,9 @@ fn run_scheduled_providers<'a>(
             capability_support,
             scc_closure: None,
             go_semantic_prefetch: None,
+            capture_ts_package_flows,
+            ts_package_capture: None,
+            ts_resolver_config,
         },
     );
     let mut host_services = crate::analysis_kernel::host::FacadeHostServices {
@@ -523,7 +609,9 @@ fn run_scheduled_providers<'a>(
         }
         if provider_id == "polint.go.syntax" && succeeded {
             let needs_go_semantic = enabled_providers.contains("polint.go.semantic");
-            let can_use_call_cache = call_cache::cache_dir(input.cache).is_some()
+            let can_use_call_cache = !capture_ts_package_flows
+                && conservative_resolver
+                && call_cache::cache_dir(input.cache).is_some()
                 && call_cache::eligible(input.plan, db, enabled_providers);
             if can_use_call_cache {
                 let snapshot =
@@ -573,6 +661,7 @@ fn run_scheduled_providers<'a>(
         provider_tracker: tracker,
         provider_telemetry,
         provider_outputs,
+        ts_package_capture: session.ts_package_capture,
     })
 }
 
@@ -864,13 +953,71 @@ enum ValidationMode {
     ForceDisabled,
 }
 
+pub(crate) struct PackageKernelOutput {
+    pub(crate) output: KernelOutput,
+    #[cfg_attr(
+        not(all(test, any(feature = "lang-typescript", feature = "eval"))),
+        allow(dead_code)
+    )]
+    pub(crate) ts_capture: Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
+}
+
 impl AnalysisKernel {
     pub(crate) fn provider_manifests() -> &'static [ProviderManifest] {
         provider::provider_manifests()
     }
 
     pub(crate) fn run(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, false, ValidationMode::Default, None)
+        Ok(Self::run_with(
+            input,
+            false,
+            ValidationMode::Default,
+            None,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            false,
+        )?
+        .output)
+    }
+
+    /// Runs the kernel for an internal package-graph export, capturing
+    /// pre-projection TS value flows without cloning them on normal runs.
+    #[cfg_attr(
+        not(all(test, any(feature = "lang-typescript", feature = "eval"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn run_for_package_graph(
+        input: KernelInput<'_>,
+    ) -> anyhow::Result<PackageKernelOutput> {
+        Self::run_with(
+            input,
+            false,
+            ValidationMode::Default,
+            None,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            true,
+        )
+    }
+
+    /// Runs the kernel over an explicit set of root-relative file paths with an
+    /// explicit TS/JS resolver configuration, without walking the repository.
+    #[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
+    pub(crate) fn run_with_explicit_files(
+        input: KernelInput<'_>,
+        explicit_paths: &[String],
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        capture_ts_package_flows: bool,
+    ) -> anyhow::Result<PackageKernelOutput> {
+        Self::run_with(
+            input,
+            false,
+            ValidationMode::Default,
+            None,
+            Some(explicit_paths),
+            ts_resolver_config,
+            capture_ts_package_flows,
+        )
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run
@@ -881,7 +1028,16 @@ impl AnalysisKernel {
     /// [`AnalysisDb::defer_syntax_fact_metadata`]), and the go.syntax identity
     /// is the adapter's native digest rather than the canonical projection.
     pub(crate) fn run_for_rule_check(input: KernelInput<'_>) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::Default, None)
+        Ok(Self::run_with(
+            input,
+            true,
+            ValidationMode::Default,
+            None,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            false,
+        )?
+        .output)
     }
 
     /// Runs the kernel for a `polint review` invocation.
@@ -896,21 +1052,48 @@ impl AnalysisKernel {
         input: KernelInput<'_>,
         changed_only_changeset: Option<&crate::core::ReviewChangeset>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::Default, changed_only_changeset)
+        Ok(Self::run_with(
+            input,
+            true,
+            ValidationMode::Default,
+            changed_only_changeset,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            false,
+        )?
+        .output)
     }
 
     #[cfg(test)]
     fn run_for_rule_check_with_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::ForceEnabled, None)
+        Ok(Self::run_with(
+            input,
+            true,
+            ValidationMode::ForceEnabled,
+            None,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            false,
+        )?
+        .output)
     }
 
     #[cfg(test)]
     fn run_for_rule_check_without_validation_for_test(
         input: KernelInput<'_>,
     ) -> anyhow::Result<KernelOutput> {
-        Self::run_with(input, true, ValidationMode::ForceDisabled, None)
+        Ok(Self::run_with(
+            input,
+            true,
+            ValidationMode::ForceDisabled,
+            None,
+            None,
+            crate::ts::module_graph::TsResolverConfig::Conservative,
+            false,
+        )?
+        .output)
     }
 
     fn run_with(
@@ -918,7 +1101,10 @@ impl AnalysisKernel {
         rule_check: bool,
         validation_mode: ValidationMode,
         changed_only_changeset: Option<&crate::core::ReviewChangeset>,
-    ) -> anyhow::Result<KernelOutput> {
+        explicit_paths: Option<&[String]>,
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        capture_ts_package_flows: bool,
+    ) -> anyhow::Result<PackageKernelOutput> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
         let rule_scope =
@@ -963,8 +1149,46 @@ impl AnalysisKernel {
         } else {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
+        #[cfg(feature = "lang-typescript")]
+        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config) =
+            if explicit_paths.is_none() {
+                let selection_config =
+                    crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                        &input.loaded.config.languages.ts,
+                    )?;
+                let (selected_paths, sel_diags) = if selection_config.is_entry_driven() {
+                    let selected = crate::ts::module_graph::selection::select_from_entries(
+                        &input.loaded.root,
+                        &selection_config.seeds,
+                        &selection_config.resolver,
+                    )?;
+                    let diags = ts_selection_issue_diagnostics(&selected.issues);
+                    (Some(selected.whole_source_files), diags)
+                } else {
+                    (None, Vec::new())
+                };
+                let resolver = if ts_resolver_config
+                    == crate::ts::module_graph::TsResolverConfig::Conservative
+                {
+                    selection_config.resolver
+                } else {
+                    ts_resolver_config
+                };
+                (selected_paths, sel_diags, resolver)
+            } else {
+                (None, Vec::new(), ts_resolver_config)
+            };
+        #[cfg(not(feature = "lang-typescript"))]
+        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config): (
+            Option<Vec<String>>,
+            Vec<Diagnostic>,
+            crate::ts::module_graph::TsResolverConfig,
+        ) = (None, Vec::new(), ts_resolver_config);
+
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
             rule_check
+                && explicit_paths.is_none()
+                && configured_ts_paths.is_none()
                 && !input.cache.semantic_store_enabled()
                 && input.loaded.config.path_contexts.pairs.is_empty()
                 && !input.plan.requests_per_point_domain_facts()
@@ -980,6 +1204,7 @@ impl AnalysisKernel {
             changed_only = eligible_changed_only_changeset.is_some(),
             syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
+            entry_selected = configured_ts_paths.is_some(),
             "analysis kernel pipeline gate"
         );
 
@@ -988,6 +1213,22 @@ impl AnalysisKernel {
                 .iter()
                 .any(|id| crate::analysis_plan::is_syntax_provider(id));
         let load = || -> anyhow::Result<(AnalysisDb, Vec<Diagnostic>)> {
+            if let Some(paths) = explicit_paths {
+                return crate::fs::load_explicit_analysis_files(
+                    input.loaded,
+                    paths,
+                    syntax_level_rule_check,
+                );
+            }
+            #[cfg(feature = "lang-typescript")]
+            if let Some(ts_paths) = configured_ts_paths.as_deref() {
+                return crate::fs::load_analysis_files_with_ts_selection(
+                    input.loaded,
+                    rule_scope.as_ref(),
+                    ts_paths,
+                    syntax_level_rule_check,
+                );
+            }
             if let Some(changeset) = eligible_changed_only_changeset {
                 match crate::fs::load_changed_analysis_files_scoped_with_deferred_metadata(
                     input.loaded,
@@ -1070,6 +1311,7 @@ impl AnalysisKernel {
             db.enable_deep_rule_check_fast_path();
         }
         let mut diagnostics = load_diagnostics;
+        diagnostics.extend(selection_diagnostics);
         diagnostics.extend(scope_diagnostics);
         debug_assert_eq!(
             scheduled_order(),
@@ -1094,6 +1336,7 @@ impl AnalysisKernel {
             provider_tracker,
             provider_telemetry,
             provider_outputs,
+            ts_package_capture,
         } = run_scheduled_providers(
             &mut db,
             &input,
@@ -1101,6 +1344,8 @@ impl AnalysisKernel {
             &enabled_providers,
             syntax_level_rule_check,
             disposable_shallow_check,
+            capture_ts_package_flows,
+            effective_ts_resolver_config,
             &mut diagnostics,
             analysis_cache,
         )?;
@@ -1165,13 +1410,16 @@ impl AnalysisKernel {
         #[cfg(test)]
         let run_report = run_report.with_scc_closure_debug(scc_closure_debug);
 
-        Ok(KernelOutput {
-            db,
-            diagnostics,
-            capability_support,
-            completeness,
-            run_report,
-            runtime_blocked_rules,
+        Ok(PackageKernelOutput {
+            output: KernelOutput {
+                db,
+                diagnostics,
+                capability_support,
+                completeness,
+                run_report,
+                runtime_blocked_rules,
+            },
+            ts_capture: ts_package_capture,
         })
     }
 

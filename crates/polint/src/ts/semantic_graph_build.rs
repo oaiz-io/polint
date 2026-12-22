@@ -64,6 +64,11 @@ use crate::ts::scope::extract::{extract_ts_scope_from_program, mark_scope_partia
 use crate::ts::scope::store::TsScopeOutput;
 
 mod value_flow;
+pub(crate) use value_flow::{
+    FunctionHandle, TsCapturedCallsite, TsCapturedFile, TsCapturedFunction, TsRequestResolution,
+    TsValueFlowProjectionCapture, ValueFlowFileInput, ValueFlowProjectionHost,
+    project_value_flows_shared, should_retain_base_constraint,
+};
 
 /// Projects a real-but-minimal semantic graph from already-stored v1.2 facts.
 ///
@@ -91,12 +96,38 @@ pub(crate) fn build_semantic_graph_with_ts_direct_binding_collection<H: Analysis
     ),
     excluded_language: Option<crate::internal_core::Language>,
 ) -> SemanticGraphOutput {
-    build_semantic_graph_with_ts_direct_binding_collection_and_adaptation_models(
+    build_semantic_graph_with_ts_direct_binding_collection_and_capture(
         db,
         ts_direct_bindings,
         &AdaptationModelStore::default(),
         project_additional_facts,
         excluded_language,
+        None,
+    )
+}
+
+pub(crate) fn build_semantic_graph_with_ts_direct_binding_collection_and_capture<
+    H: AnalysisHost,
+>(
+    db: &H,
+    ts_direct_bindings: &TsDirectBindingCollection,
+    adaptation_models: &AdaptationModelStore,
+    project_additional_facts: fn(
+        &H,
+        &mut crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
+    ),
+    excluded_language: Option<crate::internal_core::Language>,
+    capture: Option<&mut TsValueFlowProjectionCapture>,
+) -> SemanticGraphOutput {
+    build_semantic_graph_with_inputs(
+        db,
+        ts_direct_bindings.bindings(),
+        adaptation_models,
+        ts_direct_bindings.object_model(),
+        Some(ts_direct_bindings.analyses.as_slice()),
+        project_additional_facts,
+        excluded_language,
+        capture,
     )
 }
 
@@ -126,6 +157,7 @@ pub(crate) fn build_semantic_graph_with_ts_direct_bindings_and_adaptation_models
         None,
         no_additional_projection,
         None,
+        None,
     )
 }
 
@@ -141,17 +173,20 @@ pub(crate) fn build_semantic_graph_with_ts_direct_binding_collection_and_adaptat
     ),
     excluded_language: Option<crate::internal_core::Language>,
 ) -> SemanticGraphOutput {
-    build_semantic_graph_with_inputs(
+    build_semantic_graph_with_ts_direct_binding_collection_and_capture(
         db,
-        ts_direct_bindings.bindings(),
+        ts_direct_bindings,
         adaptation_models,
-        ts_direct_bindings.object_model(),
-        Some(ts_direct_bindings.analyses.as_slice()),
         project_additional_facts,
         excluded_language,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal semantic graph builder threads explicit side inputs and optional package capture"
+)]
 fn build_semantic_graph_with_inputs<H: AnalysisHost>(
     db: &H,
     ts_direct_bindings: &[TsDirectBindingFact],
@@ -163,6 +198,7 @@ fn build_semantic_graph_with_inputs<H: AnalysisHost>(
         &mut crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
     ),
     excluded_language: Option<crate::internal_core::Language>,
+    mut capture: Option<&mut TsValueFlowProjectionCapture>,
 ) -> SemanticGraphOutput {
     let interner_handle = db.stable_key_interner();
     let interner = &interner_handle;
@@ -181,7 +217,10 @@ fn build_semantic_graph_with_inputs<H: AnalysisHost>(
     builder.project_member_of_edges(db);
     builder.project_value_constraints(db);
     let places = builder.project_ts_function_places(db);
-    builder.project_ts_value_flows(db, ts_analyses, places);
+    builder.project_ts_value_flows(db, ts_analyses, places, capture.as_deref_mut());
+    if let Some(capture) = capture {
+        capture.node_keys = builder.inner.node_keys();
+    }
     // TypeConstraint intentionally emits zero rows in this pass (see module docs).
     // The base places for access-path projections are already projected as nodes
     // above.
@@ -263,6 +302,22 @@ impl TsDirectBindingCollection {
     /// Gives the object-model rows away once nothing reads the collection.
     pub(crate) fn into_object_model(self) -> TsObjectModelOutput {
         self.object_model
+    }
+
+    /// Moves the object-model rows and per-file pre-copy value flows out once
+    /// semantic-graph projection finishes, avoiding any clone of the flows.
+    pub(crate) fn into_object_model_and_value_flows(
+        self,
+    ) -> (
+        TsObjectModelOutput,
+        Vec<(FileId, crate::ts::constraints::TsValueFlows)>,
+    ) {
+        let flows = self
+            .analyses
+            .into_iter()
+            .map(|analysis| (analysis.file, analysis.value_flows))
+            .collect();
+        (self.object_model, flows)
     }
 }
 
@@ -1348,6 +1403,7 @@ mod tests {
             object_model,
             None,
             no_additional_projection,
+            None,
             None,
         )
     }

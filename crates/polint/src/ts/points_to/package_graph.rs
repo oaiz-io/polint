@@ -7,31 +7,227 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use foldhash::HashMap;
+use serde::{Deserialize, Serialize};
+
 use super::{TsPointsToInputs, site_answers, solve_ts_points_to};
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::package_graph::{
-    Boundary, BudgetEntry, CallsiteEntry, CallsiteIdentity, ConstraintEntry, FunctionEntry,
-    FunctionIdentity, ImportEntry, ModuleEntry, ModuleValue, PackageGraph, PackageIdentity,
-    SignatureEntry, SiteEntry,
+    Boundary, BudgetEntry, CallsiteEntry, CallsiteIdentity, ConstraintEntry, EntryConfig,
+    FunctionEntry, FunctionIdentity, ImportEntry, ModuleEntry, ModuleValue, PackageGraph,
+    PackageIdentity, SignatureEntry, SiteEntry,
 };
 use crate::analysis_neutral::semantic_graph::build::node_key_from_identity;
-use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
+use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::analysis_neutral::solver::budget::SolverBudget;
-use crate::ts::constraints::lower_ts_source_value_flows;
+use crate::internal_core::StableKeyInterner;
+use crate::ts::constraints::{FlowSpan, TsValueFlows};
+use crate::ts::semantic_graph_build::{TsRequestResolution, TsValueFlowProjectionCapture};
+
+/// A TS/JS package graph carrying the pre-projection value-flow inputs needed
+/// to replay cross-package description and projection during stitching.
+pub(crate) type TsPackageGraph = PackageGraph<TsBoundary>;
+
+/// Language-specific boundary payload for a TS/JS package graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsBoundary {
+    /// Reversible pre-projection base constraints so stitching can replay the
+    /// shared value-flow projection without stale standalone decisions.
+    pub(crate) base: TsBaseConstraints,
+    /// Per-file pre-copy value flows and local node/request mappings, in file order.
+    pub(crate) files: Vec<TsFileBoundary>,
+}
+
+/// Compact reversible representation of the pre-projection base constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsBaseConstraints {
+    /// Sorted indices into [`PackageGraph::constraints`] of base constraints
+    /// that survived standalone value-flow projection unchanged.
+    pub(crate) surviving: Vec<u32>,
+    /// Base constraints that standalone value-flow projection mutated or
+    /// removed, stored in canonical [`ConstraintEntry`] form.
+    pub(crate) displaced: Vec<ConstraintEntry>,
+}
+
+/// Pre-projection function span mapping for one file, using graph node numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsFileFunctionEntry {
+    pub(crate) span: FlowSpan,
+    pub(crate) node: u32,
+    pub(crate) this: u32,
+    pub(crate) ret: u32,
+}
+
+/// Pre-projection call site span mapping for one file, using graph node numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsFileCallsiteEntry {
+    pub(crate) span: FlowSpan,
+    pub(crate) node: u32,
+    pub(crate) site_key: String,
+}
+
+/// Pre-projection value-flow inputs for one TS/JS file in a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsFileBoundary {
+    pub(crate) path: String,
+    pub(crate) flows: TsValueFlows,
+    pub(crate) requests: Vec<TsRequestResolution>,
+    pub(crate) functions: Vec<TsFileFunctionEntry>,
+    pub(crate) callsites: Vec<TsFileCallsiteEntry>,
+}
+
+/// Restores the canonical pre-projection base constraint set of `graph`.
+#[cfg(test)]
+pub(crate) fn restore_base_constraints(
+    graph: &TsPackageGraph,
+) -> Result<Vec<ConstraintEntry>, String> {
+    let base = &graph.boundary.language.base;
+    let mut restored = Vec::with_capacity(base.surviving.len() + base.displaced.len());
+    for &index in &base.surviving {
+        let entry = graph.constraints.get(index as usize).ok_or_else(|| {
+            format!(
+                "surviving base constraint index {index} exceeds constraint table length {}",
+                graph.constraints.len()
+            )
+        })?;
+        restored.push(entry.clone());
+    }
+    restored.extend(base.displaced.iter().cloned());
+    restored.sort();
+    restored.dedup();
+    Ok(restored)
+}
 
 /// The package graph of the package analysed into `db`, rooted at `root`.
-/// `integrity` is the registry integrity value of the package tarball, when
-/// the caller knows it.
+/// `capture` carries the pre-projection value flows and base constraints
+/// captured during the package's semantic-graph build. `integrity` is the
+/// registry integrity value of the package tarball, when the caller knows it.
 pub(crate) fn export(
     db: &impl AnalysisHost,
+    capture: TsValueFlowProjectionCapture,
     root: &Path,
     integrity: Option<&str>,
-) -> anyhow::Result<PackageGraph> {
+) -> anyhow::Result<TsPackageGraph> {
+    let entry = EntryConfig::read(root, crate::ts::module_graph::EXPORT_CONDITIONS);
+    export_with_entry(db, capture, root, integrity, entry)
+}
+
+/// Like [`export`], using an explicit [`EntryConfig`] chosen before traversal.
+///
+/// For partial entry-driven selections, pass `integrity: None` so the identity
+/// hashes the selected source files rather than a whole-tarball integrity.
+pub(crate) fn export_with_entry(
+    db: &impl AnalysisHost,
+    capture: TsValueFlowProjectionCapture,
+    root: &Path,
+    integrity: Option<&str>,
+    entry: EntryConfig,
+) -> anyhow::Result<TsPackageGraph> {
     let interner = db.stable_key_interner();
     let inputs = TsPointsToInputs::from_db(db);
     let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
+
+    let db_node_by_key: HashMap<_, _> = db
+        .semantic_nodes()
+        .iter()
+        .map(|node| (node.stable_key, node.id))
+        .collect();
+    let resolve_captured = |node: SemanticNodeId| -> anyhow::Result<SemanticNodeId> {
+        let key = capture
+            .node_keys
+            .get(node.0 as usize)
+            .ok_or_else(|| anyhow::anyhow!("captured node {node:?} out of bounds"))?;
+        db_node_by_key
+            .get(key)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("captured node key {:?} missing from semantic DB", key))
+    };
+    let surviving_base = capture
+        .surviving_base
+        .into_iter()
+        .filter(|constraint| !matches!(constraint.kind, ConstraintKind::TypeConstraint { .. }))
+        .map(|mut constraint| -> anyhow::Result<ConstraintFact> {
+            let mut failed = None;
+            constraint
+                .kind
+                .remap_nodes(|node| match resolve_captured(node) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        if failed.is_none() {
+                            failed = Some(error);
+                        }
+                        node
+                    }
+                });
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            Ok(constraint)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let displaced_base = capture
+        .displaced_base
+        .into_iter()
+        .filter(|constraint| !matches!(constraint.kind, ConstraintKind::TypeConstraint { .. }))
+        .map(|mut constraint| -> anyhow::Result<ConstraintFact> {
+            let mut failed = None;
+            constraint
+                .kind
+                .remap_nodes(|node| match resolve_captured(node) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        if failed.is_none() {
+                            failed = Some(error);
+                        }
+                        node
+                    }
+                });
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            Ok(constraint)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    struct ResolvedFileNodes {
+        path: String,
+        flows: TsValueFlows,
+        requests: Vec<TsRequestResolution>,
+        functions: Vec<(FlowSpan, SemanticNodeId, SemanticNodeId, SemanticNodeId)>,
+        callsites: Vec<(FlowSpan, SemanticNodeId, String)>,
+    }
+    let resolved_files = capture
+        .files
+        .into_iter()
+        .map(|file| -> anyhow::Result<ResolvedFileNodes> {
+            let functions = file
+                .functions
+                .into_iter()
+                .map(|function| {
+                    Ok((
+                        function.span,
+                        resolve_captured(function.node)?,
+                        resolve_captured(function.this)?,
+                        resolve_captured(function.ret)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let callsites = file
+                .callsites
+                .into_iter()
+                .map(|site| Ok((site.span, resolve_captured(site.node)?, site.site_key)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(ResolvedFileNodes {
+                path: file.path,
+                flows: file.flows,
+                requests: file.requests,
+                functions,
+                callsites,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     // A type constraint names a type fact by its run-local id, and the solve
     // does not read it, so the graph leaves it out.
@@ -44,6 +240,16 @@ pub(crate) fn export(
 
     let mut referenced = BTreeSet::new();
     referenced.extend(constraints.iter().flat_map(|c| c.kind.referenced_nodes()));
+    referenced.extend(
+        surviving_base
+            .iter()
+            .flat_map(|c| c.kind.referenced_nodes()),
+    );
+    referenced.extend(
+        displaced_base
+            .iter()
+            .flat_map(|c| c.kind.referenced_nodes()),
+    );
     referenced.extend(inputs.callable_objects.values().map(|(node, _)| *node));
     referenced.extend(
         inputs
@@ -52,6 +258,14 @@ pub(crate) fn export(
             .flat_map(|site| [site.callsite_node, site.caller_node]),
     );
     referenced.extend(signatures.values().flatten().map(|(_, node)| *node));
+    for file in &resolved_files {
+        for &(_, node, this, ret) in &file.functions {
+            referenced.extend([node, this, ret]);
+        }
+        for &(_, node, _) in &file.callsites {
+            referenced.insert(node);
+        }
+    }
 
     let text_of = db
         .semantic_nodes()
@@ -172,21 +386,67 @@ pub(crate) fn export(
         .collect::<Vec<_>>();
     signature_entries.sort_by_key(|entry| entry.function);
 
+    let entry_of =
+        |constraint: &ConstraintFact| to_constraint_entry(&interner, constraint, &number);
     let mut constraint_entries = constraints
         .iter()
-        .map(|constraint| {
-            let mut kind = constraint.kind.clone();
-            kind.remap_nodes(|node| SemanticNodeId(u64::from(number_of(node))));
-            ConstraintEntry {
-                kind,
-                status: constraint.status,
-                precision: constraint.precision,
-                key: interner.resolve(constraint.stable_key).to_string(),
-            }
-        })
+        .map(|constraint| entry_of(constraint))
         .collect::<Vec<_>>();
     constraint_entries.sort();
     constraint_entries.dedup();
+
+    let mut surviving = Vec::with_capacity(surviving_base.len());
+    for constraint in &surviving_base {
+        let entry = entry_of(constraint);
+        let index = constraint_entries.binary_search(&entry).map_err(|_| {
+            anyhow::anyhow!(
+                "surviving base constraint {:?} missing from final constraint table",
+                entry.key
+            )
+        })?;
+        surviving.push(u32::try_from(index).expect("constraint count fits u32"));
+    }
+    surviving.sort_unstable();
+    surviving.dedup();
+    let surviving_entries = surviving
+        .iter()
+        .map(|&index| &constraint_entries[index as usize])
+        .collect::<BTreeSet<_>>();
+    let mut displaced = displaced_base
+        .iter()
+        .map(entry_of)
+        .filter(|entry| !surviving_entries.contains(entry))
+        .collect::<Vec<_>>();
+    displaced.sort();
+    displaced.dedup();
+
+    let file_boundaries = resolved_files
+        .into_iter()
+        .map(|resolved| TsFileBoundary {
+            path: resolved.path,
+            flows: resolved.flows,
+            requests: resolved.requests,
+            functions: resolved
+                .functions
+                .into_iter()
+                .map(|(span, node, this, ret)| TsFileFunctionEntry {
+                    span,
+                    node: number_of(node),
+                    this: number_of(this),
+                    ret: number_of(ret),
+                })
+                .collect(),
+            callsites: resolved
+                .callsites
+                .into_iter()
+                .map(|(span, node, site_key)| TsFileCallsiteEntry {
+                    span,
+                    node: number_of(node),
+                    site_key,
+                })
+                .collect(),
+        })
+        .collect::<Vec<_>>();
 
     let mut sites = site_answers(&inputs, &result)
         .into_iter()
@@ -207,16 +467,24 @@ pub(crate) fn export(
         .collect::<Vec<_>>();
     sites.sort_by_key(|site| site.callsite);
 
-    let identity = PackageIdentity::read(
+    let identity = PackageIdentity::read_with_entry(
         root,
         db.files()
             .iter()
             .map(|file| (file.relative_path.as_str(), file.content_hash.as_str())),
         integrity,
-        crate::ts::module_graph::EXPORT_CONDITIONS,
+        entry,
         &crate::analysis_neutral::adaptation::platform::digest_evidence(),
     );
-    let boundary = boundary(db, &texts, &constraint_entries);
+    let boundary = boundary(
+        &texts,
+        &constraint_entries,
+        TsBaseConstraints {
+            surviving,
+            displaced,
+        },
+        file_boundaries,
+    );
     Ok(PackageGraph {
         identity,
         nodes: texts.into_iter().map(|(text, _)| text).collect(),
@@ -233,14 +501,30 @@ pub(crate) fn export(
     })
 }
 
-/// The imports the package does not hold, its module places and the width
-/// of its value-flow guards. The value flow of each file is lowered again for
-/// the requests it names: the facts keep only their places.
+fn to_constraint_entry(
+    interner: &StableKeyInterner,
+    constraint: &ConstraintFact,
+    number: &BTreeMap<SemanticNodeId, u32>,
+) -> ConstraintEntry {
+    let mut kind = constraint.kind.clone();
+    kind.remap_nodes(|node| SemanticNodeId(u64::from(number[&node])));
+    ConstraintEntry {
+        kind,
+        status: constraint.status,
+        precision: constraint.precision,
+        key: interner.resolve(constraint.stable_key).to_string(),
+    }
+}
+
+/// The imports the package does not hold, its module places, guard width, and
+/// pre-projection TS value-flow boundary. Uses the already captured flows
+/// without lowering source a second time.
 fn boundary(
-    db: &impl AnalysisHost,
     texts: &[(String, SemanticNodeId)],
     constraints: &[ConstraintEntry],
-) -> Boundary {
+    base: TsBaseConstraints,
+    files: Vec<TsFileBoundary>,
+) -> Boundary<TsBoundary> {
     let number = texts
         .iter()
         .enumerate()
@@ -264,19 +548,22 @@ fn boundary(
         })
         .collect::<BTreeSet<_>>();
 
-    let mut boundary = Boundary::default();
-    for file in db.files() {
-        if !file.language.is_ts_family() {
-            continue;
-        }
-        let flows = lower_ts_source_value_flows(file);
-        let widest = flows.functions.iter().map(|function| function.params).max();
-        boundary.guard_arguments = boundary.guard_arguments.max(widest.unwrap_or(0));
-        let path = db.path_for(file.id);
+    let mut imports = Vec::new();
+    let mut modules = Vec::new();
+    let mut guard_arguments = 0u8;
+    for file in &files {
+        let widest = file
+            .flows
+            .functions
+            .iter()
+            .map(|function| function.params)
+            .max();
+        guard_arguments = guard_arguments.max(widest.unwrap_or(0));
+        let path = &file.path;
         let module = place(format!("{path}#module"));
         let namespace = place(format!("{path}#namespace"));
         if module.is_some() || namespace.is_some() {
-            boundary.modules.push(ModuleEntry {
+            modules.push(ModuleEntry {
                 file: path.clone(),
                 module,
                 namespace,
@@ -285,7 +572,7 @@ fn boundary(
         let Some(open) = place(format!("{path}#open")) else {
             continue;
         };
-        for (request, specifier) in flows.requests.iter().enumerate() {
+        for (request, specifier) in file.flows.requests.iter().enumerate() {
             for (value, name) in [
                 (ModuleValue::Module, "module"),
                 (ModuleValue::Namespace, "namespace"),
@@ -294,7 +581,7 @@ fn boundary(
                     continue;
                 };
                 if copies.contains(&(at, open)) {
-                    boundary.imports.push(ImportEntry {
+                    imports.push(ImportEntry {
                         file: path.clone(),
                         specifier: specifier.specifier.to_string(),
                         syntax: specifier.syntax,
@@ -306,9 +593,14 @@ fn boundary(
             }
         }
     }
-    boundary.imports.sort();
-    boundary.modules.sort();
-    boundary
+    imports.sort();
+    modules.sort();
+    Boundary {
+        imports,
+        modules,
+        guard_arguments,
+        language: TsBoundary { base, files },
+    }
 }
 
 enum Place {
@@ -348,8 +640,149 @@ fn signature_places(
     places
 }
 
+/// One exported package graph produced from an entry-driven tree selection.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct SelectedPackageGraph {
+    pub(crate) name: String,
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) graph: TsPackageGraph,
+    pub(crate) diagnostics: Vec<crate::diagnostics::Diagnostic>,
+}
+
+/// Package graphs and cross-package link tree built from an entry-driven
+/// selection over a repository root.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct SelectedTreeBuild {
+    pub(crate) selection: crate::ts::module_graph::selection::SelectionOutput,
+    pub(crate) packages: Vec<SelectedPackageGraph>,
+    pub(crate) tree: Tree,
+    pub(crate) selection_ms: u128,
+    pub(crate) packages_ms: u128,
+    pub(crate) link_ms: u128,
+}
+
+/// Builds one [`TsPackageGraph`] per JS/TS-bearing package reached from `seeds`
+/// under `config`, plus the cross-package [`Tree`] derived from that selection.
+///
+/// Uses the same explicit-file [`crate::analysis_kernel::AnalysisKernel`] and
+/// [`export_with_entry`] path for every selected package.
+#[cfg(feature = "lang-typescript")]
+#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
+pub(crate) fn build_selected_package_graphs(
+    root: &Path,
+    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
+    config: &crate::ts::module_graph::TsResolverConfig,
+    plan: &crate::analysis_plan::AnalysisPlan,
+    parallel: bool,
+) -> anyhow::Result<SelectedTreeBuild> {
+    use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+    use crate::cache::Cache;
+    use crate::config::load_config;
+    use crate::ts::module_graph::selection::select_from_entries;
+
+    let sel_started = std::time::Instant::now();
+    let selection = select_from_entries(root, seeds, config)?;
+    let selection_ms = sel_started.elapsed().as_millis();
+    if selection.whole_source_files.is_empty() {
+        anyhow::bail!("entry selection produced no TS/JS source files");
+    }
+
+    let pkg_started = std::time::Instant::now();
+    let conditions = config.entry_conditions();
+    let mut packages = Vec::new();
+    for pkg in &selection.packages {
+        if pkg.source_files.is_empty() {
+            continue;
+        }
+        let entry = EntryConfig::read(&pkg.root, &conditions);
+        let mut pkg_loaded = load_config(&pkg.root)?;
+        pkg_loaded.respect_gitignore = false;
+        let pkg_out = AnalysisKernel::run_with_explicit_files(
+            KernelInput {
+                loaded: &pkg_loaded,
+                cache: &Cache::new("", false),
+                config_digest: "config",
+                rule_digest: "rules",
+                plan,
+                parallel,
+            },
+            &pkg.source_files,
+            config.clone(),
+            true,
+        )?;
+        let loaded_pkg_paths: Vec<String> = pkg_out
+            .output
+            .db
+            .files()
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .collect();
+        if loaded_pkg_paths != pkg.source_files {
+            anyhow::bail!(
+                "package `{}` loaded {} file(s) ({loaded_pkg_paths:?}) instead of expected {} selected file(s) ({:?})",
+                pkg.name,
+                loaded_pkg_paths.len(),
+                pkg.source_files.len(),
+                pkg.source_files
+            );
+        }
+        let capture = pkg_out
+            .ts_capture
+            .ok_or_else(|| anyhow::anyhow!("package build missing TS value-flow capture"))?;
+        let graph = export_with_entry(&pkg_out.output.db, capture, &pkg.root, None, entry)?;
+        packages.push(SelectedPackageGraph {
+            name: pkg.name.clone(),
+            root: pkg.root.clone(),
+            graph,
+            diagnostics: pkg_out.output.diagnostics,
+        });
+    }
+    let packages_ms = pkg_started.elapsed().as_millis();
+
+    let link_started = std::time::Instant::now();
+    let refs = packages
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), pkg.root.as_path(), &pkg.graph))
+        .collect::<Vec<_>>();
+    let tree = Tree::from_selection(&selection, &refs);
+    let link_ms = link_started.elapsed().as_millis();
+
+    Ok(SelectedTreeBuild {
+        selection,
+        packages,
+        tree,
+        selection_ms,
+        packages_ms,
+        link_ms,
+    })
+}
+
+/// Builds and stitches every package graph reached from `seeds` under `config`.
+#[cfg(feature = "lang-typescript")]
+#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
+pub(crate) fn stitch_selected_tree(
+    root: &Path,
+    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
+    config: &crate::ts::module_graph::TsResolverConfig,
+    plan: &crate::analysis_plan::AnalysisPlan,
+    parallel: bool,
+) -> anyhow::Result<(SelectedTreeBuild, Stitched, StitchTimings)> {
+    let build = build_selected_package_graphs(root, seeds, config, plan, parallel)?;
+    let named = build
+        .packages
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), &pkg.graph))
+        .collect::<Vec<_>>();
+    let (stitched, timings) =
+        stitch_with_timings(&named, &build.tree).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok((build, stitched, timings))
+}
+
 mod stitch;
-pub(crate) use stitch::{OpenImport, StitchError, Stitched, Tree, stitch};
+pub(crate) use stitch::{
+    OpenImport, StitchError, StitchTimings, Stitched, Tree, stitch, stitch_with_budget_and_timings,
+    stitch_with_timings,
+};
 
 // The tests export a TS/JS fixture, which only the TypeScript frontend reads.
 #[cfg(all(test, feature = "lang-typescript"))]

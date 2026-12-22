@@ -20,6 +20,8 @@ mod lower;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 /// The field a call reads its callee `o[k]` through when the rows cannot
 /// fold `k`. Known array elements remain candidates even if their order
 /// can change. The call stays open.
@@ -63,7 +65,7 @@ pub(crate) use lower::{lower_ts_program_value_flows, lower_ts_source_value_flows
 pub(crate) type FlowSpan = (u32, u32);
 
 /// A variable of the lowered rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum FlowVar {
     /// A binding of the file, by oxc symbol index. Top-level bindings of a
     /// script are file-scoped, as in a CommonJS module.
@@ -98,7 +100,7 @@ pub(crate) enum FlowVar {
 }
 
 /// The implicit prototype a literal can inherit a property from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum PrototypeFamily {
     Any,
     Array,
@@ -107,7 +109,7 @@ pub(crate) enum PrototypeFamily {
 
 /// Possible built-in effects survive binding copies and destructuring.
 /// These labels describe possible writes. They cannot establish a callee.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Intrinsic {
     Global,
     Object,
@@ -248,7 +250,7 @@ impl Intrinsic {
 }
 
 /// An object allocated by a file's rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum FlowObject {
     Site(FlowSpan),
     Namespace,
@@ -257,7 +259,7 @@ pub(crate) enum FlowObject {
 }
 
 /// One flow row of a lowered file.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum FlowRow {
     /// `dst` holds every value of `src`.
     Copy { dst: FlowVar, src: FlowVar },
@@ -281,7 +283,7 @@ pub(crate) enum FlowRow {
 }
 
 /// One call site of a lowered file.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct FlowCall {
     /// The call site's span, as the frontend records it.
     pub(crate) site: FlowSpan,
@@ -315,7 +317,7 @@ impl FlowCall {
 }
 
 /// A function whose body was lowered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct LoweredFunction {
     pub(crate) span: FlowSpan,
     /// Positional parameters, each a [`FlowVar::Param`].
@@ -324,14 +326,14 @@ pub(crate) struct LoweredFunction {
 }
 
 /// A module a file requests, and how the request is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FlowRequest {
     pub(crate) specifier: Box<str>,
     pub(crate) syntax: ImportSyntax,
 }
 
 /// Scope of a write whose individual destinations are not known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Rewrite {
     Object,
     /// An implicit consumer may mutate the value or its reachable fields.
@@ -348,7 +350,7 @@ pub(super) enum Rewrite {
 
 /// Keep the entire positional prefix. A later invocation appends its
 /// written arguments after every captured value, including literals.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BoundValue {
     target: FlowVar,
     receiver: FlowVar,
@@ -356,8 +358,43 @@ struct BoundValue {
     spread_from: Option<usize>,
 }
 
+/// Deterministic pair-sequence serde for maps whose keys cannot be JSON object
+/// keys (such as enums or tuples), rejecting duplicate keys on deserialization.
+mod sorted_pair_map {
+    use std::collections::BTreeMap;
+
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize,
+        V: Serialize,
+        S: Serializer,
+    {
+        let pairs: Vec<(&K, &V)> = map.iter().collect();
+        pairs.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let pairs = Vec::<(K, V)>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for (key, value) in pairs {
+            if map.insert(key, value).is_some() {
+                return Err(D::Error::custom("duplicate key in serialized map"));
+            }
+        }
+        Ok(map)
+    }
+}
+
 /// The lowered value flow of one file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TsValueFlows {
     /// False when the file was not lowered; it then has no rows.
     pub(crate) lowered: bool,
@@ -375,8 +412,10 @@ pub(crate) struct TsValueFlows {
     /// The normal iterator's positional values for a fixed spread tail,
     /// keyed by its first temporary. The width counts lowered slots,
     /// including any padding used by a platform operation.
+    #[serde(with = "sorted_pair_map")]
     spread_positions: BTreeMap<FlowVar, (usize, Vec<FlowVar>)>,
     /// Bound functions keyed by the temporary allocated for each bind.
+    #[serde(with = "sorted_pair_map")]
     bound_values: BTreeMap<FlowVar, BoundValue>,
     /// Builtins whose possible writes follow value-flow links.
     pub(crate) intrinsic_roots: Vec<(FlowVar, Intrinsic)>,
@@ -392,6 +431,7 @@ pub(crate) struct TsValueFlows {
     pub(crate) temps: u32,
     /// The copies of functions made for one call each, by the span that names
     /// the copy, with the span of the function copied; see [`copies`].
+    #[serde(with = "sorted_pair_map")]
     pub(crate) copied_functions: BTreeMap<FlowSpan, FlowSpan>,
     /// The index of the first call made by a copy, once one is made: every
     /// call from it on is in a copy.
@@ -401,7 +441,7 @@ pub(crate) struct TsValueFlows {
 /// Where the lowering of one function wrote: the rows, calls and other lists
 /// of its body and the bodies of the functions in it, each a range of the
 /// file's list, and the bindings declared in it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FunctionExtent {
     pub(crate) span: FlowSpan,
     pub(crate) rows: Range<usize>,

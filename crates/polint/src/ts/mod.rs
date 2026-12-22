@@ -5,6 +5,8 @@
 #[cfg(feature = "lang-typescript")]
 mod adapter;
 #[cfg(feature = "lang-typescript")]
+pub(crate) use adapter::visit_ts_module_requests;
+#[cfg(feature = "lang-typescript")]
 mod assignment;
 #[cfg(not(feature = "lang-typescript"))]
 mod unavailable;

@@ -148,9 +148,10 @@ pub struct ImportFact {
 }
 
 /// How an import is written. A `require` loads its file in require mode.
-/// Import syntax loads it in import mode where the importing file runs as an
-/// ES module; elsewhere a compiler may turn it into a `require`, so it may
-/// load in either mode.
+/// A dynamic `import(...)` loads its file in import mode regardless of the
+/// importing file's module format. Static import syntax loads it in import
+/// mode where the importing file runs as an ES module; elsewhere a compiler
+/// may turn it into a `require`, so it may load in either mode.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -158,6 +159,7 @@ pub(crate) enum ImportSyntax {
     #[default]
     Import,
     Require,
+    DynamicImport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

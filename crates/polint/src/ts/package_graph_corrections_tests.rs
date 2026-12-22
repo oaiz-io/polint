@@ -10,16 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+use crate::analysis_neutral::package_graph::FunctionIdentity;
 use crate::analysis_neutral::package_graph::corrections::{
     Anchor, ApplyReport, CorrectedGraph, Correction, CorrectionEvidence, Loaded, Op, apply,
     observed_corrections, recording_id,
 };
-use crate::analysis_neutral::package_graph::{FunctionIdentity, PackageGraph};
 use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
-use crate::ts::points_to::package_graph::export;
+use crate::ts::points_to::package_graph::{TsBoundary, TsPackageGraph, export};
 
 const REFINED: &[&str] = &[
     "syntax",
@@ -44,12 +44,12 @@ const RUN: &str = "fixture-recording";
 const DRIVER: &str = "drivers/fixture.mjs";
 
 /// The package graph of the package rooted at `root`, analysed alone.
-fn package_graph_of(root: &Path) -> PackageGraph {
+fn package_graph_of(root: &Path) -> TsPackageGraph {
     let mut loaded = load_config(root).expect("config loads");
     loaded.config.workspace.exclude = vec!["**/.git/**".into(), "**/node_modules/**".into()];
     loaded.respect_gitignore = false;
     let plan = AnalysisPlan::from_capability_names_for_test(REFINED);
-    let output = AnalysisKernel::run(KernelInput {
+    let output = AnalysisKernel::run_for_package_graph(KernelInput {
         loaded: &loaded,
         cache: &Cache::new("", false),
         config_digest: "config",
@@ -58,7 +58,10 @@ fn package_graph_of(root: &Path) -> PackageGraph {
         parallel: false,
     })
     .expect("kernel should run");
-    export(&output.db, root, None).expect("export the package graph")
+    let capture = output
+        .ts_capture
+        .expect("package graph run captures TS value flows");
+    export(&output.output.db, capture, root, None).expect("export the package graph")
 }
 
 fn write_fixture(root: &Path, source: &str) {
@@ -120,7 +123,7 @@ fn fixture_calls(source: &str) -> String {
 
 /// The call site node a correction names in `graph`, found by its exact
 /// identity, and its target.
-fn anchored(graph: &PackageGraph, correction: &Correction) -> (u32, u32) {
+fn anchored(graph: &TsPackageGraph, correction: &Correction) -> (u32, u32) {
     let (Anchor::CallSite { function, site }, Op::AddEdge { target }) =
         (&correction.anchor, &correction.op)
     else {
@@ -147,8 +150,8 @@ fn anchored(graph: &PackageGraph, correction: &Correction) -> (u32, u32) {
 /// The corrections whose edge the graph does not hold, with the layer
 /// applied: either the engine's answer claims it or the layer adds it.
 fn missed<'a>(
-    graph: &PackageGraph,
-    corrected: &CorrectedGraph<'_>,
+    graph: &TsPackageGraph,
+    corrected: &CorrectedGraph<'_, TsBoundary>,
     corrections: &'a [Correction],
 ) -> Vec<&'a Correction> {
     let added = corrected
@@ -173,7 +176,11 @@ fn missed<'a>(
         .collect()
 }
 
-fn assert_observed_conservative(corrected: &CorrectedGraph<'_>, run: &str, driver: &str) {
+fn assert_observed_conservative(
+    corrected: &CorrectedGraph<'_, TsBoundary>,
+    run: &str,
+    driver: &str,
+) {
     let json = serde_json::to_value(corrected).expect("serialize the corrected graph");
     for edge in json["corrections"].as_array().expect("corrections") {
         assert_eq!(edge["tier"], "conservative", "{edge}");
@@ -194,7 +201,7 @@ fn assert_observed_conservative(corrected: &CorrectedGraph<'_>, run: &str, drive
 /// moved whose text another function of its file shares, which is found
 /// only at its own span.
 fn expected_stale(
-    graph: &PackageGraph,
+    graph: &TsPackageGraph,
     corrections: &[Correction],
     edited: &FunctionIdentity,
 ) -> Vec<usize> {
@@ -244,7 +251,7 @@ fn append_statement(root: &Path, function: &FunctionIdentity) {
     std::fs::write(&path, source).expect("write the edited file");
 }
 
-fn load_fixture(graph: &PackageGraph) -> Loaded {
+fn load_fixture(graph: &TsPackageGraph) -> Loaded {
     observed_corrections(graph, &fixture_calls(FIXTURE), RUN, DRIVER).expect("the recording loads")
 }
 

@@ -238,7 +238,7 @@ impl ConstraintKind {
     /// Applies `map` in place to every `SemanticNodeId` this payload references,
     /// used to rewrite endpoints through the node-densification remap. Matched
     /// WITHOUT `..` for the same drift-proofing as [`ConstraintKind::referenced_nodes`].
-    pub fn remap_nodes(&mut self, map: impl Fn(SemanticNodeId) -> SemanticNodeId) {
+    pub fn remap_nodes(&mut self, mut map: impl FnMut(SemanticNodeId) -> SemanticNodeId) {
         match self {
             Self::CopyEdge { dst, src } => {
                 *dst = map(*dst);
@@ -366,7 +366,7 @@ pub struct ConstraintFact {
 /// accessor, an async function and a generator can only be called; a class
 /// can only be constructed; the code the frontend makes of a class member
 /// is never invoked by a call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) struct Invocable {
     pub(crate) call: bool,
     pub(crate) construct: bool,

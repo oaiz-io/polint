@@ -30,6 +30,7 @@ struct CtxHandle<'a> {
     upstream_digests: &'a BTreeMap<&'static str, Digest>,
     capability_support: CapabilitySupportView,
     scc_closure: Option<SccClosureProviderOutput>,
+    ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
 }
 
 impl<'a> CtxHandle<'a> {
@@ -41,17 +42,25 @@ impl<'a> CtxHandle<'a> {
         let db = crate::analysis_api::FactDatabase::as_any_mut(ctx.facts)
             .downcast_mut::<AnalysisDb>()
             .expect("facade AnalysisDb host");
-        let (cache, loaded, input_snapshot, plan, capability_support, scc_closure) =
-            host::with_provider_host_session_mut(|session| {
-                (
-                    session.cache.clone(),
-                    session.loaded.clone(),
-                    session.input_snapshot.as_ref().map(Arc::clone),
-                    session.plan.clone(),
-                    session.capability_support.clone(),
-                    session.scc_closure.take(),
-                )
-            });
+        let (
+            cache,
+            loaded,
+            input_snapshot,
+            plan,
+            capability_support,
+            scc_closure,
+            ts_resolver_config,
+        ) = host::with_provider_host_session_mut(|session| {
+            (
+                session.cache.clone(),
+                session.loaded.clone(),
+                session.input_snapshot.as_ref().map(Arc::clone),
+                session.plan.clone(),
+                session.capability_support.clone(),
+                session.scc_closure.take(),
+                session.ts_resolver_config.clone(),
+            )
+        });
         Self {
             db,
             cache,
@@ -64,6 +73,7 @@ impl<'a> CtxHandle<'a> {
             upstream_digests,
             capability_support,
             scc_closure,
+            ts_resolver_config,
         }
     }
 
@@ -218,7 +228,7 @@ impl Provider for ModuleGraphProvider {
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
         let mut ctx = CtxHandle::from_ctx(ctx);
         let input_snapshot = ctx.ensure_input_snapshot();
-        let derivation = crate::module_graph::derive_requested_module_graph_with_cache_stats(
+        let derivation = crate::module_graph::derive_requested_module_graph_with_resolver_config(
             ctx.db,
             &ctx.loaded,
             &ctx.plan,
@@ -229,6 +239,7 @@ impl Provider for ModuleGraphProvider {
                 ctx.dependency_digest("polint.go.syntax"),
                 ctx.dependency_digest("polint.ts.syntax"),
             ],
+            &ctx.ts_resolver_config,
         );
         let updated = derivation.support_view(&ctx.capability_support);
         ctx.capability_support = updated;
@@ -890,8 +901,10 @@ impl Provider for SemanticGraphProvider {
         let input_snapshot = ctx.ensure_input_snapshot();
         let solver_budget = solver_budget_from_loaded(&ctx.loaded);
         let go_points_to = go_points_to_requested(&ctx.plan, ctx.db);
+        let capture_ts_package_flows =
+            host::with_provider_host_session_mut(|session| session.capture_ts_package_flows);
         let derivation =
-            crate::analysis::semantic_graph::provider::derive_semantic_graph_with_go_points_to(
+            crate::analysis::semantic_graph::provider::derive_semantic_graph_with_options(
                 ctx.db,
                 &ctx.loaded,
                 solver_budget.adaptation,
@@ -910,7 +923,13 @@ impl Provider for SemanticGraphProvider {
                 ctx.dependency_digest("polint.semantic_mir"),
                 ctx.dependency_digest("polint.go.semantic"),
                 go_points_to,
+                capture_ts_package_flows,
             );
+        if let Some(capture) = derivation.ts_package_capture {
+            host::with_provider_host_session_mut(|session| {
+                session.ts_package_capture = Some(capture);
+            });
+        }
         ProviderRunResult {
             counts: Default::default(),
             diagnostics: derivation.diagnostics,

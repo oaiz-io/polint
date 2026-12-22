@@ -9,8 +9,8 @@ pub(crate) use crate::ts::semantic_graph_build::build_semantic_graph_with_ts_dir
 #[cfg(all(test, feature = "eval"))]
 pub(crate) use crate::ts::semantic_graph_build::collect_ts_direct_bindings;
 pub(crate) use crate::ts::semantic_graph_build::{
-    build_semantic_graph_with_ts_direct_binding_collection,
-    build_semantic_graph_with_ts_direct_binding_collection_and_adaptation_models,
+    TsValueFlowProjectionCapture,
+    build_semantic_graph_with_ts_direct_binding_collection_and_capture,
     collect_ts_direct_binding_collection,
 };
 pub(crate) mod provider;
