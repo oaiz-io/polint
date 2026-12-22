@@ -255,6 +255,7 @@ runtime loader, configure the optional selection keys under `[languages.ts]`:
 
 ```toml
 [languages.ts]
+package_graphs = true
 entries = ["src/main.ts"]
 # package_entries = [".", "require:./cjs"]
 loader = "node"
@@ -263,6 +264,7 @@ loader = "node"
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
+| `package_graphs` | boolean | `false` | Opt-in stored package-graph reuse for TS/JS `CallGraph<'_>` checks. When enabled and a rule requests `CallGraph<'_>` (including optional demand), follows installed TS/JS dependencies, caches one verified graph per package install (including the app), and stitches the selected installs on each run. |
 | `entries` | array of repo-relative paths | unset | Seeds TS/JS module discovery from explicit source files. |
 | `package_entries` | array of package entry specs | unset | Seeds TS/JS discovery from the root `package.json` (`"."`, `"./subpath"`, `"import:..."`, or `"require:..."`; defaults to `import` mode and respects `exports` before `main`). |
 | `loader` | `"conservative"`, `"node"`, or `"without_node"` | `"conservative"` | Selects the TS/JS module resolver profile. Mutually exclusive with `conditions`. |
@@ -274,22 +276,71 @@ loader = "node"
   ordinary workspace discovery for **TS/JS files only**. Non-TS languages (such
   as Go) continue to use normal workspace discovery, `.gitignore`, and
   `[workspace]` include/exclude rules unchanged.
+- **Implicit roots when `package_graphs = true` without explicit seeds.** When
+  `package_graphs = true` is set without `entries` or `package_entries`, polint
+  seeds entry selection from the ordinary discovered workspace TS/JS files
+  (honoring `[workspace] include`, `[workspace] exclude`, `.gitignore`, and rule
+  file scope) and expands only into reachable installed dependencies rather than
+  walking all of `node_modules/`.
+- **Reachable dependency visibility.** Files reached inside `node_modules/`
+  participate in the same analysis database as application files so `CallGraph<'_>`,
+  `Functions<'_>`, and `SourceFiles<'_>` resolve real dependency targets. Other
+  rules running in the same check also see those loaded files; scope a rule's
+  `files = ["src/**"]` list (or filter by `ctx.file_path(...)`) when you only
+  want diagnostics reported on application callers.
 - **Unreachable TS/JS files are omitted.** TS/JS files not reached from the
   configured seeds (such as unimported test files or build scripts) are not
   loaded into TS/JS views.
 - **Dependencies and workspace protections.** Entry selection follows imports
   into reachable dependencies under `node_modules/`, while keeping strict root
   and symlink containment, the 16 MiB per-file read limit, and every
-  non-`node_modules` `[workspace] exclude` pattern active (so patterns such as
+  non-`node_modules` `[workspace] exclude` pattern active during the walk itself
+  (so excluded files are never opened or descended into, and patterns such as
   `**/.git/**`, `**/vendor/**`, `**/target/**`, or custom excludes like
   `**/generated/**` are never bypassed). A selected TS/JS file filtered by a
   non-`node_modules` `[workspace] exclude` pattern is skipped and reported via a
   `polint/scope` diagnostic.
+- **Loose files directly under `node_modules/`.** When `package_graphs = true`,
+  a loose file placed directly under `node_modules/` (outside any package
+  directory) belongs to no package and has no package graph; it is omitted
+  before traversal, its import stays open, and a `polint/scope` diagnostic
+  explains why.
 - **Selection problems are reported.** Unresolved imports, non-literal dynamic
   `import(expr)` calls, Node built-ins, unsupported file kinds, refused config or
   path reads, partial parses, and oversized files encountered while walking
   entries are surfaced as `polint/scope` informational diagnostics alongside any
   open edges in the call graph rather than silently hidden.
+
+#### Stored package-graph cache, trust boundary, and limits
+
+- **No work when off or unused.** When `package_graphs` is omitted or `false`,
+  entry selection continues to run whole-program analysis over the selected
+  files. Even when `package_graphs = true`, checks that do not request
+  `CallGraph<'_>` perform no package-graph lookup, compression, or stitch and do
+  not create the store directory.
+- **Closed package trust boundary.** Per-package graph builds never read
+  `.polint.toml`, `.polint/models`, `.polint/extensions`, or start language
+  sidecars inside dependency packages. Consumer-level config and repo-local
+  models are applied only once on the outer check.
+- **Store location, override, and removal.** Stored graphs are written as
+  content-addressed `<sha256>.plpg` files (zstd-compressed binary graphs with
+  header, key, checksum, and structural verification on every read). By default
+  they live in the private per-user platform cache directory
+  (`<platform-cache-dir>/polint/package-graphs/v1`, e.g.
+  `~/.cache/polint/package-graphs/v1` on Linux) so dependency graphs are reused
+  across repositories on the same machine. Setting `POLINT_CACHE_DIR` redirects
+  storage to `$POLINT_CACHE_DIR/package-graphs/v1`. Repository-local cache
+  cleanup does not delete the shared per-user directory; remove that directory
+  directly to clear stored package graphs. Disabling caching (`--no-cache` or
+  `[cache] enabled = false`) still produces the same opted-in call-graph answers
+  with zero store I/O.
+- **Trust model and fallback.** Every object is verified against its expected
+  key, checksum, embedded identity, source hashes, and structural invariants
+  before use; corrupt, stale, or mismatched objects are rebuilt and atomically
+  repaired. Local writer permissions are trusted for the private cache
+  directory. If a package cannot be pinned or exceeds its budget, polint falls
+  back to whole-program analysis over the same loaded files without dropping
+  diagnostics or models.
 
 #### Loader profile limits and cache semantics
 
@@ -305,8 +356,9 @@ loader = "node"
   CommonJS transpilation.
 - All `[languages.ts]` settings participate in deterministic cache digests
   (`config_hash` and `InputSnapshot`), and non-conservative loader profiles
-  bypass the shared module-graph layer cache so changing `entries`,
-  `package_entries`, `loader`, or `conditions` never serves stale results.
+  bypass the shared module-graph layer cache so changing `package_graphs`,
+  `entries`, `package_entries`, `loader`, or `conditions` never serves stale
+  results.
 
 ## Inspect and test local rules
 

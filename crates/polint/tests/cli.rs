@@ -11140,6 +11140,289 @@ pub(crate) fn list_functions(ctx: &mut RuleCtx<'_>, functions: Functions<'_>) ->
     }
 
     #[test]
+    fn stored_package_graphs_external_consumer_cold_warm_repair_and_default_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let store_dir = cache_dir.path().join("package-graphs").join("v1");
+
+        write_file(
+            &root.join("package.json"),
+            r#"{"name":"ext-app","version":"1.0.0","type":"module"}"#,
+        );
+        write_file(
+            &root.join("src/main.mjs"),
+            r#"import { runExact, api } from "deplib";
+
+function appPatch() {
+  return 2;
+}
+
+export function entryExact() {
+  return runExact();
+}
+
+export function entryConservative() {
+  api.hook = appPatch;
+  return api.run();
+}
+"#,
+        );
+        write_file(
+            &root.join("node_modules/deplib/package.json"),
+            r#"{"name":"deplib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+        );
+        write_file(
+            &root.join("node_modules/deplib/index.mjs"),
+            r#"function secretSink() {
+  return 1;
+}
+export function runExact() {
+  return secretSink();
+}
+export const api = {
+  hook: secretSink,
+  run() {
+    return api.hook();
+  },
+};
+"#,
+        );
+
+        write_phase41_rule_pack(
+            root,
+            r#"use std::process::ExitCode;
+use polint::runner;
+mod rule;
+fn main() -> ExitCode {
+    runner::run_cli(vec![
+        rule::app_reaches_dep_sink(),
+        rule::app_reaches_dep_sink_exact(),
+    ])
+}
+"#,
+            r#"use polint::sdk::prelude::*;
+
+fn precision_label(p: CallEdgePrecision) -> &'static str {
+    match p {
+        CallEdgePrecision::Exact => "exact",
+        CallEdgePrecision::SetupAware => "setup_aware",
+        CallEdgePrecision::Conservative => "conservative",
+        _ => "heuristic",
+    }
+}
+
+fn check_reaches(
+    ctx: &mut RuleCtx<'_>,
+    functions: &Functions<'_>,
+    graph: CallGraph<'_>,
+    walk: CallGraphWalk,
+) {
+    let Some(sink) = functions.iter().find(|f| f.name == "secretSink") else {
+        return;
+    };
+    let sink_path = ctx.file_path(sink.file).to_string();
+    let callers: Vec<_> = functions
+        .iter()
+        .filter(|f| {
+            ctx.file_path(f.file).starts_with("src/") && f.name.starts_with("entry")
+        })
+        .collect();
+    for caller in callers {
+        let reach = graph.reachable(caller.id, walk);
+        let Some(path) = reach.path_to(sink.id) else {
+            continue;
+        };
+        let weakest = path
+            .iter()
+            .map(|e| e.precision)
+            .max()
+            .map_or("none", precision_label);
+        ctx.report(
+            Diagnostic::warning(
+                ctx.rule_id(),
+                ctx.file_path(caller.file),
+                caller.span.diagnostic_range(),
+                format!("{} reaches {}", caller.name, sink.name),
+            )
+            .with_evidence("target_path", sink_path.clone())
+            .with_evidence("precision", weakest),
+        );
+    }
+}
+
+#[polint::rule(
+    id = "local/app-reaches-dep-sink",
+    description = "Reports app entrypoints reaching dependency sink.",
+    severity = "warn"
+)]
+pub(crate) fn app_reaches_dep_sink(
+    ctx: &mut RuleCtx<'_>,
+    functions: Functions<'_>,
+    graph: CallGraph<'_>,
+) -> RuleResult {
+    check_reaches(ctx, &functions, graph, CallGraphWalk::new(6));
+    Ok(())
+}
+
+#[polint::rule(
+    id = "local/app-reaches-dep-sink-exact",
+    description = "Reports app entrypoints reaching dependency sink via exact-tier edges only.",
+    severity = "warn"
+)]
+pub(crate) fn app_reaches_dep_sink_exact(
+    ctx: &mut RuleCtx<'_>,
+    functions: Functions<'_>,
+    graph: CallGraph<'_>,
+) -> RuleResult {
+    let walk = CallGraphWalk::new(6).with_min_precision(CallEdgePrecision::SetupAware);
+    check_reaches(ctx, &functions, graph, walk);
+    Ok(())
+}
+"#,
+        );
+
+        let write_cfg = |package_graphs_line: &str| {
+            write_file(
+                &root.join(".polint.toml"),
+                &format!(
+                    "[workspace]\ninclude = [\"src/**\"]\nexclude = []\n\n[rules]\npaths = [\".polint/rules\"]\n\n[languages.ts]\n{package_graphs_line}entries = [\"src/main.mjs\"]\nloader = \"node\"\n"
+                ),
+            );
+        };
+
+        let extract_findings = |json: &serde_json::Value, rule: &str| -> Vec<String> {
+            let mut rows: Vec<String> = diagnostics_for_rule(json, rule)
+                .iter()
+                .map(|d| {
+                    let ev = |label: &str| {
+                        d["evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|e| e["label"] == label)
+                            .and_then(|e| e["value"].as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    format!(
+                        "{}:{} [{}|{}]",
+                        d["file"].as_str().unwrap_or_default(),
+                        d["message"].as_str().unwrap_or_default(),
+                        ev("target_path"),
+                        ev("precision"),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+
+        let run_check = |extra_args: &[&str]| {
+            stdout_json(
+                polint_cmd()
+                    .current_dir(root)
+                    .env("POLINT_CACHE_DIR", cache_dir.path())
+                    .args(["check", "--format", "json", "--fail-on", "none"])
+                    .args(extra_args)
+                    .assert()
+                    .success(),
+            )
+        };
+
+        // 1. Default omitted and explicit false match and never create package-graphs store dir.
+        write_cfg("");
+        let unset_json = run_check(&[]);
+        write_cfg("package_graphs = false\n");
+        let false_json = run_check(&[]);
+        assert!(
+            !store_dir.exists(),
+            "off by default must never create package-graphs dir"
+        );
+        assert_eq!(
+            extract_findings(&unset_json, "local/app-reaches-dep-sink"),
+            extract_findings(&false_json, "local/app-reaches-dep-sink")
+        );
+        assert_eq!(
+            extract_findings(&unset_json, "local/app-reaches-dep-sink-exact"),
+            extract_findings(&false_json, "local/app-reaches-dep-sink-exact")
+        );
+
+        let expected_all = vec![
+            "src/main.mjs:entryConservative reaches secretSink [node_modules/deplib/index.mjs|conservative]"
+                .to_string(),
+            "src/main.mjs:entryExact reaches secretSink [node_modules/deplib/index.mjs|setup_aware]"
+                .to_string(),
+        ];
+        let expected_exact = vec![
+            "src/main.mjs:entryExact reaches secretSink [node_modules/deplib/index.mjs|setup_aware]"
+                .to_string(),
+        ];
+        assert_eq!(
+            extract_findings(&false_json, "local/app-reaches-dep-sink"),
+            expected_all
+        );
+        assert_eq!(
+            extract_findings(&false_json, "local/app-reaches-dep-sink-exact"),
+            expected_exact
+        );
+
+        // 2. Opt-in cold run populates store dir and matches whole diagnostics.
+        write_cfg("package_graphs = true\n");
+        let cold_json = run_check(&[]);
+        assert_eq!(
+            extract_findings(&cold_json, "local/app-reaches-dep-sink"),
+            expected_all
+        );
+        assert_eq!(
+            extract_findings(&cold_json, "local/app-reaches-dep-sink-exact"),
+            expected_exact
+        );
+        let stored_files: Vec<_> = std::fs::read_dir(&store_dir)
+            .expect("store dir created")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "plpg"))
+            .collect();
+        assert_eq!(
+            stored_files.len(),
+            2,
+            "expected app + deplib stored graphs: {stored_files:?}"
+        );
+
+        // 3. Opt-in warm run matches identically.
+        let warm_json = run_check(&[]);
+        assert_eq!(
+            extract_findings(&warm_json, "local/app-reaches-dep-sink"),
+            expected_all
+        );
+        assert_eq!(
+            extract_findings(&warm_json, "local/app-reaches-dep-sink-exact"),
+            expected_exact
+        );
+
+        // 4. Corrupt one stored .plpg file -> CLI repairs it cleanly and still matches.
+        let mut bytes = std::fs::read(&stored_files[0]).expect("read stored graph");
+        let len = bytes.len();
+        bytes[len - 1] ^= 0xaa;
+        std::fs::write(&stored_files[0], &bytes).expect("corrupt stored graph");
+        let repaired_json = run_check(&[]);
+        assert_eq!(
+            extract_findings(&repaired_json, "local/app-reaches-dep-sink"),
+            expected_all
+        );
+        assert_eq!(
+            extract_findings(&repaired_json, "local/app-reaches-dep-sink-exact"),
+            expected_exact
+        );
+        let repaired_bytes = std::fs::read(&stored_files[0]).expect("read repaired graph");
+        assert_ne!(
+            repaired_bytes, bytes,
+            "corrupted graph file must be atomically repaired"
+        );
+    }
+
+    #[test]
     fn routes_view_answers_an_outside_rule_with_repository_models() {
         let temp = tempfile::tempdir().unwrap();
         write_routes_rule_repo(temp.path());

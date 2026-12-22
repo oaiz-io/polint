@@ -44,6 +44,7 @@ lang-typescript = [
     "dep:oxc_resolver",
     "dep:oxc_semantic",
     "dep:oxc_span",
+    "dep:zstd",
 ]
 # Exposes `polint::_bench::*` for the internal `polint-bench` crate only.
 bench = ["engine", "all-languages"]
@@ -79,6 +80,7 @@ toml = { workspace = true, features = ["display"] }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mimalloc = { version = "0.1.52", features = ["v2", "no_thp"], optional = true }

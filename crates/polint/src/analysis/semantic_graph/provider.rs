@@ -7,9 +7,11 @@ use crate::analysis::adaptation::cache_key::adaptation_model_digest;
 use crate::analysis::adaptation::loader::load_model_file;
 use crate::analysis::adaptation::store::AdaptationModelStore;
 use crate::analysis::adaptation::validate::ValidationUniverse;
+#[cfg(feature = "lang-typescript")]
+use crate::analysis::semantic_graph::build_semantic_graph_with_prepared_ts_projection;
 use crate::analysis::semantic_graph::store::{SEMANTIC_GRAPH_PROVIDER_ID, SemanticGraphOutput};
 use crate::analysis::semantic_graph::{
-    TsValueFlowProjectionCapture,
+    PreparedTsPackageGraphProjection, TsValueFlowProjectionCapture,
     build_semantic_graph_with_ts_direct_binding_collection_and_capture,
     collect_ts_direct_binding_collection,
 };
@@ -164,7 +166,20 @@ pub(crate) fn derive_semantic_graph_with_go_points_to(
         go_semantic_output_digest,
         go_points_to,
         false,
+        true,
+        None,
     )
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+thread_local! {
+    static PREPARED_TS_BRIDGE_FALLBACKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+pub(crate) fn take_prepared_ts_bridge_fallbacks_for_test() -> usize {
+    PREPARED_TS_BRIDGE_FALLBACKS.with(|count| count.replace(0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +203,8 @@ pub(crate) fn derive_semantic_graph_with_options(
     go_semantic_output_digest: Digest,
     go_points_to: bool,
     capture_ts_package_flows: bool,
+    discover_adaptation_models: bool,
+    prepared_ts: Option<&PreparedTsPackageGraphProjection>,
 ) -> SemanticGraphProviderRunOutput {
     let project_go: fn(
         &AnalysisDb,
@@ -212,6 +229,153 @@ pub(crate) fn derive_semantic_graph_with_options(
 
     let mut cache_stats = CacheStats::default();
     cache_stats.record_recompute();
+
+    #[cfg(feature = "lang-typescript")]
+    if let Some(prepared) = prepared_ts
+        && !capture_ts_package_flows
+    {
+        match build_semantic_graph_with_prepared_ts_projection(
+            db,
+            prepared,
+            &AdaptationModelStore::default(),
+            project_go,
+            excluded_language,
+        ) {
+            Ok(base_raw) => {
+                let base_output = base_raw.normalized(interner);
+                checkpoint("prepared_ts_build_normalize");
+                let adaptation_models = if discover_adaptation_models {
+                    collect_adaptation_model_input(
+                        interner,
+                        loaded,
+                        &base_output,
+                        adaptation_budget,
+                    )
+                } else {
+                    absent_adaptation_model_input(interner, adaptation_budget)
+                };
+                let has_unrepresented_model = adaptation_models.store.rejected().iter().any(|rej| {
+                    matches!(
+                        rej.reason,
+                        crate::analysis_neutral::adaptation::facts::RejectionReason::NonResolvingSource
+                            | crate::analysis_neutral::adaptation::facts::RejectionReason::NonResolvingTarget
+                    )
+                });
+                if has_unrepresented_model {
+                    #[cfg(test)]
+                    PREPARED_TS_BRIDGE_FALLBACKS.with(|c| c.set(c.get() + 1));
+                    tracing::debug!(
+                        target: "polint::kernel",
+                        "root adaptation model could not resolve against bridged package graph; falling back to whole-program TS semantic graph"
+                    );
+                } else {
+                    let final_result = if adaptation_models.store.accepted().is_empty() {
+                        Ok(base_output)
+                    } else {
+                        build_semantic_graph_with_prepared_ts_projection(
+                            db,
+                            prepared,
+                            &adaptation_models.store,
+                            project_go,
+                            excluded_language,
+                        )
+                        .map(|raw| raw.normalized(interner))
+                    };
+                    match final_result {
+                        Ok(output) => {
+                            checkpoint("adaptation_models");
+                            if let Err(error) = db.replace_ts_object_model_facts(Default::default())
+                            {
+                                return object_model_rejected(error, cache_stats);
+                            }
+                            let ts_source_digest = if db.skip_in_memory_digests() {
+                                Digest::skipped_in_memory_output("polint.ts.package_graphs")
+                            } else {
+                                prepared_ts_projection_digest(prepared)
+                            };
+                            let output_digest = if db.skip_in_memory_digests() {
+                                Digest::skipped_in_memory_output(manifest.id)
+                            } else {
+                                semantic_graph_output_digest(
+                                    db,
+                                    manifest,
+                                    input_snapshot,
+                                    &calls_output_digest,
+                                    &identity_output_digest,
+                                    &abstract_domains_output_digest,
+                                    &entrypoints_output_digest,
+                                    &reachability_output_digest,
+                                    &type_value_alias_output_digest,
+                                    &symbol_output_digest,
+                                    &module_topology_output_digest,
+                                    &go_syntax_output_digest,
+                                    &ts_syntax_output_digest,
+                                    &semantic_mir_output_digest,
+                                    &ts_source_digest,
+                                    &adaptation_models.digest,
+                                    &go_semantic_output_digest,
+                                    &output,
+                                )
+                            };
+                            checkpoint("digest");
+                            let stored = db.replace_normalized_semantic_graph_facts(output);
+                            checkpoint("store_metadata");
+                            return match stored {
+                                Ok(()) => {
+                                    db.replace_adaptation_model_facts(
+                                        adaptation_models.store.accepted().to_vec(),
+                                        adaptation_models.store.rejected().to_vec(),
+                                    );
+                                    SemanticGraphProviderRunOutput {
+                                        diagnostics: adaptation_models.diagnostics,
+                                        cache_stats,
+                                        output_digest: Some(output_digest),
+                                        execution: Default::default(),
+                                        ts_package_capture: None,
+                                    }
+                                }
+                                Err(error) => SemanticGraphProviderRunOutput {
+                                    diagnostics: {
+                                        let mut diagnostics = adaptation_models.diagnostics;
+                                        diagnostics
+                                            .push(provider_error_diagnostic(error.to_string()));
+                                        diagnostics
+                                    },
+                                    cache_stats,
+                                    output_digest: None,
+                                    execution: ProviderExecution::Failed {
+                                        stage: ProviderFailureStage::Validation,
+                                        reason: ProviderFailureReason::ValidationRejected,
+                                    },
+                                    ts_package_capture: None,
+                                },
+                            };
+                        }
+                        Err(reason) => {
+                            #[cfg(test)]
+                            PREPARED_TS_BRIDGE_FALLBACKS.with(|c| c.set(c.get() + 1));
+                            tracing::warn!(
+                                target: "polint::kernel",
+                                reason = %reason,
+                                "prepared TS package-graph model projection failed; falling back to whole-program semantic graph"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                #[cfg(test)]
+                PREPARED_TS_BRIDGE_FALLBACKS.with(|c| c.set(c.get() + 1));
+                tracing::warn!(
+                    target: "polint::kernel",
+                    reason = %reason,
+                    "prepared TS package-graph projection failed; falling back to whole-program semantic graph"
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "lang-typescript"))]
+    let _ = prepared_ts;
 
     // Step: collect the private TS analysis side inputs once. This keeps
     // direct bindings, object-model rows, and token-source flow projection on
@@ -246,8 +410,11 @@ pub(crate) fn derive_semantic_graph_with_options(
     )
     .normalized(interner);
     checkpoint("build_normalize");
-    let adaptation_models =
-        collect_adaptation_model_input(interner, loaded, &base_output, adaptation_budget);
+    let adaptation_models = if discover_adaptation_models {
+        collect_adaptation_model_input(interner, loaded, &base_output, adaptation_budget)
+    } else {
+        absent_adaptation_model_input(interner, adaptation_budget)
+    };
     let (output, mut selected_capture) = if adaptation_models.store.accepted().is_empty() {
         (base_output, base_capture)
     } else {
@@ -349,6 +516,23 @@ pub(crate) fn derive_semantic_graph_with_options(
     }
 }
 
+#[cfg(feature = "lang-typescript")]
+fn prepared_ts_projection_digest(prepared: &PreparedTsPackageGraphProjection) -> Digest {
+    let mut parts = Vec::with_capacity(prepared.graph_keys.len() + 2);
+    parts.push("source=stored_package_graphs".to_string());
+    parts.push(format!("link_digest={}", prepared.link_digest));
+    for (pkg, key) in &prepared.graph_keys {
+        parts.push(format!("graph={pkg}:{}", key.to_hex()));
+    }
+    parts.sort();
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Digest::from_parts(
+        DigestKind::ProviderOutput,
+        "polint.ts.package_graphs",
+        &refs,
+    )
+}
+
 /// The run output for object-model rows the database does not accept.
 fn object_model_rejected(
     error: impl std::fmt::Display,
@@ -385,12 +569,48 @@ enum AdaptationModelDiscoveryEntry {
     File,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADAPTATION_MODEL_DISCOVERY_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+pub(crate) fn take_adaptation_model_discovery_roots_for_test() -> Vec<PathBuf> {
+    ADAPTATION_MODEL_DISCOVERY_ROOTS.with(|roots| std::mem::take(&mut *roots.borrow_mut()))
+}
+
+fn absent_adaptation_model_input(
+    interner: &crate::core::StableKeyInterner,
+    budget: AdaptationModelBudget,
+) -> AdaptationModelProviderInput {
+    let mut digest_parts = budget.digest_parts();
+    digest_parts.push("model_file_count=0".to_string());
+    let store = AdaptationModelStore::default();
+    let model_digest = adaptation_model_digest(&store, budget, interner);
+    digest_parts.push(format!("validated_models={model_digest}"));
+    digest_parts.sort();
+    let refs = digest_parts.iter().map(String::as_str).collect::<Vec<_>>();
+    let digest = Digest::from_parts(
+        DigestKind::ProviderParameters,
+        "adaptation_model_input",
+        &refs,
+    );
+    AdaptationModelProviderInput {
+        store,
+        diagnostics: Vec::new(),
+        digest,
+    }
+}
+
 fn collect_adaptation_model_input(
     interner: &crate::core::StableKeyInterner,
     loaded: &LoadedConfig,
     base_output: &SemanticGraphOutput,
     budget: AdaptationModelBudget,
 ) -> AdaptationModelProviderInput {
+    #[cfg(test)]
+    ADAPTATION_MODEL_DISCOVERY_ROOTS.with(|roots| roots.borrow_mut().push(loaded.root.clone()));
     let mut diagnostics = Vec::new();
     let mut digest_parts = budget.digest_parts();
     let discovery = discover_adaptation_model_paths(

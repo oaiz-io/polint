@@ -262,6 +262,35 @@ import by its local binding (`start`) or its external label
 enabled rule requests `CallGraph`. Request both views to ensure that the
 labels are available when the rule runs alone.
 
+### Stored package graphs for installed dependencies
+
+When you want `CallGraph<'_>` to follow installed TS/JS dependencies under
+`node_modules/` and reuse each package's extracted graph across checks, opt in
+under `[languages.ts]` in `.polint.toml`:
+
+```toml
+[languages.ts]
+package_graphs = true
+entries = ["src/main.ts"]
+loader = "node"
+```
+
+- Every edge served through `CallGraph<'_>` still comes from the same stitched
+  solve and carries the same `Exact`, `Conservative`, or `Heuristic` tier as
+  whole-program analysis over the same selected files. Cross-package writes
+  invalidate single-package `ExactOpen` assumptions at stitch time.
+- Reachable dependency files enter the same analysis database, so `Functions<'_>`
+  and `SourceFiles<'_>` resolve real dependency targets. Narrow a rule's `files`
+  list (for example `files = ["src/**"]`) when you only want to report at
+  application callers.
+- Loose files directly under `node_modules/` (not inside a package directory)
+  and workspace-excluded files are skipped before traversal and reported via
+  `polint/scope`.
+- Stored graphs live in the private per-user platform cache directory (or
+  `$POLINT_CACHE_DIR/package-graphs/v1`) and are verified on every read; see
+  [the consumer setup guide](../CONSUMER-SETUP.md) for cache trust, override,
+  and removal details.
+
 Labels alone do not uniquely identify the origin. Both global `fetch` and
 an import of `fetch` from a package named `platform` can produce
 `platform#fetch`. When both reach the same call, the graph can keep a

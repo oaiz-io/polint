@@ -229,6 +229,18 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
+    /// Constructs an isolated package-unit configuration rooted at `root`
+    /// without reading any `.polint.toml` from inside that directory.
+    #[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
+    pub(crate) fn for_isolated_package_unit(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            config: PolintConfig::default(),
+            missing: true,
+            respect_gitignore: false,
+        }
+    }
+
     pub(crate) fn profile_rules(&self, profile: Option<&str>) -> Result<Option<Vec<String>>> {
         let Some(profile) = profile else {
             return Ok(None);

@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use foldhash::HashMap;
 use rayon::prelude::*;
 
 use crate::analysis_api::{FactFamily, FunctionFact, PackageFact, write_stable_key_text};
-use crate::internal_core::{FunctionId, StableKeyId, StableKeyInterner};
+use crate::internal_core::{FileId, FunctionId, StableKeyId, StableKeyInterner};
 
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::adaptation::store::AdaptationModelStore;
@@ -215,6 +217,31 @@ impl SemanticGraphBuilder {
         }
     }
 
+    /// Pushes pre-keyed constraints preserving each entry's status, precision,
+    /// and stable key text.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn push_raw_constraints(
+        &mut self,
+        interner: &StableKeyInterner,
+        constraints: Vec<(ConstraintKind, PointsToStatus, PointsToPrecision, String)>,
+    ) {
+        let keys: Vec<&str> = constraints
+            .iter()
+            .map(|(_, _, _, key)| key.as_str())
+            .collect();
+        let interned = interner.intern_batch(&keys);
+        self.constraints.reserve(constraints.len());
+        for ((kind, status, precision, _), stable_key) in constraints.into_iter().zip(interned) {
+            self.constraints.push(ConstraintFact {
+                id: Default::default(),
+                kind,
+                status,
+                precision,
+                stable_key,
+            });
+        }
+    }
+
     /// Node IDs are indices into the builder's insertion-ordered table.
     pub(crate) fn node_key_for(&self, id: SemanticNodeId) -> StableKeyId {
         self.nodes[id.0 as usize].stable_key
@@ -257,6 +284,19 @@ impl SemanticGraphBuilder {
             .iter()
             .filter_map(|node| match node.kind {
                 NodeKind::Place(place) => Some(place.0 + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// An object token id past every abstract-object node projected so far.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn next_object_token_id(&self) -> u64 {
+        self.nodes
+            .iter()
+            .filter_map(|node| match node.kind {
+                NodeKind::AbstractObject(object) => Some(object.0 + 1),
                 _ => None,
             })
             .max()
@@ -322,6 +362,17 @@ impl SemanticGraphBuilder {
     // -- call edges + call constraints --------------------------------------
 
     pub fn project_call_edges_and_constraints(&mut self, db: &impl AnalysisHost) {
+        self.project_call_edges_and_constraints_excluding(db, &BTreeSet::new());
+    }
+
+    /// Projects `EdgeKind::Call` for every projected call site and emits base
+    /// `CallConstraint` rows except for TS/JS call sites in `excluded_ts_files`
+    /// (whose call constraints are supplied by a prepared package-graph projection).
+    pub(crate) fn project_call_edges_and_constraints_excluding(
+        &mut self,
+        db: &impl AnalysisHost,
+        excluded_ts_files: &BTreeSet<FileId>,
+    ) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
         let place_key_by_id: HashMap<_, _> = db
@@ -342,6 +393,9 @@ impl SemanticGraphBuilder {
             // resolves to a projected function node (honest: no fabricated endpoints).
             if let Some(caller_node) = self.function_node(site.caller) {
                 self.push_edge(interner, EdgeKind::Call, caller_node, callsite_node);
+            }
+            if site.language.is_ts_family() && excluded_ts_files.contains(&site.file) {
+                continue;
             }
             // CallConstraint anchored at the callsite node — one per call site.
             let constraint = if site.language.is_ts_family() {
@@ -457,6 +511,16 @@ impl SemanticGraphBuilder {
     // that wires the object-token bridge (D-07 honesty), rather than inflating recall.
 
     pub fn project_value_constraints(&mut self, db: &impl AnalysisHost) {
+        self.project_value_constraints_excluding(db, &BTreeSet::new());
+    }
+
+    /// Projects base `CopyEdge` value constraints except for TS/JS value facts
+    /// belonging to `excluded_ts_files` (covered by a prepared package-graph projection).
+    pub(crate) fn project_value_constraints_excluding(
+        &mut self,
+        db: &impl AnalysisHost,
+        excluded_ts_files: &BTreeSet<FileId>,
+    ) {
         let interner_handle = db.stable_key_interner();
         let interner = &interner_handle;
         // `PlaceId` -> the place's own content-stable key. Keying a Place node by the
@@ -472,6 +536,16 @@ impl SemanticGraphBuilder {
             .collect();
 
         for value in db.value_facts() {
+            if !self.projects(value.language) {
+                continue;
+            }
+            if value.language.is_ts_family()
+                && value
+                    .file
+                    .is_some_and(|file| excluded_ts_files.contains(&file))
+            {
+                continue;
+            }
             // Only project where the value's subject is a concrete place — that is the
             // `dst` of the copy relationship.
             let ValueSubject::Place(dst_place) = value.subject else {

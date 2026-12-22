@@ -457,6 +457,205 @@ pub(crate) struct FunctionExtent {
     pub(crate) locals: Vec<u32>,
 }
 
+impl TsValueFlows {
+    /// Validates internal index, range, and variable references on deserialized
+    /// value flows before projection consumes them.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let req_len = self.requests.len();
+        let check_span = |span: FlowSpan, label: &str| -> Result<(), String> {
+            if span.0 > span.1 {
+                return Err(format!("{label} span {}..{} is inverted", span.0, span.1));
+            }
+            Ok(())
+        };
+        let check_var = |var: FlowVar, label: &str| -> Result<(), String> {
+            match var {
+                FlowVar::RequestNamespace(idx) | FlowVar::RequestModule(idx) => {
+                    if (idx as usize) >= req_len {
+                        return Err(format!(
+                            "{label} request index {idx} out of bounds ({req_len})"
+                        ));
+                    }
+                }
+                FlowVar::Temp(temp) => {
+                    if temp >= self.temps {
+                        return Err(format!(
+                            "{label} temp index {temp} out of bounds ({})",
+                            self.temps
+                        ));
+                    }
+                }
+                FlowVar::Function(span)
+                | FlowVar::Param(span, _)
+                | FlowVar::This(span)
+                | FlowVar::Return(span)
+                | FlowVar::Rest(span) => check_span(span, label)?,
+                FlowVar::Local(_)
+                | FlowVar::Namespace
+                | FlowVar::Module
+                | FlowVar::Exports
+                | FlowVar::Open
+                | FlowVar::Outside
+                | FlowVar::Sink
+                | FlowVar::Prim => {}
+            }
+            Ok(())
+        };
+
+        if !self.lowered
+            && (!self.rows.is_empty()
+                || !self.calls.is_empty()
+                || !self.functions.is_empty()
+                || !self.factories.is_empty())
+        {
+            return Err("unlowered TsValueFlows carries lowered rows or calls".to_string());
+        }
+        for &(var, _) in &self.globals {
+            check_var(var, "global")?;
+        }
+        for row in &self.rows {
+            match row {
+                FlowRow::Copy { dst, src } => {
+                    check_var(*dst, "row copy dst")?;
+                    check_var(*src, "row copy src")?;
+                }
+                FlowRow::Alloc { dst, object } => {
+                    check_var(*dst, "row alloc dst")?;
+                    if let FlowObject::Site(span) = *object {
+                        check_span(span, "row alloc site")?;
+                    }
+                }
+                FlowRow::Load { dst, base, .. } => {
+                    check_var(*dst, "row load dst")?;
+                    check_var(*base, "row load base")?;
+                }
+                FlowRow::Store { base, src, .. } => {
+                    check_var(*base, "row store base")?;
+                    check_var(*src, "row store src")?;
+                }
+            }
+        }
+        for call in &self.calls {
+            check_span(call.site, "call site")?;
+            check_var(call.callee, "call callee")?;
+            if let Some(receiver) = call.receiver {
+                check_var(receiver, "call receiver")?;
+            }
+            for &arg in &call.arguments {
+                check_var(arg, "call arg")?;
+            }
+            if let Some(spread) = call.spread_from
+                && spread > call.arguments.len()
+            {
+                return Err(format!(
+                    "call spread_from {spread} exceeds arguments len {}",
+                    call.arguments.len()
+                ));
+            }
+            check_var(call.result, "call result")?;
+            if let Some(constructs) = call.constructs {
+                check_span(constructs, "call constructs")?;
+            }
+        }
+        for func in &self.functions {
+            check_span(func.span, "lowered function")?;
+        }
+        for &rest in &self.rests {
+            check_span(rest, "rest function")?;
+        }
+        for &(var, _) in &self.rewritten {
+            check_var(var, "rewritten")?;
+        }
+        for (&var, (_, vals)) in &self.spread_positions {
+            check_var(var, "spread_positions key")?;
+            for &v in vals {
+                check_var(v, "spread_positions val")?;
+            }
+        }
+        for (&var, bound) in &self.bound_values {
+            check_var(var, "bound_values key")?;
+            check_var(bound.target, "bound_values target")?;
+            check_var(bound.receiver, "bound_values receiver")?;
+            for &arg in &bound.prefix {
+                check_var(arg, "bound_values prefix")?;
+            }
+            if let Some(spread) = bound.spread_from
+                && spread > bound.prefix.len()
+            {
+                return Err(format!(
+                    "bound_values spread_from {spread} exceeds prefix len {}",
+                    bound.prefix.len()
+                ));
+            }
+        }
+        for &(var, intrinsic) in &self.intrinsic_roots {
+            check_var(var, "intrinsic_roots var")?;
+            match intrinsic {
+                Intrinsic::ApplySource(v)
+                | Intrinsic::IndexedSource(v)
+                | Intrinsic::IterationSource(v)
+                | Intrinsic::ComputedArray { base: v, .. }
+                | Intrinsic::DescriptorMap(v)
+                | Intrinsic::DescriptorValue(v)
+                | Intrinsic::ReadProperties { method: v }
+                | Intrinsic::DescriptorSource { target: v, .. } => {
+                    check_var(v, "intrinsic inner var")?;
+                }
+                Intrinsic::DescriptorGetter { target, getter } => {
+                    check_var(target, "intrinsic getter target")?;
+                    check_var(getter, "intrinsic getter")?;
+                }
+                _ => {}
+            }
+        }
+        for (var, _) in &self.required {
+            check_var(*var, "required")?;
+        }
+        let check_range = |range: &Range<usize>, len: usize, label: &str| -> Result<(), String> {
+            if range.start > range.end || range.end > len {
+                return Err(format!(
+                    "factory {label} range {}..{} out of bounds ({len})",
+                    range.start, range.end
+                ));
+            }
+            Ok(())
+        };
+        for factory in &self.factories {
+            check_span(factory.span, "factory")?;
+            check_range(&factory.rows, self.rows.len(), "rows")?;
+            check_range(&factory.calls, self.calls.len(), "calls")?;
+            check_range(&factory.functions, self.functions.len(), "functions")?;
+            check_range(&factory.rests, self.rests.len(), "rests")?;
+            check_range(&factory.required, self.required.len(), "required")?;
+            check_range(&factory.rewritten, self.rewritten.len(), "rewritten")?;
+            check_range(
+                &factory.intrinsic_roots,
+                self.intrinsic_roots.len(),
+                "intrinsic_roots",
+            )?;
+            if factory.temps.start > factory.temps.end || factory.temps.end > self.temps {
+                return Err(format!(
+                    "factory temps range {}..{} out of bounds ({})",
+                    factory.temps.start, factory.temps.end, self.temps
+                ));
+            }
+        }
+        for (&copy_span, &orig_span) in &self.copied_functions {
+            check_span(copy_span, "copied_functions key")?;
+            check_span(orig_span, "copied_functions value")?;
+        }
+        if let Some(first) = self.first_copied_call
+            && first > self.calls.len()
+        {
+            return Err(format!(
+                "first_copied_call {first} out of bounds ({})",
+                self.calls.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Lowers a file that was not lowered during extraction.
 #[cfg(not(feature = "lang-typescript"))]
 pub(crate) fn lower_ts_source_value_flows(_file: &crate::analysis_api::SourceFile) -> TsValueFlows {

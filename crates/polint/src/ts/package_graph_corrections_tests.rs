@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
-use crate::analysis_neutral::package_graph::FunctionIdentity;
 use crate::analysis_neutral::package_graph::corrections::{
     Anchor, ApplyReport, CorrectedGraph, Correction, CorrectionEvidence, Loaded, Op, apply,
     observed_corrections, recording_id,
 };
+use crate::analysis_neutral::package_graph::{FunctionEntry, FunctionIdentity};
 use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
@@ -196,32 +196,11 @@ fn assert_observed_conservative(
     }
 }
 
-/// The corrections an edit to `edited` must make stale: those anchored to,
-/// or targeting, a function whose text contains it, or a function the edit
-/// moved whose text another function of its file shares, which is found
-/// only at its own span.
-fn expected_stale(
-    graph: &TsPackageGraph,
-    corrections: &[Correction],
-    edited: &FunctionIdentity,
-) -> Vec<usize> {
-    let encloses = |function: &FunctionIdentity| {
-        function.path == edited.path && function.start <= edited.start && edited.end <= function.end
-    };
-    let moved =
-        |function: &FunctionIdentity| function.path == edited.path && function.start >= edited.end;
-    let shared = |function: &FunctionIdentity| {
-        graph
-            .functions
-            .iter()
-            .filter(|other| {
-                other.identity.path == function.path && other.identity.body == function.body
-            })
-            .count()
-            > 1
-    };
-    let lost =
-        |function: &FunctionIdentity| encloses(function) || (moved(function) && shared(function));
+/// The corrections an edit to `edited`'s own body must make stale: those
+/// anchored to, or targeting, `edited` itself (own-body hashing excludes nested
+/// functions, so an edit to a nested function does not stale its enclosing
+/// function, and a prefix edit does not stale functions below it).
+fn expected_stale(corrections: &[Correction], edited: &FunctionIdentity) -> Vec<usize> {
     corrections
         .iter()
         .enumerate()
@@ -231,15 +210,15 @@ fn expected_stale(
             else {
                 return false;
             };
-            lost(function) || lost(target)
+            function == edited || target == edited
         })
         .map(|(index, _)| index)
         .collect()
 }
 
 /// Appends `void 0;` to the body of `function` in the package at `root`.
-fn append_statement(root: &Path, function: &FunctionIdentity) {
-    let path = root.join(&function.path);
+fn append_statement(root: &Path, function: &FunctionEntry) {
+    let path = root.join(&function.identity.path);
     let mut source = std::fs::read_to_string(&path).expect("read the edited file");
     let close = function.end as usize - 1;
     assert_eq!(
@@ -307,7 +286,7 @@ fn an_edit_stales_exactly_the_corrections_of_the_edited_function() {
         .functions
         .iter()
         .find(|function| function.name == "run")
-        .map(|function| function.identity.clone())
+        .cloned()
         .expect("the fixture's run function");
 
     append_statement(temp.path(), &run);
@@ -315,7 +294,7 @@ fn an_edit_stales_exactly_the_corrections_of_the_edited_function() {
     let (_, report) = apply(&edited, &loaded.corrections);
     assert_eq!(
         report.stale,
-        expected_stale(&graph, &loaded.corrections, &run)
+        expected_stale(&loaded.corrections, &run.identity)
     );
     assert_eq!(report.stale.len(), 2, "{report:?}");
     assert_eq!(
@@ -337,7 +316,7 @@ fn an_edit_of_the_same_length_stales_the_corrections_aimed_at_it() {
         .functions
         .iter()
         .find(|function| function.name == "b")
-        .map(|function| function.identity.clone())
+        .cloned()
         .expect("the fixture's b function");
 
     write_fixture(
@@ -345,18 +324,15 @@ fn an_edit_of_the_same_length_stales_the_corrections_aimed_at_it() {
         &FIXTURE.replace("function b() { return 2; }", "function b() { return 3; }"),
     );
     let edited = package_graph_of(temp.path());
-    assert!(
-        edited
-            .functions
-            .iter()
-            .any(|function| function.identity.path == b.path
-                && function.identity.start == b.start
-                && function.identity.end == b.end)
-    );
+    assert!(edited.functions.iter().any(|function| {
+        function.identity.path == b.identity.path
+            && function.start == b.start
+            && function.end == b.end
+    }));
     let (corrected, report) = apply(&edited, &loaded.corrections);
     assert_eq!(
         report.stale,
-        expected_stale(&graph, &loaded.corrections, &b)
+        expected_stale(&loaded.corrections, &b.identity)
     );
     assert_eq!(report.stale.len(), 1, "{report:?}");
     assert!(corrected.corrections.is_empty(), "{report:?}");
@@ -528,31 +504,236 @@ fn commander_recording_completes_its_package_graph() {
             *anchored_in.entry(function).or_default() += 1;
         }
     }
-    let innermost = |function: &FunctionIdentity| {
+    let entry_by_id: BTreeMap<&FunctionIdentity, &FunctionEntry> = graph
+        .functions
+        .iter()
+        .map(|entry| (&entry.identity, entry))
+        .collect();
+    let innermost = |entry: &FunctionEntry| {
         !graph.functions.iter().any(|other| {
-            other.identity != *function
-                && other.identity.path == function.path
-                && function.start <= other.identity.start
-                && other.identity.end <= function.end
+            other.identity != entry.identity
+                && other.identity.path == entry.identity.path
+                && entry.start <= other.start
+                && other.end <= entry.end
         })
     };
-    let (edited, _) = anchored_in
+    let (edited_id, _) = anchored_in
         .iter()
-        .filter(|(function, _)| innermost(function))
+        .filter(|(id, _)| entry_by_id.get(*id).is_some_and(|e| innermost(e)))
         .max_by_key(|(function, count)| (**count, std::cmp::Reverse(*function)))
         .expect("a function with corrections");
-    let edited = (*edited).clone();
-    println!("edited {}@{}..{}", edited.path, edited.start, edited.end);
+    let edited = entry_by_id[edited_id].clone();
+    println!(
+        "edited {}@{}..{}",
+        edited.identity.path, edited.start, edited.end
+    );
     append_statement(temp.path(), &edited);
     let changed = package_graph_of(temp.path());
     let (_, report) = apply(&changed, &loaded.corrections);
     print_report("commander after the edit", &report);
-    let expected = expected_stale(&graph, &loaded.corrections, &edited);
+    let expected = expected_stale(&loaded.corrections, &edited.identity);
     assert!(!expected.is_empty());
     assert_eq!(report.stale, expected);
     assert_eq!(
         report.applied.len() + report.derived.len() + report.stale.len(),
         loaded.corrections.len(),
         "{report:?}"
+    );
+}
+
+#[test]
+fn portable_anchors_survive_prefix_and_nested_edits_and_stale_on_call_target_or_duplicate_changes()
+{
+    // 1. Prefix insert above all functions keeps every correction alive.
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_fixture(temp.path(), FIXTURE);
+    let base_graph = package_graph_of(temp.path());
+    let base_loaded = load_fixture(&base_graph);
+    write_fixture(
+        temp.path(),
+        &format!("// added header line\n// another line\n{FIXTURE}"),
+    );
+    let shifted_graph = package_graph_of(temp.path());
+    let (shifted_corrected, shifted_report) = apply(&shifted_graph, &base_loaded.corrections);
+    assert!(shifted_report.stale.is_empty(), "{shifted_report:?}");
+    assert_eq!(
+        (shifted_report.applied.len(), shifted_report.derived.len()),
+        (1, 2)
+    );
+    assert_eq!(shifted_corrected.corrections.len(), 1);
+
+    // 2. Nested-only edit leaves outer function anchor and callsite intact,
+    //    while staling only the edited nested function.
+    let nested_src = "\
+function target() { return 1; }
+function outer(name) {
+  function inner() { return 10; }
+  return globalThis[name]();
+}
+module.exports = { outer };
+";
+    let temp_nested = tempfile::tempdir().expect("tempdir");
+    write_fixture(temp_nested.path(), nested_src);
+    let nested_graph = package_graph_of(temp_nested.path());
+    let nested_calls = serde_json::json!({
+        "schema": "polint-js-bench-observed-calls-2",
+        "edges": [{
+            "kind": "call",
+            "site": key_in(nested_src, "return globalThis[name]();", "globalThis[name]()"),
+            "callee": key_in(nested_src, "function target() { return 1; }", "function target() { return 1; }"),
+            "callee_name": "target",
+        }]
+    })
+    .to_string();
+    let nested_loaded =
+        observed_corrections(&nested_graph, &nested_calls, RUN, DRIVER).expect("load nested");
+    assert_eq!(nested_loaded.corrections.len(), 1);
+    let edited_nested_src = nested_src.replace(
+        "function inner() { return 10; }",
+        "function inner() { return 9999; }",
+    );
+    write_fixture(temp_nested.path(), &edited_nested_src);
+    let edited_nested_graph = package_graph_of(temp_nested.path());
+    let (corrected_nested, report_nested) = apply(&edited_nested_graph, &nested_loaded.corrections);
+    assert!(
+        report_nested.stale.is_empty(),
+        "nested-only edit must not stale outer anchor: {report_nested:?}"
+    );
+    assert_eq!(corrected_nested.corrections.len(), 1);
+
+    // 3. Changing the call expression text stales the correction.
+    let changed_call_src = nested_src.replace("globalThis[name]()", "globalThis[name](1)");
+    write_fixture(temp_nested.path(), &changed_call_src);
+    let changed_call_graph = package_graph_of(temp_nested.path());
+    let (_, report_call) = apply(&changed_call_graph, &nested_loaded.corrections);
+    assert_eq!(report_call.stale, vec![0]);
+
+    // 4. Repeated identical calls, identical anonymous functions, anonymous class
+    //    method, Unicode, top-level module calls, and duplicate group add/remove.
+    let complex_src = "\
+const greeting = 'héllo 🚀';
+function unrelated() { return 1; }
+const handlers = [() => 1, () => 1];
+const AnonCls = class {
+  dispatch(k) {
+    globalThis[k]();
+    globalThis[k]();
+  }
+};
+globalThis['top']();
+module.exports = { handlers, AnonCls, greeting, unrelated };
+";
+    let temp_complex = tempfile::tempdir().expect("tempdir");
+    write_fixture(temp_complex.path(), complex_src);
+    let g1 = package_graph_of(temp_complex.path());
+    // Find second `globalThis[k]()` call site span and both identical `() => 1` target spans.
+    let first_call = complex_src.find("globalThis[k]()").unwrap();
+    let second_call = complex_src[first_call + 1..]
+        .find("globalThis[k]()")
+        .unwrap()
+        + first_call
+        + 1;
+    let first_c = complex_src.find("() => 1").unwrap();
+    let second_c = complex_src[first_c + 1..].find("() => 1").unwrap() + first_c + 1;
+    let top_call = complex_src.find("globalThis['top']()").unwrap();
+    let complex_calls = serde_json::json!({
+        "schema": "polint-js-bench-observed-calls-2",
+        "edges": [
+            {
+                "kind": "call",
+                "site": format!("index.js@{second_call}..{}", second_call + "globalThis[k]()".len()),
+                "callee": format!("index.js@{second_c}..{}", second_c + "() => 1".len()),
+                "callee_name": "",
+            },
+            {
+                "kind": "call",
+                "site": format!("index.js@{top_call}..{}", top_call + "globalThis['top']()".len()),
+                "callee": format!("index.js@{first_c}..{}", first_c + "() => 1".len()),
+                "callee_name": "",
+            }
+        ]
+    })
+    .to_string();
+    let loaded_complex =
+        observed_corrections(&g1, &complex_calls, RUN, DRIVER).expect("load complex");
+    assert_eq!(loaded_complex.corrections.len(), 2);
+    assert_eq!(
+        loaded_complex.corrections[0].multiplicity.target_group,
+        Some(2)
+    );
+    assert_eq!(
+        loaded_complex.corrections[0].multiplicity.site_group,
+        Some(2)
+    );
+
+    // Editing an unrelated top-level function body shifts byte offsets of
+    // everything below it while leaving BOTH the anonymous class method and
+    // the enclosing `<module>` top-level call valid (since nested function
+    // ranges are replaced by child markers).
+    let edited_unrelated = complex_src.replace(
+        "function unrelated() { return 1; }",
+        "function unrelated() { return 123456789; }",
+    );
+    write_fixture(temp_complex.path(), &edited_unrelated);
+    let g_shifted = package_graph_of(temp_complex.path());
+    let (_, r_shifted) = apply(&g_shifted, &loaded_complex.corrections);
+    assert!(
+        r_shifted.stale.is_empty(),
+        "nested top-level function edit must preserve both class method and module-level anchors: {r_shifted:?}"
+    );
+    assert_eq!(r_shifted.applied.len(), 2);
+
+    // Inserting a top-level comment edits `<module>`'s own text (staling [1])
+    // while keeping the shifted anonymous class method and anonymous arrow [0] valid.
+    write_fixture(temp_complex.path(), &format!("// shift\n{complex_src}"));
+    let g2 = package_graph_of(temp_complex.path());
+    let (_, r2) = apply(&g2, &loaded_complex.corrections);
+    assert_eq!(
+        r2.applied,
+        vec![0],
+        "shifted method anchor must survive: {r2:?}"
+    );
+    assert_eq!(
+        r2.stale,
+        vec![1],
+        "module own-text edit must stale module call: {r2:?}"
+    );
+
+    // Adding a third identical duplicate `() => 1` changes the target group multiplicity
+    // from 2 to 3 and must stale both corrections instead of guessing.
+    let added_dup = complex_src.replace(
+        "const handlers = [() => 1, () => 1];",
+        "const handlers = [() => 1, () => 1, () => 1];",
+    );
+    write_fixture(temp_complex.path(), &added_dup);
+    let g3 = package_graph_of(temp_complex.path());
+    let (_, r3) = apply(&g3, &loaded_complex.corrections);
+    assert_eq!(
+        r3.stale,
+        vec![0, 1],
+        "changing duplicate group size must stale ambiguous corrections: {r3:?}"
+    );
+
+    // Removing one of the two repeated `globalThis[k]()` calls changes the site
+    // group multiplicity from 2 to 1 and must stale the callsite correction.
+    let removed_call = complex_src.replacen("    globalThis[k]();\n", "", 1);
+    write_fixture(temp_complex.path(), &removed_call);
+    let g4 = package_graph_of(temp_complex.path());
+    let (_, r4) = apply(&g4, &loaded_complex.corrections);
+    assert!(
+        r4.stale.contains(&0),
+        "removing one repeated call must stale the repeated-call correction: {r4:?}"
+    );
+}
+
+#[test]
+fn old_span_only_correction_records_are_rejected_at_decode() {
+    let old_fn = r#"{"path":"index.js","start":0,"end":26,"body":"abc"}"#;
+    assert!(serde_json::from_str::<FunctionIdentity>(old_fn).is_err());
+
+    let old_site = r#"{"start":5,"end":10}"#;
+    assert!(
+        serde_json::from_str::<crate::analysis_neutral::package_graph::CallsiteIdentity>(old_site)
+            .is_err()
     );
 }
