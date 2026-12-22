@@ -139,9 +139,30 @@ impl PackageGraphStore for LocalPackageGraphStore {
             },
         };
         let file_name = object_file_name(key);
-        verified_dir
-            .read_file_with_limit(&file_name, MAX_OBJECT_BYTES)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        #[cfg(not(unix))]
+        {
+            for attempt in 0..8u64 {
+                match verified_dir.read_file_with_limit(&file_name, MAX_OBJECT_BYTES) {
+                    Ok(result) => return Ok(result),
+                    Err(crate::repo_fs::RepoFileReadError::Open) if attempt < 7 => {
+                        std::thread::sleep(std::time::Duration::from_millis(attempt + 1));
+                    }
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            error.to_string(),
+                        ));
+                    }
+                }
+            }
+            unreachable!("loop always returns on final attempt");
+        }
+        #[cfg(unix)]
+        {
+            verified_dir
+                .read_file_with_limit(&file_name, MAX_OBJECT_BYTES)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        }
     }
 
     fn put(&self, key: &GraphKey, bytes: &[u8]) -> io::Result<()> {
@@ -156,9 +177,41 @@ impl PackageGraphStore for LocalPackageGraphStore {
         }
         let verified_dir = self.ensure_writable_dir()?;
         let file_name = object_file_name(key);
-        verified_dir
-            .write_file_atomic(&file_name, bytes)
-            .map_err(|e| io::Error::other(e.to_string()))
+        match verified_dir.write_file_atomic(&file_name, bytes) {
+            Ok(()) => Ok(()),
+            Err(crate::repo_fs::RepoFileReadError::Persist) => {
+                // Content-addressed objects are deterministic for a given key.
+                // On platforms where atomic replace can contend with concurrent
+                // readers or sibling writers publishing the exact same bytes,
+                // verify whether the identical complete object is already on
+                // disk before treating contention as a write failure.
+                if let Ok(Some(existing)) =
+                    verified_dir.read_file_with_limit(&file_name, MAX_OBJECT_BYTES)
+                    && existing.as_slice() == bytes
+                {
+                    return Ok(());
+                }
+                for attempt in 1..=8u64 {
+                    std::thread::sleep(std::time::Duration::from_millis(attempt));
+                    match verified_dir.write_file_atomic(&file_name, bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(crate::repo_fs::RepoFileReadError::Persist) => {
+                            if let Ok(Some(existing)) =
+                                verified_dir.read_file_with_limit(&file_name, MAX_OBJECT_BYTES)
+                                && existing.as_slice() == bytes
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Err(other) => return Err(io::Error::other(other.to_string())),
+                    }
+                }
+                Err(io::Error::other(
+                    crate::repo_fs::RepoFileReadError::Persist.to_string(),
+                ))
+            }
+            Err(other) => Err(io::Error::other(other.to_string())),
+        }
     }
 }
 
@@ -397,5 +450,47 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn concurrent_repair_replaces_corrupt_object_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            LocalPackageGraphStore::open_verified(temp.path().join("repair/v1"), false).unwrap(),
+        );
+        let key = GraphKey([0x78; 32]);
+        let corrupt = vec![0x11; 16 * 1024];
+        let repaired = vec![0x22; 32 * 1024];
+        store.put(&key, &corrupt).unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let s = Arc::clone(&store);
+                let p = repaired.clone();
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        s.put(&key, &p).unwrap();
+                    }
+                });
+            }
+            for _ in 0..4 {
+                let s = Arc::clone(&store);
+                let old = corrupt.clone();
+                let new = repaired.clone();
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        let observed = s.get(&key).unwrap().expect("object present");
+                        assert!(
+                            observed == old || observed == new,
+                            "reader must observe only complete old or new generation"
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            store.get(&key).unwrap().as_deref(),
+            Some(repaired.as_slice())
+        );
     }
 }

@@ -66,7 +66,7 @@ impl CallGraphIndex {
             .enumerate()
             .map(|(index, site)| (site.id, index))
             .collect::<HashMap<CallSiteId, usize>>();
-        let mut kept_rows: Vec<(usize, usize, CallPrecision)> = Vec::new();
+        let mut index = Self::default();
         let mut by_key = HashMap::new();
         for (row, edge) in db.refined_call_edges().iter().enumerate() {
             let (Some(precision), Some(callee)) = (claimed_precision(edge), callee_key(edge))
@@ -79,109 +79,21 @@ impl CallGraphIndex {
             let key = (edge.site, callee, edge.is_scheduled_callback());
             if let Some(&kept) = by_key.get(&key) {
                 let kept = kept as usize;
-                if claim_rank(precision) < claim_rank(kept_rows[kept].2) {
-                    kept_rows[kept] = (row, site, precision);
+                if claim_rank(precision) < claim_rank(index.precisions[kept]) {
+                    index.edges[kept] = row;
+                    index.precisions[kept] = precision;
                 }
                 continue;
             }
-            let pos = u32::try_from(kept_rows.len()).expect("fewer than 2^32 call edges");
-            kept_rows.push((row, site, precision));
-            by_key.insert(key, pos);
-        }
-
-        // Order indexed call edges by resolved semantic keys (caller, call site,
-        // callee, scheduled flag, algorithm, precision) so public `CallGraph`
-        // iteration order is invariant to internal solver variable numbering or
-        // constraint-key framing differences between whole and stitched builds.
-        type FnSortKey<'a> = (&'a str, u32, u32, &'a str);
-        type CalleeSortKey<'a> = (u8, Option<FnSortKey<'a>>, Option<u64>, &'a str);
-
-        let file_paths: HashMap<FileId, &str> = db
-            .files()
-            .iter()
-            .map(|file| (file.id, file.relative_path.as_str()))
-            .collect();
-        let functions_by_id: HashMap<FunctionId, FnSortKey<'_>> = db
-            .functions()
-            .iter()
-            .map(|func| {
-                (
-                    func.id,
-                    (
-                        file_paths.get(&func.file).copied().unwrap_or(""),
-                        func.span.start_byte,
-                        func.span.end_byte,
-                        func.name.as_str(),
-                    ),
-                )
-            })
-            .collect();
-        let refined_edges = db.refined_call_edges();
-        let call_sites = db.call_sites();
-        kept_rows.sort_by(|&(row_a, site_a, prec_a), &(row_b, site_b, prec_b)| {
-            let edge_a = &refined_edges[row_a];
-            let edge_b = &refined_edges[row_b];
-            let cs_a = &call_sites[site_a];
-            let cs_b = &call_sites[site_b];
-            let site_key_a = (
-                file_paths.get(&cs_a.file).copied().unwrap_or(""),
-                cs_a.span.start_byte,
-                cs_a.span.end_byte,
-            );
-            let site_key_b = (
-                file_paths.get(&cs_b.file).copied().unwrap_or(""),
-                cs_b.span.start_byte,
-                cs_b.span.end_byte,
-            );
-            let caller_key_a = functions_by_id.get(&edge_a.caller).copied();
-            let caller_key_b = functions_by_id.get(&edge_b.caller).copied();
-            fn callee_order<'a>(
-                edge: &'a RefinedCallEdgeFact,
-                functions_by_id: &HashMap<FunctionId, FnSortKey<'a>>,
-            ) -> CalleeSortKey<'a> {
-                if let Some(fn_id) = edge.target_function {
-                    (0u8, functions_by_id.get(&fn_id).copied(), None, "")
-                } else if let Some(sym_id) = edge.target_symbol {
-                    (1u8, None, Some(sym_id.raw()), "")
-                } else {
-                    (
-                        2u8,
-                        None,
-                        None,
-                        edge.synthetic_target.as_deref().unwrap_or(""),
-                    )
-                }
-            }
-            site_key_a
-                .cmp(&site_key_b)
-                .then_with(|| caller_key_a.cmp(&caller_key_b))
-                .then_with(|| {
-                    callee_order(edge_a, &functions_by_id)
-                        .cmp(&callee_order(edge_b, &functions_by_id))
-                })
-                .then_with(|| {
-                    edge_a
-                        .is_scheduled_callback()
-                        .cmp(&edge_b.is_scheduled_callback())
-                })
-                .then_with(|| edge_a.algorithm.cmp(&edge_b.algorithm))
-                .then_with(|| prec_a.cmp(&prec_b))
-        });
-
-        let mut index = Self::default();
-        index.edges.reserve(kept_rows.len());
-        index.sites.reserve(kept_rows.len());
-        index.precisions.reserve(kept_rows.len());
-        for (row, site, precision) in kept_rows {
-            let edge = &refined_edges[row];
             let id = u32::try_from(index.edges.len()).expect("fewer than 2^32 call edges");
             index.edges.push(row);
             index.sites.push(site);
             index.precisions.push(precision);
             index.by_caller.entry(edge.caller).or_default().push(id);
-            if let Some(callee) = edge.target_function {
+            if let CalleeKey::Function(callee) = key.1 {
                 index.by_callee.entry(callee).or_default().push(id);
             }
+            by_key.insert(key, id);
         }
         index
     }

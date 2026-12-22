@@ -255,7 +255,7 @@ runtime loader, configure the optional selection keys under `[languages.ts]`:
 
 ```toml
 [languages.ts]
-package_graphs = true
+# package_graphs = true
 entries = ["src/main.ts"]
 # package_entries = [".", "require:./cjs"]
 loader = "node"

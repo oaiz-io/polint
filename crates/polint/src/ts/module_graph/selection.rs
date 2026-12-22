@@ -179,7 +179,16 @@ pub(crate) struct SelectionOptions<'a> {
     pub(crate) workspace_excludes: Option<&'a GlobSet>,
     pub(crate) implicit_app_include: Option<&'a GlobSet>,
     pub(crate) implicit_app_scope: Option<&'a GlobSet>,
+    pub(crate) implicit_app_allowed_files: Option<&'a BTreeSet<String>>,
     pub(crate) omit_loose_node_modules: bool,
+    pub(crate) collect_fingerprints: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcceptOutcome {
+    Accepted(String),
+    Excluded,
+    Rejected,
 }
 
 /// One open or diagnostic item recorded during entry-driven selection.
@@ -275,6 +284,7 @@ pub(crate) fn select_from_entries_with_options(
 
     let mut visited_sources = BTreeSet::<String>::new();
     let mut data_files = BTreeSet::<String>::new();
+    let mut failed_data_files = BTreeSet::<String>::new();
     let mut excluded_files = BTreeSet::<String>::new();
     let mut source_sha256 = BTreeMap::<String, String>::new();
     let mut data_sha256 = BTreeMap::<String, String>::new();
@@ -341,37 +351,37 @@ pub(crate) fn select_from_entries_with_options(
                     resolve_package_entry(&norm_root, subpath.as_deref(), *syntax, &resolver)?;
                 let spec_label = subpath.as_deref().unwrap_or(".").to_string();
                 match resolution {
-                    DiskResolution::File(path) => {
-                        let before_excluded = excluded_files.len();
-                        let Some(rel_path) = accept_target(
-                            &norm_root,
-                            &canonical_root,
-                            &path,
-                            "package.json",
-                            &spec_label,
-                            *syntax,
-                            options,
-                            &mut visited_sources,
-                            &mut data_files,
-                            &mut data_sha256,
-                            &mut excluded_files,
-                            &mut queue,
-                            &mut issues,
-                        ) else {
-                            if excluded_files.len() > before_excluded {
-                                continue;
+                    DiskResolution::File(path) => match accept_target(
+                        &norm_root,
+                        &canonical_root,
+                        &path,
+                        "package.json",
+                        &spec_label,
+                        *syntax,
+                        options,
+                        &mut visited_sources,
+                        &mut data_files,
+                        &mut failed_data_files,
+                        &mut data_sha256,
+                        &mut excluded_files,
+                        &mut queue,
+                        &mut issues,
+                    ) {
+                        AcceptOutcome::Accepted(rel_path) => {
+                            if !Language::from_path(&norm_root.join(&rel_path)).is_ts_family() {
+                                bail!(
+                                    "package entry `{spec_label}` resolved to non-TS/JS `{rel_path}`"
+                                );
                             }
+                        }
+                        AcceptOutcome::Excluded => continue,
+                        AcceptOutcome::Rejected => {
                             bail!(
                                 "package entry `{spec_label}` resolved to an unusable target {}",
                                 path.display()
                             );
-                        };
-                        if !Language::from_path(&norm_root.join(&rel_path)).is_ts_family() {
-                            bail!(
-                                "package entry `{spec_label}` resolved to non-TS/JS `{rel_path}`"
-                            );
                         }
-                    }
+                    },
                     DiskResolution::Alternatives { paths, refusal } => {
                         if let Some(detail) = refusal {
                             issues.push(SelectionIssue {
@@ -381,10 +391,10 @@ pub(crate) fn select_from_entries_with_options(
                                 reason: SelectionOpenReason::Refused(detail),
                             });
                         }
-                        let before_excluded = excluded_files.len();
+                        let mut saw_excluded = false;
                         let mut accepted = Vec::new();
                         for path in paths {
-                            if let Some(rel_path) = accept_target(
+                            match accept_target(
                                 &norm_root,
                                 &canonical_root,
                                 &path,
@@ -394,16 +404,19 @@ pub(crate) fn select_from_entries_with_options(
                                 options,
                                 &mut visited_sources,
                                 &mut data_files,
+                                &mut failed_data_files,
                                 &mut data_sha256,
                                 &mut excluded_files,
                                 &mut queue,
                                 &mut issues,
                             ) {
-                                accepted.push(rel_path);
+                                AcceptOutcome::Accepted(rel_path) => accepted.push(rel_path),
+                                AcceptOutcome::Excluded => saw_excluded = true,
+                                AcceptOutcome::Rejected => {}
                             }
                         }
                         if accepted.is_empty() {
-                            if excluded_files.len() > before_excluded {
+                            if saw_excluded {
                                 continue;
                             }
                             bail!("package entry `{spec_label}` resolved to no usable target");
@@ -449,7 +462,9 @@ pub(crate) fn select_from_entries_with_options(
         ) {
             Ok(source) => source,
             Err(crate::repo_fs::RepoFileReadError::TooLarge { .. }) => {
-                visited_sources.remove(&importer_rel);
+                // Keep `importer_rel` in `visited_sources` so the normal source
+                // loader emits its oversize `polint/capability` error; omitting
+                // its SHA-256 refuses stored package-graph reuse/publication.
                 issues.push(SelectionIssue {
                     importer: importer_rel,
                     specifier: String::new(),
@@ -459,7 +474,9 @@ pub(crate) fn select_from_entries_with_options(
                 continue;
             }
             Err(error) => {
-                visited_sources.remove(&importer_rel);
+                // Keep `importer_rel` in `visited_sources` so the normal source
+                // loader surfaces UTF-8 / read failures instead of silently
+                // passing; omitting its SHA-256 refuses stored reuse.
                 issues.push(SelectionIssue {
                     importer: importer_rel,
                     specifier: String::new(),
@@ -470,7 +487,9 @@ pub(crate) fn select_from_entries_with_options(
             }
         };
         bytes_read = bytes_read.saturating_add(source.len() as u64);
-        source_sha256.insert(importer_rel.clone(), sha256_hex(source.as_bytes()));
+        if options.collect_fingerprints {
+            source_sha256.insert(importer_rel.clone(), sha256_hex(source.as_bytes()));
+        }
 
         let allocator = Allocator::default();
         let parsed = parse_ts_source(&allocator, &importer_abs, &source);
@@ -528,7 +547,7 @@ pub(crate) fn select_from_entries_with_options(
 
             match resolver.resolve_detailed(&importer_abs, &specifier, syntax) {
                 DiskResolution::File(path) => {
-                    if let Some(target_rel) = accept_target(
+                    if let AcceptOutcome::Accepted(target_rel) = accept_target(
                         &norm_root,
                         &canonical_root,
                         &path,
@@ -538,6 +557,7 @@ pub(crate) fn select_from_entries_with_options(
                         options,
                         &mut visited_sources,
                         &mut data_files,
+                        &mut failed_data_files,
                         &mut data_sha256,
                         &mut excluded_files,
                         &mut queue,
@@ -564,7 +584,7 @@ pub(crate) fn select_from_entries_with_options(
                     }
                     let mut accepted = Vec::new();
                     for path in paths {
-                        if let Some(target_rel) = accept_target(
+                        if let AcceptOutcome::Accepted(target_rel) = accept_target(
                             &norm_root,
                             &canonical_root,
                             &path,
@@ -574,6 +594,7 @@ pub(crate) fn select_from_entries_with_options(
                             options,
                             &mut visited_sources,
                             &mut data_files,
+                            &mut failed_data_files,
                             &mut data_sha256,
                             &mut excluded_files,
                             &mut queue,
@@ -711,11 +732,12 @@ fn accept_target(
     options: &SelectionOptions<'_>,
     visited_sources: &mut BTreeSet<String>,
     data_files: &mut BTreeSet<String>,
+    failed_data_files: &mut BTreeSet<String>,
     data_sha256: &mut BTreeMap<String, String>,
     excluded_files: &mut BTreeSet<String>,
     queue: &mut VecDeque<String>,
     issues: &mut Vec<SelectionIssue>,
-) -> Option<String> {
+) -> AcceptOutcome {
     let Some(norm_target) = normalize_path(resolved_abs) else {
         issues.push(SelectionIssue {
             importer: importer_rel.to_string(),
@@ -723,7 +745,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::OutsideRoot,
         });
-        return None;
+        return AcceptOutcome::Rejected;
     };
     let Some(rel_path) = relative_string(norm_root, &norm_target) else {
         issues.push(SelectionIssue {
@@ -732,7 +754,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::OutsideRoot,
         });
-        return None;
+        return AcceptOutcome::Rejected;
     };
     if is_excluded_path(&rel_path, options.workspace_excludes) {
         excluded_files.insert(rel_path.clone());
@@ -742,7 +764,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::WorkspaceExcluded(rel_path),
         });
-        return None;
+        return AcceptOutcome::Excluded;
     }
     let Ok(canonical_target) = std::fs::canonicalize(&norm_target) else {
         issues.push(SelectionIssue {
@@ -751,7 +773,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::Unresolved,
         });
-        return None;
+        return AcceptOutcome::Rejected;
     };
     if !canonical_target.starts_with(canonical_root) {
         issues.push(SelectionIssue {
@@ -760,7 +782,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::OutsideRoot,
         });
-        return None;
+        return AcceptOutcome::Rejected;
     }
     if let Some(canonical_rel) = relative_string(canonical_root, &canonical_target)
         && is_excluded_path(&canonical_rel, options.workspace_excludes)
@@ -772,7 +794,7 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::WorkspaceExcluded(rel_path),
         });
-        return None;
+        return AcceptOutcome::Excluded;
     }
     if !canonical_target.is_file() {
         issues.push(SelectionIssue {
@@ -781,10 +803,23 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::Unresolved,
         });
-        return None;
+        return AcceptOutcome::Rejected;
     }
 
+    let is_ts = Language::from_path(&norm_target).is_ts_family();
     if install_of(&rel_path).0 == "." {
+        if is_ts
+            && let Some(allowed) = options.implicit_app_allowed_files
+            && !allowed.contains(&rel_path)
+        {
+            issues.push(SelectionIssue {
+                importer: importer_rel.to_string(),
+                specifier: specifier.to_string(),
+                syntax,
+                reason: SelectionOpenReason::WorkspaceExcluded(rel_path),
+            });
+            return AcceptOutcome::Excluded;
+        }
         if let Some(include) = options.implicit_app_include
             && !crate::fs::glob_matches_relative_path(include, &rel_path)
         {
@@ -794,7 +829,7 @@ fn accept_target(
                 syntax,
                 reason: SelectionOpenReason::WorkspaceExcluded(rel_path),
             });
-            return None;
+            return AcceptOutcome::Excluded;
         }
         if let Some(scope) = options.implicit_app_scope
             && !crate::fs::glob_matches_relative_path(scope, &rel_path)
@@ -805,7 +840,7 @@ fn accept_target(
                 syntax,
                 reason: SelectionOpenReason::WorkspaceExcluded(rel_path),
             });
-            return None;
+            return AcceptOutcome::Excluded;
         }
     }
 
@@ -816,20 +851,30 @@ fn accept_target(
             syntax,
             reason: SelectionOpenReason::LooseNodeModulesFile(rel_path),
         });
-        return None;
+        return AcceptOutcome::Rejected;
     }
 
-    if Language::from_path(&norm_target).is_ts_family() {
+    if is_ts {
         if visited_sources.insert(rel_path.clone()) {
             queue.push_back(rel_path.clone());
         }
-        return Some(rel_path);
+        return AcceptOutcome::Accepted(rel_path);
     }
     if norm_target
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
+        if !options.collect_fingerprints {
+            data_files.insert(rel_path.clone());
+            return AcceptOutcome::Accepted(rel_path);
+        }
+        if data_files.contains(&rel_path) {
+            return AcceptOutcome::Accepted(rel_path);
+        }
+        if failed_data_files.contains(&rel_path) {
+            return AcceptOutcome::Rejected;
+        }
         match crate::repo_fs::read_file_with_limit(
             &canonical_target,
             crate::fs::SOURCE_FILE_MAX_BYTES,
@@ -837,25 +882,27 @@ fn accept_target(
             Ok(bytes) => {
                 data_sha256.insert(rel_path.clone(), sha256_hex(&bytes));
                 data_files.insert(rel_path.clone());
-                return Some(rel_path);
+                return AcceptOutcome::Accepted(rel_path);
             }
             Err(crate::repo_fs::RepoFileReadError::TooLarge { .. }) => {
+                failed_data_files.insert(rel_path);
                 issues.push(SelectionIssue {
                     importer: importer_rel.to_string(),
                     specifier: specifier.to_string(),
                     syntax,
                     reason: SelectionOpenReason::TooLarge,
                 });
-                return None;
+                return AcceptOutcome::Rejected;
             }
             Err(error) => {
+                failed_data_files.insert(rel_path);
                 issues.push(SelectionIssue {
                     importer: importer_rel.to_string(),
                     specifier: specifier.to_string(),
                     syntax,
                     reason: SelectionOpenReason::Refused(error.to_string()),
                 });
-                return None;
+                return AcceptOutcome::Rejected;
             }
         }
     }
@@ -866,7 +913,7 @@ fn accept_target(
         syntax,
         reason: SelectionOpenReason::UnsupportedFile(rel_path),
     });
-    None
+    AcceptOutcome::Rejected
 }
 
 fn resolve_package_entry(

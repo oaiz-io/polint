@@ -1351,7 +1351,9 @@ impl AnalysisKernel {
                     workspace_excludes: ts_exclude_set.as_ref(),
                     implicit_app_include: None,
                     implicit_app_scope: None,
+                    implicit_app_allowed_files: None,
                     omit_loose_node_modules: use_package_graphs,
+                    collect_fingerprints: use_package_graphs,
                 };
                 let selected =
                     crate::ts::module_graph::selection::select_from_entries_with_options(
@@ -1375,8 +1377,10 @@ impl AnalysisKernel {
                     crate::fs::discover_workspace_files(input.loaded, rule_scope.as_ref())?;
                 let mut non_ts = Vec::new();
                 let mut implicit_seeds = Vec::new();
+                let mut discovered_app_ts = BTreeSet::new();
                 for file in discovered {
                     if crate::fs::is_ts_js_language(crate::core::Language::from_path(&file.path)) {
+                        discovered_app_ts.insert(file.relative_path.clone());
                         implicit_seeds.push(
                             crate::ts::module_graph::selection::SelectionRoot::File(
                                 file.relative_path,
@@ -1396,7 +1400,9 @@ impl AnalysisKernel {
                         workspace_excludes: ts_exclude_set.as_ref(),
                         implicit_app_include: Some(&app_include),
                         implicit_app_scope: rule_scope.as_ref().map(|s| &s.glob_set),
+                        implicit_app_allowed_files: Some(&discovered_app_ts),
                         omit_loose_node_modules: true,
+                        collect_fingerprints: true,
                     };
                     let selected =
                         crate::ts::module_graph::selection::select_from_entries_with_options(

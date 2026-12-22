@@ -832,27 +832,6 @@ pub(crate) fn build_selected_package_graphs(
     })
 }
 
-/// Builds and stitches every package graph reached from `seeds` under `config`.
-#[cfg(feature = "lang-typescript")]
-#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
-pub(crate) fn stitch_selected_tree(
-    root: &Path,
-    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
-    config: &crate::ts::module_graph::TsResolverConfig,
-    plan: &crate::analysis_plan::AnalysisPlan,
-    parallel: bool,
-) -> anyhow::Result<(SelectedTreeBuild, Stitched, StitchTimings)> {
-    let build = build_selected_package_graphs(root, seeds, config, plan, parallel)?;
-    let named = build
-        .packages
-        .iter()
-        .map(|pkg| (pkg.name.as_str(), &pkg.graph))
-        .collect::<Vec<_>>();
-    let (stitched, timings) =
-        stitch_with_timings(&named, &build.tree).map_err(|err| anyhow::anyhow!("{err}"))?;
-    Ok((build, stitched, timings))
-}
-
 #[cfg(feature = "lang-typescript")]
 pub(crate) mod codec;
 mod stitch;

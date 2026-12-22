@@ -356,6 +356,7 @@ pub(crate) fn validate_ts_package_graph(
     // Functions table: strictly sorted unique by node, valid role/path/span.
     let mut function_nodes = BTreeSet::new();
     let mut function_paths = BTreeMap::new();
+    let mut functions_by_node = BTreeMap::new();
     let mut prev_fn_node: Option<u32> = None;
     for func in &graph.functions {
         check_node(func.node, "function")?;
@@ -401,9 +402,11 @@ pub(crate) fn validate_ts_package_graph(
         }
         function_nodes.insert(func.node);
         function_paths.insert(func.node, func.identity.path.as_str());
+        functions_by_node.insert(func.node, func);
     }
 
     // Callsites table: strictly sorted unique by node, valid caller/role/span.
+    let mut callsites_by_node = BTreeMap::new();
     let mut prev_site_node: Option<u32> = None;
     for site in &graph.callsites {
         check_node(site.node, "callsite")?;
@@ -448,9 +451,11 @@ pub(crate) fn validate_ts_package_graph(
                 )));
             }
         }
+        callsites_by_node.insert(site.node, site);
     }
 
     // Signatures table: strictly sorted unique by function, valid slots.
+    let mut signatures_by_fn = BTreeMap::new();
     let mut prev_sig_fn: Option<u32> = None;
     for sig in &graph.signatures {
         if !function_nodes.contains(&sig.function) {
@@ -486,6 +491,7 @@ pub(crate) fn validate_ts_package_graph(
         if let Some(ret) = sig.ret {
             check_node(ret, "signature return")?;
         }
+        signatures_by_fn.insert(sig.function, sig);
     }
 
     // Constraints table: sorted unique, valid node indices.
@@ -615,6 +621,9 @@ pub(crate) fn validate_ts_package_graph(
             )));
         }
     }
+    let mut seen_file_fn_nodes = BTreeSet::new();
+    let mut seen_file_site_nodes = BTreeSet::new();
+    let mut seen_file_site_keys = BTreeSet::new();
     for file in &graph.boundary.language.files {
         if file.requests.len() != file.flows.requests.len() {
             return Err(invalid(format!(
@@ -659,6 +668,54 @@ pub(crate) fn validate_ts_package_graph(
             check_node(f.node, "file function node")?;
             check_node(f.this, "file function this")?;
             check_node(f.ret, "file function ret")?;
+            if graph.node_roles[f.node as usize] != NodeRole::Function {
+                return Err(invalid(format!(
+                    "file `{}` function node {} does not have Function role",
+                    file.path, f.node
+                )));
+            }
+            if !seen_file_fn_nodes.insert(f.node) {
+                return Err(invalid(format!(
+                    "duplicate replay function mapping for node {} in `{}`",
+                    f.node, file.path
+                )));
+            }
+            let Some(canon_fn) = functions_by_node.get(&f.node) else {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} missing from canonical functions table",
+                    file.path, f.node
+                )));
+            };
+            if canon_fn.name == crate::analysis_api::TS_JS_MODULE_FUNCTION_NAME {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} must not reference synthetic module function",
+                    file.path, f.node
+                )));
+            }
+            if canon_fn.identity.path != file.path {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} belongs to `{}`",
+                    file.path, f.node, canon_fn.identity.path
+                )));
+            }
+            if (canon_fn.start, canon_fn.end) != f.span {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} span {}..{} disagrees with canonical {}..{}",
+                    file.path, f.node, f.span.0, f.span.1, canon_fn.start, canon_fn.end
+                )));
+            }
+            let Some(sig) = signatures_by_fn.get(&f.node) else {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} missing from canonical signatures table",
+                    file.path, f.node
+                )));
+            };
+            if sig.this != Some(f.this) || sig.ret != Some(f.ret) {
+                return Err(invalid(format!(
+                    "file `{}` replay function node {} this/ret ({}, {}) disagrees with signature ({:?}, {:?})",
+                    file.path, f.node, f.this, f.ret, sig.this, sig.ret
+                )));
+            }
         }
         for site in &file.callsites {
             if site.span.0 > site.span.1 {
@@ -668,6 +725,74 @@ pub(crate) fn validate_ts_package_graph(
                 )));
             }
             check_node(site.node, "file callsite node")?;
+            if graph.node_roles[site.node as usize] != NodeRole::Callsite {
+                return Err(invalid(format!(
+                    "file `{}` callsite node {} does not have Callsite role",
+                    file.path, site.node
+                )));
+            }
+            if site.site_key.is_empty() {
+                return Err(invalid(format!(
+                    "file `{}` callsite node {} has empty site_key",
+                    file.path, site.node
+                )));
+            }
+            if !seen_file_site_nodes.insert(site.node) {
+                return Err(invalid(format!(
+                    "duplicate replay callsite mapping for node {} in `{}`",
+                    site.node, file.path
+                )));
+            }
+            if !seen_file_site_keys.insert(site.site_key.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate replay callsite site_key `{}` in `{}`",
+                    site.site_key, file.path
+                )));
+            }
+            if !graph.nodes[site.node as usize].contains(&site.site_key) {
+                return Err(invalid(format!(
+                    "file `{}` callsite node {} text does not match site_key `{}`",
+                    file.path, site.node, site.site_key
+                )));
+            }
+            if let Some(canon_site) = callsites_by_node.get(&site.node) {
+                let canon_path = function_paths[&canon_site.caller];
+                if canon_path != file.path {
+                    return Err(invalid(format!(
+                        "file `{}` replay callsite node {} belongs to `{canon_path}`",
+                        file.path, site.node
+                    )));
+                }
+                if (canon_site.start, canon_site.end) != site.span {
+                    return Err(invalid(format!(
+                        "file `{}` replay callsite node {} span {}..{} disagrees with canonical {}..{}",
+                        file.path,
+                        site.node,
+                        site.span.0,
+                        site.span.1,
+                        canon_site.start,
+                        canon_site.end
+                    )));
+                }
+            }
+        }
+    }
+    for func in &graph.functions {
+        if func.name != crate::analysis_api::TS_JS_MODULE_FUNCTION_NAME
+            && !seen_file_fn_nodes.contains(&func.node)
+        {
+            return Err(invalid(format!(
+                "canonical function {} in `{}` omitted from replay file functions table",
+                func.node, func.identity.path
+            )));
+        }
+    }
+    for site in &graph.callsites {
+        if !seen_file_site_nodes.contains(&site.node) {
+            return Err(invalid(format!(
+                "canonical callsite {} omitted from replay file callsites table",
+                site.node
+            )));
         }
     }
 
@@ -923,6 +1048,90 @@ mod tests {
         sources.insert("index.mjs".to_string(), "x");
         assert!(matches!(
             decode_and_verify_ts_package_graph(&valid_bytes, &key, None, None, Some(&sources)),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 9. Swapped replay callsite nodes must be refused on both encode and read.
+        let mut swapped_sites = base.clone();
+        let sites = &mut swapped_sites.boundary.language.files[0].callsites;
+        assert!(sites.len() >= 2);
+        let first_node = sites[0].node;
+        sites[0].node = sites[1].node;
+        sites[1].node = first_node;
+        assert!(matches!(
+            encode_ts_package_graph(&swapped_sites, &key),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+        let bytes = reseal_unchecked(&swapped_sites, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 10. Swapped replay function nodes must be refused on both encode and read.
+        let mut swapped_fns = base.clone();
+        let fns = &mut swapped_fns.boundary.language.files[0].functions;
+        assert!(fns.len() >= 2);
+        let first_fn = fns[0].node;
+        fns[0].node = fns[1].node;
+        fns[1].node = first_fn;
+        assert!(matches!(
+            encode_ts_package_graph(&swapped_fns, &key),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+        let bytes = reseal_unchecked(&swapped_fns, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 11. Omitted replay callsite row must be refused.
+        let mut omitted_site = base.clone();
+        omitted_site.boundary.language.files[0].callsites.pop();
+        let bytes = reseal_unchecked(&omitted_site, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 12. Omitted replay function row must be refused.
+        let mut omitted_fn = base.clone();
+        omitted_fn.boundary.language.files[0].functions.pop();
+        let bytes = reseal_unchecked(&omitted_fn, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 13. Duplicate replay callsite row must be refused.
+        let mut dup_site = base.clone();
+        let clone_site = dup_site.boundary.language.files[0].callsites[0].clone();
+        dup_site.boundary.language.files[0]
+            .callsites
+            .push(clone_site);
+        let bytes = reseal_unchecked(&dup_site, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 14. Duplicate replay function row must be refused.
+        let mut dup_fn = base.clone();
+        let clone_fn = dup_fn.boundary.language.files[0].functions[0].clone();
+        dup_fn.boundary.language.files[0].functions.push(clone_fn);
+        let bytes = reseal_unchecked(&dup_fn, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
+            Err(PackageGraphCodecError::InvalidGraph(_))
+        ));
+
+        // 15. Mismatched function signature return slot must be refused.
+        let mut bad_ret = base;
+        let f0 = &mut bad_ret.boundary.language.files[0].functions[0];
+        f0.ret = f0.this;
+        let bytes = reseal_unchecked(&bad_ret, &key);
+        assert!(matches!(
+            decode_and_verify_ts_package_graph(&bytes, &key, None, None, None),
             Err(PackageGraphCodecError::InvalidGraph(_))
         ));
     }

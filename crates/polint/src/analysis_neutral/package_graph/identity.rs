@@ -43,24 +43,6 @@ impl GraphKey {
         hex(&self.0)
     }
 
-    pub(crate) fn from_hex(text: &str) -> Option<Self> {
-        if text.len() != 64 {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let chunk = &text[i * 2..i * 2 + 2];
-            if !chunk
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return None;
-            }
-            *slot = u8::from_str_radix(chunk, 16).ok()?;
-        }
-        Some(Self(out))
-    }
-
     /// Computes the canonical 32-byte storage key from a complete [`PackageIdentity`].
     pub(crate) fn from_identity(identity: &PackageIdentity) -> Self {
         let mut hasher = CanonicalHasher::new("polint-package-graph-key-v1");

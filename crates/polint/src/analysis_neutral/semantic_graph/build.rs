@@ -536,9 +536,6 @@ impl SemanticGraphBuilder {
             .collect();
 
         for value in db.value_facts() {
-            if !self.projects(value.language) {
-                continue;
-            }
             if value.language.is_ts_family()
                 && value
                     .file

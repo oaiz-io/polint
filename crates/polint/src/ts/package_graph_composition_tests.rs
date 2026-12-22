@@ -4391,6 +4391,144 @@ fn configured_public_trees_compose() {
             "canStart() must have the exact singleton retryer target"
         );
     }
+
+    // 3. Production kernel-path SDK CallGraph parity (whole == cold == warm) on both public trees.
+    let assert_production_sdk_parity =
+        |label: &str, tree_root: &Path, ts_section: &str, expected_pkgs: usize| {
+            let make_loaded = |package_graphs: bool| -> crate::config::LoadedConfig {
+                let raw =
+                    format!("[languages.ts]\npackage_graphs = {package_graphs}\n{ts_section}\n");
+                let config: crate::config::PolintConfig =
+                    toml::from_str(&raw).expect("parse public tree config");
+                let mut loaded = crate::config::LoadedConfig::for_isolated_package_unit(tree_root);
+                loaded.config = config;
+                loaded.missing = false;
+                loaded
+            };
+            let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+            let cache_dir = tempfile::tempdir().expect("temp cache dir");
+
+            let whole_loaded = make_loaded(false);
+            let whole_hash = crate::cache::keys::config_hash(&whole_loaded);
+            let disabled_cache = crate::cache::Cache::new(cache_dir.path().join("whole"), false);
+            let whole_out = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &whole_loaded,
+                cache: &disabled_cache,
+                config_digest: &whole_hash,
+                rule_digest: "public-tree-sdk-parity",
+                plan: &plan,
+                parallel: true,
+            })
+            .expect("whole production check");
+            let whole_edges = ordered_sdk_call_graph_edges(&whole_out);
+            assert!(
+                whole_edges.len() > 1000,
+                "{label}: expected >1000 SDK CallGraph edges, got {}",
+                whole_edges.len()
+            );
+
+            let opt_loaded = make_loaded(true);
+            let opt_hash = crate::cache::keys::config_hash(&opt_loaded);
+            let enabled_cache =
+                crate::cache::Cache::new(cache_dir.path().join("opt/analysis"), true);
+
+            let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+            let _ =
+                crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test(
+                );
+            let cold_out = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &opt_loaded,
+                cache: &enabled_cache,
+                config_digest: &opt_hash,
+                rule_digest: "public-tree-sdk-parity",
+                plan: &plan,
+                parallel: true,
+            })
+            .expect("cold stored production check");
+            let cold_stats =
+                crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+            let cold_fallbacks =
+                crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test(
+                );
+            assert_eq!(cold_fallbacks, 0, "{label}: cold must not fall back");
+            assert_eq!(
+                cold_stats.fallbacks, 0,
+                "{label}: cold prep fallback: {cold_stats:?}"
+            );
+            assert_eq!(
+                cold_stats.hits, 0,
+                "{label}: cold hits must be 0: {cold_stats:?}"
+            );
+            assert_eq!(
+                cold_stats.builds, expected_pkgs,
+                "{label}: cold builds mismatch: {cold_stats:?}"
+            );
+            let cold_edges = ordered_sdk_call_graph_edges(&cold_out);
+            assert_eq!(
+                cold_edges, whole_edges,
+                "{label}: cold production SDK CallGraph edges must equal whole in exact order"
+            );
+
+            // Clear outer analysis/layers so warm proves package-graph store reuse alone.
+            let _ = std::fs::remove_dir_all(cache_dir.path().join("opt/analysis"));
+            let _ = std::fs::remove_dir_all(cache_dir.path().join("opt/layers"));
+
+            let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+            let _ =
+                crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test(
+                );
+            let warm_out = AnalysisKernel::run_for_rule_check(KernelInput {
+                loaded: &opt_loaded,
+                cache: &enabled_cache,
+                config_digest: &opt_hash,
+                rule_digest: "public-tree-sdk-parity",
+                plan: &plan,
+                parallel: true,
+            })
+            .expect("warm stored production check");
+            let warm_stats =
+                crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+            let warm_fallbacks =
+                crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test(
+                );
+            assert_eq!(warm_fallbacks, 0, "{label}: warm must not fall back");
+            assert_eq!(
+                warm_stats.fallbacks, 0,
+                "{label}: warm prep fallback: {warm_stats:?}"
+            );
+            assert_eq!(
+                warm_stats.builds, 0,
+                "{label}: warm must build 0 graphs: {warm_stats:?}"
+            );
+            assert_eq!(
+                warm_stats.hits, expected_pkgs,
+                "{label}: warm hits mismatch: {warm_stats:?}"
+            );
+            let warm_edges = ordered_sdk_call_graph_edges(&warm_out);
+            assert_eq!(
+                warm_edges, whole_edges,
+                "{label}: warm production SDK CallGraph edges must equal whole in exact order"
+            );
+            eprintln!(
+                "PUBLIC_TREE_SDK_PARITY {label}: edges={} cold_builds={} warm_hits={} fallbacks=0",
+                whole_edges.len(),
+                cold_stats.builds,
+                warm_stats.hits
+            );
+        };
+
+    assert_production_sdk_parity(
+        "axios-node",
+        &axios_root,
+        "package_entries = [\".\"]\nloader = \"node\"",
+        27,
+    );
+    assert_production_sdk_parity(
+        "popular-without-node",
+        &popular_root,
+        "entries = [\"main.js\"]\nconditions = [\"default\"]",
+        119,
+    );
 }
 
 #[test]
@@ -5481,32 +5619,67 @@ fn stored_package_graphs_invalidation_matrix() {
         "top-level pkg-leaf@1.0.0 must still reach leafImpl"
     );
 
-    // 9. Swapping valid .plpg files between two keys is detected and repaired.
-    let keys = store.recorded_put_keys();
-    let k1 = keys[0];
-    let k2 = keys.iter().copied().find(|k| *k != k1).expect("second key");
-    let f1 = store_dir.join(format!("{}.plpg", k1.to_hex()));
-    let f2 = store_dir.join(format!("{}.plpg", k2.to_hex()));
-    let b2 = std::fs::read(&f2).expect("read f2");
-    std::fs::write(&f1, &b2).expect("swap f2 into f1");
-    let (_, s9) = run();
-    // Note: k1 might be from an earlier loader config; swap two currently active keys directly:
-    let _ = s9;
-    let active_files: Vec<_> = std::fs::read_dir(&store_dir)
+    // 9. Swapping valid .plpg files between two known active keys must trigger
+    // exactly two repairs on the next run, followed by all hits and zero repairs.
+    for entry in std::fs::read_dir(&store_dir).expect("read_dir before clear") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().is_some_and(|e| e == "plpg") {
+            std::fs::remove_file(&path).expect("remove historical .plpg");
+        }
+    }
+    let (_, s_seed) = run();
+    assert_eq!(s_seed.distinct_keys, 5);
+    assert_eq!(s_seed.builds, 5);
+    let mut active_files: Vec<_> = std::fs::read_dir(&store_dir)
         .expect("read_dir")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "plpg"))
         .collect();
-    if active_files.len() >= 2 {
-        let a = std::fs::read(&active_files[0]).expect("read a");
-        let b = std::fs::read(&active_files[1]).expect("read b");
-        std::fs::write(&active_files[0], &b).expect("swap");
-        std::fs::write(&active_files[1], &a).expect("swap");
-        let (repaired_out, s_swap) = run();
-        assert_eq!(ordered_sdk_call_graph_edges(&repaired_out), v2_edges);
-        // Any active key among the swapped files triggers repair.
-        let _ = s_swap;
-    }
+    active_files.sort();
+    assert_eq!(
+        active_files.len(),
+        5,
+        "expected exactly the 5 active .plpg objects: {active_files:?}"
+    );
+    let a = std::fs::read(&active_files[0]).expect("read active[0]");
+    let b = std::fs::read(&active_files[1]).expect("read active[1]");
+    assert_ne!(
+        a, b,
+        "two distinct active keys must hold distinct graph objects"
+    );
+    std::fs::write(&active_files[0], &b).expect("swap b into active[0]");
+    std::fs::write(&active_files[1], &a).expect("swap a into active[1]");
+
+    let (repaired_out, s_swap) = run();
+    assert_eq!(ordered_sdk_call_graph_edges(&repaired_out), v2_edges);
+    assert_eq!(
+        s_swap.repairs, 2,
+        "swapping two active objects must trigger exactly 2 repairs: {s_swap:?}"
+    );
+    assert_eq!(
+        s_swap.builds, 2,
+        "only the 2 swapped packages should rebuild: {s_swap:?}"
+    );
+    assert_eq!(
+        s_swap.hits, 3,
+        "the other 3 active packages must stay hot: {s_swap:?}"
+    );
+
+    let (post_repair_out, s_post) = run();
+    assert_eq!(ordered_sdk_call_graph_edges(&post_repair_out), v2_edges);
+    assert_eq!(
+        s_post.repairs, 0,
+        "post-repair run must need 0 repairs: {s_post:?}"
+    );
+    assert_eq!(
+        s_post.builds, 0,
+        "post-repair run must build 0 graphs: {s_post:?}"
+    );
+    assert_eq!(
+        s_post.hits, 5,
+        "post-repair run must hit all 5 active graphs: {s_post:?}"
+    );
 }
 
 #[test]
@@ -5661,7 +5834,138 @@ fn stored_package_graphs_implicit_roots_mixed_go_optional_demand_and_fallbacks()
     );
     assert_eq!(opt_stats.builds, 0);
 
-    // 4. Root adaptation model referencing a non-bridged identity cleanly falls back to whole.
+    // 4. Real valid root adaptation model applies on a warm stored run without
+    // rebuilding package graphs and matches whole-program analysis; removing the
+    // model updates the warm result immediately.
+    let interner = out.db.stable_key_interner();
+    let callsite_node_key = out
+        .db
+        .semantic_nodes()
+        .iter()
+        .find(|node| {
+            matches!(
+                node.kind,
+                crate::analysis_neutral::semantic_graph::facts::NodeKind::Callsite(_)
+            )
+        })
+        .map(|node| interner.resolve(node.stable_key).to_string())
+        .expect("real callsite semantic node");
+    let target_fn_key = out
+        .db
+        .semantic_nodes()
+        .iter()
+        .find(|node| {
+            matches!(
+                node.kind,
+                crate::analysis_neutral::semantic_graph::facts::NodeKind::Function(_)
+            )
+        })
+        .map(|node| interner.resolve(node.stable_key).to_string())
+        .expect("real function semantic node");
+    write_tree(
+        root,
+        &[(
+            ".polint/models/real_edge.toml",
+            &format!(
+                r#"
+[[facts]]
+source_pattern = "{callsite_node_key}"
+target_pattern = "{target_fn_key}"
+confidence = "conservative"
+language = "javascript"
+scope = "src/app.mjs"
+evidence = ["src/app.mjs:1"]
+"#
+            ),
+        )],
+    );
+    let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let _ = crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test();
+    let model_warm = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &enabled_cache,
+        config_digest: &hash,
+        rule_digest: "cg-real-model-warm",
+        plan: &cg_plan,
+        parallel: false,
+    })
+    .expect("real model warm run succeeds");
+    let model_stats =
+        crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let model_fb =
+        crate::analysis_kernel::package_graphs::take_prepared_ts_bridge_fallbacks_for_test();
+    assert_eq!(
+        model_fb, 0,
+        "valid root model must apply on bridged graph without fallback"
+    );
+    assert_eq!(
+        model_stats.hits, 2,
+        "valid root model must keep package graphs warm: {model_stats:?}"
+    );
+    assert_eq!(
+        model_stats.builds, 0,
+        "valid root model must not rebuild package graphs: {model_stats:?}"
+    );
+    assert_eq!(
+        model_warm.db.adaptation_model_facts().len(),
+        1,
+        "valid root model must be accepted"
+    );
+    // Compare against whole-program analysis with the same real root model.
+    let mut whole_model_loaded = loaded.clone();
+    whole_model_loaded
+        .config
+        .languages
+        .ts
+        .insert("package_graphs".to_string(), toml::Value::Boolean(false));
+    whole_model_loaded.config.languages.ts.insert(
+        "entries".to_string(),
+        toml::Value::Array(vec![toml::Value::String("src/app.mjs".to_string())]),
+    );
+    let whole_model_hash = crate::cache::keys::config_hash(&whole_model_loaded);
+    let disabled_cache = crate::cache::Cache::new(cache_dir.path().join("disabled-model"), false);
+    let model_whole = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &whole_model_loaded,
+        cache: &disabled_cache,
+        config_digest: &whole_model_hash,
+        rule_digest: "cg-real-model-whole",
+        plan: &cg_plan,
+        parallel: false,
+    })
+    .expect("real model whole run succeeds");
+    assert_eq!(
+        model_whole.db.adaptation_model_facts().len(),
+        1,
+        "whole run must accept the same root model"
+    );
+    assert_eq!(
+        ordered_sdk_call_graph_edges(&model_warm),
+        ordered_sdk_call_graph_edges(&model_whole),
+        "warm stored run with real root model must equal whole-program edges"
+    );
+    std::fs::remove_file(root.join(".polint/models/real_edge.toml")).expect("remove real model");
+    let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let after_remove = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &enabled_cache,
+        config_digest: &hash,
+        rule_digest: "cg-real-model-removed",
+        plan: &cg_plan,
+        parallel: false,
+    })
+    .expect("post-removal warm run succeeds");
+    let after_stats =
+        crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    assert_eq!(after_stats.hits, 2);
+    assert_eq!(after_stats.builds, 0);
+    assert_eq!(after_remove.db.adaptation_model_facts().len(), 0);
+    assert_eq!(
+        ordered_sdk_call_graph_edges(&after_remove),
+        ordered_sdk_call_graph_edges(&out),
+        "removing root model must immediately restore original warm edges"
+    );
+
+    // 5. Root adaptation model referencing a non-bridged identity cleanly falls back to whole.
     write_tree(
         root,
         &[(
@@ -5697,5 +6001,347 @@ evidence = ["fallback_test"]
         ordered_sdk_call_graph_edges(&fb_out),
         ordered_sdk_call_graph_edges(&out),
         "fallback run must still deliver complete call-graph edges"
+    );
+}
+
+#[test]
+fn selection_double_excluded_package_entries_and_gated_fingerprints() {
+    use crate::ts::module_graph::selection::{
+        SelectionOpenReason, SelectionOptions, SelectionRoot, select_from_entries_with_options,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write_tree(
+        root,
+        &[
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","type":"module","exports":"./dist/index.mjs"}"#,
+            ),
+            (
+                "src/main.mjs",
+                "import data from './big.json';\nimport './b.mjs';\nexport const x = data.v;\n",
+            ),
+            (
+                "src/b.mjs",
+                "import data from './big.json';\nexport const y = data.v;\n",
+            ),
+            (
+                "dist/index.mjs",
+                "export function ignoredEntry() { return 1; }\n",
+            ),
+        ],
+    );
+    // Write a >16 MiB JSON data file to prove inactive fingerprinting neither reads
+    // nor emits TooLarge on JSON data targets.
+    let big_json = format!(
+        r#"{{"v":"{}"}}"#,
+        "a".repeat(crate::fs::SOURCE_FILE_MAX_BYTES as usize + 32)
+    );
+    std::fs::write(root.join("src/big.json"), big_json).expect("write big.json");
+
+    let mut exclude_builder = globset::GlobSetBuilder::new();
+    exclude_builder.add(globset::Glob::new("dist/**").expect("glob"));
+    let excludes = exclude_builder.build().expect("globset");
+
+    // 1. Two excluded package entries pointing to the same excluded file must NOT error.
+    let seeds = vec![
+        SelectionRoot::File("src/main.mjs".to_string()),
+        SelectionRoot::PackageEntry {
+            subpath: None,
+            syntax: ImportSyntax::Import,
+        },
+        SelectionRoot::PackageEntry {
+            subpath: None,
+            syntax: ImportSyntax::Require,
+        },
+    ];
+    let inactive_opts = SelectionOptions {
+        workspace_excludes: Some(&excludes),
+        implicit_app_include: None,
+        implicit_app_scope: None,
+        implicit_app_allowed_files: None,
+        omit_loose_node_modules: false,
+        collect_fingerprints: false,
+    };
+    let out_inactive = select_from_entries_with_options(
+        root,
+        &seeds,
+        &TsResolverConfig::Configured(TsLoaderProfile::node()),
+        &inactive_opts,
+    )
+    .expect("two excluded package entries must succeed without aborting");
+    assert_eq!(
+        out_inactive.excluded_files,
+        vec!["dist/index.mjs".to_string()]
+    );
+    assert!(
+        out_inactive.source_sha256.is_empty(),
+        "inactive selection must not hash sources"
+    );
+    assert!(
+        out_inactive.data_sha256.is_empty(),
+        "inactive selection must not hash JSON data files"
+    );
+    assert!(
+        out_inactive
+            .whole_data_files
+            .contains(&"src/big.json".to_string()),
+        "inactive selection must still record JSON path without reading/rejecting oversized JSON"
+    );
+    assert!(
+        !out_inactive
+            .issues
+            .iter()
+            .any(|i| i.reason == SelectionOpenReason::TooLarge),
+        "inactive selection must not emit TooLarge for JSON data files: {:?}",
+        out_inactive.issues
+    );
+
+    // 2. Active fingerprinting hashes sources and reads a normal JSON data file once.
+    std::fs::write(root.join("src/big.json"), r#"{"v":"ok"}"#).expect("write small json");
+    let active_opts = SelectionOptions {
+        workspace_excludes: Some(&excludes),
+        implicit_app_include: None,
+        implicit_app_scope: None,
+        implicit_app_allowed_files: None,
+        omit_loose_node_modules: true,
+        collect_fingerprints: true,
+    };
+    let out_active = select_from_entries_with_options(
+        root,
+        &seeds,
+        &TsResolverConfig::Configured(TsLoaderProfile::node()),
+        &active_opts,
+    )
+    .expect("active selection succeeds");
+    assert_eq!(out_active.source_sha256.len(), 2);
+    assert_eq!(out_active.data_sha256.len(), 1);
+    assert!(out_active.data_sha256.contains_key("src/big.json"));
+}
+
+#[test]
+fn selection_retains_unreadable_source_for_loader_and_refuses_stored_reuse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    write_tree(
+        root,
+        &[
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                ".polint.toml",
+                r#"
+[languages.ts]
+package_graphs = true
+entries = ["main.mjs"]
+loader = "node"
+"#,
+            ),
+            (
+                "main.mjs",
+                "import './bad.mjs';\nexport function run() { return 1; }\n",
+            ),
+        ],
+    );
+    // 1. Oversize file (>16 MiB) must stay in whole_source_files so fs emits polint/capability,
+    // and package-graph reuse must refuse to cache/project it.
+    let big = " ".repeat(crate::fs::SOURCE_FILE_MAX_BYTES as usize + 1);
+    std::fs::write(root.join("bad.mjs"), big).expect("write oversize");
+
+    let loaded = crate::config::load_config(root).expect("load config");
+    let hash = crate::cache::keys::config_hash(&loaded);
+    let cache = crate::cache::Cache::new(cache_dir.path().join("analysis"), true);
+    let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+    let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &hash,
+        rule_digest: "oversize-check",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("oversize check returns diagnostics");
+    let stats = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    assert_eq!(
+        stats.store_puts, 0,
+        "oversize run must not publish any graph: {stats:?}"
+    );
+    assert_eq!(
+        stats.fallbacks, 1,
+        "oversize run must fall back from stored reuse: {stats:?}"
+    );
+    assert!(
+        out.diagnostics.iter().any(|d| {
+            d.rule_id == "polint/capability" && d.severity == crate::diagnostics::Severity::Error
+        }),
+        "oversize selected source must still emit polint/capability error: {:?}",
+        out.diagnostics
+    );
+
+    // 2. Invalid UTF-8 selected source must return an error from kernel loading.
+    std::fs::write(root.join("bad.mjs"), [0xff_u8]).expect("write invalid utf8");
+    let err = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &hash,
+        rule_digest: "invalid-utf8-check",
+        plan: &plan,
+        parallel: false,
+    });
+    assert!(
+        err.is_err(),
+        "invalid UTF-8 selected source must fail kernel loading"
+    );
+}
+
+#[test]
+fn implicit_roots_respect_gitignore_and_do_not_reintroduce_ignored_app_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    // Initialize a git repo so .gitignore is honored by workspace discovery.
+    std::fs::create_dir_all(root.join(".git")).expect("create .git");
+    write_tree(
+        root,
+        &[
+            (".gitignore", "generated.mjs\nnode_modules/\n"),
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                ".polint.toml",
+                r#"
+[languages.ts]
+package_graphs = true
+loader = "node"
+"#,
+            ),
+            (
+                "main.mjs",
+                "import { callDep } from './generated.mjs';\nexport function run() { return callDep(); }\n",
+            ),
+            (
+                "generated.mjs",
+                "import { depFn } from 'deplib';\nexport function callDep() { return depFn(); }\n",
+            ),
+            (
+                "node_modules/deplib/package.json",
+                r#"{"name":"deplib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            ),
+            (
+                "node_modules/deplib/index.mjs",
+                "export function depFn() { return 42; }\n",
+            ),
+        ],
+    );
+
+    let loaded = crate::config::load_config(root).expect("load config");
+    let hash = crate::cache::keys::config_hash(&loaded);
+    let cache = crate::cache::Cache::new(cache_dir.path().join("analysis"), true);
+    let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+    let _ = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &hash,
+        rule_digest: "implicit-gitignore",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("implicit root run succeeds");
+    let stats = crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test();
+    let loaded_paths: BTreeSet<&str> = out
+        .db
+        .files()
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert!(
+        loaded_paths.contains("main.mjs"),
+        "main.mjs must be loaded: {loaded_paths:?}"
+    );
+    assert!(
+        !loaded_paths.contains("generated.mjs"),
+        "git-ignored generated.mjs must NOT be reintroduced under implicit roots: {loaded_paths:?}"
+    );
+    assert!(
+        !loaded_paths.contains("node_modules/deplib/index.mjs"),
+        "dependency reachable only through git-ignored file must NOT be loaded: {loaded_paths:?}"
+    );
+    assert_eq!(
+        stats.builds, 1,
+        "only the root app graph should be built, not ignored dep: {stats:?}"
+    );
+}
+
+#[test]
+fn default_sdk_call_graph_path_order_is_preserved_without_package_graphs() {
+    use crate::sdk::__private::FactView as _;
+    use crate::sdk::prelude::*;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    write_tree(
+        root,
+        &[(
+            "main.mjs",
+            r#"function sink() { return 1; }
+function longFunctionName() { return sink(); }
+function f() { return sink(); }
+export function start() {
+    longFunctionName();
+    return f();
+}
+"#,
+        )],
+    );
+    let loaded = crate::config::load_config(root).expect("load config");
+    let hash = crate::cache::keys::config_hash(&loaded);
+    let cache = crate::cache::Cache::new(cache_dir.path().join("analysis"), false);
+    let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+    let out = AnalysisKernel::run_for_rule_check(KernelInput {
+        loaded: &loaded,
+        cache: &cache,
+        config_digest: &hash,
+        rule_digest: "default-sdk-order",
+        plan: &plan,
+        parallel: false,
+    })
+    .expect("default check succeeds");
+    let functions = Functions::build(&out.db);
+    let graph = CallGraph::build(&out.db);
+    let start = functions
+        .iter()
+        .find(|func| func.name == "start")
+        .expect("start")
+        .id;
+    let sink = functions
+        .iter()
+        .find(|func| func.name == "sink")
+        .expect("sink")
+        .id;
+    let found = graph.paths(start, sink, CallGraphWalk::new(4), 1);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].len(), 2);
+    let CallGraphCallee::Function(mid) = found[0][0].callee else {
+        panic!("expected function callee");
+    };
+    let mid_name = functions
+        .iter()
+        .find(|func| func.id == mid)
+        .expect("mid function")
+        .name
+        .as_str();
+    assert_eq!(
+        mid_name, "f",
+        "default CallGraph path order must remain via `f`, matching base"
     );
 }

@@ -11423,6 +11423,178 @@ pub(crate) fn app_reaches_dep_sink_exact(
     }
 
     #[test]
+    fn entry_selection_preserves_unreadable_source_exit_codes_and_double_excluded_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let store_dir = cache_dir.path().join("package-graphs").join("v1");
+
+        write_file(
+            &root.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","type":"module","exports":"./dist/index.mjs"}"#,
+        );
+        write_file(
+            &root.join("src/main.mjs"),
+            "import './bad.mjs';\nexport function ok() { return 1; }\n",
+        );
+        write_file(
+            &root.join("dist/index.mjs"),
+            "export function excludedEntry() { return 2; }\n",
+        );
+
+        write_phase41_rule_pack(
+            root,
+            r#"use std::process::ExitCode;
+use polint::runner;
+mod rule;
+fn main() -> ExitCode {
+    runner::run_cli(vec![rule::noop_call_graph()])
+}
+"#,
+            r#"use polint::sdk::prelude::*;
+
+#[polint::rule(
+    id = "local/noop-call-graph",
+    description = "Requests call graph without emitting rule findings",
+    severity = "warn"
+)]
+pub fn noop_call_graph(_ctx: &mut RuleCtx<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    Ok(())
+}
+"#,
+        );
+
+        let run_raw = |cfg: &str| {
+            write_file(&root.join(".polint.toml"), cfg);
+            polint_cmd()
+                .current_dir(root)
+                .env("POLINT_CACHE_DIR", cache_dir.path())
+                .args(["check", "--format", "json"])
+                .output()
+                .expect("run polint check")
+        };
+
+        // 1. Two excluded package entries pointing to the same excluded target must exit 0
+        // with one workspace_exclude diagnostic, both with package_graphs omitted and true.
+        write_file(&root.join("src/bad.mjs"), "export const v = 1;\n");
+        for pg_line in ["", "package_graphs = true\n"] {
+            let cfg = format!(
+                r#"
+[workspace]
+exclude = ["dist/**"]
+
+[rules]
+paths = [".polint/rules"]
+
+[languages.ts]
+{pg_line}entries = ["src/main.mjs"]
+package_entries = ["import:.", "require:."]
+loader = "node"
+"#
+            );
+            let output = run_raw(&cfg);
+            assert!(
+                output.status.success(),
+                "double excluded package entries must exit 0 (pg={pg_line:?}): stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("valid json");
+            let ws_excludes: Vec<_> = json["diagnostics"]
+                .as_array()
+                .expect("diagnostics array")
+                .iter()
+                .filter(|d| {
+                    d["rule_id"] == "polint/scope"
+                        && d["evidence"].as_array().is_some_and(|ev| {
+                            ev.iter().any(|e| {
+                                e["label"] == "selection_filter"
+                                    && e["value"] == "workspace_exclude"
+                            })
+                        })
+                })
+                .collect();
+            assert_eq!(
+                ws_excludes.len(),
+                1,
+                "expected one deduplicated workspace_exclude row (pg={pg_line:?}): {ws_excludes:?}"
+            );
+        }
+
+        // Clean store dir before unreadable-source exit-code assertions.
+        if store_dir.exists() {
+            std::fs::remove_dir_all(&store_dir).unwrap();
+        }
+
+        // 2. Oversize selected source (>16 MiB) must exit 1 with polint/capability error under
+        // default failure threshold (without --fail-on none), and publish no stored graph.
+        let big = " ".repeat(16 * 1024 * 1024 + 1);
+        std::fs::write(root.join("src/bad.mjs"), big).unwrap();
+        for pg_line in ["", "package_graphs = true\n"] {
+            let cfg = format!(
+                r#"
+[rules]
+paths = [".polint/rules"]
+
+[languages.ts]
+{pg_line}entries = ["src/main.mjs"]
+loader = "node"
+"#
+            );
+            let output = run_raw(&cfg);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "oversize selected source must exit 1 (pg={pg_line:?}): stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("valid json");
+            let has_cap_err = json["diagnostics"]
+                .as_array()
+                .expect("diagnostics array")
+                .iter()
+                .any(|d| d["rule_id"] == "polint/capability" && d["severity"] == "error");
+            assert!(
+                has_cap_err,
+                "oversize source must emit polint/capability error (pg={pg_line:?}): {json}"
+            );
+            assert!(
+                !store_dir.exists() || std::fs::read_dir(&store_dir).unwrap().next().is_none(),
+                "oversize run must not publish any stored package graph"
+            );
+        }
+
+        // 3. Invalid UTF-8 selected source (0xff) must exit 2 and publish no stored graph.
+        std::fs::write(root.join("src/bad.mjs"), [0xff_u8]).unwrap();
+        for pg_line in ["", "package_graphs = true\n"] {
+            let cfg = format!(
+                r#"
+[rules]
+paths = [".polint/rules"]
+
+[languages.ts]
+{pg_line}entries = ["src/main.mjs"]
+loader = "node"
+"#
+            );
+            let output = run_raw(&cfg);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "invalid UTF-8 selected source must exit 2 (pg={pg_line:?}): stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !store_dir.exists() || std::fs::read_dir(&store_dir).unwrap().next().is_none(),
+                "invalid UTF-8 run must not publish any stored package graph"
+            );
+        }
+    }
+
+    #[test]
     fn routes_view_answers_an_outside_rule_with_repository_models() {
         let temp = tempfile::tempdir().unwrap();
         write_routes_rule_repo(temp.path());
