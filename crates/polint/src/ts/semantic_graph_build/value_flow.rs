@@ -35,8 +35,9 @@ use crate::ts::constraints::described::{
     find_factory_reaching,
 };
 use crate::ts::constraints::{
-    CALLEE_ELEMENTS, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan, FlowVar,
-    KEYED_MEMBER, NUMERIC_ELEMENTS, TsValueFlows, lower_ts_source_value_flows,
+    CALLEE_ELEMENTS, CONSTRUCTED, DYNAMIC_VALUE, ENUMERATED_VALUE, FlowCall, FlowRow, FlowSpan,
+    FlowVar, KEYED_MEMBER, NUMERIC_ELEMENTS, TABLE_MEMBERS, TsValueFlows,
+    lower_ts_source_value_flows, private_name,
 };
 
 use super::{FunctionPlaces, GraphBuilder, TsFileAnalysis};
@@ -1002,6 +1003,25 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
         &self.all_nodes[self.file_index]
     }
 
+    /// Qualifies private fields with the lexical declaring file's stable
+    /// `(owner, path)` identity using length framing so identical class spans
+    /// in different files or installations stay disjoint across whole-program
+    /// and stitched solves.
+    fn projected_field(&self, field: &str) -> String {
+        if let Some((accessor, name)) = private_name(field) {
+            let (owner, path) = (self.owner, self.path);
+            format!(
+                "{accessor}private:{}:{owner}:{}:{path}:{name}",
+                owner.len(),
+                path.len()
+            )
+        } else if field == NUMERIC_ELEMENTS {
+            "$elements".into()
+        } else {
+            field.to_string()
+        }
+    }
+
     fn project(
         &mut self,
         flows: &TsValueFlows,
@@ -1124,24 +1144,22 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
                     dst: self.var(*dst, true),
                     object: self.object_place(self.file_index, (*object).into()),
                 },
+                FlowRow::Load { dst, base, field } if field.as_ref() == CONSTRUCTED => {
+                    ConstraintKind::CopyEdge {
+                        dst: self.var(*dst, true),
+                        src: self.var(*base, false),
+                    }
+                }
                 FlowRow::Load { dst, base, field } => ConstraintKind::FieldLoad {
                     dst: self.var(*dst, true),
                     base: self.var(*base, false),
-                    field: if field.as_ref() == NUMERIC_ELEMENTS {
-                        "$elements".into()
-                    } else {
-                        field.to_string()
-                    },
+                    field: self.projected_field(field),
                 },
                 FlowRow::Store {
                     base, field, src, ..
                 } => ConstraintKind::FieldStore {
                     base: self.var(*base, false),
-                    field: if field.as_ref() == NUMERIC_ELEMENTS {
-                        "$elements".into()
-                    } else {
-                        field.to_string()
-                    },
+                    field: self.projected_field(field),
                     src: self.var(*src, false),
                 },
             };
@@ -1169,6 +1187,16 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
                 src: prototype,
             });
         }
+        self.table_members(flows);
+        for &(dst, base) in &described.table_reads {
+            let dst = self.var(dst, true);
+            let base = self.var(base, false);
+            self.push(ConstraintKind::FieldLoad {
+                dst,
+                base,
+                field: TABLE_MEMBERS.into(),
+            });
+        }
         for &(row, token) in &described.element_reads {
             let FlowRow::Load { dst, .. } = &flows.rows[row] else {
                 continue;
@@ -1187,16 +1215,27 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
             };
             let base = self.token_value(token);
             let dst = self.var(*dst, true);
-            self.push(ConstraintKind::FieldLoad {
-                dst,
-                base,
-                field: field.to_string(),
-            });
+            let field = self.projected_field(field);
+            self.push(ConstraintKind::FieldLoad { dst, base, field });
         }
 
         for &(span, file, var) in &described.receiver_reads {
             let dst = self.var(FlowVar::This(span), true);
             self.capture(file, var, dst);
+        }
+        for &(span, token) in &described.receiver_token_reads {
+            let dst = self.var(FlowVar::This(span), true);
+            match token {
+                Token::Unknown | Token::Object(_, Obj::Instance(_)) | Token::Outside(..) => {
+                    let open = self.var(FlowVar::Open, false);
+                    self.push(ConstraintKind::CopyEdge { dst, src: open });
+                }
+                Token::Object(..) | Token::Function(..) => {
+                    let src = self.token_value(token);
+                    self.push(ConstraintKind::CopyEdge { dst, src });
+                }
+                Token::Prim => {}
+            }
         }
         for &(values, input) in &described.element_sources {
             let dst = self.var(values, true);
@@ -1274,6 +1313,74 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
             let src = self.token_value(Token::Object(self.file_index as u32, *object));
             self.push(ConstraintKind::CopyEdge { dst: sink, src });
         }
+    }
+
+    /// The own properties and elements the package gives an object by name, in
+    /// one slot for a read whose key and receiver are both unknown while
+    /// describing, such as one of a table another package exports. Named reads
+    /// keep their separate slots.
+    fn table_members(&mut self, flows: &TsValueFlows) {
+        for (row, flow) in flows.rows.iter().enumerate() {
+            // `this.m = f` fills an instance, which is no table.
+            let FlowRow::Store {
+                base: base @ (FlowVar::Temp(_) | FlowVar::Local(_) | FlowVar::Function(_)),
+                field,
+                src,
+                ..
+            } = flow
+            else {
+                continue;
+            };
+            let src = if field.starts_with("exact:") {
+                self.var(*src, false)
+            } else if field.as_ref() == "$array" && *src == FlowVar::Prim {
+                let elements = self.place(format!("table#{row}"));
+                let base = self.var(*base, false);
+                self.push(ConstraintKind::FieldLoad {
+                    dst: elements,
+                    base,
+                    field: "$elements".into(),
+                });
+                elements
+            } else {
+                continue;
+            };
+            let base = self.var(*base, false);
+            self.push(ConstraintKind::FieldStore {
+                base,
+                field: TABLE_MEMBERS.into(),
+                src,
+            });
+        }
+    }
+
+    /// Binds a list of unknown length to the functions that reach its call
+    /// without a dynamic key. Which function such a key selects says nothing
+    /// about the list, so a function read from a table takes no value from it.
+    fn unpositioned_call(
+        &mut self,
+        index: usize,
+        functions: &BTreeSet<Token>,
+        (arguments, spread_from): (Vec<SemanticNodeId>, Option<usize>),
+        result: Option<SemanticNodeId>,
+    ) {
+        if functions.is_empty() {
+            return;
+        }
+        let callee = self.place(format!("untabled#{index}"));
+        for &function in functions {
+            let src = self.token_value(function);
+            self.push(ConstraintKind::CopyEdge { dst: callee, src });
+        }
+        let callsite = self.place(format!("untabled_call#{index}"));
+        self.push(ConstraintKind::CallConstraint {
+            callsite,
+            callee: Some(callee),
+            receiver: None,
+            arguments,
+            spread_from,
+            result,
+        });
     }
 
     fn call(
@@ -1378,15 +1485,19 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
             let callsite = self.place(format!("platform#{}:{}#{index}", call.site.0, call.site.1));
             let callee = self.var(call.callee, false);
             let receiver = self.call_receiver(index, call, described);
-            let (arguments, spread_from) = self.call_arguments(index, call, described);
-            let result = self.var(call.result, true);
+            let (mut arguments, mut spread_from) = self.call_arguments(index, call, described);
+            let mut result = Some(self.var(call.result, true));
+            if let Some(functions) = described.table_calls.get(&index) {
+                let list = (std::mem::take(&mut arguments), spread_from.take());
+                self.unpositioned_call(index, functions, list, result.take());
+            }
             self.push(ConstraintKind::CallConstraint {
                 callsite,
                 callee: Some(callee),
                 receiver,
                 arguments,
                 spread_from,
-                result: Some(result),
+                result,
             });
             return;
         }
@@ -1499,13 +1610,19 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
                 self.place(format!("call#{}:{}#{index}", call.site.0, call.site.1))
             }
         };
+        let mut spread_from = spread_from;
+        let mut result = Some(result);
+        if let Some(functions) = described.table_calls.get(&index) {
+            let list = (std::mem::take(&mut arguments), spread_from.take());
+            self.unpositioned_call(index, functions, list, result.take());
+        }
         self.push(ConstraintKind::CallConstraint {
             callsite,
             callee: Some(callee),
             receiver,
             arguments,
             spread_from,
-            result: Some(result),
+            result,
         });
         for substitution in self.substitutions.get(&call.site).into_iter().flatten() {
             let file_nodes = &self.all_nodes[substitution.file as usize];
@@ -1554,8 +1671,11 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
         call: &FlowCall,
         described: &Described,
     ) -> Option<SemanticNodeId> {
-        if let Some(inputs) = described.bound_inputs.get(&index)
-            && !inputs.receivers.is_empty()
+        if described.paired_member_calls.contains(&index)
+            || described
+                .bound_inputs
+                .get(&index)
+                .is_some_and(|inputs| !inputs.receivers.is_empty())
         {
             // The individual signature copies supply the values. Keep a
             // receiver dependency so a weak callee still weakens its this.

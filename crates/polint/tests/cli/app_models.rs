@@ -292,7 +292,6 @@ export function App() {
             "react#useMemo Conservative Syntactic",
             "ready Conservative Model",
             "save Conservative Model",
-            "save Conservative Model"
         ]
     );
 }
@@ -304,9 +303,12 @@ fn commonjs_default_members_keep_package_names_and_callback_models() {
 const hooks = require("react").default;
 function read() { axios.get("/items"); }
 function save() {}
+function unused() {}
 export function App() {
     hooks.useEffect(read, []);
-    require("react").default.useCallback(save, []);
+    const cb = require("react").default.useCallback(save, []);
+    cb();
+    require("react").default.useCallback(unused, []);
 }
 "#,
         &[],
@@ -316,9 +318,10 @@ export function App() {
         [
             "axios#default.default.get Conservative Syntactic",
             "react#default.default.useCallback Conservative Syntactic",
+            "react#default.default.useCallback Conservative Syntactic",
             "react#default.default.useEffect Conservative Syntactic",
             "read Conservative Model",
-            "save Conservative Model",
+            "save Conservative PointsTo",
         ]
     );
 }
@@ -420,11 +423,11 @@ export function App() {
 #[test]
 fn direct_and_scheduled_calls_keep_both_roles_for_the_same_import() {
     let calls = edges(
-        r#"import { useCallback } from "react";
+        r#"import { useEffect } from "react";
 export function App() {
-    const alias = useCallback;
-    useCallback(alias, []);
-    useCallback(useCallback, []);
+    const alias = useEffect;
+    useEffect(alias, []);
+    useEffect(useEffect, []);
 }
 "#,
         &[],
@@ -432,10 +435,10 @@ export function App() {
     assert_eq!(
         calls,
         [
-            "react#useCallback Conservative Model",
-            "react#useCallback Conservative Model",
-            "react#useCallback Conservative Syntactic",
-            "react#useCallback Conservative Syntactic",
+            "react#useEffect Conservative Model",
+            "react#useEffect Conservative Model",
+            "react#useEffect Conservative Syntactic",
+            "react#useEffect Conservative Syntactic",
         ]
     );
 }
@@ -486,11 +489,13 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>, control: Control
 #[test]
 fn reachability_keeps_the_weakest_precision_and_each_call_hop() {
     let report = check_report(
-        r#"import { useCallback } from "react";
+        r#"import { useCallback, useEffect } from "react";
 function dangerous() {}
 const callIt = dangerous;
 function body() { callIt(); }
-export function scheduled() { useCallback(body, []); }
+export function scheduled() { useEffect(body, []); }
+export function memoizedOnly() { useCallback(body, []); }
+export function memoizedCalled() { const cb = useCallback(body, []); cb(); }
 export function direct() { body(); }
 "#,
         &[],
@@ -498,7 +503,7 @@ export function direct() { body(); }
 
 #[polint::rule(id = "local/boundary", description = "Trace reachable calls", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
-    for root in ["scheduled", "direct"] {
+    for root in ["scheduled", "memoizedOnly", "memoizedCalled", "direct"] {
         let mut query = ReachQuery::new(EventPattern::call("dangerous"));
         query.roots = vec![EventPattern::call(root)];
         for hit in calls.forbidden_reachable(query.clone()) {
@@ -514,9 +519,20 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
 "#,
     );
     let hits = diagnostics_for_rule(&report, "local/boundary");
-    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert_eq!(hits.len(), 4, "{hits:?}");
+    assert!(
+        hits.iter()
+            .all(|d| !d["message"].as_str().unwrap().contains("memoizedOnly")),
+        "discarded useCallback must not reach dangerous: {hits:?}"
+    );
     for (message, status, precision, first) in [
         ("scheduled", "heuristic", "conservative", "Conservative"),
+        (
+            "memoizedCalled",
+            "heuristic",
+            "conservative",
+            "Conservative",
+        ),
         ("direct", "exact", "exact", "Exact"),
         ("exact direct", "exact", "exact", "Exact"),
     ] {
@@ -536,12 +552,12 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
 #[test]
 fn reachability_limits_count_distinct_results_before_marking_truncation() {
     let report = check_report(
-        r#"import { useCallback } from "react";
+        r#"import { useEffect } from "react";
 export function twoSites() {
-    useCallback(useCallback, []);
-    const alias = useCallback; useCallback(alias, []);
+    useEffect(useEffect, []);
+    const alias = useEffect; useEffect(alias, []);
 }
-export function oneSite() { useCallback(useCallback, []); }
+export function oneSite() { useEffect(useEffect, []); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
@@ -549,7 +565,7 @@ export function oneSite() { useCallback(useCallback, []); }
 #[polint::rule(id = "local/boundary", description = "Limit reachable paths", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
     for (root, limit) in [("twoSites", 1), ("twoSites", 2), ("twoSites", 20), ("oneSite", 1)] {
-        let mut query = ReachQuery::new(EventPattern::call("react#useCallback"));
+        let mut query = ReachQuery::new(EventPattern::call("react#useEffect"));
         query.roots = vec![EventPattern::call(root)];
         query.max_paths = limit;
         for (index, hit) in calls.forbidden_reachable(query).into_iter().enumerate() {
@@ -592,20 +608,20 @@ pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
 #[test]
 fn a_direct_guard_cannot_prove_coverage_for_a_matching_scheduled_role() {
     let report = check_report(
-        r#"import { useCallback } from "react";
+        r#"import { useEffect } from "react";
 function localGuard() {}
 function body() {}
-export function both() { localGuard(); useCallback(useCallback, []); }
-export function alias() { localGuard(); const cb = useCallback; useCallback(cb, []); }
-export function neither() { useCallback(useCallback, []); }
-export function guarded() { localGuard(); useCallback(body, []); }
+export function both() { localGuard(); useEffect(useEffect, []); }
+export function alias() { localGuard(); const cb = useEffect; useEffect(cb, []); }
+export function neither() { useEffect(useEffect, []); }
+export function guarded() { localGuard(); useEffect(body, []); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
 
 #[polint::rule(id = "local/boundary", description = "Check direct and scheduled roles", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
-    let mut query = GuardQuery::new(EventPattern::call("react#useCallback"), GuardPattern::call_any(["localGuard"]));
+    let mut query = GuardQuery::new(EventPattern::call("react#useEffect"), GuardPattern::call_any(["localGuard"]));
     query.report_unknown_coverage = true;
     for result in control.guard_outcomes(query.clone()) {
         let msg = format!("{} {:?}", result.range().start_line, result.outcome());
@@ -1391,7 +1407,7 @@ export function define() {
 
 #[test]
 fn use_callback_forwards_an_import_without_another_hook_to_drive_propagation() {
-    let calls = edges(
+    let report = check_report(
         r#"import { useCallback } from "react";
 import { target } from "demo";
 export function memo() {
@@ -1400,15 +1416,20 @@ export function memo() {
 }
 "#,
         &[],
+        EDGE_RULE,
     );
-    assert_eq!(
-        calls,
-        [
-            "demo#target Conservative Model",
-            "demo#target Conservative Syntactic",
-            "react#useCallback Conservative Syntactic",
-        ]
-    );
+    let rows = diagnostics_for_rule(&report, "local/boundary");
+    let at_line = |line: u64| {
+        let mut messages: Vec<_> = rows
+            .iter()
+            .filter(|d| d["range"]["start_line"] == line)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        messages.sort_unstable();
+        messages
+    };
+    assert_eq!(at_line(4), ["react#useCallback Conservative Syntactic"]);
+    assert_eq!(at_line(5), ["demo#target Conservative Syntactic"]);
 }
 
 #[test]
@@ -1599,7 +1620,7 @@ export function App(empty) {
                 .iter()
                 .filter(|c| **c == format!("{name} Conservative Model"))
                 .count(),
-            2,
+            1,
             "{calls:?}"
         );
         assert!(
@@ -1607,8 +1628,11 @@ export function App(empty) {
             "{calls:?}"
         );
     }
+    assert!(
+        !calls.iter().any(|c| c == "pkg#load Conservative Model"),
+        "{calls:?}"
+    );
     for edge in [
-        "pkg#load Conservative Model",
         "pkg#load Conservative Syntactic",
         "pkg#refresh Conservative Model",
     ] {
@@ -2030,16 +2054,16 @@ export function App() {
 #[test]
 fn guard_budgets_count_one_direct_and_scheduled_operation_per_site() {
     let calls = check_rule(
-        r#"import { useCallback } from "react";
-export function first() { useCallback(useCallback, []); }
-export function second() { useCallback(useCallback, []); }
+        r#"import { useEffect } from "react";
+export function first() { useEffect(useEffect, []); }
+export function second() { useEffect(useEffect, []); }
 "#,
         &[],
         r#"use polint::sdk::prelude::*;
 #[polint::rule(id = "local/boundary", description = "Compare guard budgets", severity = "info")]
 pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, control: ControlFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
     for limit in [1, 2, 20] {
-        let mut query = GuardQuery::new(EventPattern::call("react#useCallback"), GuardPattern::call_any(["guard"]));
+        let mut query = GuardQuery::new(EventPattern::call("react#useEffect"), GuardPattern::call_any(["guard"]));
         query.report_unknown_coverage = true;
         query.max_paths = limit;
         for result in control.guard_outcomes(query.clone()) {
@@ -2225,9 +2249,15 @@ setTimeout(timer, delay, actual);
             .map(|hit| hit["message"].as_str().unwrap())
             .collect::<Vec<_>>()
     };
-    for (line, target) in [(1, "first"), (1, "other"), (4, "last")] {
+    // The spread weakens only the values it brings. `other` is also passed
+    // to `run` by a call without one.
+    for (line, target, precision) in [
+        (1, "first", "Heuristic"),
+        (1, "other", "Conservative"),
+        (4, "last", "Heuristic"),
+    ] {
         assert!(
-            at(line).contains(&format!("{target} Heuristic PointsTo").as_str()),
+            at(line).contains(&format!("{target} {precision} PointsTo").as_str()),
             "{hits:?}"
         );
         assert!(
@@ -7553,14 +7583,36 @@ export const handler=visit.call.bind(visit,null,0);"#,
         "return <button onClick={handler}/>",
         "setTimeout(handler,0)",
         "[1].map(handler)",
-        "useCallback(handler,[])",
+        "useEffect(handler,[])",
+        "const cb=useCallback(handler,[]);cb()",
     ] {
         let source = format!(
-            r#"import {{handler}} from "./callbacks";import {{useCallback}} from "react";
+            r#"import {{handler}} from "./callbacks";import {{useCallback,useEffect}} from "react";
 export function App(){{{usage}}}"#
         );
         assert_reaches_dangerous(&source, &files);
     }
+    let uncalled = r#"import {handler} from "./callbacks";import {useCallback} from "react";
+export function App(){useCallback(handler,[])}"#;
+    let hits = check_rule(
+        uncalled,
+        &files,
+        r#"use polint::sdk::prelude::*;
+#[polint::rule(id = "local/boundary", description = "Check uncalled useCallback", severity = "info")]
+pub(crate) fn boundary(ctx: &mut RuleCtx<'_>, calls: Calls<'_>) -> RuleResult {
+    let mut query = ReachQuery::new(EventPattern::call("dangerous"));
+    query.roots = vec![EventPattern::call("App")];
+    for hit in calls.forbidden_reachable(query) {
+        ctx.report(hit.diagnostic(ctx.rule_id(), "reached"));
+    }
+    Ok(())
+}
+"#,
+    );
+    assert!(
+        hits.is_empty(),
+        "uncalled useCallback reached dangerous: {hits:?}"
+    );
 }
 
 #[test]
@@ -8171,4 +8223,244 @@ function localGuard(){return ()=>{}}
 export function App(){abstract class C {@localGuard() abstract x:string} save()}"#,
     );
     assert_eq!(guards, ["03 Violation"]);
+}
+
+#[test]
+fn sdk_call_graph_exposes_all_five_edge_precision_and_recall_fixes() {
+    let source = r#"import { useCallback } from "react";
+
+function unusedHookTarget() { return 0; }
+function usedHookTarget() { return 1; }
+function consumeHook(fn) { return fn(); }
+
+class Base {
+    #secret() { return 10; }
+    runSecret() { return this.#secret(); }
+    label() { return 11; }
+}
+class Sub extends Base {
+    #secret() { return 20; }
+    runSubSecret() { return this.#secret(); }
+    label() { return 21; }
+}
+class Left {
+    work() { return this.step(); }
+    step() { return 30; }
+}
+class Right {
+    work() { return this.step(); }
+    step() { return 31; }
+}
+
+function firstVal() { return 40; }
+function secondVal() { return 41; }
+let mutableFn = firstVal;
+const snapshotFn = mutableFn;
+mutableFn = secondVal;
+
+function targetForApply(cb) { return cb(); }
+function applyForwarder() { return targetForApply.apply(null, arguments); }
+function positionalForwarder(tag) { return arguments[1](); }
+function argCb() { return 50; }
+function posCb() { return 51; }
+
+function tableA() { return 60; }
+function tableB() { return 61; }
+const table = { a: { validator: tableA }, b: { validator: tableB } };
+
+export function App(flag: boolean, key: string) {
+    useCallback(unusedHookTarget, []);
+    const wrapped = useCallback(usedHookTarget, []);
+    consumeHook(wrapped);
+    new Sub().runSecret();
+    new Sub().runSubSecret();
+    (flag ? new Left() : new Right()).work();
+    let localMutable = firstVal;
+    const localSnapshot = localMutable;
+    localMutable = secondVal;
+    snapshotFn();
+    localSnapshot();
+    localMutable();
+    applyForwarder(argCb);
+    positionalForwarder("tag", posCb);
+    const row = table[key];
+    row.validator();
+}
+"#;
+    let json = check_report(source, &[], EDGE_RULE);
+    let diags = diagnostics_for_rule(&json, "local/boundary");
+    let at_line = |line: u64| -> Vec<String> {
+        let mut msgs: Vec<_> = diags
+            .iter()
+            .filter(|d| d["range"]["start_line"].as_u64() == Some(line))
+            .map(|d| d["message"].as_str().unwrap().to_owned())
+            .collect();
+        msgs.sort();
+        msgs
+    };
+    let line_of = |needle: &str| -> u64 {
+        let idx = source.find(needle).expect("needle in source");
+        (source[..idx].bytes().filter(|&b| b == b'\n').count() + 1) as u64
+    };
+
+    // 1. Passive useCallback never schedules unusedHookTarget; usedHookTarget is invoked in consumeHook.
+    let unused_line = line_of("useCallback(unusedHookTarget");
+    assert!(
+        !at_line(unused_line)
+            .iter()
+            .any(|m| m.starts_with("unusedHookTarget ")),
+        "useCallback must not schedule unusedHookTarget: {:?}",
+        at_line(unused_line)
+    );
+    let consume_line = line_of("return fn();");
+    assert!(
+        at_line(consume_line)
+            .iter()
+            .any(|m| m == "usedHookTarget Conservative PointsTo"),
+        "consumeHook must reach usedHookTarget: {:?}",
+        at_line(consume_line)
+    );
+
+    // 2. Lexical private members stay separate between Base and Sub.
+    let base_secret_line = line_of("return this.#secret();");
+    assert_eq!(
+        at_line(base_secret_line),
+        vec!["Base.#secret Exact PointsTo".to_string()],
+        "Base.runSecret calls only Base.#secret"
+    );
+
+    // 3. Paired receiver-method dispatch keeps Left.work -> Left.step and Right.work -> Right.step separate.
+    let left_step_line = line_of("return this.step();");
+    assert_eq!(
+        at_line(left_step_line),
+        vec!["Left.step Exact PointsTo".to_string()],
+        "Left.work must reach only Left.step"
+    );
+
+    // 4. Ordered mutable local snapshot keeps snapshotFn/localSnapshot -> firstVal and localMutable -> secondVal.
+    let snap_line = line_of("snapshotFn();");
+    assert_eq!(
+        at_line(snap_line),
+        vec!["firstVal Exact PointsTo".to_string()],
+        "snapshotFn must see only firstVal"
+    );
+    let local_snap_line = line_of("localSnapshot();");
+    assert_eq!(
+        at_line(local_snap_line),
+        vec!["firstVal Exact PointsTo".to_string()],
+        "localSnapshot must see only firstVal"
+    );
+    let mut_line = line_of("localMutable();");
+    assert_eq!(
+        at_line(mut_line),
+        vec!["secondVal Exact PointsTo".to_string()],
+        "localMutable must see only secondVal"
+    );
+
+    // 5. arguments forwarding carries argCb through applyForwarder (spread -> Heuristic)
+    // and posCb through positionalForwarder's arguments[1]() (positional -> Exact).
+    let apply_cb_line = line_of("return cb();");
+    assert!(
+        at_line(apply_cb_line)
+            .iter()
+            .any(|m| m == "argCb Heuristic PointsTo"),
+        "applyForwarder must forward argCb into targetForApply: {:?}",
+        at_line(apply_cb_line)
+    );
+    let pos_cb_line = line_of("return arguments[1]();");
+    assert_eq!(
+        at_line(pos_cb_line),
+        vec!["posCb Exact PointsTo".to_string()],
+        "positionalForwarder must resolve arguments[1]() to posCb"
+    );
+
+    // 6. Dynamic table read propagates nested row.validator() conservatively to tableA and tableB.
+    let validator_line = line_of("row.validator();");
+    let validator_msgs = at_line(validator_line);
+    assert!(
+        validator_msgs
+            .iter()
+            .any(|m| m == "tableA Conservative PointsTo")
+            && validator_msgs
+                .iter()
+                .any(|m| m == "tableB Conservative PointsTo"),
+        "row.validator() must reach tableA and tableB conservatively: {validator_msgs:?}"
+    );
+    assert!(
+        !validator_msgs.iter().any(|m| m.contains(" Exact ")),
+        "dynamic table read must stay conservative: {validator_msgs:?}"
+    );
+
+    // Also exercise CallGraph::{reachable, paths, callees, callers} and Calls reach queries
+    // for passive useCallback vs its real consumer and the other four improvements.
+    let reach_rule = r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/boundary", description = "Check call graph reachability", severity = "info")]
+pub(crate) fn boundary(
+    ctx: &mut RuleCtx<'_>,
+    graph: CallGraph<'_>,
+    functions: Functions<'_>,
+    calls: Calls<'_>,
+) -> RuleResult {
+    let by_name = |name: &str| functions.iter().find(|f| f.name == name).map(|f| f.id);
+    if let Some(app) = by_name("App") {
+        let app_fn = functions.iter().find(|f| f.id == app).unwrap();
+        let walk = CallGraphWalk::new(8);
+        let reach = graph.reachable(app, walk);
+        for target in ["unusedHookTarget", "usedHookTarget", "firstVal", "secondVal", "argCb", "posCb", "tableA", "tableB"] {
+            let tid = by_name(target).unwrap();
+            let status = if reach.contains(tid) { "reached" } else { "unreached" };
+            let has_path = !graph.paths(app, tid, walk, 4).is_empty();
+            let callers = graph.callers(tid).count();
+            ctx.report(Diagnostic::info(
+                ctx.rule_id(),
+                ctx.file_path(app_fn.file),
+                app_fn.span.diagnostic_range(),
+                format!("{target} {status} path={has_path} callers={callers}"),
+            ));
+        }
+        let unused_violations = calls
+            .forbidden_reachable(ReachQuery::new(EventPattern::call("unusedHookTarget")))
+            .len();
+        let used_violations = calls
+            .forbidden_reachable(ReachQuery::new(EventPattern::call("usedHookTarget")))
+            .len();
+        let app_callees = graph.callees(app).count();
+        ctx.report(Diagnostic::info(
+            ctx.rule_id(),
+            ctx.file_path(app_fn.file),
+            app_fn.span.diagnostic_range(),
+            format!("calls_reach unused={unused_violations} used={used_violations} app_callees_nonempty={}", app_callees > 0),
+        ));
+    }
+    Ok(())
+}
+"#;
+    let reach_msgs = check_rule(source, &[], reach_rule);
+    assert!(
+        reach_msgs.contains(&"unusedHookTarget unreached path=false callers=0".to_string()),
+        "passive useCallback must not make unusedHookTarget reachable: {reach_msgs:?}"
+    );
+    for target in [
+        "usedHookTarget",
+        "firstVal",
+        "secondVal",
+        "argCb",
+        "posCb",
+        "tableA",
+        "tableB",
+    ] {
+        assert!(
+            reach_msgs.iter().any(|m| m
+                .starts_with(&format!("{target} reached path=true callers="))
+                && !m.ends_with("callers=0")),
+            "{target} must be reachable from App with at least one caller: {reach_msgs:?}"
+        );
+    }
+    assert!(
+        reach_msgs
+            .iter()
+            .any(|m| m == "calls_reach unused=0 used=1 app_callees_nonempty=true"),
+        "Calls reach query must exclude passive useCallback and include real consumer: {reach_msgs:?}"
+    );
 }

@@ -1,0 +1,20 @@
+{
+  "schema": "polint-js-bench-observed-exports-1",
+  "node": "v24.22.3",
+  "transformed_not_instrumented": [],
+  "files": {
+    "dist/bundle-mjs.mjs": {
+      "system": "esm",
+      "names": [
+        "createTailwindMerge",
+        "extendTailwindMerge",
+        "fromTheme",
+        "getDefaultConfig",
+        "mergeConfigs",
+        "twJoin",
+        "twMerge",
+        "validators"
+      ]
+    }
+  }
+}

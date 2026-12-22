@@ -17,6 +17,8 @@ mod effects;
 mod forward;
 mod iteration;
 mod packages;
+mod receivers;
+mod tables;
 use packages::{Binding, Boundary, Forwarder};
 
 use super::PrototypeFamily;
@@ -107,6 +109,10 @@ pub(crate) struct Described {
     pub(crate) element_sources: BTreeSet<(FlowVar, Capture)>,
     /// Receiver reads routed to the function that actually bound them.
     pub(crate) receiver_reads: BTreeSet<(FlowSpan, usize, FlowVar)>,
+    /// Receiver tokens routed to the function whose member lookup selected them.
+    pub(crate) receiver_token_reads: BTreeSet<(FlowSpan, Token)>,
+    /// Direct member call indices whose receivers were paired per callee.
+    pub(crate) paired_member_calls: BTreeSet<usize>,
     pub(crate) bound_inputs: BTreeMap<usize, BoundInputs>,
     pub(crate) named: BTreeMap<FlowSpan, u8>,
     /// Local candidates of open calls on outside instances and named
@@ -137,6 +143,13 @@ pub(crate) struct Described {
     pub(crate) bound_targets: BTreeMap<usize, BTreeMap<Token, ArgumentPaths>>,
     /// Direct alternatives at sites which also have a modeled invocation.
     pub(crate) direct_targets: BTreeSet<(FlowSpan, Token)>,
+    /// Reads with a dynamic key, as destination and base, of a receiver the
+    /// describe solve does not know. The graph solve can still find it.
+    pub(crate) table_reads: BTreeSet<(FlowVar, FlowVar)>,
+    /// Calls (by index) with a list of unknown length whose callee a dynamic
+    /// key may supply, each with the functions that reach it otherwise. Only
+    /// those bind values from the list.
+    pub(crate) table_calls: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) model_targets: BTreeMap<usize, BTreeSet<Token>>,
     pub(crate) prototypes: BTreeSet<FlowSpan>,
     /// Calls (by index) whose callee is read from an object that has a
@@ -174,7 +187,7 @@ pub(crate) fn find_factory_reaching(
     if factories.is_empty() {
         return Vec::new();
     }
-    solve.propagate();
+    solve.propagate_receivers();
     solve.collect_factory_reaching(&factories)
 }
 
@@ -197,7 +210,7 @@ pub(crate) fn describe_or_copy<T>(
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if !factories.is_empty() {
-        solve.propagate();
+        solve.propagate_receivers();
         let reaching = solve.collect_factory_reaching(&factories);
         if let Some(copies) = copy(reaching) {
             return Err(copies);
@@ -276,6 +289,13 @@ impl Default for TokenSet {
 }
 
 impl TokenSet {
+    fn len(&self) -> usize {
+        match self {
+            Self::Few(tokens) => tokens.len(),
+            Self::Sparse { len, .. } | Self::Bits { len, .. } => *len,
+        }
+    }
+
     /// Adds `token`, one of `universe` tokens, and says whether it is new.
     fn insert(&mut self, token: Tok, universe: usize) -> bool {
         match self {
@@ -588,6 +608,8 @@ struct Call {
     origin: (usize, usize),
     result: usize,
     receiver: Option<usize>,
+    /// For `x.m()`: the row and field of the read of `m`, and `x`.
+    member_call: Option<(usize, usize, FlowVar)>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
     /// Only local function parameters consume the recovered prefix.
@@ -598,6 +620,15 @@ struct Call {
 }
 
 impl Call {
+    /// The function that runs when `token` is called here: itself, or the
+    /// copy made of it for this call.
+    fn runs(&self, token: Tok) -> Tok {
+        self.copies
+            .iter()
+            .find(|(function, _)| *function == token)
+            .map_or(token, |(_, copy)| *copy)
+    }
+
     /// Any argument after an unknown-length spread can occupy this slot.
     fn candidates(&self, position: usize) -> &[usize] {
         match self.spread_from {
@@ -657,15 +688,26 @@ struct Solve<'a> {
     iterator_replaced: bool,
     iteration_reads: Vec<(usize, usize)>,
     bound_results: HashMap<usize, (usize, &'a super::BoundValue)>,
+    /// By node: whether it is the result of a bind.
+    bind_result: Vec<bool>,
+    /// By token: whether the function has left the result of a bind.
+    left_bind: Vec<bool>,
+    /// Functions that reached a call after leaving a bind. The receiver
+    /// written there applies only if another path supplies them unbound.
+    held_receivers: BTreeSet<((usize, usize), Tok)>,
+    /// The size of the graph when the paths of bound functions were last read.
+    bound_paths_read: (usize, usize),
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
     /// Binding call or apply captures the target separately from the
     /// forwarder itself. Record where its first argument comes from.
     bound_links: BTreeMap<usize, BTreeSet<(usize, Binding)>>,
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
+    private: Vec<bool>,
     numeric: Vec<bool>,
     getter: Vec<bool>,
     getter_slots: HashMap<Tok, Vec<usize>>,
+    private_getter_slots: HashMap<Tok, Vec<usize>>,
     indexed_getters: Vec<usize>,
     /// Skip optional alias and accessor lookups for plain receivers.
     dynamic_members: Vec<bool>,
@@ -736,6 +778,8 @@ struct Solve<'a> {
     export: usize,
     prototype: usize,
     proto: usize,
+    /// The field [`super::CONSTRUCTED`].
+    constructed_here: usize,
     /// The field [`COPIED_FROM`].
     copied: usize,
     snapshot: usize,
@@ -811,6 +855,10 @@ struct Solve<'a> {
     /// Loads, by file and row, of a field from an outside value, which also
     /// read the field from every outside instance.
     outside_reads: HashSet<(usize, usize)>,
+    /// Direct member calls (`x.m()`) whose receivers are paired inline with
+    /// only the target methods reachable through each receiver's lookup chain.
+    member_calls: Vec<receivers::MemberCall>,
+    member_call_at: HashMap<(usize, usize), usize>,
 }
 
 impl<'a> Solve<'a> {
@@ -834,13 +882,19 @@ impl<'a> Solve<'a> {
             iterator_replaced: false,
             iteration_reads: Vec::new(),
             bound_results: HashMap::new(),
+            bind_result: Vec::new(),
+            left_bind: Vec::new(),
+            held_receivers: BTreeSet::new(),
+            bound_paths_read: (0, 0),
             callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
+            private: Vec::new(),
             numeric: Vec::new(),
             getter: Vec::new(),
             getter_slots: HashMap::new(),
+            private_getter_slots: HashMap::new(),
             indexed_getters: Vec::new(),
             dynamic_members: Vec::new(),
             accessors: HashMap::new(),
@@ -881,6 +935,7 @@ impl<'a> Solve<'a> {
             export: 0,
             prototype: 0,
             proto: 0,
+            constructed_here: 0,
             copied: 0,
             snapshot: 0,
             snapshot_objects: Vec::new(),
@@ -921,11 +976,14 @@ impl<'a> Solve<'a> {
             unmet: Vec::new(),
             reading: HashSet::new(),
             outside_reads: HashSet::new(),
+            member_calls: Vec::new(),
+            member_call_at: HashMap::new(),
         };
         solve.sink = solve.var(0, FlowVar::Sink);
         solve.export = solve.node(None);
         solve.prototype = solve.field("exact:prototype");
         solve.proto = solve.field("$proto");
+        solve.constructed_here = solve.field(super::CONSTRUCTED);
         solve.copied = solve.field(COPIED_FROM);
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
@@ -950,6 +1008,7 @@ impl<'a> Solve<'a> {
         self.stores_by_base.push(Vec::new());
         self.calls_by_callee.push(Vec::new());
         self.chain_link.push(false);
+        self.bind_result.push(false);
         self.key_of_slot.push(NO_KEY);
         node
     }
@@ -972,6 +1031,20 @@ impl<'a> Solve<'a> {
         node
     }
 
+    /// A private name belongs to the class that declares it, so equal names
+    /// in different files are different fields.
+    fn qualify_field(file: usize, field: &str) -> std::borrow::Cow<'_, str> {
+        match super::private_name(field) {
+            Some((accessor, name)) => format!("{accessor}private:{file}:{name}").into(),
+            None => field.into(),
+        }
+    }
+
+    fn field_for(&mut self, file: usize, field: &str) -> usize {
+        let qualified = Self::qualify_field(file, field);
+        self.field(qualified.as_ref())
+    }
+
     fn field(&mut self, field: &str) -> usize {
         if let Some(&id) = self.fields.get(field) {
             return id;
@@ -983,6 +1056,7 @@ impl<'a> Solve<'a> {
         }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
+        self.private.push(super::private_name(field).is_some());
         self.getter.push(field.starts_with(super::GETTER_PREFIX));
         if field
             .strip_prefix(super::GETTER_PREFIX)
@@ -1039,6 +1113,7 @@ impl<'a> Solve<'a> {
         self.exported = vec![false; tokens.len()];
         self.held = vec![false; tokens.len()];
         self.rewritten_objects = vec![false; tokens.len()];
+        self.left_bind = vec![false; tokens.len()];
         self.named_rewrites = vec![false; tokens.len()];
         self.dynamic_members = vec![false; tokens.len()];
         self.tokens = tokens;
@@ -1229,6 +1304,11 @@ impl<'a> Solve<'a> {
             // `add_set` never touches `src` here, so its set is lent out
             // instead of copied.
             let tokens = std::mem::take(&mut self.sets[src]);
+            if self.bind_result[src] {
+                for token in tokens.iter() {
+                    self.left_bind[token as usize] = true;
+                }
+            }
             self.add_set(dst, &tokens);
             self.sets[src] = tokens;
         }
@@ -1241,11 +1321,20 @@ impl<'a> Solve<'a> {
         let node = self.node(None);
         self.slots.insert((token, field), node);
         self.slots_of[token as usize].push(node);
-        if field == self.keyed || field == self.descriptor_entries || self.getter[field] {
+        if !self.private[field]
+            && (field == self.keyed || field == self.descriptor_entries || self.getter[field])
+        {
             self.dynamic_members[token as usize] = true;
         }
         if self.getter[field] {
-            self.getter_slots.entry(token).or_default().push(node);
+            if self.private[field] {
+                self.private_getter_slots
+                    .entry(token)
+                    .or_default()
+                    .push(node);
+            } else {
+                self.getter_slots.entry(token).or_default().push(node);
+            }
         }
         self.chain_link[node] =
             field == self.proto || field == self.copied || field == self.snapshot;
@@ -1319,8 +1408,10 @@ impl<'a> Solve<'a> {
             let mut read = BTreeSet::new();
             let mut required = HashMap::<FlowVar, u32>::new();
             for (binding, methods) in &flows.required {
-                let mut fields: Vec<usize> =
-                    methods.iter().map(|method| self.field(method)).collect();
+                let mut fields: Vec<usize> = methods
+                    .iter()
+                    .map(|method| self.field_for(file, method))
+                    .collect();
                 fields.sort_unstable();
                 fields.dedup();
                 let next = self.requirements.len() as u32;
@@ -1353,15 +1444,58 @@ impl<'a> Solve<'a> {
                     }
                 }
             }
+            // A lexical private field stored on `this` from a parameter (or
+            // its copies) carries that parameter-derived receiver into reads
+            // of the same private field on `this`.
+            let mut param_private_fields = HashSet::<&str>::new();
+            for flow in &flows.rows {
+                if let FlowRow::Store {
+                    base: FlowVar::This(_),
+                    field,
+                    src,
+                    ..
+                } = flow
+                    && field.starts_with("private:")
+                    && (matches!(src, FlowVar::Param(..)) || receivers.contains(src))
+                {
+                    param_private_fields.insert(field.as_ref());
+                }
+            }
+            if !param_private_fields.is_empty() {
+                for flow in &flows.rows {
+                    if let FlowRow::Load {
+                        dst,
+                        base: FlowVar::This(_),
+                        field,
+                    } = flow
+                        && param_private_fields.contains(field.as_ref())
+                        && receivers.insert(*dst)
+                    {
+                        pending.push_back(*dst);
+                    }
+                }
+                while let Some(var) = pending.pop_front() {
+                    for &dst in copies_from.get(&var).into_iter().flatten() {
+                        if receivers.insert(dst) {
+                            pending.push_back(dst);
+                        }
+                    }
+                }
+            }
+            // The one named read that writes a variable, or none when anything
+            // else writes it too.
+            let mut member_reads = HashMap::<FlowVar, Option<(usize, FlowVar, usize)>>::new();
             for (row, flow) in flows.rows.iter().enumerate() {
                 match flow {
                     FlowRow::Copy { dst, src } => {
+                        member_reads.insert(*dst, None);
                         written.insert(*dst);
                         read.insert(*src);
                         let (dst, src) = (self.var(file, *dst), self.var(file, *src));
                         self.edge(src, dst);
                     }
                     FlowRow::Alloc { dst, object } => {
+                        member_reads.insert(*dst, None);
                         written.insert(*dst);
                         let dst = self.var(file, *dst);
                         let object = self.tok(Token::Object(file as u32, (*object).into()));
@@ -1374,11 +1508,15 @@ impl<'a> Solve<'a> {
                         let outside =
                             matches!(base, FlowVar::Param(..)) || receivers.contains(base);
                         let require = required.get(base).copied().unwrap_or(NO_REQUIREMENT);
+                        let is_named = field.starts_with("exact:") || field.starts_with("private:");
+                        let (dst_var, base_var) = (*dst, *base);
                         let (dst, base, field) = (
                             self.var(file, *dst),
                             self.var(file, *base),
-                            self.field(field),
+                            self.field_for(file, field),
                         );
+                        let only = is_named && !member_reads.contains_key(&dst_var);
+                        member_reads.insert(dst_var, only.then_some((row, base_var, field)));
                         if iteration {
                             self.iteration_reads.push((base, dst));
                         } else if field == self.enumerated_value {
@@ -1410,7 +1548,7 @@ impl<'a> Solve<'a> {
                         let (base, src, field) = (
                             self.var(file, *base),
                             self.var(file, *src),
-                            self.field(field),
+                            self.field_for(file, field),
                         );
                         // Before propagation the allocating temporary holds
                         // its own token. Copies into aliases have not run.
@@ -1496,6 +1634,7 @@ impl<'a> Solve<'a> {
                     self.var(file, arg);
                 }
                 self.bound_results.insert(result, (file, binding));
+                self.bind_result[result] = true;
             }
             for (var, name) in &flows.globals {
                 let node = self.var(file, *var);
@@ -1535,12 +1674,23 @@ impl<'a> Solve<'a> {
                         })
                         .collect()
                 };
+                let member_call = if call.model.is_none()
+                    && !call.construct
+                    && let Some(recv_var) = call.receiver
+                    && let Some(&Some((row, load_base, field))) = member_reads.get(&call.callee)
+                    && load_base == recv_var
+                {
+                    Some((row, field, recv_var))
+                } else {
+                    None
+                };
                 let call = Call {
                     local_inputs: None,
                     origin: (file, index),
                     copies,
                     result: self.var(file, call.result),
                     receiver: call.receiver.map(|var| self.var(file, var)),
+                    member_call,
                     arguments: call
                         .arguments
                         .iter()
@@ -1695,6 +1845,12 @@ impl<'a> Solve<'a> {
         if load.field == self.numeric_elements && !self.collections.contains(&token) {
             load.field = self.elements;
         }
+        if load.field == self.constructed_here {
+            if matches!(self.tokens[token as usize], Token::Object(_, Obj::Site(_))) {
+                self.add(load.dst, token);
+            }
+            return;
+        }
         if load.field == self.descriptor_entries {
             if token > PRIM {
                 self.descriptor_maps.push((token, load.dst));
@@ -1798,7 +1954,10 @@ impl<'a> Solve<'a> {
             let slot = self.slot(token, store.field);
             if store.field == self.keyed {
                 self.keyed_sources.entry(token).or_default().push(store.src);
-            } else if !self.internal[store.field] && store.field != self.proto {
+            } else if !self.internal[store.field]
+                && !self.private[store.field]
+                && store.field != self.proto
+            {
                 self.member_sources
                     .entry(token)
                     .or_default()
@@ -1824,12 +1983,8 @@ impl<'a> Solve<'a> {
     }
 
     fn call(&mut self, call: &Call, token: Tok) {
-        let original = self.tokens[token as usize];
-        let token = call
-            .copies
-            .iter()
-            .find(|(function, _)| *function == token)
-            .map_or(token, |(_, copy)| *copy);
+        let original = token;
+        let token = call.runs(token);
         let Token::Function(file, span) = self.tokens[token as usize] else {
             if token != PRIM {
                 for &src in call.receiver.iter().chain(&call.arguments) {
@@ -1849,7 +2004,7 @@ impl<'a> Solve<'a> {
             // receivers. Route them to their own signatures, including copies.
             let sources = inputs
                 .receivers
-                .get(&original)
+                .get(&self.tokens[original as usize])
                 .map_or_else(|| call.receiver.as_slice(), Vec::as_slice);
             if sources.is_empty() {
                 self.add_unknown(this);
@@ -1857,10 +2012,10 @@ impl<'a> Solve<'a> {
             for &src in sources {
                 self.bind_receiver(file as usize, span, this, src);
             }
-        } else if let Some(receiver) = call.receiver {
-            self.edge(receiver, this);
+        } else if self.left_bind[original as usize] {
+            self.held_receivers.insert((call.origin, original));
         } else {
-            self.add_unknown(this);
+            self.written_receiver(call, original);
         }
         let (arguments, spread_from) = local
             .map_or((&call.arguments, call.spread_from), |inputs| {
@@ -1908,6 +2063,11 @@ impl<'a> Solve<'a> {
                             .or_default()
                             .push(child);
                     }
+                }
+            }
+            if self.bind_result[node] {
+                for &token in &delta {
+                    self.left_bind[token as usize] = true;
                 }
             }
             // Propagate the whole delta batch to each existing successor first
@@ -2350,9 +2510,10 @@ impl<'a> Solve<'a> {
         let FlowRow::Load { field, .. } = &self.files[file].rows[row] else {
             return getters;
         };
+        let qualified = Self::qualify_field(file, field);
         let Some(&getter) = self
             .fields
-            .get(format!("{}{field}", super::GETTER_PREFIX).as_str())
+            .get(format!("{}{qualified}", super::GETTER_PREFIX).as_str())
         else {
             return getters;
         };
@@ -2382,7 +2543,7 @@ impl<'a> Solve<'a> {
                 continue;
             }
             // A field the object holds itself hides a getter further up.
-            if !self.may_inherit(token, self.fields[field.as_ref()]) {
+            if !self.may_inherit(token, self.fields[qualified.as_ref()]) {
                 continue;
             }
             for link in [self.proto, self.copied] {
@@ -2660,17 +2821,37 @@ impl<'a> Solve<'a> {
         false
     }
 
+    /// Propagates, and says whether that changed a prototype chain, so walks
+    /// start afresh and every lookup is read again.
+    fn propagate_chains(&mut self) -> bool {
+        self.propagate();
+        let changed = std::mem::take(&mut self.chains_changed);
+        if changed {
+            self.found.clear();
+            self.inherits_escaped.fill(None);
+            self.pass += 1;
+        }
+        changed
+    }
+
+    /// Propagates along with the receivers calls pass, before any lookup
+    /// reads a prototype chain.
+    fn propagate_receivers(&mut self) {
+        loop {
+            self.propagate_chains();
+            self.bind_receivers();
+            self.route_receivers(false);
+            if self.queue.is_empty() {
+                break;
+            }
+        }
+    }
+
     fn run(&mut self) {
         // How many lookups the walks kept from the last pass have answered.
         let mut answered = 0;
         loop {
-            self.propagate();
-            if std::mem::take(&mut self.chains_changed) {
-                // Propagation changed a chain, so walks start afresh and
-                // every lookup is read again.
-                self.found.clear();
-                self.inherits_escaped.fill(None);
-                self.pass += 1;
+            if self.propagate_chains() {
                 answered = 0;
             }
             // Otherwise nothing a walk reads has changed. Walking again
@@ -2691,6 +2872,11 @@ impl<'a> Solve<'a> {
             debug_assert!(!self.chains_changed, "a lookup changed a chain");
             answered = recorded;
             if self.queue.is_empty() {
+                self.bind_receivers();
+                self.route_receivers(false);
+                if !self.queue.is_empty() || self.chains_changed {
+                    continue;
+                }
                 // Outside instances and the methods they receive are read
                 // from the propagated sets, once they are settled.
                 let constructed = self.construct_outside();
@@ -2700,7 +2886,10 @@ impl<'a> Solve<'a> {
                     && self.queue.is_empty()
                     && !self.read_unexplained()
                 {
-                    break;
+                    self.route_receivers(true);
+                    if self.queue.is_empty() && !self.chains_changed {
+                        break;
+                    }
                 }
             }
         }
@@ -3141,7 +3330,8 @@ impl<'a> Solve<'a> {
             }
         }
         for (array, dst) in computed_arrays {
-            self.link_array_members(array, dst, maps, array_reads.contains(&dst));
+            let inherited = !self.enumerated.contains(&dst);
+            self.link_array_members(array, dst, maps, array_reads.contains(&dst), inherited);
         }
         for (list, dst, kind) in applied {
             if self.sets[list].multiple_receivers() && self.sets[list].contains(UNKNOWN) {
@@ -4116,11 +4306,15 @@ impl<'a> Solve<'a> {
     /// where only the mutation effects of the result are tracked. A copy
     /// reads the getter on the source, so only follow prototype links.
     fn link_getter_receivers(&mut self) {
-        if self.getter_slots.is_empty() {
+        if self.getter_slots.is_empty() && self.private_getter_slots.is_empty() {
             return;
         }
         let mut pending = Vec::new();
-        for (&owner, slots) in &self.getter_slots {
+        for (&owner, slots) in self
+            .getter_slots
+            .iter()
+            .chain(self.private_getter_slots.iter())
+        {
             for &slot in slots {
                 for token in self.sets[slot].iter() {
                     if let Token::Function(file, span) = self.tokens[token as usize]
@@ -4468,14 +4662,12 @@ impl<'a> Solve<'a> {
         }
     }
 
-    /// Follow the settled value links from the bound result and the
+    /// Follow the propagated links from each bind result and from the
     /// original function separately. A wrapper is a cut point on direct
     /// paths. Visit only functions that were actually bound.
-    fn bound_calls(&mut self) {
+    fn bound_paths(&self) -> bindings::BoundPaths {
         let mut pending = Vec::new();
-        let mut prefixes = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut direct = HashSet::new();
-        let mut previous = bindings::Previous::default();
+        let mut paths = bindings::BoundPaths::default();
         let sources = self.bound_results.keys().chain(self.bound_links.keys());
         for &source in sources {
             for id in self.sets[source].iter() {
@@ -4507,7 +4699,7 @@ impl<'a> Solve<'a> {
                 if self.bound_results.contains_key(&dst) {
                     // Start a new prefix at the wrapper, preserving the
                     // previous bind as an earlier part of the same call.
-                    previous.entry((id, dst)).or_default().insert(binding);
+                    paths.previous.entry((id, dst)).or_default().insert(binding);
                     pending.push((dst, id, Some(dst)));
                 } else {
                     pending.push((dst, id, binding));
@@ -4518,48 +4710,70 @@ impl<'a> Solve<'a> {
             }
             // A forwarded function can be the callback itself. Its
             // wrapper may carry no ordinary function token at all.
-            let token = self.tokens[id as usize];
             if bound {
-                for (file, index, label) in self.callback_uses.get(&node).into_iter().flatten() {
-                    self.descriptions[*file]
-                        .callbacks
-                        .entry(*index)
-                        .or_default()
-                        .insert((label.clone(), token));
-                }
+                paths.callbacks.extend(
+                    self.callback_uses
+                        .get(&node)
+                        .into_iter()
+                        .flatten()
+                        .map(|(file, index, label)| (*file, *index, label.clone(), id)),
+                );
             }
             for call in &self.calls_by_callee[node] {
-                let (file, index) = call.origin;
                 if let Some(source) = binding {
-                    prefixes
+                    paths
+                        .bound
                         .entry(call.origin)
                         .or_default()
                         .insert((id, source));
                 } else {
-                    direct.insert((call.origin, id));
+                    paths.direct.insert((call.origin, id));
                 }
-                if self.files[file].calls[index].model.is_some() {
-                    if bound {
-                        self.descriptions[file]
-                            .model_targets
-                            .entry(index)
-                            .or_default()
-                            .insert(token);
-                    }
-                    continue;
-                }
-                let paths = self.descriptions[file]
-                    .bound_targets
-                    .entry(index)
-                    .or_default()
-                    .entry(self.tokens[id as usize])
-                    .or_default();
-                paths.bound |= bound;
-                paths.direct |= !bound;
             }
         }
-        for (origin, sources) in prefixes {
-            self.collect_bound_inputs(origin, sources, &previous, &direct);
+        paths
+    }
+
+    fn bound_calls(&mut self) {
+        let paths = self.bound_paths();
+        for (file, index, label, id) in &paths.callbacks {
+            self.descriptions[*file]
+                .callbacks
+                .entry(*index)
+                .or_default()
+                .insert((label.clone(), self.tokens[*id as usize]));
+        }
+        let bound = paths
+            .bound
+            .iter()
+            .flat_map(|(&origin, sources)| sources.iter().map(move |&(id, _)| (origin, id, true)));
+        let direct = paths.direct.iter().map(|&(origin, id)| (origin, id, false));
+        for ((file, index), id, bound) in bound.chain(direct) {
+            let token = self.tokens[id as usize];
+            let description = &mut self.descriptions[file];
+            if self.files[file].calls[index].model.is_some() {
+                if bound {
+                    description
+                        .model_targets
+                        .entry(index)
+                        .or_default()
+                        .insert(token);
+                }
+                continue;
+            }
+            let reached = description
+                .bound_targets
+                .entry(index)
+                .or_default()
+                .entry(token)
+                .or_default();
+            reached.bound |= bound;
+            reached.direct |= !bound;
+        }
+        for &(file, index) in paths.bound.keys() {
+            if let Some(inputs) = self.bound_inputs((file, index), &paths) {
+                self.descriptions[file].bound_inputs.insert(index, inputs);
+            }
         }
         self.spread_inputs();
         // Copies of a closure share one source site. A separate copy
@@ -4610,16 +4824,20 @@ impl<'a> Solve<'a> {
                 }
             }
         }
+        let maps_of = |solve: &Self, descriptors: &[(usize, usize)]| {
+            let mut maps = HashMap::<Tok, Vec<usize>>::new();
+            for &(target, map) in descriptors {
+                for token in solve.sets[target].iter().filter(|&t| t > PRIM) {
+                    maps.entry(token).or_default().push(map);
+                }
+            }
+            maps
+        };
         let mut projections = effects::Projections::default();
         loop {
             // Imported names share an unknown token. A new link can
             // propagate a name even if it did not enqueue an ordinary token.
-            let mut maps = HashMap::<Tok, Vec<usize>>::new();
-            for &(target, map) in &descriptors {
-                for token in self.sets[target].iter().filter(|&t| t > PRIM) {
-                    maps.entry(token).or_default().push(map);
-                }
-            }
+            let maps = maps_of(self, &descriptors);
             for &(dst, descriptor) in &single {
                 self.link_descriptor_value(dst, descriptor);
             }
@@ -4636,11 +4854,15 @@ impl<'a> Solve<'a> {
             }
             self.run();
         }
+        // The last pass left these links unchanged, so they still describe
+        // every descriptor map.
+        self.link_tables(&maps_of(self, &descriptors));
         self.bound_calls();
         projections
     }
 
     fn finalize_descriptions(&mut self, projections: effects::Projections) -> Vec<Described> {
+        self.describe_receivers();
         let plain = self.plain_unknown_nodes(&projections.dynamic);
         drop(projections);
         if !self.collections.is_empty() {

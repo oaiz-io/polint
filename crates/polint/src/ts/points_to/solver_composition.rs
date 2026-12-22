@@ -841,6 +841,29 @@ fn spread_argument_makes_the_parameters_it_fills_heuristic() {
     );
 }
 
+/// A heuristic input that adds no function leaves the evidence of a callee
+/// set as it was, also when the call passes and returns nothing.
+#[test]
+fn heuristic_input_without_a_new_function_keeps_the_precision() {
+    let mut fixture = Fixture::new();
+    fixture.function("main");
+    fixture.function("h");
+    fixture.copy("v", "h");
+    fixture.heuristic_copy("w", "h");
+    fixture.copy("v", "w");
+    fixture.call(
+        "main",
+        "v()",
+        Call {
+            callee: "v",
+            ..Call::default()
+        },
+    );
+    let result = fixture.solve(&SolverBudget::default());
+    let (_, precision) = fixture.targets(&result, "v()")["h"];
+    assert!(precision <= PointsToPrecision::LocalFlowSensitive);
+}
+
 /// `function g(p) { p() }` reached only through a heuristic callee set.
 fn heuristic_callee_fixture() -> Fixture {
     let mut fixture = Fixture::new();

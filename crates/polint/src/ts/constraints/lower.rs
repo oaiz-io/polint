@@ -101,6 +101,10 @@ pub(crate) fn lower_ts_program_value_flows(
         legacy_accessors: false,
         array_unions: BTreeMap::new(),
         classes: Vec::new(),
+        private_scopes: Vec::new(),
+        root_versions: BTreeMap::new(),
+        block_function_written: BTreeSet::new(),
+        early_returns: early_returns(nodes),
         dynamic: dynamic_scope(program, scoping, nodes),
         wrappers: BTreeMap::new(),
         extents: Vec::new(),
@@ -131,12 +135,14 @@ pub(crate) fn lower_ts_program_value_flows(
     // A block function also writes the same-named binding of its function
     // scope when its block runs, which no reference shows: the binding may
     // hold a value the rows do not describe.
-    for symbol in bindings_written_by_block_functions(scoping, nodes) {
+    let block_written = bindings_written_by_block_functions(scoping, nodes);
+    for &symbol in &block_written {
         let local = lowerer.local(symbol);
         if !lowerer.aborted {
             lowerer.copy(local, FlowVar::Open);
         }
     }
+    lowerer.block_function_written = block_written;
     // A `with` body may read an object property for any name of the file. A
     // direct eval may write the bindings its code names, and exposes what
     // they hold to its code.
@@ -169,11 +175,18 @@ pub(crate) fn lower_ts_program_value_flows(
 /// A function whose body is being lowered.
 struct Frame {
     span: FlowSpan,
-    /// Arrows take `this` and `arguments` from the enclosing function.
+    /// Arrow functions inherit `this` and `arguments` from the enclosing function.
     arrow: bool,
+    /// Declared formal parameter count (used for mapped `arguments` sync).
     params: u8,
+    /// Lowered signature parameter count; expands to include synthetic positional
+    /// slots when `arguments` is read without an explicit rest parameter.
+    effective_params: u8,
     /// Whether `arguments` was read in this function.
     arguments_opened: bool,
+    /// Whether reading `arguments` without an explicit rest parameter registered
+    /// a synthetic rest sink for this function.
+    arguments_rest: bool,
     /// Repeated reads, including in arrows, expose one object per invocation.
     arguments_object: Option<FlowVar>,
     maps_arguments: bool,
@@ -181,6 +194,8 @@ struct Frame {
     rest: bool,
     returned_field: Option<&'static str>,
     normalized_arrays: BTreeSet<FlowVar>,
+    /// Current RHS values of ordered mutable locals in this executing frame.
+    versions: BTreeMap<u32, FlowVar>,
 }
 
 /// Where an assignment writes.
@@ -239,6 +254,15 @@ struct Lowerer<'s> {
     legacy_accessors: bool,
     array_unions: BTreeMap<FlowVar, FlowVar>,
     classes: Vec<ClassFrame>,
+    /// Lexical private-name scopes by declaring class span, separate from the
+    /// current method's `super` home object.
+    private_scopes: Vec<(FlowSpan, BTreeSet<Box<str>>)>,
+    /// Current RHS values of ordered mutable locals at program top level.
+    root_versions: BTreeMap<u32, FlowVar>,
+    /// Bindings implicitly written by hoisted block-scoped functions.
+    block_function_written: BTreeSet<oxc_semantic::SymbolId>,
+    /// Functions that can return before their last statement.
+    early_returns: BTreeSet<oxc_semantic::NodeId>,
     frames: Vec<Frame>,
     /// What the file's `with` statements and direct `eval` calls reach.
     dynamic: DynamicScope,
@@ -595,6 +619,204 @@ impl Lowerer<'_> {
         });
     }
 
+    fn current_versions(&self) -> &BTreeMap<u32, FlowVar> {
+        self.frames
+            .last()
+            .map_or(&self.root_versions, |frame| &frame.versions)
+    }
+
+    fn current_versions_mut(&mut self) -> &mut BTreeMap<u32, FlowVar> {
+        self.frames
+            .last_mut()
+            .map_or(&mut self.root_versions, |frame| &mut frame.versions)
+    }
+
+    fn current_local_version(&self, symbol: u32) -> Option<FlowVar> {
+        self.current_versions().get(&symbol).copied()
+    }
+
+    /// Returns the enclosing `CallExpression` node id if `fn_node` is a single-run
+    /// immediately invoked function or arrow literal (not async, not a generator,
+    /// not self-recursive, and not optional-chained).
+    fn immediate_iife_call(
+        &self,
+        fn_node: oxc_semantic::NodeId,
+        fn_span: Span,
+    ) -> Option<oxc_semantic::NodeId> {
+        let mut cur = fn_node;
+        loop {
+            let parent = self.nodes.parent_id(cur);
+            if parent == cur {
+                return None;
+            }
+            match self.nodes.kind(parent) {
+                oxc_ast::AstKind::ParenthesizedExpression(_) => cur = parent,
+                oxc_ast::AstKind::CallExpression(call) => {
+                    if !call.optional && call.callee.get_inner_expression().span() == fn_span {
+                        return Some(parent);
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether an immediately called function runs once, to its end, where it
+    /// stands: it is neither async nor a generator and cannot call itself.
+    fn runs_in_place(&self, function: &Function<'_>) -> bool {
+        !function.r#async
+            && !function.generator
+            && function
+                .id
+                .as_ref()
+                .and_then(|id| id.symbol_id.get())
+                .is_none_or(|id| self.scoping.get_resolved_reference_ids(id).is_empty())
+    }
+
+    /// True when every write to `symbol` is a direct `=` assignment in statement
+    /// order within the declaring frame (or a single-run IIFE there), with no
+    /// loop back-edge, deferred writer, dynamic scope, redeclaration,
+    /// block-function write, or jump that can leave before the write.
+    fn is_snapshot_eligible(&self, symbol: oxc_semantic::SymbolId, is_var: bool) -> bool {
+        if self.dynamic.reaches(symbol)
+            || self.block_function_written.contains(&symbol)
+            || !self.scoping.symbol_redeclarations(symbol).is_empty()
+        {
+            return false;
+        }
+        let decl_id = self.scoping.symbol_declaration(symbol);
+        let mut decl_root = None;
+        let mut enclosing = BTreeSet::new();
+        let mut inner = self.nodes.kind(decl_id).span();
+        for ancestor in self.nodes.ancestor_ids(decl_id) {
+            let kind = self.nodes.kind(ancestor);
+            let inside = std::mem::replace(&mut inner, kind.span());
+            match kind {
+                oxc_ast::AstKind::Program(_)
+                | oxc_ast::AstKind::Function(_)
+                | oxc_ast::AstKind::ArrowFunctionExpression(_)
+                | oxc_ast::AstKind::StaticBlock(_)
+                | oxc_ast::AstKind::PropertyDefinition(_) => {
+                    decl_root = Some(ancestor);
+                    break;
+                }
+                // A binding in the head of a `for` keeps its value from one
+                // iteration to the next.
+                oxc_ast::AstKind::ForStatement(statement) if statement.body.span() != inside => {}
+                oxc_ast::AstKind::WhileStatement(_)
+                | oxc_ast::AstKind::DoWhileStatement(_)
+                | oxc_ast::AstKind::ForStatement(_)
+                | oxc_ast::AstKind::ForInStatement(_)
+                | oxc_ast::AstKind::ForOfStatement(_)
+                | oxc_ast::AstKind::LabeledStatement(_) => {
+                    enclosing.insert(ancestor);
+                }
+                _ => {}
+            }
+        }
+        let Some(decl_root) = decl_root else {
+            return false;
+        };
+        if is_var && !enclosing.is_empty() {
+            return false;
+        }
+        let mut has_write = false;
+        for reference in self
+            .scoping
+            .get_resolved_references(symbol)
+            .filter(|reference| reference.is_write())
+        {
+            has_write = true;
+            let ref_node = reference.node_id();
+            let assign_node = self.nodes.parent_id(ref_node);
+            let oxc_ast::AstKind::AssignmentExpression(assign) = self.nodes.kind(assign_node)
+            else {
+                return false;
+            };
+            if !assign.operator.is_assign()
+                || !matches!(
+                    &assign.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if id.span == self.nodes.kind(ref_node).span()
+                )
+            {
+                return false;
+            }
+            let mut cur = assign_node;
+            while cur != decl_root {
+                let parent = self.nodes.parent_id(cur);
+                if parent == cur {
+                    return false;
+                }
+                if parent == decl_root {
+                    if matches!(
+                        self.nodes.kind(cur),
+                        oxc_ast::AstKind::FunctionBody(_)
+                            | oxc_ast::AstKind::ExpressionStatement(_)
+                            | oxc_ast::AstKind::BlockStatement(_)
+                            | oxc_ast::AstKind::IfStatement(_)
+                            | oxc_ast::AstKind::LabeledStatement(_)
+                            | oxc_ast::AstKind::WhileStatement(_)
+                            | oxc_ast::AstKind::DoWhileStatement(_)
+                            | oxc_ast::AstKind::ForStatement(_)
+                            | oxc_ast::AstKind::ForInStatement(_)
+                            | oxc_ast::AstKind::ForOfStatement(_)
+                    ) {
+                        break;
+                    }
+                    return false;
+                }
+                match self.nodes.kind(parent) {
+                    oxc_ast::AstKind::ExpressionStatement(_)
+                    | oxc_ast::AstKind::BlockStatement(_)
+                    | oxc_ast::AstKind::FunctionBody(_) => {
+                        cur = parent;
+                    }
+                    oxc_ast::AstKind::IfStatement(if_stmt) => {
+                        if self.nodes.kind(cur).span() == if_stmt.test.span() {
+                            return false;
+                        }
+                        cur = parent;
+                    }
+                    kind @ (oxc_ast::AstKind::Function(_)
+                    | oxc_ast::AstKind::ArrowFunctionExpression(_)) => {
+                        let in_place = match kind {
+                            oxc_ast::AstKind::Function(function) => self.runs_in_place(function),
+                            oxc_ast::AstKind::ArrowFunctionExpression(arrow) => !arrow.r#async,
+                            _ => false,
+                        };
+                        let Some(call) = self
+                            .immediate_iife_call(parent, kind.span())
+                            .filter(|_| in_place && !self.early_returns.contains(&parent))
+                        else {
+                            return false;
+                        };
+                        cur = call;
+                    }
+                    oxc_ast::AstKind::UnaryExpression(_)
+                        if matches!(self.nodes.kind(cur), oxc_ast::AstKind::CallExpression(_)) =>
+                    {
+                        cur = parent;
+                    }
+                    oxc_ast::AstKind::WhileStatement(_)
+                    | oxc_ast::AstKind::DoWhileStatement(_)
+                    | oxc_ast::AstKind::ForStatement(_)
+                    | oxc_ast::AstKind::ForInStatement(_)
+                    | oxc_ast::AstKind::ForOfStatement(_)
+                    // A `break` can leave a labeled block before the write.
+                    | oxc_ast::AstKind::LabeledStatement(_)
+                        if !is_var && enclosing.contains(&parent) =>
+                    {
+                        cur = parent;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        has_write
+    }
+
     fn local(&mut self, symbol: oxc_semantic::SymbolId) -> FlowVar {
         match u32::try_from(symbol.index()) {
             Ok(index) => FlowVar::Local(index),
@@ -675,7 +897,17 @@ impl Lowerer<'_> {
         if rest {
             self.store(array, "$elements".into(), FlowVar::Rest(span));
         } else {
-            // Arguments past the parameters reach the function only here.
+            // Preserve fixed positions beyond the declared formals before
+            // merging further actuals into the function's rest union.
+            let extra_end = params.max(IMPLICIT_FORWARDED);
+            self.frames[owner].effective_params = extra_end;
+            self.frames[owner].arguments_rest = true;
+            for position in params..extra_end {
+                let param = FlowVar::Param(span, position);
+                let field: Box<str> = format!("exact:{position}").into();
+                self.emit_store(array, field, param, StoreKind::Unindexed);
+            }
+            self.store(array, "$elements".into(), FlowVar::Rest(span));
             self.store(array, "$elements".into(), FlowVar::Outside);
         }
         array
@@ -750,11 +982,22 @@ impl Lowerer<'_> {
     /// its syntactic position lets it be invoked: an async function or a
     /// generator can never be constructed.
     fn function(&mut self, span: Span, function: &Function<'_>, invocable: Invocable) -> FlowVar {
+        self.function_with_versions(span, function, invocable, BTreeMap::new())
+            .0
+    }
+
+    fn function_with_versions(
+        &mut self,
+        span: Span,
+        function: &Function<'_>,
+        invocable: Invocable,
+        versions: BTreeMap<u32, FlowVar>,
+    ) -> (FlowVar, BTreeMap<u32, FlowVar>) {
         let Some(body) = &function.body else {
-            return FlowVar::Open;
+            return (FlowVar::Open, versions);
         };
         let Some(params) = self.param_count(&function.params) else {
-            return FlowVar::Open;
+            return (FlowVar::Open, versions);
         };
         let span = flow_span(span);
         let start = self.mark();
@@ -772,8 +1015,11 @@ impl Lowerer<'_> {
             span,
             arrow: false,
             params,
+            effective_params: params,
             normalized_arrays: BTreeSet::new(),
+            versions,
             arguments_opened: false,
+            arguments_rest: false,
             arguments_object: None,
             maps_arguments: function.scope_id.get().is_some_and(|scope| {
                 !self.scoping.scope_flags(scope).is_strict_mode()
@@ -809,14 +1055,21 @@ impl Lowerer<'_> {
                 }
             }
         }
-        self.frames.pop();
+        let (effective_params, arguments_rest, exit_versions) = self
+            .frames
+            .pop()
+            .map(|frame| (frame.effective_params, frame.arguments_rest, frame.versions))
+            .unwrap_or((params, false, BTreeMap::new()));
+        if arguments_rest {
+            self.flows.rests.push(span);
+        }
         let invocable = Invocable {
             construct: invocable.construct && !function.r#async && !function.generator,
             ..invocable
         };
         self.flows.functions.push(LoweredFunction {
             span,
-            params,
+            params: effective_params,
             invocable,
         });
         // A class constructor has the class's span, which its members' code
@@ -824,12 +1077,20 @@ impl Lowerer<'_> {
         if invocable != Invocable::CONSTRUCT {
             self.close_extent(span, function.scope_id.get(), start);
         }
-        FlowVar::Function(span)
+        (FlowVar::Function(span), exit_versions)
     }
 
     fn arrow(&mut self, arrow: &ArrowFunctionExpression<'_>) -> FlowVar {
+        self.arrow_with_versions(arrow, BTreeMap::new()).0
+    }
+
+    fn arrow_with_versions(
+        &mut self,
+        arrow: &ArrowFunctionExpression<'_>,
+        versions: BTreeMap<u32, FlowVar>,
+    ) -> (FlowVar, BTreeMap<u32, FlowVar>) {
         let Some(params) = self.param_count(&arrow.params) else {
-            return FlowVar::Open;
+            return (FlowVar::Open, versions);
         };
         let span = flow_span(arrow.span);
         let start = self.mark();
@@ -837,8 +1098,11 @@ impl Lowerer<'_> {
             span,
             arrow: true,
             params,
+            effective_params: params,
             normalized_arrays: BTreeSet::new(),
+            versions,
             arguments_opened: false,
+            arguments_rest: false,
             arguments_object: None,
             maps_arguments: false,
             rest: false,
@@ -855,14 +1119,18 @@ impl Lowerer<'_> {
         } else {
             self.body_statements(&arrow.body.statements);
         }
-        self.frames.pop();
+        let exit_versions = self
+            .frames
+            .pop()
+            .map(|frame| frame.versions)
+            .unwrap_or_default();
         self.flows.functions.push(LoweredFunction {
             span,
             params,
             invocable: Invocable::CALL,
         });
         self.close_extent(span, arrow.scope_id.get(), start);
-        FlowVar::Function(span)
+        (FlowVar::Function(span), exit_versions)
     }
 
     /// An async function or a generator hands its returned values to a
@@ -902,8 +1170,11 @@ impl Lowerer<'_> {
             span,
             arrow: false,
             params: 0,
+            effective_params: 0,
             normalized_arrays: BTreeSet::new(),
+            versions: BTreeMap::new(),
             arguments_opened: false,
+            arguments_rest: false,
             arguments_object: None,
             maps_arguments: false,
             rest: false,
@@ -960,6 +1231,19 @@ impl Lowerer<'_> {
             prototype,
             static_member,
         };
+        let mut declared_privates = BTreeSet::new();
+        for element in &class.body.body {
+            let key = match element {
+                ClassElement::MethodDefinition(method) => Some(&method.key),
+                ClassElement::PropertyDefinition(property) => Some(&property.key),
+                ClassElement::AccessorProperty(property) => Some(&property.key),
+                ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => None,
+            };
+            if let Some(PropertyKey::PrivateIdentifier(identifier)) = key {
+                declared_privates.insert(identifier.name.as_str().into());
+            }
+        }
+        self.private_scopes.push((span, declared_privates));
         let mut explicit = false;
         for element in &class.body.body {
             if crate::ts::erased_class_member(element) {
@@ -1042,13 +1326,15 @@ impl Lowerer<'_> {
                         self.copy(FlowVar::This(flow_span(init_span)), this);
                         self.classes.push(home(property.r#static));
                         self.member_body(init_span, |lowerer| {
-                            let init = lowerer.expression(init);
+                            let start = lowerer.next_temp;
+                            let value = lowerer.expression(init);
                             if let Some(field) = field {
-                                lowerer.store(this, field, init);
+                                lowerer.store(this, field.clone(), value);
+                                lowerer.inherited_bind(&field, init, start);
                             } else {
-                                lowerer.keyed_member(this, init);
+                                lowerer.keyed_member(this, value);
                                 lowerer.rewrite(this);
-                                lowerer.sink(init);
+                                lowerer.sink(value);
                             }
                         });
                         self.classes.pop();
@@ -1073,6 +1359,7 @@ impl Lowerer<'_> {
                 ClassElement::TSIndexSignature(_) => {}
             }
         }
+        self.private_scopes.pop();
         if !explicit {
             // The frontend emits a class callable even for an implicit constructor.
             let derived = class.super_class.is_some();
@@ -1150,10 +1437,17 @@ impl Lowerer<'_> {
                 continue;
             }
             self.statement(statement);
-            if let Some(binding) = self.normalized_array(statement)
-                && let Some(frame) = self.frames.last_mut()
-            {
-                frame.normalized_arrays.insert(binding);
+            if let Some(binding) = self.normalized_array(statement) {
+                let version = match binding {
+                    FlowVar::Local(symbol) => self.current_local_version(symbol),
+                    _ => None,
+                };
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.normalized_arrays.insert(binding);
+                    if let Some(version) = version {
+                        frame.normalized_arrays.insert(version);
+                    }
+                }
             }
             if let Statement::VariableDeclaration(declaration) = statement
                 && declaration.kind == VariableDeclarationKind::Const
@@ -1315,9 +1609,47 @@ impl Lowerer<'_> {
             }
             Statement::IfStatement(statement) => {
                 self.expression(&statement.test);
+                if self.current_versions().is_empty() {
+                    self.statement(&statement.consequent);
+                    if let Some(alternate) = &statement.alternate {
+                        self.statement(alternate);
+                    }
+                    return;
+                }
+                let before = self.current_versions().clone();
                 self.statement(&statement.consequent);
                 if let Some(alternate) = &statement.alternate {
+                    let after_cons = std::mem::replace(self.current_versions_mut(), before.clone());
                     self.statement(alternate);
+                    let after_alt = std::mem::take(self.current_versions_mut());
+                    let mut merged = BTreeMap::new();
+                    for key in before.keys() {
+                        if let (Some(&cons_val), Some(&alt_val)) =
+                            (after_cons.get(key), after_alt.get(key))
+                        {
+                            let val = if cons_val == alt_val {
+                                cons_val
+                            } else {
+                                self.join(cons_val, alt_val)
+                            };
+                            merged.insert(*key, val);
+                        }
+                    }
+                    *self.current_versions_mut() = merged;
+                } else {
+                    let after_cons = std::mem::take(self.current_versions_mut());
+                    let mut merged = BTreeMap::new();
+                    for (key, before_val) in before {
+                        if let Some(&cons_val) = after_cons.get(&key) {
+                            let val = if before_val == cons_val {
+                                before_val
+                            } else {
+                                self.join(before_val, cons_val)
+                            };
+                            merged.insert(key, val);
+                        }
+                    }
+                    *self.current_versions_mut() = merged;
                 }
             }
             Statement::LabeledStatement(statement) => self.statement(&statement.body),
@@ -1420,6 +1752,17 @@ impl Lowerer<'_> {
                 self.sink(value);
             }
             self.bind(&declarator.id, value);
+            if matches!(
+                declaration.kind,
+                VariableDeclarationKind::Let | VariableDeclarationKind::Var
+            ) && let BindingPattern::BindingIdentifier(id) = &declarator.id
+                && let Some(symbol) = id.symbol_id.get()
+                && self
+                    .is_snapshot_eligible(symbol, declaration.kind == VariableDeclarationKind::Var)
+            {
+                self.current_versions_mut()
+                    .insert(symbol.index() as u32, value);
+            }
         }
     }
 
@@ -1980,6 +2323,15 @@ impl Lowerer<'_> {
 
     // Property keys.
 
+    fn private_field(&self, name: &str) -> Box<str> {
+        for (span, names) in self.private_scopes.iter().rev() {
+            if names.contains(name) {
+                return format!("private:{}:{}:{name}", span.0, span.1).into();
+            }
+        }
+        format!("private:unbound:{name}").into()
+    }
+
     /// The field a property key names, or `None` when the rows cannot know
     /// it; a key expression the rows cannot fold is lowered and escapes.
     fn key_field(&mut self, key: &PropertyKey<'_>, computed: bool) -> Option<Box<str>> {
@@ -1989,7 +2341,7 @@ impl Lowerer<'_> {
             }
             PropertyKey::StaticIdentifier(_) => None,
             PropertyKey::PrivateIdentifier(identifier) => {
-                Some(format!("private:{}", identifier.name).into())
+                Some(self.private_field(identifier.name.as_str()))
             }
             _ => key
                 .as_expression()
@@ -2000,7 +2352,7 @@ impl Lowerer<'_> {
     fn member_field(&mut self, key: MemberKey<'_, '_>) -> Option<Box<str>> {
         match key {
             MemberKey::Static(name) => Some(format!("exact:{name}").into()),
-            MemberKey::Private(name) => Some(format!("private:{name}").into()),
+            MemberKey::Private(name) => Some(self.private_field(name)),
             MemberKey::Computed(expression) => self.expression_field(expression),
         }
     }
@@ -2139,6 +2491,9 @@ impl Lowerer<'_> {
                 FlowVar::Prim
             }
             Expression::Identifier(reference) => match self.reference_local(reference) {
+                Some(FlowVar::Local(symbol)) => self
+                    .current_local_version(symbol)
+                    .unwrap_or(FlowVar::Local(symbol)),
                 Some(local) => local,
                 None => match reference.name.as_str() {
                     "undefined" => FlowVar::Prim,
@@ -2448,10 +2803,63 @@ impl Lowerer<'_> {
         FlowVar::Prim
     }
 
+    /// In `this.m = this.m.bind(..)` the right side runs before the write, so
+    /// it binds the method `this` inherits, and every later read of `m` finds
+    /// that bound function. `start` is the first temporary of `value`.
+    ///
+    /// Only objects the package constructs hold it here. An instance outside
+    /// code makes is open at every read already.
+    fn inherited_bind(&mut self, field: &str, value: &Expression<'_>, start: u32) {
+        let Expression::CallExpression(call) = value.get_inner_expression() else {
+            return;
+        };
+        let Some(bind) = call.callee.get_inner_expression().as_member_expression() else {
+            return;
+        };
+        let Expression::StaticMemberExpression(method) = bind.object().get_inner_expression()
+        else {
+            return;
+        };
+        if bind.static_property_name() != Some("bind")
+            || field.strip_prefix("exact:") != Some(method.property.name.as_str())
+            || !is_this(&method.object)
+        {
+            return;
+        }
+        let bound = self.flows.bound_values.range(FlowVar::Temp(start)..);
+        let Some(mut bound) = bound.last().map(|(_, bound)| bound.clone()) else {
+            return;
+        };
+        let this = self.this();
+        bound.receiver = self.load(this, super::CONSTRUCTED.into());
+        let prototype = self.load(bound.receiver, "$proto".into());
+        bound.target = self.load(prototype, field.into());
+        let result = self.temp();
+        self.copy(result, bound.target);
+        self.store(bound.receiver, field.into(), result);
+        self.flows.bound_values.insert(result, bound);
+    }
+
     fn assignment(&mut self, assignment: &AssignmentExpression<'_>) -> FlowVar {
         if assignment.operator.is_assign() {
+            let start = self.next_temp;
             let value = self.expression(&assignment.right);
             self.assign(&assignment.left, value);
+            if let AssignmentTarget::StaticMemberExpression(target) = &assignment.left
+                && is_this(&target.object)
+            {
+                let field = format!("exact:{}", target.property.name);
+                self.inherited_bind(&field, &assignment.right, start);
+            }
+            if let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left
+                && let Some(symbol) = crate::ts::reference_symbol(self.scoping, self.nodes, target)
+            {
+                let key = symbol.index() as u32;
+                let versions = self.current_versions_mut();
+                if versions.contains_key(&key) {
+                    versions.insert(key, value);
+                }
+            }
             return value;
         }
         let Some(target) = assignment.left.as_simple_assignment_target() else {
@@ -2622,8 +3030,40 @@ impl Lowerer<'_> {
         if let Some(value) = self.builtin_call(call) {
             return value;
         }
-        let (callee, receiver) = self.callee(&call.callee);
-        let (arguments, spread_from) = self.arguments_of(&call.arguments);
+        let (callee, receiver, arguments, spread_from) = if !call.optional
+            && !self.current_versions().is_empty()
+            && let Some(iife) = match call.callee.get_inner_expression() {
+                Expression::FunctionExpression(function) if self.runs_in_place(function) => {
+                    Some(Ok(function))
+                }
+                Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => Some(Err(arrow)),
+                _ => None,
+            } {
+            let (arguments, spread_from) = self.arguments_of(&call.arguments);
+            let inherited = self.current_versions().clone();
+            let (callee, exit_versions) = match iife {
+                Ok(function) => self.function_with_versions(
+                    function.span,
+                    function,
+                    Invocable::PLAIN,
+                    inherited.clone(),
+                ),
+                Err(arrow) => self.arrow_with_versions(arrow, inherited.clone()),
+            };
+            let current = self.current_versions_mut();
+            for key in inherited.keys() {
+                if let Some(&updated) = exit_versions.get(key) {
+                    current.insert(*key, updated);
+                } else {
+                    current.remove(key);
+                }
+            }
+            (callee, None, arguments, spread_from)
+        } else {
+            let (callee, receiver) = self.callee(&call.callee);
+            let (arguments, spread_from) = self.arguments_of(&call.arguments);
+            (callee, receiver, arguments, spread_from)
+        };
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let result = self.temp();
         if let Some(receiver) = receiver {
@@ -2904,6 +3344,38 @@ enum MemberKey<'k, 'a> {
     Computed(&'k Expression<'a>),
 }
 
+/// The functions with a `return` other than as the last statement of the body.
+fn early_returns(nodes: &oxc_semantic::AstNodes<'_>) -> BTreeSet<oxc_semantic::NodeId> {
+    let mut functions = BTreeSet::new();
+    for node in nodes.iter() {
+        let oxc_ast::AstKind::ReturnStatement(statement) = node.kind() else {
+            continue;
+        };
+        if let oxc_ast::AstKind::FunctionBody(body) = nodes.parent_kind(node.id())
+            && body
+                .statements
+                .last()
+                .is_some_and(|last| last.span() == statement.span)
+        {
+            continue;
+        }
+        functions.extend(nodes.ancestor_ids(node.id()).find(|&id| {
+            matches!(
+                nodes.kind(id),
+                oxc_ast::AstKind::Function(_) | oxc_ast::AstKind::ArrowFunctionExpression(_)
+            )
+        }));
+    }
+    functions
+}
+
+fn is_this(expression: &Expression<'_>) -> bool {
+    matches!(
+        expression.get_inner_expression(),
+        Expression::ThisExpression(_)
+    )
+}
+
 fn is_nullish(expression: &Expression<'_>) -> bool {
     let expression = expression.get_inner_expression();
     expression.is_null() || expression.is_undefined() || expression.is_void_0()
@@ -2979,7 +3451,7 @@ mod tests {
 
     use super::*;
     use crate::internal_core::{FileId, Language};
-    use crate::ts::constraints::described::{describe, describe_program};
+    use crate::ts::constraints::described::{describe, describe_program, find_factory_reaching};
 
     fn lower(source: &str) -> TsValueFlows {
         let file = SourceFile::new(
@@ -3214,6 +3686,19 @@ mod tests {
                 "b.run()",
             ],
         );
+    }
+
+    #[test]
+    fn factories_are_found_through_the_receiver_of_a_method() {
+        let flows = lower(
+            "function keep(fn) { const held = fn; return function () { return held(); }; }\n\
+             const kit = { keep, first(a) { return this.keep(a); }, \
+             second(b) { return this.keep(b); } };\n\
+             kit.first(() => 1); kit.second(() => 2);",
+        );
+        let reaching = find_factory_reaching(&[&flows], |_, _| true, |_, _| None);
+        let sites: BTreeSet<_> = reaching.iter().map(|reach| reach.site).collect();
+        assert_eq!(sites.len(), 2);
     }
 
     #[test]

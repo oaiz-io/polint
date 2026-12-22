@@ -176,7 +176,9 @@ impl Solve<'_> {
                     descriptors.extend(self.slots.get(&(token, self.elements)));
                     self.indexed_getter_results(token, true, &mut descriptors);
                 }
-                descriptors.extend(self.slots.get(&(token, self.keyed)));
+                if !self.reflected_maps.contains_key(&token) {
+                    descriptors.extend(self.slots.get(&(token, self.keyed)));
+                }
                 for link in [self.copied, self.snapshot] {
                     maps.extend(self.slots.get(&(token, link)));
                 }
@@ -406,14 +408,17 @@ impl Solve<'_> {
         inspected
     }
 
-    /// Dynamic reads of known arrays can select both indexed and named
-    /// properties. Numeric data already travels through the element union.
+    /// Dynamic reads of known arrays and objects can select indexed and named
+    /// public properties. Numeric data of arrays already travels through the
+    /// element union. Without `inherited`, only own properties and shallow
+    /// copies count, as in `Object.entries`.
     pub(super) fn link_array_members(
         &mut self,
         token: Tok,
         dst: usize,
         maps: &HashMap<Tok, Vec<usize>>,
         include_alternatives: bool,
+        inherited: bool,
     ) {
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
@@ -421,7 +426,7 @@ impl Solve<'_> {
         // A computed read can also select a named property of another
         // receiver. Keep its original variable and any bound arguments.
         let array = self.has_array_elements(root);
-        let mut pending = vec![(token, true)];
+        let mut pending = vec![(token, inherited)];
         let mut seen = HashSet::new();
         while let Some((token, inherited)) = pending.pop() {
             if token <= PRIM || !seen.insert((token, inherited)) {

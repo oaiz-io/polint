@@ -103,15 +103,19 @@ pub enum Inflow {
     OpenResult,
     /// A place nothing in the package defines, such as an import.
     OutsideValue,
+    /// An argument list whose length is unknown, so that its values may take
+    /// any later position.
+    UnknownPosition,
 }
 
 impl Inflow {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::InwardParameter,
         Self::InwardThis,
         Self::EscapedObject,
         Self::OpenResult,
         Self::OutsideValue,
+        Self::UnknownPosition,
     ];
 
     pub fn label(self) -> &'static str {
@@ -121,6 +125,7 @@ impl Inflow {
             Self::EscapedObject => "escaped_object",
             Self::OpenResult => "open_result",
             Self::OutsideValue => "outside_value",
+            Self::UnknownPosition => "unknown_position",
         }
     }
 

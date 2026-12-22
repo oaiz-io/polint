@@ -5,7 +5,19 @@ use super::*;
 
 /// A direct path has no previous bind. Each function can reach the same
 /// wrapper by more than one path.
-pub(super) type Previous = HashMap<(Tok, usize), BTreeSet<Option<usize>>>;
+type Previous = HashMap<(Tok, usize), BTreeSet<Option<usize>>>;
+
+/// How each function that was bound reaches the calls it runs at.
+#[derive(Default)]
+pub(super) struct BoundPaths {
+    /// By call: the functions a bind supplies, each with its last wrapper.
+    pub(super) bound: BTreeMap<(usize, usize), BTreeSet<(Tok, usize)>>,
+    /// The calls such a function also reaches without passing a bind.
+    pub(super) direct: HashSet<((usize, usize), Tok)>,
+    pub(super) previous: Previous,
+    /// Modeled uses of a bound function as a callback.
+    pub(super) callbacks: Vec<(usize, usize, String, Tok)>,
+}
 
 impl BoundInputs {
     fn receiver(&mut self, target: Token, file: usize, var: FlowVar) {
@@ -128,19 +140,103 @@ impl Solve<'_> {
         }
     }
 
-    pub(super) fn collect_bound_inputs(
-        &mut self,
+    /// A bound function keeps the receiver it was bound with, whatever
+    /// receiver a call writes. Values only accumulate during the solve, so a
+    /// written receiver waits until the propagated links show which functions
+    /// reach the call without passing a bind.
+    pub(super) fn bind_receivers(&mut self) {
+        let held = self
+            .bound_results
+            .keys()
+            .map(|&result| self.sets[result].len())
+            .sum();
+        let size = (self.edges.len(), held);
+        if self.held_receivers.is_empty() && (held == 0 || self.bound_paths_read == size) {
+            return;
+        }
+        self.bound_paths_read = size;
+        let paths = self.bound_paths();
+        let mut unbound = std::mem::take(&mut self.held_receivers);
+        for &(file, index) in paths.bound.keys() {
+            let Some(inputs) = self
+                .bound_inputs((file, index), &paths)
+                .filter(|inputs| !inputs.receivers.is_empty())
+            else {
+                continue;
+            };
+            unbound.retain(|&(origin, _)| origin != (file, index));
+            let call = self.call_at((file, index)).clone();
+            if call
+                .local_inputs
+                .as_ref()
+                .is_some_and(|local| !local.receivers.is_empty())
+            {
+                continue;
+            }
+            let written = self.files[file].calls[index]
+                .receiver
+                .unwrap_or(FlowVar::Open);
+            let callee = self.index[&{
+                let var = self.files[file].calls[index].callee;
+                (Self::var_file(file, var), var)
+            }];
+            let functions: Vec<Tok> = self.sets[callee]
+                .iter()
+                .filter(|&token| matches!(self.tokens[token as usize], Token::Function(..)))
+                .collect();
+            for function in functions {
+                let Token::Function(target, span) = self.tokens[call.runs(function) as usize]
+                else {
+                    continue;
+                };
+                let token = self.tokens[function as usize];
+                let mut sources: Vec<_> = inputs
+                    .receivers
+                    .iter()
+                    .filter(|(bound, ..)| *bound == token)
+                    .map(|&(_, file, var)| (file, var))
+                    .collect();
+                if sources.is_empty() {
+                    sources.push((file, written));
+                }
+                let this = self.var(target as usize, FlowVar::This(span));
+                for (file, var) in sources {
+                    let src = self.var(file, var);
+                    self.bind_receiver(target as usize, span, this, src);
+                }
+            }
+        }
+        for (origin, function) in unbound {
+            let call = self.call_at(origin).clone();
+            self.written_receiver(&call, function);
+        }
+    }
+
+    /// The seeded call at row `index` of `file`.
+    fn call_at(&self, (file, index): (usize, usize)) -> &Call {
+        let callee = self.files[file].calls[index].callee;
+        let node = self.index[&(Self::var_file(file, callee), callee)];
+        self.calls_by_callee[node]
+            .iter()
+            .find(|call| call.origin == (file, index))
+            .expect("every call is seeded at its callee")
+    }
+
+    /// The receivers and arguments of the bound functions `paths` finds at
+    /// a call, or nothing when no bind supplies any of them.
+    pub(super) fn bound_inputs(
+        &self,
         (file, index): (usize, usize),
-        sources: BTreeSet<(Tok, usize)>,
-        previous: &Previous,
-        direct: &HashSet<((usize, usize), Tok)>,
-    ) {
+        paths: &BoundPaths,
+    ) -> Option<BoundInputs> {
+        let sources = paths.bound.get(&(file, index))?;
         let call = &self.files[file].calls[index];
+        let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
         let written_receiver = call.receiver.unwrap_or(FlowVar::Open);
         let mut lengths = BTreeSet::new();
         let mut bound = HashSet::new();
         let mut inputs = BoundInputs::default();
-        for (id, source) in sources {
+        for &(id, source) in sources {
             let target = self.tokens[id as usize];
             if !self.bound_results.contains_key(&source) {
                 lengths.insert(0);
@@ -166,14 +262,15 @@ impl Solve<'_> {
                 // Rebinding appends arguments but cannot replace the original
                 // receiver. Construction always supplies a fresh instance.
                 if !call.construct
-                    && previous
+                    && paths
+                        .previous
                         .get(&(id, node))
                         .is_none_or(|parents| parents.contains(&None))
                 {
                     inputs.receiver(target, binding.0, binding.1.receiver);
                 }
                 chain.push(binding);
-                if let Some(parents) = previous.get(&(id, node)) {
+                if let Some(parents) = paths.previous.get(&(id, node)) {
                     uncertain_order |= parents.len() > 1;
                     pending.extend(parents.iter().flatten());
                 }
@@ -194,12 +291,11 @@ impl Solve<'_> {
                 && inputs.open_from.is_none()
                 && inputs.receivers.is_empty())
         {
-            return;
+            return None;
         }
         // A direct alternative may pass its written arguments unchanged.
-        let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
         for &id in &bound {
-            if direct.contains(&((file, index), id)) {
+            if paths.direct.contains(&((file, index), id)) {
                 lengths.insert(0);
                 inputs.receiver(self.tokens[id as usize], file, written_receiver);
             }
@@ -213,7 +309,7 @@ impl Solve<'_> {
             inputs.append(offset, file, self, &call.arguments, call.spread_from);
         }
         inputs.finish();
-        self.descriptions[file].bound_inputs.insert(index, inputs);
+        Some(inputs)
     }
 
     /// The invocation can be discovered only after the wrapper and its
@@ -227,9 +323,8 @@ impl Solve<'_> {
     ) -> Vec<Described> {
         let (files, substitutions) = (self.files, self.substitutions);
         let projections = self.settle_and_bound_calls();
-        // A binding that only changes an unused receiver cannot affect
-        // propagation. Preserve its evidence for the projected call without
-        // rebuilding all of the local parameter links.
+        // Only a bind that changes the arguments of a call leaves parameter
+        // links behind that a further solve has to replace.
         let reconnect =
             self.descriptions
                 .iter()
@@ -247,24 +342,10 @@ impl Solve<'_> {
                                         && sources.contains(&(Self::var_file(file, arg), arg))
                                 },
                             );
+                        // The solve gave each bound function its own
+                        // receiver already.
                         if same_arguments {
-                            return inputs.receivers.iter().any(|&(target, _, _)| {
-                                let Token::Function(origin, span) = target else {
-                                    return true;
-                                };
-                                let Some(&node) =
-                                    self.index.get(&(origin as usize, FlowVar::This(span)))
-                                else {
-                                    return true;
-                                };
-                                !self.successors[node].is_empty()
-                                    || !self.loads_by_base[node].is_empty()
-                                    || !self.stores_by_base[node].is_empty()
-                                    || !self.calls_by_callee[node].is_empty()
-                                    || !self.calls_by_callee[callee]
-                                        .iter()
-                                        .all(|c| c.copies.is_empty())
-                            });
+                            return false;
                         }
                         !inputs.receivers.is_empty()
                             || inputs.open_from.is_none()

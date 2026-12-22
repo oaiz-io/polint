@@ -1054,6 +1054,7 @@ mod tests {
             local_inputs: None,
             origin: (0, 0),
             receiver: Some(input(receiver)),
+            member_call: None,
             arguments: vec![input(left), input(right), input(tail)],
             result: solve.node(None),
             copies: Vec::new(),

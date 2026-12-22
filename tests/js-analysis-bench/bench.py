@@ -198,8 +198,12 @@ def fetch(args: argparse.Namespace) -> int:
             # download that matches it records the sha256 every later fetch checks.
             pin_sha256(package["name"], sha256)
     for package in select_packages(inputs, args.only):
+        if package.get("tests_from") and package.get("modules"):
+            raise SystemExit(f"{package['name']}: set either tests_from or modules, not both")
         if package.get("tests_from"):
             fetch_tests(inputs, package)
+        elif package.get("modules"):
+            fetch_driver_modules(inputs, package)
     if not args.only:
         for module in tree_modules(inputs):
             fetch_tarball(module_dir(module), module["origin"], module["integrity"], module["sha256"])
@@ -268,18 +272,66 @@ def require_module_fetched(module: dict) -> Path:
     return root
 
 
+def driver_modules_dir(package: dict) -> Path:
+    """Installed modules for a package driver, beside the unpacked package."""
+    return PACKAGES_DIR / f"{package['name']}-{package['version']}-modules"
+
+
+def module_manifest(package: dict) -> tuple[Path, Path]:
+    """The committed manifest of installed modules a package's suite or driver needs, and its lockfile."""
+    rel = package["tests_from"]["modules"] if package.get("tests_from") else package["modules"]
+    manifest = OBSERVED / rel
+    return manifest, manifest.with_name(manifest.name.replace(".package.json", ".package-lock.json"))
+
+
 def test_manifest(package: dict) -> tuple[Path, Path]:
     """The committed manifest of the modules a package's own suite needs, and its lockfile."""
-    manifest = OBSERVED / package["tests_from"]["modules"]
-    return manifest, manifest.with_name(manifest.name.replace(".package.json", ".package-lock.json"))
+    return module_manifest(package)
+
+
+def modules_digest(manifest: Path, lockfile: Path, *, seed: bytes = b"") -> str:
+    digest = hashlib.sha256(seed)
+    for path in (manifest, lockfile):
+        digest.update(b"\0" + path.read_bytes())
+    return digest.hexdigest()
 
 
 def tests_digest(package: dict) -> str:
     manifest, lockfile = test_manifest(package)
-    digest = hashlib.sha256(package["tests_from"]["sha256"].encode())
-    for path in (manifest, lockfile):
-        digest.update(b"\0" + path.read_bytes())
-    return digest.hexdigest()
+    return modules_digest(manifest, lockfile, seed=package["tests_from"]["sha256"].encode())
+
+
+def driver_modules_digest(package: dict) -> str:
+    manifest, lockfile = module_manifest(package)
+    return modules_digest(manifest, lockfile)
+
+
+def install_locked_modules(inputs: dict, modules: Path, package: dict) -> None:
+    manifest, lockfile = module_manifest(package)
+    if not lockfile.exists():
+        raise SystemExit(f"{lockfile} is missing; run `bench.py lock-test-modules --only {package['name']}` first")
+    modules.mkdir(parents=True, exist_ok=True)
+    shutil.copy(manifest, modules / "package.json")
+    shutil.copy(lockfile, modules / "package-lock.json")
+    npm_in_container(inputs, modules, ["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+
+
+def fetch_driver_modules(inputs: dict, package: dict) -> None:
+    """Install the modules a package driver needs from its committed lockfile."""
+    root = driver_modules_dir(package)
+    marker = root / FETCH_MARKER
+    _, lockfile = module_manifest(package)
+    if not lockfile.exists():
+        raise SystemExit(f"{lockfile} is missing; run `bench.py lock-test-modules --only {package['name']}` first")
+    digest = driver_modules_digest(package)
+    if marker.exists() and marker.read_text().strip() == digest:
+        print(f"ok {root.name} (already fetched)", file=sys.stderr)
+        return
+    if root.exists():
+        shutil.rmtree(root)
+    install_locked_modules(inputs, root / "modules", package)
+    marker.write_text(digest + "\n")
+    print(f"ok {root.name}", file=sys.stderr)
 
 
 def fetch_tests(inputs: dict, package: dict) -> None:
@@ -317,14 +369,7 @@ def fetch_tests(inputs: dict, package: dict) -> None:
     missing = [path for path in wanted if not (tree / path).exists()]
     if missing:
         raise SystemExit(f"{root.name}: the archive has no {', '.join(missing)}")
-    modules = root / "modules"
-    modules.mkdir()
-    manifest, lockfile = test_manifest(package)
-    if not lockfile.exists():
-        raise SystemExit(f"{lockfile} is missing; run `bench.py lock-test-modules --only {package['name']}` first")
-    shutil.copy(manifest, modules / "package.json")
-    shutil.copy(lockfile, modules / "package-lock.json")
-    npm_in_container(inputs, modules, ["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    install_locked_modules(inputs, root / "modules", package)
     marker.write_text(digest + "\n")
     print(f"ok {root.name}", file=sys.stderr)
 
@@ -348,12 +393,14 @@ def npm_in_container(inputs: dict, directory: Path, npm_args: list[str]) -> None
 
 
 def lock_test_modules(args: argparse.Namespace) -> int:
-    """Resolve each committed test manifest to the lockfile `fetch` installs from."""
+    """Resolve each committed test or driver manifest to the lockfile `fetch` installs from."""
     inputs = load_inputs()
     for package in select_packages(inputs, args.only):
-        if not package.get("tests_from"):
+        if package.get("tests_from") and package.get("modules"):
+            raise SystemExit(f"{package['name']}: set either tests_from or modules, not both")
+        if not package.get("tests_from") and not package.get("modules"):
             continue
-        manifest, lockfile = test_manifest(package)
+        manifest, lockfile = module_manifest(package)
         with tempfile.TemporaryDirectory(prefix="polint-js-bench-lock-") as scratch:
             shutil.copy(manifest, Path(scratch) / "package.json")
             npm_in_container(inputs, Path(scratch), ["install", "--package-lock-only", "--no-audit", "--no-fund"])
@@ -539,6 +586,8 @@ def record_package(inputs: dict, package: dict, tree: Path, mode: str, files: li
         shutil.copytree(tree, staged, symlinks=True)
         (staged / ".polint-js-bench-driver").mkdir()
         shutil.copy(OBSERVED / package["driver"], staged / ".polint-js-bench-driver")
+        if package.get("tests_from") and package.get("modules"):
+            raise SystemExit(f"{package['name']}: set either tests_from or modules, not both")
         if package.get("tests_from"):
             suite = require_tests_fetched(package)
             # The suite's own paths, where its relative requires expect them.
@@ -552,6 +601,9 @@ def record_package(inputs: dict, package: dict, tree: Path, mode: str, files: li
             # The mount point of the read-only modules.
             (staged / "node_modules").mkdir(exist_ok=True)
             modules = suite / "modules" / "node_modules"
+        elif package.get("modules"):
+            (staged / "node_modules").mkdir(exist_ok=True)
+            modules = require_driver_modules_fetched(package)
         if package.get("corpus"):
             # Input for a parser's driver: the shipped JavaScript of the named
             # packages, so the input is real code nobody chose for its misses.
@@ -583,6 +635,14 @@ def require_tests_fetched(package: dict) -> Path:
     if not marker.exists() or marker.read_text().strip() != tests_digest(package):
         raise SystemExit(f"{root} is missing or stale; run `bench.py fetch` first")
     return root
+
+
+def require_driver_modules_fetched(package: dict) -> Path:
+    root = driver_modules_dir(package)
+    marker = root / FETCH_MARKER
+    if not marker.exists() or marker.read_text().strip() != driver_modules_digest(package):
+        raise SystemExit(f"{root} is missing or stale; run `bench.py fetch` first")
+    return root / "modules" / "node_modules"
 
 
 # ---------------------------------------------------------------------------

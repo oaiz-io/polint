@@ -1,0 +1,630 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "build/modern/HydrationBoundary.js",
+    "build/modern/IsRestoringProvider.js",
+    "build/modern/QueryClientProvider.js",
+    "build/modern/QueryErrorResetBoundary.js",
+    "build/modern/errorBoundaryUtils.js",
+    "build/modern/index.js",
+    "build/modern/infiniteQueryOptions.js",
+    "build/modern/mutationOptions.js",
+    "build/modern/queryOptions.js",
+    "build/modern/suspense.js",
+    "build/modern/useBaseQuery.js",
+    "build/modern/useInfiniteQuery.js",
+    "build/modern/useIsFetching.js",
+    "build/modern/useMutation.js",
+    "build/modern/useMutationState.js",
+    "build/modern/usePrefetchInfiniteQuery.js",
+    "build/modern/usePrefetchQuery.js",
+    "build/modern/useQueries.js",
+    "build/modern/useQuery.js",
+    "build/modern/useSuspenseInfiniteQuery.js",
+    "build/modern/useSuspenseQueries.js",
+    "build/modern/useSuspenseQuery.js"
+  ],
+  "instrumented_functions": 79,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "build/modern/HydrationBoundary.js@1589..2869",
+      "name": "HydrationBoundary"
+    },
+    {
+      "function": "build/modern/HydrationBoundary.js@1748..1790",
+      "name": ""
+    },
+    {
+      "function": "build/modern/HydrationBoundary.js@1831..2686",
+      "name": ""
+    },
+    {
+      "function": "build/modern/HydrationBoundary.js@2723..2821",
+      "name": ""
+    },
+    {
+      "function": "build/modern/IsRestoringProvider.js@516..558",
+      "name": "useIsRestoring"
+    },
+    {
+      "function": "build/modern/QueryClientProvider.js@1705..1927",
+      "name": "QueryClientProvider"
+    },
+    {
+      "function": "build/modern/QueryClientProvider.js@1750..1821",
+      "name": ""
+    },
+    {
+      "function": "build/modern/QueryClientProvider.js@1785..1817",
+      "name": ""
+    },
+    {
+      "function": "build/modern/QueryClientProvider.js@672..889",
+      "name": "useQueryClient"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@1782..1836",
+      "name": "useQueryErrorResetBoundary"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@2983..3215",
+      "name": "QueryErrorResetBoundary"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@3035..3054",
+      "name": ""
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@313..860",
+      "name": "createValue"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@491..522",
+      "name": "clearReset"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@629..659",
+      "name": "reset"
+    },
+    {
+      "function": "build/modern/QueryErrorResetBoundary.js@824..854",
+      "name": "isReset"
+    },
+    {
+      "function": "build/modern/errorBoundaryUtils.js@1256..1370",
+      "name": "useClearResetErrorBoundary"
+    },
+    {
+      "function": "build/modern/errorBoundaryUtils.js@1299..1344",
+      "name": ""
+    },
+    {
+      "function": "build/modern/errorBoundaryUtils.js@1812..2067",
+      "name": "getHasError"
+    },
+    {
+      "function": "build/modern/errorBoundaryUtils.js@656..1003",
+      "name": "ensurePreventErrorBoundaryRetry"
+    },
+    {
+      "function": "build/modern/infiniteQueryOptions.js@31..90",
+      "name": "infiniteQueryOptions"
+    },
+    {
+      "function": "build/modern/mutationOptions.js@26..80",
+      "name": "mutationOptions"
+    },
+    {
+      "function": "build/modern/queryOptions.js@23..74",
+      "name": "queryOptions"
+    },
+    {
+      "function": "build/modern/suspense.js@1600..1676",
+      "name": "shouldSuspend"
+    },
+    {
+      "function": "build/modern/suspense.js@746..1301",
+      "name": "ensureSuspenseTimers"
+    },
+    {
+      "function": "build/modern/suspense.js@856..957",
+      "name": "clamp"
+    },
+    {
+      "function": "build/modern/useBaseQuery.js@1252..3702",
+      "name": "useBaseQuery"
+    },
+    {
+      "function": "build/modern/useBaseQuery.js@2733..2777",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useBaseQuery.js@2861..2912",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useBaseQuery.js@3044..3224",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useBaseQuery.js@3256..3289",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useInfiniteQuery.js@153..271",
+      "name": "useInfiniteQuery"
+    },
+    {
+      "function": "build/modern/useIsFetching.js@1385..1760",
+      "name": "useIsFetching"
+    },
+    {
+      "function": "build/modern/useIsFetching.js@1574..1673",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useIsFetching.js@1613..1657",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useIsFetching.js@1690..1722",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutation.js@5753..6520",
+      "name": "useMutation"
+    },
+    {
+      "function": "build/modern/useMutation.js@5878..5921",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutation.js@5941..5983",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutation.js@6068..6146",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutation.js@6161..6194",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutation.js@6266..6332",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@1004..1191",
+      "name": "useIsMutating"
+    },
+    {
+      "function": "build/modern/useMutationState.js@1475..2124",
+      "name": "createSnapshotFactory"
+    },
+    {
+      "function": "build/modern/useMutationState.js@1539..2121",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@1613..2117",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@1722..1762",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@1840..1890",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@1982..2054",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@4541..5004",
+      "name": "useMutationState"
+    },
+    {
+      "function": "build/modern/useMutationState.js@4708..4737",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@4854..4956",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useMutationState.js@4893..4940",
+      "name": ""
+    },
+    {
+      "function": "build/modern/usePrefetchInfiniteQuery.js@2092..2285",
+      "name": "usePrefetchInfiniteQuery"
+    },
+    {
+      "function": "build/modern/usePrefetchQuery.js@1443..1620",
+      "name": "usePrefetchQuery"
+    },
+    {
+      "function": "build/modern/useQueries.js@5709..8150",
+      "name": "useQueries"
+    },
+    {
+      "function": "build/modern/useQueries.js@6001..6228",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@6019..6227",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@6312..6516",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@6603..6663",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@6808..6868",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@7018..7121",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@7153..7186",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@7272..7337",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQueries.js@7761..8017",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useQuery.js@137..239",
+      "name": "useQuery"
+    },
+    {
+      "function": "build/modern/useSuspenseInfiniteQuery.js@3544..3937",
+      "name": "useSuspenseInfiniteQuery"
+    },
+    {
+      "function": "build/modern/useSuspenseQueries.js@192..641",
+      "name": "useSuspenseQueries"
+    },
+    {
+      "function": "build/modern/useSuspenseQueries.js@310..620",
+      "name": ""
+    },
+    {
+      "function": "build/modern/useSuspenseQuery.js@2805..3174",
+      "name": "useSuspenseQuery"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "build/modern/HydrationBoundary.js@1659..1686",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/QueryErrorResetBoundary.js@3041..3054",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryErrorResetBoundary.js@313..860",
+      "callee_name": "createValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/QueryErrorResetBoundary.js@920..933",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryErrorResetBoundary.js@313..860",
+      "callee_name": "createValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/errorBoundaryUtils.js@1309..1340",
+      "syntax": "member",
+      "callee": "build/modern/QueryErrorResetBoundary.js@491..522",
+      "callee_name": "clearReset"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/errorBoundaryUtils.js@1908..1936",
+      "syntax": "member",
+      "callee": "build/modern/QueryErrorResetBoundary.js@824..854",
+      "callee_name": "isReset"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/errorBoundaryUtils.js@939..967",
+      "syntax": "member",
+      "callee": "build/modern/QueryErrorResetBoundary.js@824..854",
+      "callee_name": "isReset"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/suspense.js@1137..1161",
+      "syntax": "identifier",
+      "callee": "build/modern/suspense.js@856..957",
+      "callee_name": "clamp"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@1746..1762",
+      "syntax": "identifier",
+      "callee": "build/modern/IsRestoringProvider.js@516..558",
+      "callee_name": "useIsRestoring"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@1792..1820",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryErrorResetBoundary.js@1782..1836",
+      "callee_name": "useQueryErrorResetBoundary"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@1838..1865",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@2530..2568",
+      "syntax": "identifier",
+      "callee": "build/modern/suspense.js@746..1301",
+      "callee_name": "ensureSuspenseTimers"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@2571..2647",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@656..1003",
+      "callee_name": "ensurePreventErrorBoundaryRetry"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@2650..2696",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@1256..1370",
+      "callee_name": "useClearResetErrorBoundary"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@3332..3371",
+      "syntax": "identifier",
+      "callee": "build/modern/suspense.js@1600..1676",
+      "callee_name": "shouldSuspend"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useBaseQuery.js@3449..3592",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@1812..2067",
+      "callee_name": "getHasError"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useInfiniteQuery.js@211..268",
+      "syntax": "identifier",
+      "callee": "build/modern/useBaseQuery.js@1252..3702",
+      "callee_name": "useBaseQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useIsFetching.js@1448..1475",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutation.js@5814..5841",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutationState.js@1067..1094",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutationState.js@1104..1181",
+      "syntax": "identifier",
+      "callee": "build/modern/useMutationState.js@4541..5004",
+      "callee_name": "useMutationState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutationState.js@4619..4646",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutationState.js@4714..4737",
+      "syntax": "identifier",
+      "callee": "build/modern/useMutationState.js@1475..2124",
+      "callee_name": "createSnapshotFactory"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useMutationState.js@4761..4799",
+      "syntax": "identifier",
+      "callee": "build/modern/useMutationState.js@1539..2121",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/usePrefetchInfiniteQuery.js@2166..2193",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/usePrefetchQuery.js@1509..1536",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@5785..5812",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryClientProvider.js@672..889",
+      "callee_name": "useQueryClient"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@5835..5851",
+      "syntax": "identifier",
+      "callee": "build/modern/IsRestoringProvider.js@516..558",
+      "callee_name": "useIsRestoring"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@5881..5909",
+      "syntax": "identifier",
+      "callee": "build/modern/QueryErrorResetBoundary.js@1782..1836",
+      "callee_name": "useQueryErrorResetBoundary"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@6334..6368",
+      "syntax": "identifier",
+      "callee": "build/modern/suspense.js@746..1301",
+      "callee_name": "ensureSuspenseTimers"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@6440..6512",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@656..1003",
+      "callee_name": "ensurePreventErrorBoundaryRetry"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@6520..6566",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@1256..1370",
+      "callee_name": "useClearResetErrorBoundary"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@7291..7337",
+      "syntax": "identifier",
+      "callee": "build/modern/suspense.js@1600..1676",
+      "callee_name": "shouldSuspend"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQueries.js@7841..8013",
+      "syntax": "identifier",
+      "callee": "build/modern/errorBoundaryUtils.js@1812..2067",
+      "callee_name": "getHasError"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useQuery.js@187..236",
+      "syntax": "identifier",
+      "callee": "build/modern/useBaseQuery.js@1252..3702",
+      "callee_name": "useBaseQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useSuspenseInfiniteQuery.js@3768..3934",
+      "syntax": "identifier",
+      "callee": "build/modern/useBaseQuery.js@1252..3702",
+      "callee_name": "useBaseQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useSuspenseQueries.js@252..638",
+      "syntax": "identifier",
+      "callee": "build/modern/useQueries.js@5709..8150",
+      "callee_name": "useQueries"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/useSuspenseQuery.js@3013..3171",
+      "syntax": "identifier",
+      "callee": "build/modern/useBaseQuery.js@1252..3702",
+      "callee_name": "useBaseQuery"
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useMutationState.js@1704..1763",
+      "syntax": "member",
+      "callee": "build/modern/useMutationState.js@1722..1762",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useMutationState.js@1824..1891",
+      "syntax": "member",
+      "callee": "build/modern/useMutationState.js@1840..1890",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useMutationState.js@1968..2055",
+      "syntax": "member",
+      "callee": "build/modern/useMutationState.js@1982..2054",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useQueries.js@6007..6228",
+      "syntax": "member",
+      "callee": "build/modern/useQueries.js@6019..6227",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useQueries.js@6287..6517",
+      "syntax": "member",
+      "callee": "build/modern/useQueries.js@6312..6516",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useQueries.js@7250..7338",
+      "syntax": "member",
+      "callee": "build/modern/useQueries.js@7272..7337",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useQueries.js@7739..8018",
+      "syntax": "member",
+      "callee": "build/modern/useQueries.js@7761..8017",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/useSuspenseQueries.js@290..621",
+      "syntax": "member",
+      "callee": "build/modern/useSuspenseQueries.js@310..620",
+      "callee_name": ""
+    }
+  ]
+}

@@ -987,3 +987,29 @@ fn conservative_targets_in(files: &[(&str, &str)], site: &str) -> BTreeSet<Strin
         .filter_map(|edge| edge.function.map(|id| function[&id].clone()))
         .collect()
 }
+
+#[test]
+fn derived_private_method_claims_base_exact_and_never_subclass() {
+    let source = r#"
+class A { #p(){return 1} #f=()=>1; run(){this.#p();this.#f()} }
+class B extends A { #p(){return 2} #f=()=>2 }
+new B().run();
+"#;
+    let exact = exact_targets("index.js", source, "this.#p()");
+    assert_eq!(exact.whole, BTreeSet::from(["A.#p".to_string()]));
+    assert_eq!(exact.served, BTreeSet::from(["A.#p".to_string()]));
+}
+
+#[test]
+fn unbranded_private_borrow_never_claims_exact() {
+    let source = r#"
+class A { #p(){return 1} run(){this.#p()} }
+class B { #p(){return 2} }
+const a = new A();
+a.run();
+a.run.call(new B());
+"#;
+    let exact = exact_targets("index.js", source, "this.#p()");
+    assert!(exact.whole.is_empty(), "whole: {:?}", exact.whole);
+    assert!(exact.served.is_empty(), "served: {:?}", exact.served);
+}
