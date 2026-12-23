@@ -1310,9 +1310,10 @@ impl Lowerer<'_> {
     /// A function can spread a module constant before the walk reaches
     /// its initializer. Read the literal's named fields from the heap so
     /// their values arrive when the binding and its stores are lowered.
+    /// The spread value can also be a join of such constants.
     pub(super) fn spread_fields(&mut self, source: FlowVar) -> BTreeMap<Box<str>, Vec<FlowVar>> {
         let mut fields = self.known_fields(source);
-        if self.frames.is_empty() || !matches!(source, FlowVar::Local(_)) {
+        if self.frames.is_empty() || !matches!(source, FlowVar::Local(_) | FlowVar::Temp(_)) {
             return fields;
         }
         for binding in self.sources(source) {

@@ -2960,6 +2960,30 @@ new A(new B()).go();
     }
 }
 
+/// A spread copies the fields of a constant declared later, also when a branch
+/// or a `switch` chose the constant.
+#[test]
+fn a_spread_copies_the_fields_of_each_constant_a_local_may_hold() {
+    for choose in [
+        "switch (k) { case 1: o = {}; }",
+        "if (k) o = {};",
+        "try { t(k); o = {}; } catch {}",
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function run(k) {{ let o = base; {choose} const p = {{ ...o }}; return p.m(); }}
+const base = {{ m: a }};
+run(0);
+"
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], "p.m()"),
+            BTreeSet::from(["function a() { return 1; }".to_string()]),
+            "{choose}"
+        );
+    }
+}
+
 /// Only the class whose instance `this` is can hide its inherited method.
 #[test]
 fn a_field_of_an_outer_class_does_not_hide_an_inherited_method() {
