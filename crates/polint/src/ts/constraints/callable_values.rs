@@ -2208,6 +2208,42 @@ fn a_read_sees_only_the_writes_that_can_run_last_before_it() {
             "f()",
             "ab",
         ),
+        // After a statement that may write it, the local holds its value from
+        // before or one written there, not one written later.
+        (
+            "let f = a; switch (k) { case 1: f = b; break; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; while (k--) { f = b; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; try { t(k); f = b; } catch {} const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; l: { if (k) break l; f = b; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; try { t(k); f = b; } finally { f = c; } f();",
+            "f()",
+            "c",
+        ),
+        // The value before is not known, so every write counts.
+        (
+            "for (const x of k) { const g = f; g(); switch (x) { case 1: f = b; } f = c; } var f = a;",
+            "g()",
+            "abc",
+        ),
+        // The operands of a comma expression run in order.
+        ("let f = a; const g = f; f = c, k++; g();", "g()", "a"),
+        ("let f = a; k++, f = b, t(k); f();", "f()", "b"),
         // A binding of the loop body starts anew each time.
         (
             "for (const x of k) { let f = a; const g = f; f = b; g(); }",
@@ -2922,6 +2958,28 @@ new A(new B()).go();
             "{own}"
         );
     }
+}
+
+/// Only the class whose instance `this` is can hide its inherited method.
+#[test]
+fn a_field_of_an_outer_class_does_not_hide_an_inherited_method() {
+    let source = r#"
+class Panel {
+    onClick = () => {};
+    make() {
+        class Button {
+            constructor() { this.onClick = this.onClick.bind(this); }
+            onClick() { return 1; }
+        }
+        return new Button();
+    }
+}
+new Panel().make().onClick();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", source)], "new Panel().make().onClick()"),
+        BTreeSet::from(["onClick() { return 1; }".to_string()])
+    );
 }
 
 #[test]

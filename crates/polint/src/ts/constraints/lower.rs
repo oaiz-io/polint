@@ -106,6 +106,7 @@ pub(crate) fn lower_ts_program_value_flows(
         private_scopes: Vec::new(),
         own_fields: Vec::new(),
         root_values: BTreeMap::new(),
+        written: Vec::new(),
         ordered: ordered::OrderedWrites::default(),
         arguments_uses: arguments::arguments_uses(scoping, nodes),
         dynamic: dynamic_scope(program, scoping, nodes),
@@ -263,10 +264,13 @@ struct Lowerer<'s> {
     /// The private names each enclosing class declares, and whether each is
     /// static, separate from the current method's `super` home object.
     private_scopes: Vec<(FlowSpan, BTreeMap<Box<str>, bool>)>,
-    /// The instance fields each enclosing class initializes.
-    own_fields: Vec<BTreeSet<Box<str>>>,
+    /// The index in [`Lowerer::frames`] at which the members of each enclosing
+    /// class run, and the instance fields the class initializes.
+    own_fields: Vec<(usize, BTreeSet<Box<str>>)>,
     /// As [`Frame::values`], for code outside any function.
     root_values: BTreeMap<u32, FlowVar>,
+    /// Every ordered write lowered so far, with the value it gave the local.
+    written: Vec<(u32, FlowVar)>,
     ordered: ordered::OrderedWrites,
     arguments_uses: BTreeMap<u32, arguments::ArgumentsUse>,
     frames: Vec<Frame>,
@@ -1048,7 +1052,7 @@ impl Lowerer<'_> {
             }
         }
         self.private_scopes.push((span, declared_privates));
-        self.own_fields.push(own_fields);
+        self.own_fields.push((self.frames.len(), own_fields));
         let mut explicit = false;
         for element in &class.body.body {
             if crate::ts::erased_class_member(element) {
@@ -1369,16 +1373,19 @@ impl Lowerer<'_> {
             | Statement::DebuggerStatement(_)
             | Statement::EmptyStatement(_) => {}
             Statement::DoWhileStatement(statement) => {
-                self.forget(statement.span);
-                self.statement(&statement.body);
-                self.forget(statement.span);
-                self.expression(&statement.test);
+                self.around(statement.span, |lowerer| {
+                    lowerer.forget(statement.span);
+                    lowerer.statement(&statement.body);
+                    lowerer.forget(statement.span);
+                    lowerer.expression(&statement.test);
+                });
             }
             Statement::WhileStatement(statement) => {
-                self.forget(statement.span);
-                self.expression(&statement.test);
-                self.statement(&statement.body);
-                self.forget(statement.span);
+                self.around(statement.span, |lowerer| {
+                    lowerer.forget(statement.span);
+                    lowerer.expression(&statement.test);
+                    lowerer.statement(&statement.body);
+                });
             }
             Statement::ExpressionStatement(statement) => {
                 self.expression(&statement.expression);
@@ -1387,9 +1394,10 @@ impl Lowerer<'_> {
                 // The loop reads the keys of the object, which are strings.
                 self.expression(&statement.right);
                 self.for_left(&statement.left, FlowVar::Prim);
-                self.forget(statement.span);
-                self.statement(&statement.body);
-                self.forget(statement.span);
+                self.around(statement.span, |lowerer| {
+                    lowerer.forget(statement.span);
+                    lowerer.statement(&statement.body);
+                });
             }
             Statement::ForOfStatement(statement) => {
                 let iterated = self.expression(&statement.right);
@@ -1398,9 +1406,10 @@ impl Lowerer<'_> {
                     elements = self.join(elements, FlowVar::Open);
                 }
                 self.for_left(&statement.left, elements);
-                self.forget(statement.span);
-                self.statement(&statement.body);
-                self.forget(statement.span);
+                self.around(statement.span, |lowerer| {
+                    lowerer.forget(statement.span);
+                    lowerer.statement(&statement.body);
+                });
             }
             Statement::ForStatement(statement) => {
                 match &statement.init {
@@ -1414,15 +1423,16 @@ impl Lowerer<'_> {
                     }
                     None => {}
                 }
-                self.forget(statement.span);
-                if let Some(test) = &statement.test {
-                    self.expression(test);
-                }
-                if let Some(update) = &statement.update {
-                    self.expression(update);
-                }
-                self.statement(&statement.body);
-                self.forget(statement.span);
+                self.around(statement.span, |lowerer| {
+                    lowerer.forget(statement.span);
+                    if let Some(test) = &statement.test {
+                        lowerer.expression(test);
+                    }
+                    if let Some(update) = &statement.update {
+                        lowerer.expression(update);
+                    }
+                    lowerer.statement(&statement.body);
+                });
             }
             Statement::IfStatement(statement) => {
                 self.expression(&statement.test);
@@ -1437,8 +1447,9 @@ impl Lowerer<'_> {
                 );
             }
             Statement::LabeledStatement(statement) => {
-                self.statement(&statement.body);
-                self.forget(statement.span);
+                self.around(statement.span, |lowerer| {
+                    lowerer.statement(&statement.body);
+                });
             }
             Statement::ReturnStatement(statement) => {
                 let value = statement
@@ -1449,29 +1460,33 @@ impl Lowerer<'_> {
             }
             Statement::SwitchStatement(statement) => {
                 self.expression(&statement.discriminant);
-                for case in &statement.cases {
-                    self.forget(statement.span);
-                    if let Some(test) = &case.test {
-                        self.expression(test);
+                self.around(statement.span, |lowerer| {
+                    for case in &statement.cases {
+                        lowerer.forget(statement.span);
+                        if let Some(test) = &case.test {
+                            lowerer.expression(test);
+                        }
+                        lowerer.statements(&case.consequent);
                     }
-                    self.statements(&case.consequent);
-                }
-                self.forget(statement.span);
+                });
             }
             Statement::ThrowStatement(statement) => {
                 let value = self.expression(&statement.argument);
                 self.sink(value);
             }
             Statement::TryStatement(statement) => {
-                self.statements(&statement.block.body);
-                self.forget(statement.span);
-                if let Some(handler) = &statement.handler {
-                    if let Some(param) = &handler.param {
-                        self.bind(&param.pattern, FlowVar::Outside);
+                // The finalizer also starts with one of these values, however
+                // the code before it ends.
+                self.around(statement.span, |lowerer| {
+                    lowerer.statements(&statement.block.body);
+                    if let Some(handler) = &statement.handler {
+                        lowerer.forget(statement.span);
+                        if let Some(param) = &handler.param {
+                            lowerer.bind(&param.pattern, FlowVar::Outside);
+                        }
+                        lowerer.statements(&handler.body.body);
                     }
-                    self.statements(&handler.body.body);
-                    self.forget(statement.span);
-                }
+                });
                 if let Some(finalizer) = &statement.finalizer {
                     self.statements(&finalizer.body);
                 }
@@ -2653,10 +2668,20 @@ impl Lowerer<'_> {
             && let (Some(frame), Some((class, _))) =
                 (self.frames.last(), self.private_scopes.last())
             && frame.span == *class
-            && let Some(fields) = self.own_fields.last_mut()
+            && let Some((_, fields)) = self.own_fields.last_mut()
         {
             fields.insert(target.property.name.as_str().into());
         }
+    }
+
+    /// Whether `this` is an instance of an enclosing class that initializes
+    /// the field `name`.
+    fn has_own_field(&self, name: &str) -> bool {
+        let this = self.frames.iter().rposition(|frame| !frame.arrow);
+        self.own_fields
+            .iter()
+            .rfind(|(member, _)| Some(*member) == this)
+            .is_some_and(|(_, fields)| fields.contains(name))
     }
 
     fn assignment(&mut self, assignment: &AssignmentExpression<'_>) -> FlowVar {
@@ -2669,7 +2694,7 @@ impl Lowerer<'_> {
             {
                 // A field the object already holds hides the inherited one.
                 let name = target.property.name.as_str();
-                if !self.own_fields.iter().any(|fields| fields.contains(name)) {
+                if !self.has_own_field(name) {
                     self.inherited_bind(&format!("exact:{name}"), &assignment.right, start);
                 }
             }

@@ -3,10 +3,12 @@
 //! Rows have no order: every read of a binding holds what any write gave it.
 //! A read sees one write alone as long as nothing between them can skip a
 //! write, repeat one or run one elsewhere. The lowering visits code in the
-//! order it runs, so it keeps the last value written to such a local and
-//! forgets it wherever control flow splits, joins again or loops around a
-//! further write. A read without a kept value reads the binding.
+//! order it runs, so it keeps the last value written to such a local. Inside a
+//! statement that can skip or repeat a write it forgets that value, and a read
+//! without a kept value reads the binding. After the statement the local holds
+//! its value from before or one written inside, so it keeps the join of those.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use oxc_ast::AstKind;
@@ -127,7 +129,8 @@ fn function_of(nodes: &AstNodes<'_>, node: NodeId) -> Option<NodeId> {
 }
 
 /// Where the write through `reference` starts, if it is an assignment
-/// statement of `owner`, also behind parentheses, `&&`, `||`, `??` or `?:`.
+/// statement of `owner`, also behind parentheses, `,`, `&&`, `||`, `??` or
+/// `?:`.
 fn ordered_write(nodes: &AstNodes<'_>, reference: NodeId, owner: Option<NodeId>) -> Option<u32> {
     let assignment = nodes.parent_id(reference);
     let AstKind::AssignmentExpression(assign) = nodes.kind(assignment) else {
@@ -149,6 +152,7 @@ fn ordered_write(nodes: &AstNodes<'_>, reference: NodeId, owner: Option<NodeId>)
             !matches!(
                 kind,
                 AstKind::ParenthesizedExpression(_)
+                    | AstKind::SequenceExpression(_)
                     | AstKind::LogicalExpression(_)
                     | AstKind::ConditionalExpression(_)
             )
@@ -158,7 +162,7 @@ fn ordered_write(nodes: &AstNodes<'_>, reference: NodeId, owner: Option<NodeId>)
 }
 
 impl Lowerer<'_> {
-    fn values(&mut self) -> &mut std::collections::BTreeMap<u32, FlowVar> {
+    fn values(&mut self) -> &mut BTreeMap<u32, FlowVar> {
         self.frames
             .last_mut()
             .map_or(&mut self.root_values, |frame| &mut frame.values)
@@ -178,7 +182,38 @@ impl Lowerer<'_> {
         let local = symbol.index() as u32;
         if self.ordered.contains(local) {
             self.values().insert(local, value);
+            self.written.push((local, value));
         }
+    }
+
+    /// Lowers code in `span` that may run any number of its writes, in any
+    /// order. However it ends, a local then holds its value from before or one
+    /// written here. Without a known value before, it keeps none.
+    pub(super) fn around(&mut self, span: Span, lower: impl FnOnce(&mut Self)) {
+        let locals = self.ordered.within(span);
+        let before = self.exchange(&locals, None);
+        let start = self.written.len();
+        lower(self);
+        let mut possible: BTreeMap<u32, BTreeSet<FlowVar>> = BTreeMap::new();
+        for &(local, value) in &self.written[start..] {
+            possible.entry(local).or_default().insert(value);
+        }
+        let mut after = Vec::with_capacity(locals.len());
+        for (local, before) in locals.iter().zip(before) {
+            after.push(before.map(|before| {
+                let mut values = possible.remove(local).unwrap_or_default();
+                values.insert(before);
+                if values.len() == 1 {
+                    return before;
+                }
+                let joined = self.temp();
+                for value in values {
+                    self.copy(joined, value);
+                }
+                joined
+            }));
+        }
+        self.exchange(&locals, Some(&after));
     }
 
     /// Code in `span` may have run any number of its writes, or none.
