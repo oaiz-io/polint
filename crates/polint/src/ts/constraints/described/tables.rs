@@ -21,7 +21,7 @@ impl Solve<'_> {
             .enumerate()
             .flat_map(|(base, loads)| loads.iter().map(move |load| (base, load)))
             .filter(|(_, load)| keyed.contains(&load.field))
-            .map(|(base, load)| (base, load.dst))
+            .map(|(base, load)| (base, load.field, load.dst))
             .collect();
         let functions = |solve: &Self, node: usize| -> BTreeSet<Tok> {
             solve.sets[node]
@@ -48,7 +48,10 @@ impl Solve<'_> {
             .collect();
         let mut untabled = HashMap::new();
         let mut found = Vec::new();
-        for (base, dst) in reads {
+        // Reads of one table have one answer: the first collects its members
+        // and the others copy what it holds.
+        let mut first_reads = HashMap::<(Vec<Tok>, usize, bool), usize>::new();
+        for (base, field, dst) in reads {
             let receivers: Vec<Tok> = self.sets[base]
                 .iter()
                 .filter(|&token| {
@@ -76,6 +79,24 @@ impl Solve<'_> {
                 // say which of them this read is about.
                 continue;
             }
+            if let Some((file, value)) = self.vars[dst]
+                && !receivers.is_empty()
+            {
+                let table = (receivers.clone(), field, arrays.contains(&dst));
+                let first = *first_reads.entry(table).or_insert(dst);
+                if first != dst
+                    && let Some((origin, var)) = self.vars[first]
+                {
+                    self.edge(first, dst);
+                    self.descriptions[file]
+                        .element_sources
+                        .insert((value, Capture::Variable(origin, var)));
+                    if origin != file {
+                        self.descriptions[origin].capture_sources.insert(var);
+                    }
+                    continue;
+                }
+            }
             for receiver in receivers {
                 self.link_array_members(receiver, dst, maps, true, false);
                 if self.has_array_elements(receiver)
@@ -93,19 +114,40 @@ impl Solve<'_> {
         }
         found.sort_unstable();
         found.dedup();
-        for &dst in &found {
-            let members = functions(self, dst);
-            if !members.is_empty() {
-                self.invoke_members(dst, &members);
-            }
-        }
+        self.invoke_members(&found);
         self.unpositioned_calls(found, &untabled);
     }
 
-    /// Names the functions of a table at the modeled calls the value read
-    /// from it reaches, such as `f.call(..)`.
-    fn invoke_members(&mut self, dst: usize, members: &BTreeSet<Tok>) {
-        for node in self.reached_from(vec![dst], false) {
+    /// Names the functions a table supplies at the modeled calls they reach,
+    /// such as `f.call(..)`, also when the table holds records that hold them,
+    /// as in `t[k].go.call(..)`.
+    fn invoke_members(&mut self, reads: &[usize]) {
+        let mut pending: Vec<(usize, Tok)> = reads
+            .iter()
+            .flat_map(|&dst| self.sets[dst].iter().map(move |token| (dst, token)))
+            .filter(|&(_, token)| token > PRIM)
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((node, token)) = pending.pop() {
+            if node == self.sink || node == self.export || !seen.insert((node, token)) {
+                continue;
+            }
+            pending.extend(self.successors[node].iter().map(|&dst| (dst, token)));
+            if !matches!(self.tokens[token as usize], Token::Function(..)) {
+                for load in &self.loads_by_base[node] {
+                    if self.internal[load.field] {
+                        continue;
+                    }
+                    let held = self.slots.get(&(token, load.field));
+                    pending.extend(
+                        held.into_iter()
+                            .flat_map(|&slot| self.sets[slot].iter())
+                            .filter(|&value| value > PRIM)
+                            .map(|value| (load.dst, value)),
+                    );
+                }
+                continue;
+            }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;
                 let Some(model) = self.files[file].calls[index].model.as_deref() else {
@@ -115,15 +157,13 @@ impl Solve<'_> {
                 let own = model
                     .strip_prefix("member:")
                     .and_then(|name| self.fields.get(format!("exact:{name}").as_str()));
-                let targets = members
-                    .iter()
-                    .filter(|&&token| !own.is_some_and(|&f| self.stored.contains(&(token, f))))
-                    .map(|&token| self.tokens[token as usize]);
-                self.descriptions[file]
-                    .model_targets
-                    .entry(index)
-                    .or_default()
-                    .extend(targets);
+                if !own.is_some_and(|&field| self.stored.contains(&(token, field))) {
+                    self.descriptions[file]
+                        .model_targets
+                        .entry(index)
+                        .or_default()
+                        .insert(self.tokens[token as usize]);
+                }
             }
         }
     }

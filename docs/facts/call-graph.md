@@ -564,18 +564,6 @@ A computed read of a local array can carry a
 callback or a receiver for a later write through the array. Possible
 values include the original elements, computed writes and named properties.
 Both `a[k](token)` and `const f = a[k]; f(token)` can reach those callbacks.
-
-A dynamic key can also select a function from an object used as a table, as in
-`handlers[name](event)`, `const f = handlers[name]; f(event)`,
-`rules[group][i](value)` or a value from `Object.entries(handlers)`. Every
-own property and element of the object is a `Conservative` candidate and the
-site stays open. Inherited members are not candidates, so `this[name]()` does
-not list the methods of the class. A read from an unknown value that may also
-be one of several objects names none of them. When such a function receives a
-list of unknown length, as in `handlers[name](...args)` or
-`f.apply(null, args)`, the graph names the function but does not pass it values
-from the list or follow its result. Conditions are not followed either: a test
-such as `if (isGetter(f))` does not narrow the candidates on either side.
 Only the first form passes `a` as the receiver. When a local value
 can be an array literal or a plain object, either form can also select
 the object's members, including callbacks with bound arguments. For
@@ -589,6 +577,29 @@ replaces `a` with an array literal. This assumes the built-in check and
 requires a binding without redeclarations whose assignments all use array
 literals. An instance with a prototype can remain a candidate because
 its constructor may be an Array subclass.
+
+A dynamic key can also select a function from an object used as a table, as in
+`handlers[name](event)`, `const f = handlers[name]; f(event)`,
+`rules[group][i](value)` or a value from `Object.entries(handlers)`. The own
+properties the package gives the object by name, and the elements of an array,
+are `Conservative` candidates and the site stays open. Inherited members are
+not candidates, so `this[name]()` does not list the methods of the class. A
+read from an unknown value that may also be one of several objects names none
+of them.
+
+These functions of a table are not listed:
+
+- a member under a symbol key;
+- the result of a getter, when another package exports the table;
+- members spread in from another package's table, as in `{ ...base, own }`;
+- the targets of `.call` and `.apply` on a function read from another package's
+  table.
+
+When a function read this way receives a list of unknown length, as in
+`handlers[name](...args)` or `f.apply(null, args)`, the graph names the function
+but does not pass it values from the list or follow its result. Conditions are
+not followed either: a test such as `if (isGetter(f))` does not narrow the
+candidates on either side.
 
 Repeated reads of `arguments` in a function and its nested arrows refer
 to the same object. In non-strict functions with simple parameters, a write to

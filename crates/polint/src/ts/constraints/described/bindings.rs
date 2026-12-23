@@ -15,6 +15,8 @@ pub(super) struct BoundPaths {
     /// The calls such a function also reaches without passing a bind.
     pub(super) direct: HashSet<((usize, usize), Tok)>,
     pub(super) previous: Previous,
+    /// The slots each such function is in without passing a bind.
+    pub(super) unbound_slots: HashSet<(usize, Tok)>,
     /// Modeled uses of a bound function as a callback.
     pub(super) callbacks: Vec<(usize, usize, String, Tok)>,
 }
@@ -23,6 +25,11 @@ impl BoundInputs {
     fn receiver(&mut self, target: Token, file: usize, var: FlowVar) {
         self.receivers
             .insert((target, Solve::var_file(file, var), var));
+    }
+
+    /// Whether `target` reaches the call without a bind that fixes `this`.
+    pub(super) fn takes_written_receiver(&self, target: Token) -> bool {
+        self.unbound.contains(&target) || !self.receivers.iter().any(|(bound, ..)| *bound == target)
     }
 
     fn spread(&mut self, start: usize) {
@@ -44,6 +51,9 @@ impl BoundInputs {
         let count = self.receivers.len();
         self.receivers.extend(other.receivers);
         changed |= self.receivers.len() != count;
+        let count = self.unbound.len();
+        self.unbound.extend(other.unbound);
+        changed |= self.unbound.len() != count;
         for (index, sources) in other.positions.into_iter().enumerate() {
             if index == self.positions.len() {
                 self.positions.push(sources);
@@ -155,7 +165,8 @@ impl Solve<'_> {
             return;
         }
         self.bound_paths_read = size;
-        let paths = self.bound_paths();
+        let mut paths = self.bound_paths();
+        self.unbound_slots = std::mem::take(&mut paths.unbound_slots);
         let mut unbound = std::mem::take(&mut self.held_receivers);
         for &(file, index) in paths.bound.keys() {
             let Some(inputs) = self
@@ -173,36 +184,19 @@ impl Solve<'_> {
             {
                 continue;
             }
-            let written = self.files[file].calls[index]
-                .receiver
-                .unwrap_or(FlowVar::Open);
-            let callee = self.index[&{
-                let var = self.files[file].calls[index].callee;
-                (Self::var_file(file, var), var)
-            }];
-            let functions: Vec<Tok> = self.sets[callee]
-                .iter()
-                .filter(|&token| matches!(self.tokens[token as usize], Token::Function(..)))
-                .collect();
-            for function in functions {
+            for function in self.called_functions((file, index)) {
                 let Token::Function(target, span) = self.tokens[call.runs(function) as usize]
                 else {
                     continue;
                 };
-                let token = self.tokens[function as usize];
-                let mut sources: Vec<_> = inputs
-                    .receivers
-                    .iter()
-                    .filter(|(bound, ..)| *bound == token)
-                    .map(|&(_, file, var)| (file, var))
-                    .collect();
-                if sources.is_empty() {
-                    sources.push((file, written));
-                }
                 let this = self.var(target as usize, FlowVar::This(span));
-                for (file, var) in sources {
+                let token = self.tokens[function as usize];
+                for &(_, file, var) in inputs.receivers.iter().filter(|(f, ..)| *f == token) {
                     let src = self.var(file, var);
                     self.bind_receiver(target as usize, span, this, src);
+                }
+                if inputs.takes_written_receiver(token) {
+                    self.written_receiver(&call, function);
                 }
             }
         }
@@ -213,7 +207,7 @@ impl Solve<'_> {
     }
 
     /// The seeded call at row `index` of `file`.
-    fn call_at(&self, (file, index): (usize, usize)) -> &Call {
+    pub(super) fn call_at(&self, (file, index): (usize, usize)) -> &Call {
         let callee = self.files[file].calls[index].callee;
         let node = self.index[&(Self::var_file(file, callee), callee)];
         self.calls_by_callee[node]
@@ -232,7 +226,6 @@ impl Solve<'_> {
         let sources = paths.bound.get(&(file, index))?;
         let call = &self.files[file].calls[index];
         let callee = self.index[&(Self::var_file(file, call.callee), call.callee)];
-        let written_receiver = call.receiver.unwrap_or(FlowVar::Open);
         let mut lengths = BTreeSet::new();
         let mut bound = HashSet::new();
         let mut inputs = BoundInputs::default();
@@ -240,7 +233,7 @@ impl Solve<'_> {
             let target = self.tokens[id as usize];
             if !self.bound_results.contains_key(&source) {
                 lengths.insert(0);
-                inputs.receiver(target, file, written_receiver);
+                inputs.unbound.insert(target);
                 continue;
             }
             bound.insert(id);
@@ -297,7 +290,7 @@ impl Solve<'_> {
         for &id in &bound {
             if paths.direct.contains(&((file, index), id)) {
                 lengths.insert(0);
-                inputs.receiver(self.tokens[id as usize], file, written_receiver);
+                inputs.unbound.insert(self.tokens[id as usize]);
             }
         }
         if self.sets[callee].iter().any(|id| {
@@ -348,6 +341,7 @@ impl Solve<'_> {
                             return false;
                         }
                         !inputs.receivers.is_empty()
+                            || !inputs.unbound.is_empty()
                             || inputs.open_from.is_none()
                             || inputs
                                 .positions
@@ -420,6 +414,7 @@ impl Solve<'_> {
                     {
                         call.local_inputs = Some(Rc::new(LocalInputs {
                             receivers,
+                            unbound: inputs.unbound.clone(),
                             arguments,
                             spread_from: inputs.spread_from,
                         }));
@@ -443,10 +438,11 @@ impl Solve<'_> {
                         return false;
                     }
                     let call = &files[file].calls[index];
-                    let mut written = BoundInputs::default();
-                    for &(target, _, _) in &inputs.receivers {
-                        written.receiver(target, file, call.receiver.unwrap_or(FlowVar::Open));
-                    }
+                    let mut written = BoundInputs {
+                        unbound: inputs.receivers.iter().map(|&(f, ..)| f).collect(),
+                        ..BoundInputs::default()
+                    };
+                    written.unbound.extend(&inputs.unbound);
                     written.add(0, file, &call.arguments, call.spread_from);
                     changed |= inputs.include(written);
                     true
@@ -466,18 +462,22 @@ impl Solve<'_> {
                 }
             }
             if !changed {
+                for (description, bindings) in solve.descriptions.iter_mut().zip(&mut recovered) {
+                    description.bound_inputs = std::mem::take(bindings);
+                }
                 break solve.finalize_descriptions(projections);
             }
         };
-        for (file, bindings) in recovered.into_iter().enumerate() {
-            for sources in bindings.values().flat_map(|args| &args.positions) {
-                for &(origin, var) in sources {
-                    if origin != file && origin != usize::MAX {
-                        result[origin].capture_sources.insert(var);
-                    }
-                }
+        for file in 0..result.len() {
+            let sources = result[file]
+                .bound_inputs
+                .values()
+                .flat_map(|args| args.positions.iter().flatten().copied())
+                .filter(|&(origin, _)| origin != file && origin != usize::MAX)
+                .collect::<Vec<_>>();
+            for (origin, var) in sources {
+                result[origin].capture_sources.insert(var);
             }
-            result[file].bound_inputs = bindings;
         }
         result
     }

@@ -92,7 +92,10 @@ pub(crate) struct ArgumentPaths {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct BoundInputs {
     open_from: Option<usize>,
+    /// The receiver each bound function was bound with.
     pub(crate) receivers: BTreeSet<(Token, usize, FlowVar)>,
+    /// Bound functions that also reach the call without the bind.
+    unbound: BTreeSet<Token>,
     pub(crate) positions: Vec<BTreeSet<(usize, FlowVar)>>,
     pub(crate) spread_from: Option<usize>,
 }
@@ -599,6 +602,7 @@ struct Found {
 #[derive(Clone)]
 struct LocalInputs {
     receivers: HashMap<Token, Vec<usize>>,
+    unbound: BTreeSet<Token>,
     arguments: Vec<usize>,
     spread_from: Option<usize>,
 }
@@ -695,6 +699,8 @@ struct Solve<'a> {
     /// Functions that reached a call after leaving a bind. The receiver
     /// written there applies only if another path supplies them unbound.
     held_receivers: BTreeSet<((usize, usize), Tok)>,
+    /// The slots that hold a function which left a bind on another path.
+    unbound_slots: HashSet<(usize, Tok)>,
     /// The size of the graph when the paths of bound functions were last read.
     bound_paths_read: (usize, usize),
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
@@ -704,6 +710,8 @@ struct Solve<'a> {
     fields: HashMap<Box<str>, usize>,
     internal: Vec<bool>,
     private: Vec<bool>,
+    /// By field: whether an object has it only if it holds it itself.
+    own_only: Vec<bool>,
     numeric: Vec<bool>,
     getter: Vec<bool>,
     getter_slots: HashMap<Tok, Vec<usize>>,
@@ -885,12 +893,14 @@ impl<'a> Solve<'a> {
             bind_result: Vec::new(),
             left_bind: Vec::new(),
             held_receivers: BTreeSet::new(),
+            unbound_slots: HashSet::new(),
             bound_paths_read: (0, 0),
             callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
             fields: HashMap::new(),
             internal: Vec::new(),
             private: Vec::new(),
+            own_only: Vec::new(),
             numeric: Vec::new(),
             getter: Vec::new(),
             getter_slots: HashMap::new(),
@@ -1035,7 +1045,7 @@ impl<'a> Solve<'a> {
     /// in different files are different fields.
     fn qualify_field(file: usize, field: &str) -> std::borrow::Cow<'_, str> {
         match super::private_name(field) {
-            Some((accessor, name)) => format!("{accessor}private:{file}:{name}").into(),
+            Some((accessor, name)) => format!("{accessor}private:{name}:{file}").into(),
             None => field.into(),
         }
     }
@@ -1056,7 +1066,10 @@ impl<'a> Solve<'a> {
         }
         let id = self.fields.len();
         self.fields.insert(field.into(), id);
-        self.private.push(super::private_name(field).is_some());
+        let private = super::private_name(field);
+        self.private.push(private.is_some());
+        self.own_only
+            .push(private.is_some_and(|(_, name)| name.starts_with(super::STATIC_PRIVATE)));
         self.getter.push(field.starts_with(super::GETTER_PREFIX));
         if field
             .strip_prefix(super::GETTER_PREFIX)
@@ -1973,6 +1986,10 @@ impl<'a> Solve<'a> {
 
     fn bind_receiver(&mut self, file: usize, span: FlowSpan, this: usize, src: usize) {
         self.edge(src, this);
+        self.record_receiver(file, span, src);
+    }
+
+    fn record_receiver(&mut self, file: usize, span: FlowSpan, src: usize) {
         let (origin, var) = self.vars[src].expect("receiver variable");
         self.descriptions[file]
             .receiver_reads
@@ -2002,15 +2019,13 @@ impl<'a> Solve<'a> {
         if let Some(inputs) = local.filter(|inputs| !inputs.receivers.is_empty()) {
             // Different functions at the same site can have different bound
             // receivers. Route them to their own signatures, including copies.
-            let sources = inputs
-                .receivers
-                .get(&self.tokens[original as usize])
-                .map_or_else(|| call.receiver.as_slice(), Vec::as_slice);
-            if sources.is_empty() {
-                self.add_unknown(this);
-            }
-            for &src in sources {
+            let function = self.tokens[original as usize];
+            let sources = inputs.receivers.get(&function);
+            for &src in sources.into_iter().flatten() {
                 self.bind_receiver(file as usize, span, this, src);
+            }
+            if sources.is_none() || inputs.unbound.contains(&function) {
+                self.written_receiver(call, original);
             }
         } else if self.left_bind[original as usize] {
             self.held_receivers.insert((call.origin, original));
@@ -2115,6 +2130,9 @@ impl<'a> Solve<'a> {
     /// A possible write does not establish that the receiver had an
     /// own property at every read. Preserve the inherited alternatives.
     fn may_inherit(&self, token: Tok, field: usize) -> bool {
+        if self.own_only[field] {
+            return false;
+        }
         if !self.stored.contains(&(token, field)) {
             return true;
         }
@@ -2302,7 +2320,7 @@ impl<'a> Solve<'a> {
                 found.prim |= inherited.prim;
                 found.escaping.extend(&inherited.escaping);
             }
-        } else if found.holders.is_empty() && self.internal[field] {
+        } else if found.holders.is_empty() && (self.internal[field] || self.own_only[field]) {
             found.prim = true;
         } else if found.holders.is_empty()
             && !matches!(
@@ -2757,7 +2775,12 @@ impl<'a> Solve<'a> {
                 }
                 methods.clear();
                 for token in self.sets[slot].iter() {
-                    if let Token::Function(file, span) = self.tokens[token as usize] {
+                    // A bound function runs on its own receiver, whichever
+                    // object outside code reads it from.
+                    if let Token::Function(file, span) = self.tokens[token as usize]
+                        && (!self.left_bind[token as usize]
+                            || self.unbound_slots.contains(&(slot, token)))
+                    {
                         methods.push((file, span));
                     }
                 }
@@ -4694,6 +4717,9 @@ impl<'a> Solve<'a> {
                 || !visited.insert((node, id, binding))
             {
                 continue;
+            }
+            if !bound && self.vars[node].is_none() {
+                paths.unbound_slots.insert((node, id));
             }
             for &dst in &self.successors[node] {
                 if self.bound_results.contains_key(&dst) {

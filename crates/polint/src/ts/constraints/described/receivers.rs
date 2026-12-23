@@ -141,6 +141,16 @@ impl Solve<'_> {
     /// Records the receivers of each method where the call as written would
     /// pass it a receiver that never runs it.
     pub(super) fn describe_receivers(&mut self) {
+        for file in 0..self.descriptions.len() {
+            let bound = self.descriptions[file].bound_inputs.iter();
+            let bound: Vec<usize> = bound
+                .filter(|(_, inputs)| !inputs.receivers.is_empty())
+                .map(|(&index, _)| index)
+                .collect();
+            for index in bound {
+                self.describe_unbound((file, index));
+            }
+        }
         for at in 0..self.member_calls.len() {
             let MemberCall {
                 origin: (file, index),
@@ -190,6 +200,56 @@ impl Solve<'_> {
                 );
             }
         }
+    }
+
+    /// Records the written receiver of each function that reaches a call
+    /// beside functions bound to receivers of their own.
+    fn describe_unbound(&mut self, (file, index): (usize, usize)) {
+        let call = self.call_at((file, index)).clone();
+        let member = self
+            .member_call_at
+            .get(&call.origin)
+            .filter(|&&at| !self.member_calls[at].merged)
+            .copied();
+        for function in self.called_functions((file, index)) {
+            let token = self.tokens[function as usize];
+            if !self.descriptions[file].bound_inputs[&index].takes_written_receiver(token) {
+                continue;
+            }
+            let Token::Function(target, span) = self.tokens[call.runs(function) as usize] else {
+                continue;
+            };
+            let (Some(at), Some(receiver)) = (member, call.receiver) else {
+                let open = self.var(0, FlowVar::Open);
+                self.record_receiver(target as usize, span, call.receiver.unwrap_or(open));
+                continue;
+            };
+            let targets = std::mem::take(&mut self.member_calls[at].targets);
+            let field = self.member_calls[at].read.1;
+            let mut found = Vec::new();
+            for object in self.concrete(receiver) {
+                if self.methods_of(object, field, &targets).contains(&function) {
+                    found.push(self.tokens[object as usize]);
+                }
+            }
+            self.member_calls[at].targets = targets;
+            if self.sets[receiver].contains(UNKNOWN) {
+                found.push(Token::Unknown);
+            }
+            self.descriptions[target as usize]
+                .receiver_token_reads
+                .extend(found.into_iter().map(|object| (span, object)));
+        }
+    }
+
+    /// The functions the solve found at a call.
+    pub(super) fn called_functions(&self, (file, index): (usize, usize)) -> Vec<Tok> {
+        let callee = self.files[file].calls[index].callee;
+        let node = self.index[&(Self::var_file(file, callee), callee)];
+        self.sets[node]
+            .iter()
+            .filter(|&token| matches!(self.tokens[token as usize], Token::Function(..)))
+            .collect()
     }
 
     fn concrete(&self, node: usize) -> Vec<Tok> {

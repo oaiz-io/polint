@@ -8357,13 +8357,13 @@ export function App(flag: boolean, key: string) {
         "localMutable must see only secondVal"
     );
 
-    // 5. arguments forwarding carries argCb through applyForwarder (spread -> Heuristic)
-    // and posCb through positionalForwarder's arguments[1]() (positional -> Exact).
+    // 5. arguments forwarding carries argCb through applyForwarder, which keeps its
+    // position, and posCb through positionalForwarder's arguments[1]() (positional -> Exact).
     let apply_cb_line = line_of("return cb();");
     assert!(
         at_line(apply_cb_line)
             .iter()
-            .any(|m| m == "argCb Heuristic PointsTo"),
+            .any(|m| m == "argCb Conservative PointsTo"),
         "applyForwarder must forward argCb into targetForApply: {:?}",
         at_line(apply_cb_line)
     );

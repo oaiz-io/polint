@@ -46,6 +46,10 @@ pub(crate) fn private_name(field: &str) -> Option<(&'static str, &str)> {
         })
 }
 
+/// Marks the name of a static private member. Only the constructor of the
+/// declaring class has it, and no subclass inherits it.
+pub(crate) const STATIC_PRIVATE: &str = "static:";
+
 /// The objects a value holds that the package itself constructs.
 pub(crate) const CONSTRUCTED: &str = "$constructed";
 

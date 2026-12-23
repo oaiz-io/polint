@@ -783,10 +783,17 @@ impl Lowerer<'_> {
                             }
                         } else {
                             forwarded = None;
-                            values = self.array_arguments(arg(1)).unwrap_or_else(|| {
-                                forwarded = Some(0);
-                                vec![self.apply_elements(arg(1))]
-                            });
+                            values = if let Some(positions) = self.forwarded_positions(arg(1)) {
+                                forwarded = Some(positions.len());
+                                let mut values = positions;
+                                values.push(self.apply_elements(arg(1)));
+                                values
+                            } else {
+                                self.array_arguments(arg(1)).unwrap_or_else(|| {
+                                    forwarded = Some(0);
+                                    vec![self.apply_elements(arg(1))]
+                                })
+                            };
                         }
                     }
                     self.indirect_write(site, receiver, this, &values, result);
@@ -1654,6 +1661,23 @@ impl Lowerer<'_> {
             .intrinsic_roots
             .push((values, Intrinsic::ApplySource(list)));
         values
+    }
+
+    /// The leading values of `list` if it is the `arguments` of the function
+    /// around it and that function leaves them in place.
+    fn forwarded_positions(&mut self, list: FlowVar) -> Option<Vec<FlowVar>> {
+        let owner = self.frames.iter().rev().find(|frame| !frame.arrow)?;
+        if owner.arguments_object != Some(list)
+            || owner.arguments_use != super::arguments::ArgumentsUse::Forwarded
+        {
+            return None;
+        }
+        let known = owner.effective_params;
+        Some(
+            (0..known)
+                .map(|position| self.load(list, format!("exact:{position}").into()))
+                .collect(),
+        )
     }
 
     fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {
