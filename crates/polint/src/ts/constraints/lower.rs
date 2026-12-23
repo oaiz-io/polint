@@ -107,6 +107,7 @@ pub(crate) fn lower_ts_program_value_flows(
         own_fields: Vec::new(),
         root_values: BTreeMap::new(),
         written: Vec::new(),
+        kept: BTreeMap::new(),
         ordered: ordered::OrderedWrites::default(),
         arguments_uses: arguments::arguments_uses(scoping, nodes),
         dynamic: dynamic_scope(program, scoping, nodes),
@@ -271,6 +272,8 @@ struct Lowerer<'s> {
     root_values: BTreeMap<u32, FlowVar>,
     /// Every ordered write lowered so far, with the value it gave the local.
     written: Vec<(u32, FlowVar)>,
+    /// The local each value in [`Frame::values`] was kept for.
+    kept: BTreeMap<FlowVar, FlowVar>,
     ordered: ordered::OrderedWrites,
     arguments_uses: BTreeMap<u32, arguments::ArgumentsUse>,
     frames: Vec<Frame>,
@@ -3018,7 +3021,7 @@ impl Lowerer<'_> {
                             .entry(instance)
                             .or_default()
                             .push(SpreadSnapshot {
-                                source: value,
+                                source: self.kept.get(&value).copied().unwrap_or(value),
                                 stores: start..self.flows.rows.len(),
                             });
                     } else if value != FlowVar::Prim {

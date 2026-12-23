@@ -1182,11 +1182,13 @@ impl Lowerer<'_> {
 
     /// Follows only binding copies, not properties or calls, to inspect a
     /// syntactically available shape. Unknown shapes keep their escape guard.
+    /// The kept value of a local leads to all that was written to the local.
     pub(super) fn sources(&self, value: FlowVar) -> BTreeSet<FlowVar> {
         let mut seen = BTreeSet::from([value]);
         let mut queue = vec![value];
         while let Some(value) = queue.pop() {
-            for &src in self.copy_sources.get(&value).into_iter().flatten() {
+            let copied = self.copy_sources.get(&value).into_iter().flatten();
+            for &src in copied.chain(self.kept.get(&value)) {
                 if seen.insert(src) {
                     queue.push(src);
                 }

@@ -181,9 +181,22 @@ impl Lowerer<'_> {
     pub(super) fn wrote(&mut self, symbol: SymbolId, value: FlowVar) {
         let local = symbol.index() as u32;
         if self.ordered.contains(local) {
+            let value = self.keep(local, [value]);
             self.values().insert(local, value);
             self.written.push((local, value));
         }
+    }
+
+    /// One of `values` as `local` holds it. A read of it is a read of the
+    /// variable, no fresh expression: what the rows know about the variable by
+    /// name, such as a field written through it, holds for the read too.
+    fn keep(&mut self, local: u32, values: impl IntoIterator<Item = FlowVar>) -> FlowVar {
+        let kept = self.temp();
+        for value in values {
+            self.copy(kept, value);
+        }
+        self.kept.insert(kept, FlowVar::Local(local));
+        kept
     }
 
     /// Lowers code in `span` that may run any number of its writes, in any
@@ -206,11 +219,7 @@ impl Lowerer<'_> {
                 if values.len() == 1 {
                     return before;
                 }
-                let joined = self.temp();
-                for value in values {
-                    self.copy(joined, value);
-                }
-                joined
+                self.keep(*local, values)
             }));
         }
         self.exchange(&locals, Some(&after));
@@ -239,7 +248,7 @@ impl Lowerer<'_> {
         for (&local, one) in written.iter().zip(after) {
             let joined = match (one, self.last_value(local)) {
                 (Some(one), Some(other)) if one == other => Some(one),
-                (Some(one), Some(other)) => Some(self.join(one, other)),
+                (Some(one), Some(other)) => Some(self.keep(local, [one, other])),
                 _ => None,
             };
             match joined {

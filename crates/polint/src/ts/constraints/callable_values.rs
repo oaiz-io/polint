@@ -2984,6 +2984,105 @@ run(0);
     }
 }
 
+/// A write that may not have run does not hide the method of the class. When
+/// the object escapes, that method is not named, and the claim is not exact.
+#[test]
+fn a_possible_own_write_is_no_exact_target_beside_an_inherited_method() {
+    for (hold, write, escape) in [
+        ("const o = new K();", "if (k) o.m = a; o.m();", "out(o);"),
+        ("const o = new K();", "o.m(); o.m = a;", "out(o);"),
+        (
+            "const o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return { ...o };",
+        ),
+        (
+            "const o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return Object.assign({}, o);",
+        ),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "out(o);",
+        ),
+        ("let o = null; o = new K();", "o.m(); o.m = a;", "out(o);"),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return { ...o };",
+        ),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "o = Object.assign({}, o);",
+        ),
+    ] {
+        let source = format!(
+            "import {{ out }} from 'elsewhere';
+class K {{ m() {{ return 1; }} }}
+function a() {{ return 2; }}
+function run(k) {{ {hold} {write} {escape} }}
+run(0); run(1);
+"
+        );
+        let tiers = target_tiers_at(&[("main.js", &source)], "o.m()");
+        assert!(
+            tiers
+                .iter()
+                .all(|(_, tier)| *tier != crate::analysis_neutral::calls::facts::ClaimTier::Exact),
+            "{hold} {write} {escape}"
+        );
+    }
+}
+
+/// A reassigned local keeps the fields written through its name, also when the
+/// value it holds now comes from a call.
+#[test]
+fn a_spread_keeps_the_fields_known_by_the_name_of_a_local() {
+    for (body, copy) in [
+        ("o = norm(o);", "{ ...o }"),
+        ("o = norm(o);", "Object.assign({}, o)"),
+        ("o = norm(o); const q = o;", "{ ...q }"),
+        (
+            "o = norm(o); switch (k) { case 1: o = norm(o); }",
+            "{ ...o }",
+        ),
+        ("o = norm(o); while (k--) { o = norm(o); }", "{ ...o }"),
+        ("o = norm(o); try { o = norm(o); } catch {}", "{ ...o }"),
+        ("o = norm(o), k++;", "{ ...o }"),
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function norm(o) {{ o.z = 1; return o; }}
+function run(k) {{ let o = {{ m: a }}; {body} return {copy}; }}
+run(0).m();
+"
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], "run(0).m()"),
+            BTreeSet::from(["function a() { return 1; }".to_string()]),
+            "{body} {copy}"
+        );
+    }
+}
+
+/// An array a reassigned local holds is no fresh literal: a helper may have
+/// replaced its elements before they are passed on.
+#[test]
+fn an_array_held_by_a_local_passes_the_elements_written_through_an_alias() {
+    let source = "
+function a() { return 1; }
+function b() { return 2; }
+function swap(list) { list[0] = b; }
+function call(f) { f(); }
+let o = null; o = [a]; swap(o); call.apply(null, o);
+";
+    assert!(
+        resolved_targets_at(&[("main.js", source)], "f()").contains("function b() { return 2; }")
+    );
+}
+
 /// Only the class whose instance `this` is can hide its inherited method.
 #[test]
 fn a_field_of_an_outer_class_does_not_hide_an_inherited_method() {

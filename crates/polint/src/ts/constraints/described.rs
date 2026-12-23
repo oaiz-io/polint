@@ -555,6 +555,16 @@ struct Store {
     field: usize,
 }
 
+/// Whether a read of a field an object may hold itself can also give an
+/// inherited member.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inherits {
+    No,
+    Yes,
+    /// It can, but the member found is not a reliable candidate.
+    Unnamed,
+}
+
 /// One load of a field from one object that reached its base: the field is
 /// also looked up along the object's prototype chain.
 #[derive(Clone, Copy)]
@@ -2127,14 +2137,18 @@ impl<'a> Solve<'a> {
         }
     }
 
+    fn may_inherit(&self, token: Tok, field: usize) -> bool {
+        self.inherits(token, field) == Inherits::Yes
+    }
+
     /// A possible write does not establish that the receiver had an
     /// own property at every read. Preserve the inherited alternatives.
-    fn may_inherit(&self, token: Tok, field: usize) -> bool {
+    fn inherits(&self, token: Tok, field: usize) -> Inherits {
         if self.own_only[field] {
-            return false;
+            return Inherits::No;
         }
         if !self.stored.contains(&(token, field)) {
-            return true;
+            return Inherits::Yes;
         }
         if self.internal[field]
             || matches!(
@@ -2144,14 +2158,15 @@ impl<'a> Solve<'a> {
             || field == self.proto
             || !self.open_fields.contains(&(token, field))
         {
-            return false;
+            return Inherits::No;
         }
         // Look for a field supplied by a real ancestor. Treating every
         // missing member as an alternative to an own write introduces an
         // unknown value at every read of an initialized instance.
         let Some(&link) = self.slots.get(&(token, self.proto)) else {
-            return false;
+            return Inherits::No;
         };
+        let mut inherits = Inherits::No;
         let mut pending = self.sets[link].iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
         while let Some(parent) = pending.pop() {
@@ -2161,7 +2176,7 @@ impl<'a> Solve<'a> {
             if self.stored.contains(&(parent, field)) {
                 // A shared constructor prototype reached through outside
                 // receivers conflates writes from independent instances.
-                // Its escaped chain already keeps the own read open.
+                // Its member is not named, so the own one is not alone.
                 if self.outside_writes(token)
                     && self.outside_writes(parent)
                     && matches!(
@@ -2169,9 +2184,10 @@ impl<'a> Solve<'a> {
                         Token::Object(_, Obj::Prototype(_))
                     )
                 {
+                    inherits = Inherits::Unnamed;
                     continue;
                 }
-                return true;
+                return Inherits::Yes;
             }
             for link in [self.proto, self.copied] {
                 if let Some(&slot) = self.slots.get(&(parent, link)) {
@@ -2179,7 +2195,7 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        false
+        inherits
     }
 
     /// Reads lookup `index` from what its object inherits through its
@@ -2292,7 +2308,12 @@ impl<'a> Solve<'a> {
                 found.plain |= self.chain_is_irregular(token);
             }
         }
-        if self.may_inherit(token, field)
+        let inherits = self.inherits(token, field);
+        if inherits == Inherits::Unnamed {
+            found.unknown = true;
+            found.plain = true;
+        }
+        if inherits == Inherits::Yes
             && let Some(&proto) = self.slots.get(&(token, self.proto))
             && !self.sets[proto].is_empty()
         {
