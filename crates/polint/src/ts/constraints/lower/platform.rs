@@ -1,5 +1,6 @@
 //! Instantiates validated platform operations as value-flow rows.
 
+use super::arguments::ArgumentsUse;
 use super::*;
 use crate::ts::constraints::BoundValue;
 use crate::ts::constraints::described::COPIED_FROM;
@@ -1670,17 +1671,25 @@ impl Lowerer<'_> {
     /// around it and that function leaves them in place.
     fn forwarded_positions(&mut self, list: FlowVar) -> Option<Vec<FlowVar>> {
         let owner = self.frames.iter().rev().find(|frame| !frame.arrow)?;
-        if owner.arguments_object != Some(list)
-            || owner.arguments_use != super::arguments::ArgumentsUse::Forwarded
-        {
+        if owner.arguments_object != Some(list) {
             return None;
         }
-        let known = owner.effective_params;
-        Some(
-            (0..known)
-                .map(|position| self.load(list, format!("exact:{position}").into()))
-                .collect(),
-        )
+        let positions = 0..owner.effective_params;
+        match owner.arguments_use {
+            // No other code has seen the object yet, so the parameters are
+            // its values. The heap would also give what other code adds to
+            // any array it cannot tell apart from this one.
+            ArgumentsUse::ForwardedOnce => {
+                let span = owner.span;
+                Some(positions.map(|at| FlowVar::Param(span, at)).collect())
+            }
+            ArgumentsUse::Forwarded => Some(
+                positions
+                    .map(|at| self.load(list, format!("exact:{at}").into()))
+                    .collect(),
+            ),
+            ArgumentsUse::Shared | ArgumentsUse::Replaced => None,
+        }
     }
 
     fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {

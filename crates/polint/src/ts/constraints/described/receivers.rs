@@ -21,6 +21,13 @@ pub(super) struct MemberCall {
     routed: Option<(usize, usize, u32)>,
 }
 
+/// The functions a member read finds, for all receivers it finds them on.
+struct Lookup {
+    receivers: Vec<Tok>,
+    /// In order.
+    methods: Vec<Tok>,
+}
+
 impl Solve<'_> {
     /// Passes the receiver written at a call to `this` of a function that
     /// reaches the call unbound.
@@ -58,26 +65,67 @@ impl Solve<'_> {
         }
     }
 
-    /// The functions among `targets` that reading `field` of `receiver` finds.
+    /// The functions among `targets` that reading `field` of each of
+    /// `receivers` finds. Many receivers inherit from the same objects, so
+    /// those that do are answered together.
     fn methods_of(
         &mut self,
-        receiver: Tok,
+        receivers: &[Tok],
         field: usize,
         targets: &BTreeMap<Tok, (usize, FlowSpan, usize)>,
-    ) -> BTreeSet<Tok> {
-        let found = self.walk(receiver, field, 0, &mut HashSet::new());
-        let own = found
-            .holders
+    ) -> Vec<Lookup> {
+        let found: Vec<_> = receivers
             .iter()
-            .filter_map(|&holder| self.slots.get(&(holder, field)));
-        let keyed = self
-            .keyed_sources
-            .get(&receiver)
-            .filter(|_| self.rewritten_objects[receiver as usize]);
-        own.chain(keyed.into_iter().flatten())
-            .flat_map(|&slot| self.sets[slot].iter())
-            .filter(|function| targets.contains_key(function))
-            .collect()
+            .map(|&receiver| self.walk(receiver, field, 0, &mut HashSet::new()))
+            .collect();
+        let mut lookups = Vec::<Lookup>::new();
+        let mut by_methods = HashMap::<Vec<Tok>, usize>::new();
+        let mut by_holders = HashMap::<&[Tok], usize>::new();
+        for (&receiver, found) in receivers.iter().zip(&found) {
+            let keyed = self
+                .keyed_sources
+                .get(&receiver)
+                .filter(|_| self.rewritten_objects[receiver as usize]);
+            if keyed.is_none()
+                && let Some(&at) = by_holders.get(found.holders.as_slice())
+            {
+                lookups[at].receivers.push(receiver);
+                continue;
+            }
+            let own = found
+                .holders
+                .iter()
+                .filter_map(|&holder| self.slots.get(&(holder, field)));
+            let held: Vec<&TokenSet> = own
+                .chain(keyed.into_iter().flatten())
+                .map(|&slot| &self.sets[slot])
+                .collect();
+            let methods = if held.iter().map(|set| set.len()).sum::<usize>() < targets.len() {
+                let mut methods: Vec<Tok> = held
+                    .iter()
+                    .flat_map(|set| set.iter())
+                    .filter(|token| targets.contains_key(token))
+                    .collect();
+                methods.sort_unstable();
+                methods.dedup();
+                methods
+            } else {
+                let found = |token: &Tok| held.iter().any(|set| set.contains(*token));
+                targets.keys().copied().filter(found).collect()
+            };
+            let at = *by_methods.entry(methods).or_insert_with_key(|methods| {
+                lookups.push(Lookup {
+                    receivers: Vec::new(),
+                    methods: methods.clone(),
+                });
+                lookups.len() - 1
+            });
+            lookups[at].receivers.push(receiver);
+            if keyed.is_none() {
+                by_holders.insert(&found.holders, at);
+            }
+        }
+        lookups
     }
 
     /// Passes each receiver of a member call to the methods its lookup finds.
@@ -112,15 +160,18 @@ impl Solve<'_> {
                         self.add_unknown(this);
                     }
                 }
-                for &object in &receivers {
-                    let methods = if receivers.len() == 1 && !open {
-                        std::mem::take(&mut unexplained)
-                    } else {
-                        self.methods_of(object, field, &targets)
-                    };
+                let lookups = if receivers.len() == 1 && !open {
+                    vec![Lookup {
+                        receivers: receivers.clone(),
+                        methods: std::mem::take(&mut unexplained).into_iter().collect(),
+                    }]
+                } else {
+                    self.methods_of(&receivers, field, &targets)
+                };
+                for Lookup { receivers, methods } in lookups {
                     for method in methods {
                         unexplained.remove(&method);
-                        self.add(targets[&method].2, object);
+                        self.add_slice(targets[&method].2, &receivers);
                     }
                 }
             }
@@ -173,9 +224,9 @@ impl Solve<'_> {
                 .keys()
                 .map(|&function| (function, BTreeSet::new()))
                 .collect();
-            for &object in &receivers {
-                for method in self.methods_of(object, field, &targets) {
-                    found.entry(method).or_default().insert(object);
+            for Lookup { receivers, methods } in self.methods_of(&receivers, field, &targets) {
+                for method in methods {
+                    found.entry(method).or_default().extend(&receivers);
                 }
             }
             if !found
@@ -206,39 +257,44 @@ impl Solve<'_> {
     /// beside functions bound to receivers of their own.
     fn describe_unbound(&mut self, (file, index): (usize, usize)) {
         let call = self.call_at((file, index)).clone();
+        let inputs = &self.descriptions[file].bound_inputs[&index];
+        let unbound: Vec<Tok> = self
+            .called_functions((file, index))
+            .into_iter()
+            .filter(|&function| inputs.takes_written_receiver(self.tokens[function as usize]))
+            .collect();
         let member = self
             .member_call_at
             .get(&call.origin)
             .filter(|&&at| !self.member_calls[at].merged)
             .copied();
-        for function in self.called_functions((file, index)) {
-            let token = self.tokens[function as usize];
-            if !self.descriptions[file].bound_inputs[&index].takes_written_receiver(token) {
-                continue;
+        let (Some(at), Some(receiver)) = (member, call.receiver) else {
+            let receiver = call.receiver.unwrap_or_else(|| self.var(0, FlowVar::Open));
+            for function in unbound {
+                if let Token::Function(target, span) = self.tokens[call.runs(function) as usize] {
+                    self.record_receiver(target as usize, span, receiver);
+                }
             }
+            return;
+        };
+        let targets = std::mem::take(&mut self.member_calls[at].targets);
+        let field = self.member_calls[at].read.1;
+        let lookups = self.methods_of(&self.concrete(receiver), field, &targets);
+        self.member_calls[at].targets = targets;
+        let open = self.sets[receiver].contains(UNKNOWN);
+        for function in unbound {
             let Token::Function(target, span) = self.tokens[call.runs(function) as usize] else {
                 continue;
             };
-            let (Some(at), Some(receiver)) = (member, call.receiver) else {
-                let open = self.var(0, FlowVar::Open);
-                self.record_receiver(target as usize, span, call.receiver.unwrap_or(open));
-                continue;
-            };
-            let targets = std::mem::take(&mut self.member_calls[at].targets);
-            let field = self.member_calls[at].read.1;
-            let mut found = Vec::new();
-            for object in self.concrete(receiver) {
-                if self.methods_of(object, field, &targets).contains(&function) {
-                    found.push(self.tokens[object as usize]);
-                }
-            }
-            self.member_calls[at].targets = targets;
-            if self.sets[receiver].contains(UNKNOWN) {
-                found.push(Token::Unknown);
-            }
+            let found = lookups
+                .iter()
+                .filter(|lookup| lookup.methods.binary_search(&function).is_ok())
+                .flat_map(|lookup| &lookup.receivers)
+                .map(|&object| self.tokens[object as usize])
+                .chain(open.then_some(Token::Unknown));
             self.descriptions[target as usize]
                 .receiver_token_reads
-                .extend(found.into_iter().map(|object| (span, object)));
+                .extend(found.map(|object| (span, object)));
         }
     }
 

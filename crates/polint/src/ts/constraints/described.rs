@@ -13,6 +13,7 @@ use std::rc::Rc;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod bindings;
+pub(crate) mod bound_paths;
 mod effects;
 mod forward;
 mod iteration;
@@ -597,16 +598,16 @@ const NO_KEY: u32 = u32::MAX;
 /// What a prototype walk for one field finds from one object.
 #[derive(Default, PartialEq, Eq)]
 struct Found {
-    /// The objects on the chain that hold the field themselves.
-    holders: BTreeSet<Tok>,
+    /// The objects on the chain that hold the field themselves, in order.
+    holders: Rc<Vec<Tok>>,
     unknown: bool,
     /// The unknown value has an explanation other than outside code writing
     /// a field of an object it holds.
     plain: bool,
     prim: bool,
     /// Functions on the chain without the field: outside code may add it, so
-    /// they escape.
-    escaping: BTreeSet<Tok>,
+    /// they escape. In order.
+    escaping: Rc<Vec<Tok>>,
 }
 
 #[derive(Clone)]
@@ -706,11 +707,17 @@ struct Solve<'a> {
     bind_result: Vec<bool>,
     /// By token: whether the function has left the result of a bind.
     left_bind: Vec<bool>,
+    /// By token: the last join that took it, and how many joins there were.
+    joined: Vec<u64>,
+    joins: u64,
+    /// Every list this pass joined, so walks that find the same objects
+    /// share one.
+    shared: HashSet<Rc<Vec<Tok>>>,
     /// Functions that reached a call after leaving a bind. The receiver
     /// written there applies only if another path supplies them unbound.
     held_receivers: BTreeSet<((usize, usize), Tok)>,
     /// The slots that hold a function which left a bind on another path.
-    unbound_slots: HashSet<(usize, Tok)>,
+    unbound_slots: bound_paths::UnboundSlots,
     /// The size of the graph when the paths of bound functions were last read.
     bound_paths_read: (usize, usize),
     callback_uses: HashMap<usize, BTreeSet<(usize, usize, String)>>,
@@ -836,6 +843,9 @@ struct Solve<'a> {
     outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
     constructible: HashSet<(u32, FlowSpan)>,
+    /// The functions only `new` can run: `this` is an instance there, never
+    /// an object outside code calls them on.
+    construct_only: HashSet<(u32, FlowSpan)>,
     /// Functions with a node that have a rest parameter.
     rests: HashSet<(u32, FlowSpan)>,
     /// Functions that may have an outside instance, to check once the queue
@@ -902,8 +912,11 @@ impl<'a> Solve<'a> {
             bound_results: HashMap::new(),
             bind_result: Vec::new(),
             left_bind: Vec::new(),
+            joined: Vec::new(),
+            joins: 0,
+            shared: HashSet::new(),
             held_receivers: BTreeSet::new(),
-            unbound_slots: HashSet::new(),
+            unbound_slots: bound_paths::UnboundSlots::default(),
             bound_paths_read: (0, 0),
             callback_uses: HashMap::new(),
             bound_links: BTreeMap::new(),
@@ -982,6 +995,7 @@ impl<'a> Solve<'a> {
             computed_stores: BTreeSet::new(),
             outside_inputs: Vec::new(),
             constructible: HashSet::new(),
+            construct_only: HashSet::new(),
             rests: HashSet::new(),
             constructors: Vec::new(),
             constructed: HashSet::new(),
@@ -1137,6 +1151,7 @@ impl<'a> Solve<'a> {
         self.held = vec![false; tokens.len()];
         self.rewritten_objects = vec![false; tokens.len()];
         self.left_bind = vec![false; tokens.len()];
+        self.joined = vec![0; tokens.len()];
         self.named_rewrites = vec![false; tokens.len()];
         self.dynamic_members = vec![false; tokens.len()];
         self.tokens = tokens;
@@ -1414,6 +1429,9 @@ impl<'a> Solve<'a> {
                         .insert((file as u32, function.span), function.params);
                     if function.invocable.construct {
                         self.constructible.insert((file as u32, function.span));
+                    }
+                    if !function.invocable.call {
+                        self.construct_only.insert((file as u32, function.span));
                     }
                 }
             }
@@ -2241,7 +2259,7 @@ impl<'a> Solve<'a> {
         }
         let found = Rc::clone(found);
         self.lookups[index].applied = self.pass;
-        for &holder in &found.holders {
+        for &holder in found.holders.iter() {
             let slot = self.slot(holder, load.field);
             self.edge(slot, load.dst);
             // The load's own row already reads a field the loaded object
@@ -2268,7 +2286,7 @@ impl<'a> Solve<'a> {
         if found.prim {
             self.add(load.dst, PRIM);
         }
-        for &function in &found.escaping {
+        for &function in found.escaping.iter() {
             self.add(self.sink, function);
         }
     }
@@ -2295,8 +2313,10 @@ impl<'a> Solve<'a> {
             unknown: self.outside_writes(token),
             ..Found::default()
         };
+        let mut holders = Vec::new();
+        let mut escaping = Vec::new();
         if self.stored.contains(&(token, field)) {
-            found.holders.insert(token);
+            holders.push(token);
             // Every getter and setter escapes the object that holds it, and
             // outside code may define one on an escaped object: a store
             // through a setter an ancestor holds writes no own field, so the
@@ -2308,6 +2328,10 @@ impl<'a> Solve<'a> {
                 found.plain |= self.chain_is_irregular(token);
             }
         }
+        // Many parents can hold the same objects, so the results are joined
+        // once all of them are known.
+        let mut joined = Vec::new();
+        let mut held = !holders.is_empty();
         let inherits = self.inherits(token, field);
         if inherits == Inherits::Unnamed {
             found.unknown = true;
@@ -2321,7 +2345,7 @@ impl<'a> Solve<'a> {
             for parent in parents {
                 // An untouched constructor prototype contributes no
                 // alternative to an own method installed by an initializer.
-                if !found.holders.is_empty()
+                if held
                     && matches!(
                         self.tokens[parent as usize],
                         Token::Object(_, Obj::Prototype(_))
@@ -2335,15 +2359,15 @@ impl<'a> Solve<'a> {
                     continue;
                 }
                 let inherited = self.walk(parent, field, depth + 1, path);
-                found.holders.extend(&inherited.holders);
+                held |= !inherited.holders.is_empty();
                 found.unknown |= inherited.unknown;
                 found.plain |= inherited.plain;
                 found.prim |= inherited.prim;
-                found.escaping.extend(&inherited.escaping);
+                joined.push(inherited);
             }
-        } else if found.holders.is_empty() && (self.internal[field] || self.own_only[field]) {
+        } else if !held && (self.internal[field] || self.own_only[field]) {
             found.prim = true;
-        } else if found.holders.is_empty()
+        } else if !held
             && !matches!(
                 self.tokens[token as usize],
                 Token::Object(_, Obj::Namespace)
@@ -2369,7 +2393,7 @@ impl<'a> Solve<'a> {
                 found.plain |= !self.outside_writes(token) || self.has_builtin(token, field);
             }
             if function {
-                found.escaping.insert(token);
+                escaping.push(token);
             }
         }
         // Every field of an object this one was copied from may be a field
@@ -2381,16 +2405,50 @@ impl<'a> Solve<'a> {
             let sources: Vec<Tok> = self.sets[copied].iter().collect();
             for source in sources {
                 let from_source = self.walk(source, field, depth + 1, path);
-                found.holders.extend(&from_source.holders);
                 found.unknown |= from_source.unknown;
                 found.plain |= from_source.plain;
-                found.escaping.extend(&from_source.escaping);
+                joined.push(from_source);
             }
         }
         path.remove(&token);
+        found.holders = self.join(holders, joined.iter().map(|found| &found.holders));
+        found.escaping = self.join(escaping, joined.iter().map(|found| &found.escaping));
         let found = Rc::new(found);
         self.found.insert((token, field), Rc::clone(&found));
         found
+    }
+
+    /// The tokens of `own` and `others`, in order. Objects that inherit from
+    /// each other find the same tokens, so each list is read once.
+    fn join<'f>(
+        &mut self,
+        mut own: Vec<Tok>,
+        others: impl Iterator<Item = &'f Rc<Vec<Tok>>>,
+    ) -> Rc<Vec<Tok>> {
+        let mut others: Vec<_> = others.filter(|tokens| !tokens.is_empty()).collect();
+        others.sort_unstable_by_key(|tokens| Rc::as_ptr(tokens));
+        others.dedup_by_key(|tokens| Rc::as_ptr(tokens));
+        if own.is_empty()
+            && let [only] = others[..]
+        {
+            return Rc::clone(only);
+        }
+        self.joins += 1;
+        for &token in &own {
+            self.joined[token as usize] = self.joins;
+        }
+        for &token in others.into_iter().flat_map(|tokens| tokens.iter()) {
+            if std::mem::replace(&mut self.joined[token as usize], self.joins) != self.joins {
+                own.push(token);
+            }
+        }
+        own.sort_unstable();
+        let own = Rc::new(own);
+        if let Some(shared) = self.shared.get(&own) {
+            return Rc::clone(shared);
+        }
+        self.shared.insert(Rc::clone(&own));
+        own
     }
 
     /// Whether an object `token` inherits through, past itself, has escaped.
@@ -2799,8 +2857,9 @@ impl<'a> Solve<'a> {
                     // A bound function runs on its own receiver, whichever
                     // object outside code reads it from.
                     if let Token::Function(file, span) = self.tokens[token as usize]
+                        && !self.construct_only.contains(&(file, span))
                         && (!self.left_bind[token as usize]
-                            || self.unbound_slots.contains(&(slot, token)))
+                            || self.unbound_slots.contains(slot, token))
                     {
                         methods.push((file, span));
                     }
@@ -2872,6 +2931,7 @@ impl<'a> Solve<'a> {
         let changed = std::mem::take(&mut self.chains_changed);
         if changed {
             self.found.clear();
+            self.shared.clear();
             self.inherits_escaped.fill(None);
             self.pass += 1;
         }
@@ -4704,81 +4764,6 @@ impl<'a> Solve<'a> {
                     .insert((value, Capture::Field(self.tokens[token as usize], key)));
             }
         }
-    }
-
-    /// Follow the propagated links from each bind result and from the
-    /// original function separately. A wrapper is a cut point on direct
-    /// paths. Visit only functions that were actually bound.
-    fn bound_paths(&self) -> bindings::BoundPaths {
-        let mut pending = Vec::new();
-        let mut paths = bindings::BoundPaths::default();
-        let sources = self.bound_results.keys().chain(self.bound_links.keys());
-        for &source in sources {
-            for id in self.sets[source].iter() {
-                if let Token::Function(file, span) = self.tokens[id as usize] {
-                    if self.bound_results.contains_key(&source) {
-                        pending.push((source, id, Some(source)));
-                    }
-                    if let Some(results) = self.bound_links.get(&source) {
-                        pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
-                    }
-                    if let Some(&source) = self.index.get(&(file as usize, FlowVar::Function(span)))
-                    {
-                        pending.push((source, id, None));
-                    }
-                }
-            }
-        }
-        let mut visited = HashSet::new();
-        while let Some((node, id, binding)) = pending.pop() {
-            let bound = binding.is_some();
-            if node == self.sink
-                || node == self.export
-                || (!bound && self.bound_results.contains_key(&node))
-                || !visited.insert((node, id, binding))
-            {
-                continue;
-            }
-            if !bound && self.vars[node].is_none() {
-                paths.unbound_slots.insert((node, id));
-            }
-            for &dst in &self.successors[node] {
-                if self.bound_results.contains_key(&dst) {
-                    // Start a new prefix at the wrapper, preserving the
-                    // previous bind as an earlier part of the same call.
-                    paths.previous.entry((id, dst)).or_default().insert(binding);
-                    pending.push((dst, id, Some(dst)));
-                } else {
-                    pending.push((dst, id, binding));
-                }
-            }
-            if let Some(results) = self.bound_links.get(&node) {
-                pending.extend(results.iter().map(|&(dst, _)| (dst, id, Some(dst))));
-            }
-            // A forwarded function can be the callback itself. Its
-            // wrapper may carry no ordinary function token at all.
-            if bound {
-                paths.callbacks.extend(
-                    self.callback_uses
-                        .get(&node)
-                        .into_iter()
-                        .flatten()
-                        .map(|(file, index, label)| (*file, *index, label.clone(), id)),
-                );
-            }
-            for call in &self.calls_by_callee[node] {
-                if let Some(source) = binding {
-                    paths
-                        .bound
-                        .entry(call.origin)
-                        .or_default()
-                        .insert((id, source));
-                } else {
-                    paths.direct.insert((call.origin, id));
-                }
-            }
-        }
-        paths
     }
 
     fn bound_calls(&mut self) {

@@ -1445,6 +1445,100 @@ fn many_recursive_member_calls_keep_the_row_count_linear() {
     }
 }
 
+/// The links followed from binds in a program where `classes` classes each
+/// register handlers bound in the constructor on one shared emitter.
+fn links_followed_from_binds(classes: usize) -> usize {
+    use super::described::bound_paths::LINKS_FOLLOWED;
+    let classes = (0..classes)
+        .map(|index| {
+            format!(
+                "export class C{index} {{\n\
+                 \x20 constructor() {{\n\
+                 \x20   this.open = this.open.bind(this);\n\
+                 \x20   this.close = this.close.bind(this);\n\
+                 \x20   bus.on('open', this.open);\n\
+                 \x20   bus.on('close', this.close);\n\
+                 \x20 }}\n\
+                 \x20 open() {{ this.close(); }}\n\
+                 \x20 close() {{ bus.emit('close'); }}\n\
+                 }}\nnew C{index}();\n"
+            )
+        })
+        .collect::<String>();
+    let source = format!(
+        "class Bus {{\n\
+         \x20 constructor() {{ this.handlers = {{}}; }}\n\
+         \x20 on(name, handler) {{ (this.handlers[name] ||= []).push(handler); }}\n\
+         \x20 emit(name) {{ for (const handler of this.handlers[name]) handler(); }}\n\
+         }}\n\
+         const bus = new Bus();\n{classes}"
+    );
+    let file = crate::analysis_api::SourceFile::new(
+        crate::internal_core::FileId::from_raw(0),
+        std::path::PathBuf::from("main.js"),
+        "main.js".to_string(),
+        crate::internal_core::Language::TypeScript,
+        source.into(),
+        "test-hash".to_string(),
+    );
+    let flows = super::lower_ts_source_value_flows(&file);
+    assert!(flows.lowered);
+    LINKS_FOLLOWED.set(0);
+    super::described::describe(&flows, |_| true);
+    LINKS_FOLLOWED.get()
+}
+
+/// Following each function through each bind would multiply the functions by
+/// the binds.
+#[test]
+fn many_bound_handlers_on_one_emitter_follow_each_bind_once() {
+    let single = links_followed_from_binds(25);
+    let double = links_followed_from_binds(50);
+    assert!(single > 0);
+    assert!(double < 3 * single, "{single} links grew to {double}");
+}
+
+/// An exported function can run on the module's namespace, but a class
+/// constructor only ever runs on a new object.
+#[test]
+fn only_callable_exports_run_on_the_module_namespace() {
+    const REST: &str = "function inner() {}\nexport function other() { this.go(); }\n";
+    let class = format!("{REST}export class A {{ constructor() {{ this.go = inner; }} }}\n");
+    let function = format!("{REST}export function A() {{ this.go = inner; }}\n");
+    assert!(resolved_targets_at(&[("main.js", &class)], "this.go()").is_empty());
+    assert_eq!(
+        resolved_targets_at(&[("main.js", &function)], "this.go()"),
+        BTreeSet::from(["function inner() {}".to_string()])
+    );
+}
+
+/// `arguments` passed on once keeps each value at its position. Passed on
+/// again, it holds what an `apply` of its own wrote to it before.
+#[test]
+fn forwarded_arguments_keep_their_positions() {
+    let source = |body: &str| {
+        format!(
+            "function a() {{}}\nfunction b() {{}}\nfunction late() {{}}\n\
+             function target(first, second) {{ first(); }}\n\
+             const own = {{ apply(self, list) {{ list[0] = late; }} }};\n\
+             function forward() {{ {body} }}\nforward(a, b);\n"
+        )
+    };
+    let targets = |body: &str| resolved_targets_at(&[("main.js", &source(body))], "first()");
+    let name = |name: &str| format!("function {name}() {{}}");
+    assert_eq!(
+        targets("target.apply(this, arguments);"),
+        BTreeSet::from([name("a")])
+    );
+    assert!(
+        targets("own.apply(this, arguments); target.apply(this, arguments);")
+            .contains(&name("late"))
+    );
+    assert!(
+        targets("for (const f of [own, target]) f.apply(this, arguments);").contains(&name("late"))
+    );
+}
+
 /// Repeated calls, heap updates and deep call chains reach the same shared
 /// binding places without re-entering the frontend's function bodies.
 #[test]
