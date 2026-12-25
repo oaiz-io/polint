@@ -357,6 +357,16 @@ impl Lowerer<'_> {
                 }
             }
         }
+        if matches!(selector.operation, Some(Operation::Reduce)) {
+            for (syntax, &value) in call.arguments.iter().zip(&arguments) {
+                if syntax
+                    .as_expression()
+                    .is_some_and(|expression| self.names_every_value(expression))
+                {
+                    self.named_values.insert(value);
+                }
+            }
+        }
         let value = self.instantiate(
             selector,
             site,
@@ -381,6 +391,7 @@ impl Lowerer<'_> {
             }
         }
         self.data_literals.clear();
+        self.named_values.clear();
         if let Some(returned) = applied_result {
             self.copy(value, returned);
         }
@@ -810,8 +821,11 @@ impl Lowerer<'_> {
                     self.copy(accumulator, arg(1));
                     // Without a seed the first element is the accumulator.
                     // Any second argument is a seed, `undefined` too, unless
-                    // a spread before it can be empty.
-                    if arguments.len() < 2 || spread.is_some_and(|at| at < 2) {
+                    // a spread before it can be empty. A seed the rows cannot
+                    // name may be one of the elements: a write through the
+                    // accumulator would then reach that element unseen.
+                    let named = arg(1) == FlowVar::Prim || self.named_values.contains(&arg(1));
+                    if arguments.len() < 2 || spread.is_some_and(|at| at < 2) || !named {
                         let elements = self.load(receiver, "$elements".into());
                         self.copy(accumulator, elements);
                     }

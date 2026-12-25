@@ -569,6 +569,79 @@ xs.reduce((a, x) => { a(); return a; }, seed);";
         );
     }
 
+    #[test]
+    fn merging_reducers_name_what_the_inputs_hold() {
+        let inputs = "const xs = [{run: seed, sub: {go: seed}}];
+xs.push({run: input, sub: {go: input}});
+const merge = (a, x) => ({...a, ...x});
+function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
+        for (merged, call) in [
+            ("xs.reduce((a, x) => ({...a, ...x}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({...x, ...a}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({...x, key: 1}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({run: seed, ...x}), {})", "r.run()"),
+            ("xs.reduce(merge, {})", "r.run()"),
+            ("xs['reduce'](merge, {})", "r.run()"),
+            ("rest({run: input}, {stop: seed})", "r.run()"),
+            (
+                "xs.reduce((a, x) => ({...a, sub: {...a.sub, ...x.sub}}), {})",
+                "r.sub.go()",
+            ),
+            // The seed holds the field itself.
+            (
+                "xs.reduce((a, x) => Object.assign(a, x), {run: seed})",
+                "r.run()",
+            ),
+            (
+                "xs.reduce((a, x) => { for (const k in x) a[k] = x[k]; return a; }, {})",
+                "r.run()",
+            ),
+            (
+                "xs.reduce((a, x) => { Object.keys(x).forEach((k) => { a[k] = x[k]; }); return a; }, {})",
+                "r.run()",
+            ),
+        ] {
+            let source = format!("{SEED_AND_INPUT}{inputs}\nconst r = {merged};\n{call};");
+            let found = edges(&source, call);
+            assert!(
+                found.contains(&("function input() {}".into(), CallPrecision::Conservative)),
+                "{merged}"
+            );
+            assert!(
+                found
+                    .iter()
+                    .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
+                "{merged}"
+            );
+        }
+    }
+
+    /// A seed the rows cannot name can be an input. The reducer then writes
+    /// that input, so what it held before is no exact target.
+    #[test]
+    fn a_write_through_an_unnamed_seed_leaves_no_exact_claim_on_an_input() {
+        for seed in [
+            "Array.prototype.slice.call(xs, 0)[0]",
+            "xs.with(1, first)[0]",
+            "Object.fromEntries([[0, first]])[0]",
+        ] {
+            let body = format!(
+                "const first = {{run: seed}};
+const xs = [first, {{run: input}}];
+const start = {seed};
+xs.reduce((a, x) => Object.assign(a, x), start);
+first.run();"
+            );
+            let found = edges(&format!("{SEED_AND_INPUT}{body}"), "first.run()");
+            assert!(
+                found
+                    .iter()
+                    .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
+                "{seed}"
+            );
+        }
+    }
+
     /// The model cannot see that a computed store replaced `reduce`, so the
     /// call in the callback may have a target it does not name.
     #[test]

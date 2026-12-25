@@ -12,6 +12,7 @@ mod factories;
 mod jsx;
 mod ordered;
 mod platform;
+mod reducers;
 mod required;
 mod wrappers;
 
@@ -35,7 +36,7 @@ use oxc_ast::ast::{
     TSModuleDeclarationName, TSModuleReference, TaggedTemplateExpression, UnaryOperator,
     UpdateExpression, VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_semantic::{AstNodes, ScopeId, Scoping, SemanticBuilder};
+use oxc_semantic::{AstNodes, NodeId, ScopeId, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 
 use super::described::{COPIED_FROM, SNAPSHOT_SOURCE};
@@ -97,6 +98,8 @@ pub(crate) fn lower_ts_program_value_flows(
         field_sources: BTreeMap::new(),
         literal_methods: BTreeMap::new(),
         data_literals: BTreeSet::new(),
+        named_values: BTreeSet::new(),
+        keyed_reads: BTreeMap::new(),
         spreads: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
         intrinsic_fields: BTreeSet::new(),
@@ -219,6 +222,8 @@ enum Place {
     UnknownField {
         base: FlowVar,
         computed: bool,
+        /// The binding the key reads, with the node that reads it.
+        key: Option<(SymbolId, NodeId)>,
     },
     /// A global binding: code the rows do not describe reads it.
     Global,
@@ -256,6 +261,10 @@ struct Lowerer<'s> {
     literal_methods: BTreeMap<FlowVar, BTreeSet<Box<str>>>,
     /// Fresh literal temporaries with a complete list of own data keys.
     data_literals: BTreeSet<FlowVar>,
+    /// Arguments of a reduction whose every value the rows name.
+    named_values: BTreeSet<FlowVar>,
+    /// The object each `o[k]` was read from, and the binding `k`.
+    keyed_reads: BTreeMap<FlowVar, (FlowVar, SymbolId)>,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
     intrinsic_fields: BTreeSet<Box<str>>,
@@ -2016,20 +2025,24 @@ impl Lowerer<'_> {
         } else {
             self.expression(object)
         };
+        let binding = self.key_binding(&key);
         match self.member_field(key) {
             // Writing `__proto__` replaces the prototype.
             Some(field) if &*field == "exact:__proto__" => Place::UnknownField {
                 base,
                 computed: false,
+                key: None,
             },
             Some(field) if !matches!(object, Expression::Super(_)) => Place::Field { base, field },
             None if !matches!(object, Expression::Super(_)) => Place::UnknownField {
                 base,
                 computed: true,
+                key: binding,
             },
             _ => Place::UnknownField {
                 base,
                 computed: false,
+                key: None,
             },
         }
     }
@@ -2113,7 +2126,14 @@ impl Lowerer<'_> {
             Place::Field { base, field } => {
                 self.write_field(*base, field.clone(), value, StoreKind::Possible)
             }
-            Place::UnknownField { base, computed } => {
+            Place::UnknownField {
+                base,
+                computed,
+                key,
+            } => {
+                if let Some((key, node)) = *key {
+                    self.copy_by_key(*base, key, node, value);
+                }
                 if *computed {
                     self.write_argument(*base, None, value);
                     self.keyed_member(*base, value);
@@ -2122,6 +2142,23 @@ impl Lowerer<'_> {
                 self.sink(value);
             }
             Place::Global => self.sink(value),
+        }
+    }
+
+    /// `a[k] = b[k]` copies a field under its own name. In a reducer the
+    /// target is linked to the source, as a spread there is.
+    fn copy_by_key(&mut self, base: FlowVar, key: SymbolId, node: NodeId, value: FlowVar) {
+        let sources = self
+            .sources(value)
+            .iter()
+            .filter_map(|read| self.keyed_reads.get(read))
+            .filter(|(_, read)| *read == key)
+            .map(|&(source, _)| source)
+            .collect::<BTreeSet<_>>();
+        if !sources.is_empty() && self.in_reducer(node) {
+            for source in sources {
+                self.store(base, COPIED_FROM.into(), source);
+            }
         }
     }
 
@@ -2530,13 +2567,30 @@ impl Lowerer<'_> {
 
     fn member_read(&mut self, object: &Expression<'_>, key: MemberKey<'_, '_>) -> FlowVar {
         let base = self.member_base(object);
+        let binding = self.key_binding(&key);
         match self.member_field(key) {
             Some(field) => self.load(base, field),
             None => {
                 self.sink(base);
-                self.dynamic_value(base)
+                let value = self.dynamic_value(base);
+                if let Some((symbol, _)) = binding {
+                    self.keyed_reads.insert(value, (base, symbol));
+                }
+                value
             }
         }
+    }
+
+    /// The binding a computed key is read from, as in `o[k]`.
+    fn key_binding(&self, key: &MemberKey<'_, '_>) -> Option<(SymbolId, NodeId)> {
+        let MemberKey::Computed(expression) = key else {
+            return None;
+        };
+        let Expression::Identifier(identifier) = expression.get_inner_expression() else {
+            return None;
+        };
+        let symbol = crate::ts::reference_symbol(self.scoping, self.nodes, identifier)?;
+        Some((symbol, identifier.node_id()))
     }
 
     fn dynamic_value(&mut self, base: FlowVar) -> FlowVar {
@@ -3029,6 +3083,12 @@ impl Lowerer<'_> {
                             });
                     } else if value != FlowVar::Prim {
                         self.store(instance, SNAPSHOT_SOURCE.into(), value);
+                    }
+                    if value != FlowVar::Prim
+                        && !platform::literal_data_object(&spread.argument)
+                        && self.in_reducer(object.node_id())
+                    {
+                        self.store(instance, COPIED_FROM.into(), value);
                     }
                     self.sink(value);
                     self.rewrite(instance);

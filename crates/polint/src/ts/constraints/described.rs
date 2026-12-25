@@ -2159,6 +2159,16 @@ impl<'a> Solve<'a> {
         self.inherits(token, field) == Inherits::Yes
     }
 
+    /// Whether a copy into `token` can replace a field it holds itself.
+    fn may_be_replaced(&self, token: Tok, field: usize) -> bool {
+        !self.internal[field]
+            && !self.own_only[field]
+            && self
+                .slots
+                .get(&(token, self.copied))
+                .is_some_and(|&slot| !self.sets[slot].is_empty())
+    }
+
     /// A possible write does not establish that the receiver had an
     /// own property at every read. Preserve the inherited alternatives.
     fn inherits(&self, token: Tok, field: usize) -> Inherits {
@@ -2237,6 +2247,7 @@ impl<'a> Solve<'a> {
             // An object that stores the field itself and inherits through
             // nothing escaped is read by the load's own row alone.
             let found = if self.may_inherit(token, load.field)
+                || self.may_be_replaced(token, load.field)
                 || self.inherits_escaped(token, 0, &mut HashSet::new())
             {
                 Some(self.walk(token, load.field, 0, &mut HashSet::new()))
@@ -5788,20 +5799,31 @@ mod tests {
     #[test]
     fn seeded_reduce_copies_only_into_the_accumulator() {
         let inputs = [100, 200, 400];
-        let work = inputs.map(|n| {
-            let flows = lowered(format!(
-                "const xs = [{}];\nxs.reduce((a, x) => Object.assign(a, x), {{}});",
-                vec!["{}"; n].join(",")
-            ));
-            let files = [&flows];
-            let mut solve = Solve::new(&files, &[]);
-            solve.seed(|_, _| true, |_, _| None);
-            solve.run();
-            let sizes = copied_sizes(&solve);
-            (sizes.len(), sizes.iter().sum::<usize>())
-        });
-        // One target: the seed. It holds the inputs and the unknown value.
-        assert_eq!(work, inputs.map(|n| (1, n + 1)), "(targets, entries)");
+        // The merged object holds the inputs and the unknown value. A spread
+        // makes a fresh one, which also holds the seed and itself.
+        for (callback, held) in [
+            ("(a, x) => Object.assign(a, x)", 1),
+            ("(a, x) => ({...a, ...x})", 3),
+            ("(a, x) => { for (const k in x) a[k] = x[k]; return a; }", 1),
+        ] {
+            let work = inputs.map(|n| {
+                let flows = lowered(format!(
+                    "const xs = [{}];\nxs.reduce({callback}, {{}});",
+                    vec!["{}"; n].join(",")
+                ));
+                let files = [&flows];
+                let mut solve = Solve::new(&files, &[]);
+                solve.seed(|_, _| true, |_, _| None);
+                solve.run();
+                let sizes = copied_sizes(&solve);
+                (sizes.len(), sizes.iter().sum::<usize>())
+            });
+            assert_eq!(
+                work,
+                inputs.map(|n| (1, n + held)),
+                "{callback}: (targets, entries)"
+            );
+        }
     }
 
     /// An input that became the accumulator would receive its pushes. A
