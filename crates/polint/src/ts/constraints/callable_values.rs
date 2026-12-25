@@ -3161,6 +3161,37 @@ run(0).m();
     }
 }
 
+/// A copy of a reassigned local also has the fields of a value the rows cannot
+/// see into, beside those known by the name of the local.
+#[test]
+fn a_copy_of_a_reassigned_local_keeps_the_fields_of_a_call_result() {
+    use crate::analysis_neutral::calls::facts::ClaimTier;
+
+    for body in [
+        "let o = { x: 1 }; o = make(k); o = Object.assign({}, o);",
+        "let o = { x: 1 }; o = make(k); o = { ...o };",
+        "let o = { x: 1 }; if (k) o = make(k); o = Object.assign({}, o);",
+        "let o = { x: 1 }; o = k ? make(k) : { y: 2 }; o = { z: 1, ...o };",
+        "let o = { x: 1 }; o = make(k); const c = o; o = Object.assign({ y: 2 }, c);",
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function make() {{ return {{ m: a }}; }}
+function run(k) {{ {body} return o.m(); }}
+run(1);
+"
+        );
+        assert_eq!(
+            target_tiers_at(&[("main.js", &source)], "o.m()"),
+            BTreeMap::from([(
+                "function a() { return 1; }".to_string(),
+                ClaimTier::Conservative
+            )]),
+            "{body}"
+        );
+    }
+}
+
 /// An array a reassigned local holds is no fresh literal: a helper may have
 /// replaced its elements before they are passed on.
 #[test]

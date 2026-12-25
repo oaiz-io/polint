@@ -38,7 +38,7 @@ use oxc_ast::ast::{
 use oxc_semantic::{AstNodes, ScopeId, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 
-use super::described::SNAPSHOT_SOURCE;
+use super::described::{COPIED_FROM, SNAPSHOT_SOURCE};
 use super::{
     ANY_GETTER, ANY_SETTER, CALLEE_ELEMENTS, DYNAMIC_VALUE, FlowCall, FlowObject, FlowRequest,
     FlowRow, FlowSpan, FlowVar, FunctionExtent, GETTER_PREFIX, Intrinsic, Invocable, KEYED_MEMBER,
@@ -3017,6 +3017,9 @@ impl Lowerer<'_> {
                     // their objects. The rewrite keeps those reads open.
                     let start = self.flows.rows.len();
                     if self.copy_known_fields(instance, value, true) {
+                        if self.keeps_unseen_value(value) {
+                            self.store(instance, COPIED_FROM.into(), value);
+                        }
                         self.spreads
                             .entry(instance)
                             .or_default()

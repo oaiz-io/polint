@@ -1294,11 +1294,30 @@ impl Lowerer<'_> {
         Some(indexed.into_values().collect())
     }
 
+    /// Whether a value read from a reassigned local may be one the rows cannot
+    /// see into. The fields known of the local by name are then not all it has.
+    pub(super) fn keeps_unseen_value(&self, value: FlowVar) -> bool {
+        let mut seen = BTreeSet::from([value]);
+        let mut queue = vec![value];
+        let (mut kept, mut unseen) = (false, false);
+        while let Some(value) = queue.pop() {
+            kept |= self.kept.contains_key(&value);
+            match self.copy_sources.get(&value) {
+                Some(copied) => queue.extend(copied.iter().filter(|&&src| seen.insert(src))),
+                None => {
+                    unseen |= value != FlowVar::Prim && !self.field_sources.contains_key(&value);
+                }
+            }
+        }
+        kept && unseen
+    }
+
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
-        if !self.copy_known_fields(target, source, false)
-            && source != FlowVar::Prim
-            && !self.data_literals.contains(&source)
-        {
+        if self.copy_known_fields(target, source, false) {
+            if self.keeps_unseen_value(source) {
+                self.store(target, COPIED_FROM.into(), source);
+            }
+        } else if source != FlowVar::Prim && !self.data_literals.contains(&source) {
             // The rows do not know which fields the source has, so both
             // objects escape. Every field of the source may be one of the
             // target from here on: a read of a field of the target is also
