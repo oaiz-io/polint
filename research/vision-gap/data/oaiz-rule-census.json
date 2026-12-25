@@ -1,0 +1,28 @@
+{
+  "oaiz_commit": "f5a0fec5cd",
+  "polint_pin": "0.5.0",
+  "rule_files": 37,
+  "rules": 35,
+  "rule_lines_total": 11786,
+  "largest_files": {
+    "go_source.rs": 1745,
+    "endpoint_authority.rs": 1206,
+    "integration_tenant_isolation_tests.rs": 1194,
+    "integration_module_layers.rs": 754,
+    "clickhouse_query_ownership.rs": 735,
+    "production_test_imports.rs": 560
+  },
+  "regex_new_calls": 58,
+  "fact_view_parameters": {
+    "ChangedFiles": 6,
+    "SourceFiles": 49,
+    "ChangedFileRef": 5,
+    "Imports": 7,
+    "FileMetrics": 1,
+    "FunctionMetrics": 1,
+    "ComplexityMetrics": 1,
+    "GoTests": 3,
+    "StringLiterals": 1
+  },
+  "rules_requesting_a_semantic_view": 0
+}

@@ -1,0 +1,60 @@
+   Compiling libsqlite3-sys v0.39.1
+   Compiling oxc_syntax v0.129.0
+   Compiling serde_norway v0.9.42
+   Compiling icu_properties v2.2.0
+   Compiling oxc_ast v0.129.0
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling oxc_resolver v11.19.1
+   Compiling oxc_ecmascript v0.129.0
+   Compiling oxc_ast_visit v0.129.0
+   Compiling oxc_parser v0.129.0
+   Compiling oxc_semantic v0.129.0
+   Compiling rusqlite v0.41.1
+   Compiling polint v0.6.0 (/home/dev/.t3-stage/worktrees/polint/research-vision-gap-7da8f77d33aed92d/crates/polint)
+    Finished `test` profile [unoptimized] target(s) in 59.92s
+     Running unittests src/lib.rs (target/eval-tests/debug/deps/polint-14b5791112ff84ef)
+
+running 2 tests
+taint corpus: 53 cases, tp=53 fp=3 fn=0 precision=0.946 recall=1.000
+  context: tp=4 fp=0 fn=0
+  error-flow: tp=5 fp=0 fn=0
+  limitation: tp=5 fp=3 fn=0
+  payload-to-exec: tp=1 fp=0 fn=0
+  payload-to-publish: tp=1 fp=0 fn=0
+  payload-to-sql: tp=1 fp=0 fn=0
+  precision: tp=10 fp=0 fn=0
+  request-to-exec: tp=2 fp=0 fn=0
+  request-to-log: tp=1 fp=0 fn=0
+  request-to-sql: tp=11 fp=0 fn=0
+  secret-to-log: tp=3 fp=0 fn=0
+  tenant-scope: tp=5 fp=0 fn=0
+  transaction: tp=4 fp=0 fn=0
+  miss: overwritten-field cases/overwritten_field/twin_overwritten_in_place: reported 1
+  miss: same-slice-other-element cases/same_slice_other_element/twin_other_element: reported 1
+  miss: map-key-versus-value cases/map_key_versus_value/twin_tainted_key_only: reported 1
+
+test eval::taint_corpus::taint_corpus_meets_its_precision_and_recall_gate ... ok
+L1 Go: positives 4/4 (100.0%), twins 4/4 (100.0%)
+L1 Typescript: positives 4/4 (100.0%), twins 4/4 (100.0%)
+L2 Go: positives 5/5 (100.0%), twins 5/5 (100.0%)
+L2 Typescript: positives 5/5 (100.0%), twins 5/5 (100.0%)
+L3 Go: positives 6/6 (100.0%), twins 7/7 (100.0%)
+L3 Typescript: positives 6/6 (100.0%), twins 7/7 (100.0%)
+L4 Go: positives 10/10 (100.0%), twins 20/20 (100.0%) [seed]
+L4 Typescript: positives 5/10 (50.0%), twins 16/20 (80.0%) [seed]
+  - l4-typescript-helper-taint-01:l4/typescript/flow-01/positive (expected_report=true, reported=false)
+  - l4-typescript-helper-taint-02:l4/typescript/flow-02/positive (expected_report=true, reported=false)
+  - l4-typescript-helper-taint-03:l4/typescript/flow-03/positive (expected_report=true, reported=false)
+  - l4-typescript-helper-taint-04:l4/typescript/flow-04/positive (expected_report=true, reported=false)
+  - l4-typescript-helper-taint-05:l4/typescript/flow-05/twin-unrealizable (expected_report=false, reported=true)
+  - l4-typescript-entry-reachability-06:l4/typescript/reach-06/twin-dynamic-unreachable (expected_report=false, reported=true)
+  - l4-typescript-entry-reachability-08:l4/typescript/reach-08/twin-dynamic-unreachable (expected_report=false, reported=true)
+  - l4-typescript-refined-must-09:l4/typescript/refined-09/twin-unrealizable (expected_report=false, reported=true)
+  - l4-typescript-refined-must-10:l4/typescript/refined-10/positive (expected_report=true, reported=false)
+test eval::capability_probes::capability_probe_certification_rollup ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3355 filtered out; finished in 2.76s
+
+exit 0
