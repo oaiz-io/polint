@@ -66,7 +66,7 @@ oxc_parser = { workspace = true, optional = true }
 oxc_resolver = { workspace = true, optional = true }
 oxc_semantic = { workspace = true, optional = true }
 oxc_span = { workspace = true, optional = true }
-polint-macros = { path = "../polint-macros", version = "0.7.0" }
+polint-macros = { path = "../polint-macros", version = "0.7.1" }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
