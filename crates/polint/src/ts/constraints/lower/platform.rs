@@ -3,7 +3,7 @@
 use super::arguments::ArgumentsUse;
 use super::*;
 use crate::ts::constraints::BoundValue;
-use crate::ts::constraints::described::COPIED_FROM;
+use crate::ts::constraints::described::{COPIED_FROM, SNAPSHOT_SOURCE};
 use crate::ts::constraints::platform::{Invocation, Method, Operation, embedded};
 
 /// Keep the same receiver and element effects when a method is invoked
@@ -287,7 +287,12 @@ impl Lowerer<'_> {
         } else {
             (FlowVar::Prim, None)
         };
+        let start = self.flows.rows.len();
         let (mut arguments, spread) = self.arguments_of(&call.arguments);
+        // Set once the arguments are lowered: a callback can hold a reduction.
+        self.reducer_copies = !matches!(selector.operation, Some(Operation::Reduce))
+            || !call.arguments.first().is_some_and(is_function)
+            || self.copies_fields_since(start);
         self.join_spread_positions(&mut arguments, spread);
         let site = flow_span(normalized_call_expression_span(self.source, call));
         let mut applied_result = None;
@@ -357,16 +362,6 @@ impl Lowerer<'_> {
                 }
             }
         }
-        if matches!(selector.operation, Some(Operation::Reduce)) {
-            for (syntax, &value) in call.arguments.iter().zip(&arguments) {
-                if syntax
-                    .as_expression()
-                    .is_some_and(|expression| self.names_every_value(expression))
-                {
-                    self.named_values.insert(value);
-                }
-            }
-        }
         let value = self.instantiate(
             selector,
             site,
@@ -391,7 +386,7 @@ impl Lowerer<'_> {
             }
         }
         self.data_literals.clear();
-        self.named_values.clear();
+        self.reducer_copies = true;
         if let Some(returned) = applied_result {
             self.copy(value, returned);
         }
@@ -753,6 +748,7 @@ impl Lowerer<'_> {
             }
         }
         let mut called = Vec::new();
+        let mut merged = None;
         if matches!(method.operation, Some(Operation::Reduce)) {
             match (length, arguments.len() >= 2) {
                 (Some(0), false) => return FlowVar::Prim,
@@ -819,15 +815,20 @@ impl Lowerer<'_> {
                 // An unknown cardinality can bypass the callback entirely.
                 if length.is_none() {
                     self.copy(accumulator, arg(1));
+                    let elements = self.load(receiver, "$elements".into());
                     // Without a seed the first element is the accumulator.
                     // Any second argument is a seed, `undefined` too, unless
-                    // a spread before it can be empty. A seed the rows cannot
-                    // name may be one of the elements: a write through the
-                    // accumulator would then reach that element unseen.
-                    let named = arg(1) == FlowVar::Prim || self.named_values.contains(&arg(1));
-                    if arguments.len() < 2 || spread.is_some_and(|at| at < 2) || !named {
-                        let elements = self.load(receiver, "$elements".into());
+                    // a spread before it can be empty.
+                    if arguments.len() < 2 || spread.is_some_and(|at| at < 2) {
                         self.copy(accumulator, elements);
+                    } else {
+                        // The seed, or what the callback returned, can still
+                        // be an element the rows lost track of. The callback
+                        // may then write that element.
+                        self.flows.rewritten.push((elements, Rewrite::LostAlias));
+                        if self.reducer_copies {
+                            merged = Some(elements);
+                        }
                     }
                 }
                 if let Some(call) = self.flows.calls.last_mut()
@@ -1116,6 +1117,12 @@ impl Lowerer<'_> {
             let returned = self.model_value(path, receiver, arguments, result, &called);
             self.copy(value, returned);
         }
+        if let Some(merged) = merged {
+            // The result holds what the callback copied out of the elements.
+            // The rows do not follow every copy, so the elements themselves
+            // stand in for it: a read of the result finds their fields.
+            self.copy(value, merged);
+        }
         // Platform results remain open: name-based matching cannot prove that
         // the receiver has no user override, or that a callback is total.
         if !matches!(
@@ -1198,6 +1205,15 @@ impl Lowerer<'_> {
         self.store(pair, "exact:1".into(), value);
         self.store(pair, "$elements".into(), value);
         self.store(result, "$elements".into(), pair);
+    }
+
+    /// Whether a row since `start` copies fields between objects: a spread,
+    /// an `Object.assign` or a store under an unknown key.
+    fn copies_fields_since(&self, start: usize) -> bool {
+        self.flows.rows[start..].iter().any(|row| {
+            matches!(row, FlowRow::Store { field, .. }
+                if [COPIED_FROM, SNAPSHOT_SOURCE, KEYED_MEMBER].contains(&field.as_ref()))
+        })
     }
 
     /// Follows only binding copies, not properties or calls, to inspect a
@@ -1976,6 +1992,15 @@ fn static_length(expression: &Expression<'_>) -> Option<usize> {
             )
         })
         .then_some(array.elements.len())
+}
+
+fn is_function(argument: &Argument<'_>) -> bool {
+    argument.as_expression().is_some_and(|expression| {
+        matches!(
+            expression.get_inner_expression(),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        )
+    })
 }
 
 /// A direct literal cannot receive additional properties before the builtin

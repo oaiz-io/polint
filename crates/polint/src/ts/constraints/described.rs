@@ -246,7 +246,7 @@ pub(crate) const COPIED_FROM: &str = "$copied";
 
 /// A spread or object rest copies own enumerable values into a fresh
 /// object. It cannot inherit methods or accessors from the source.
-pub(super) const SNAPSHOT_SOURCE: &str = "$snapshot";
+pub(in crate::ts::constraints) const SNAPSHOT_SOURCE: &str = "$snapshot";
 
 /// The field that marks an object the package writes in a way the rows
 /// cannot name (a computed key, a source of unknown shape, an accessor, a
@@ -839,6 +839,8 @@ struct Solve<'a> {
     array_mutations: BTreeSet<usize>,
     array_resizes: BTreeSet<usize>,
     computed_stores: BTreeSet<usize>,
+    /// Values the package may write through an alias the rows lost.
+    lost_aliases: Vec<usize>,
     /// Values supplied by an outside caller, import or unknown call.
     outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
@@ -993,6 +995,7 @@ impl<'a> Solve<'a> {
             array_mutations: BTreeSet::new(),
             array_resizes: BTreeSet::new(),
             computed_stores: BTreeSet::new(),
+            lost_aliases: Vec::new(),
             outside_inputs: Vec::new(),
             constructible: HashSet::new(),
             construct_only: HashSet::new(),
@@ -1654,6 +1657,10 @@ impl<'a> Solve<'a> {
                         self.computed_stores.insert(node);
                     }
                     super::Rewrite::Consumer => self.consumed.push(node),
+                    super::Rewrite::LostAlias => {
+                        self.lost_aliases.push(node);
+                        continue;
+                    }
                     super::Rewrite::Object => {}
                 }
                 // The store holds nothing: it marks the objects it reaches.
@@ -2159,16 +2166,6 @@ impl<'a> Solve<'a> {
         self.inherits(token, field) == Inherits::Yes
     }
 
-    /// Whether a copy into `token` can replace a field it holds itself.
-    fn may_be_replaced(&self, token: Tok, field: usize) -> bool {
-        !self.internal[field]
-            && !self.own_only[field]
-            && self
-                .slots
-                .get(&(token, self.copied))
-                .is_some_and(|&slot| !self.sets[slot].is_empty())
-    }
-
     /// A possible write does not establish that the receiver had an
     /// own property at every read. Preserve the inherited alternatives.
     fn inherits(&self, token: Tok, field: usize) -> Inherits {
@@ -2247,7 +2244,6 @@ impl<'a> Solve<'a> {
             // An object that stores the field itself and inherits through
             // nothing escaped is read by the load's own row alone.
             let found = if self.may_inherit(token, load.field)
-                || self.may_be_replaced(token, load.field)
                 || self.inherits_escaped(token, 0, &mut HashSet::new())
             {
                 Some(self.walk(token, load.field, 0, &mut HashSet::new()))
@@ -3134,10 +3130,16 @@ impl<'a> Solve<'a> {
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
         let returned = self.returned_write_targets();
+        let mut rewrites = self.named_rewrites.clone();
+        for &node in &self.lost_aliases {
+            for token in self.sets[node].iter().filter(|&token| token > PRIM) {
+                rewrites[token as usize] = true;
+            }
+        }
         for token in 0..self.tokens.len() {
             if !self.loads_of[token].is_empty()
                 && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
-                    || self.reads_rewritten(token as Tok, &self.named_rewrites))
+                    || self.reads_rewritten(token as Tok, &rewrites))
             {
                 work.extend(&self.loads_of[token]);
             }
@@ -5799,16 +5801,15 @@ mod tests {
     #[test]
     fn seeded_reduce_copies_only_into_the_accumulator() {
         let inputs = [100, 200, 400];
-        // The merged object holds the inputs and the unknown value. A spread
-        // makes a fresh one, which also holds the seed and itself.
-        for (callback, held) in [
-            ("(a, x) => Object.assign(a, x)", 1),
-            ("(a, x) => ({...a, ...x})", 3),
-            ("(a, x) => { for (const k in x) a[k] = x[k]; return a; }", 1),
+        for reduction in [
+            "xs.reduce((a, x) => Object.assign(a, x), {});",
+            // The rows cannot say what a parameter holds.
+            "export function fold(seed) { return xs.reduce((a, x) => Object.assign(a, x), seed); }
+fold({});",
         ] {
             let work = inputs.map(|n| {
                 let flows = lowered(format!(
-                    "const xs = [{}];\nxs.reduce({callback}, {{}});",
+                    "const xs = [{}];\n{reduction}",
                     vec!["{}"; n].join(",")
                 ));
                 let files = [&flows];
@@ -5818,12 +5819,44 @@ mod tests {
                 let sizes = copied_sizes(&solve);
                 (sizes.len(), sizes.iter().sum::<usize>())
             });
+            // One target: the seed. It holds the inputs and the unknown value.
             assert_eq!(
                 work,
-                inputs.map(|n| (1, n + held)),
-                "{callback}: (targets, entries)"
+                inputs.map(|n| (1, n + 1)),
+                "{reduction}: (targets, entries)"
             );
         }
+    }
+
+    /// Each object is read for its own function and an unknown one. Were the
+    /// read to follow every copy made by the helper, each would find all n.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_merge_helper_does_not_mix_the_fields_of_its_targets() {
+        let targets = [100, 200, 400];
+        let work = targets.map(|n| {
+            let uses: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "const o{i} = {{run: () => 0}}; merge(o{i}, {{run: () => {i}}}); o{i}.run();\n"
+                    )
+                })
+                .collect();
+            let flows = lowered(format!(
+                "function merge(a, b) {{ Object.assign(a, b); }}\n{uses}"
+            ));
+            let files = [&flows];
+            let mut solve = Solve::new(&files, &[]);
+            solve.seed(|_, _| true, |_, _| None);
+            solve.run();
+            flows
+                .calls
+                .iter()
+                .filter(|call| call.model.is_none() && call.arguments.is_empty())
+                .map(|call| solve.sets[solve.index[&(0, call.callee)]].len())
+                .sum::<usize>()
+        });
+        assert_eq!(work, targets.map(|n| 2 * n));
     }
 
     /// An input that became the accumulator would receive its pushes. A

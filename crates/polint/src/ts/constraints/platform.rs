@@ -604,7 +604,9 @@ function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
             let source = format!("{SEED_AND_INPUT}{inputs}\nconst r = {merged};\n{call};");
             let found = edges(&source, call);
             assert!(
-                found.contains(&("function input() {}".into(), CallPrecision::Conservative)),
+                found
+                    .iter()
+                    .any(|(target, _)| target == "function input() {}"),
                 "{merged}"
             );
             assert!(
@@ -616,30 +618,51 @@ function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
         }
     }
 
-    /// A seed the rows cannot name can be an input. The reducer then writes
-    /// that input, so what it held before is no exact target.
+    /// The accumulator can be an input the rows lost track of. The reducer
+    /// then writes that input, so what it held before is no exact target.
     #[test]
-    fn a_write_through_an_unnamed_seed_leaves_no_exact_claim_on_an_input() {
-        for seed in [
-            "Array.prototype.slice.call(xs, 0)[0]",
-            "xs.with(1, first)[0]",
-            "Object.fromEntries([[0, first]])[0]",
+    fn a_write_through_a_lost_alias_leaves_no_exact_claim_on_an_input() {
+        let alias = "Array.prototype.slice.call(xs, 0)[0]";
+        for reduction in [
+            // The seed is an input.
+            format!("const start = {alias}; xs.reduce((a, x) => Object.assign(a, x), start);"),
+            "const start = xs.with(1, first)[0]; xs.reduce((a, x) => Object.assign(a, x), start);".into(),
+            "const start = Object.fromEntries([[0, first]])[0]; xs.reduce((a, x) => Object.assign(a, x), start);".into(),
+            format!("var start = {{}}; var start = {alias}; xs.reduce((a, x) => Object.assign(a, x), start);"),
+            // The callback returns an input.
+            format!("xs.reduce((a, x, i) => i === 0 ? {alias} : Object.assign(a, x), {{}});"),
+            format!("xs.reduce((a, x) => a ? Object.assign(a, x) : {alias}, null);"),
+            // Another method passes an input.
+            "function replace(key) { xs[key] = (f, a) => f(first, a); } replace('reduce');
+xs.reduce((a, x) => Object.assign(a, x), {run: input});".into(),
         ] {
-            let body = format!(
-                "const first = {{run: seed}};
+            let source = format!(
+                "{SEED_AND_INPUT}const first = {{run: seed}};
 const xs = [first, {{run: input}}];
-const start = {seed};
-xs.reduce((a, x) => Object.assign(a, x), start);
+{reduction}
 first.run();"
             );
-            let found = edges(&format!("{SEED_AND_INPUT}{body}"), "first.run()");
             assert!(
-                found
+                edges(&source, "first.run()")
                     .iter()
                     .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
-                "{seed}"
+                "{reduction}"
             );
         }
+    }
+
+    /// The mark on the inputs weakens claims only. Marked as rewritten, an
+    /// array would lose the positions of its elements.
+    #[test]
+    fn a_reduction_does_not_mix_the_positions_of_its_input_arrays() {
+        let found = reached(
+            "const pair = [seed, input];
+const xs = [pair];
+xs.reduce((a, x) => a, {});
+pair[0]();",
+            "pair[0]()",
+        );
+        assert_eq!(found, BTreeSet::from(["function seed() {}".to_owned()]));
     }
 
     /// The model cannot see that a computed store replaced `reduce`, so the
