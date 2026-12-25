@@ -808,8 +808,13 @@ impl Lowerer<'_> {
                 // An unknown cardinality can bypass the callback entirely.
                 if length.is_none() {
                     self.copy(accumulator, arg(1));
-                    let elements = self.load(receiver, "$elements".into());
-                    self.copy(accumulator, elements);
+                    // Without a seed the first element is the accumulator.
+                    // Any second argument is a seed, `undefined` too, unless
+                    // a spread before it can be empty.
+                    if arguments.len() < 2 || spread.is_some_and(|at| at < 2) {
+                        let elements = self.load(receiver, "$elements".into());
+                        self.copy(accumulator, elements);
+                    }
                 }
                 if let Some(call) = self.flows.calls.last_mut()
                     && let Some(first) = call.arguments.first_mut()

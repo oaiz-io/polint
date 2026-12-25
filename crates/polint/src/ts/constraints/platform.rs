@@ -243,7 +243,9 @@ fn parse(source: &str) -> Result<Platform, String> {
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
 mod tests {
     use super::*;
-    use crate::analysis_neutral::calls::facts::CallPrecision;
+    use crate::analysis_kernel::KernelOutput;
+    use crate::analysis_neutral::calls::facts::{CallPrecision, CallTargetStatus, ClaimTier};
+    use crate::analysis_neutral::ids::CallSiteId;
 
     #[test]
     fn embedded_schema_is_valid() {
@@ -350,7 +352,8 @@ export function Forms(args) {
         );
     }
 
-    fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {
+    /// Analyses `source` and finds the call written as `needle`.
+    fn analyse(source: &str, needle: &str) -> (KernelOutput, CallSiteId) {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
         let output =
@@ -364,12 +367,18 @@ export function Forms(args) {
             .find(|site| {
                 site.span.start_byte == start && site.span.end_byte == start + needle.len() as u32
             })
-            .unwrap_or_else(|| panic!("missing site {needle}"));
+            .unwrap_or_else(|| panic!("missing site {needle}"))
+            .id;
+        (output, site)
+    }
+
+    fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {
+        let (output, site) = analyse(source, needle);
         output
             .db
             .refined_call_edges()
             .iter()
-            .filter(|edge| edge.site == site.id)
+            .filter(|edge| edge.site == site)
             .filter_map(|edge| {
                 let target = output
                     .db
@@ -496,6 +505,97 @@ export function Forms(args) {
                 "{expression}"
             );
         }
+    }
+
+    const SEED_AND_INPUT: &str = "function seed() {}\nfunction input() {}\n";
+
+    /// The functions the call written as `needle` may reach.
+    fn reached(body: &str, needle: &str) -> BTreeSet<String> {
+        edges(&format!("{SEED_AND_INPUT}{body}"), needle)
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect()
+    }
+
+    #[test]
+    fn seeded_reductions_do_not_return_arbitrary_inputs() {
+        let seed = BTreeSet::from(["function seed() {}".to_owned()]);
+        for (call, expected) in [
+            ("xs.reduce((a, x) => a, seed)()", &seed),
+            ("xs.reduceRight((a, x) => a, seed)()", &seed),
+            // An explicit undefined is a seed too.
+            ("xs.reduce((a, x) => a, undefined)()", &BTreeSet::new()),
+            // Arguments after the seed cannot replace it.
+            ("xs.reduce((a, x) => a, seed, ...xs)()", &seed),
+        ] {
+            assert_eq!(
+                &reached(&format!("const xs = [input];\n{call};"), call),
+                expected,
+                "{call}"
+            );
+        }
+        assert_eq!(
+            reached(
+                "const xs = [input];\nxs.reduce((a, x) => { a(); return a; }, seed);",
+                "a()"
+            ),
+            seed,
+            "the callback receives the seed as its accumulator"
+        );
+    }
+
+    #[test]
+    fn reductions_keep_possible_inputs() {
+        for (body, call) in [
+            // The first input is the first accumulator.
+            ("", "xs.reduce((a, x) => a)()"),
+            // An empty spread can leave the seed out.
+            ("const none = [];", "xs.reduce(...none, (a, x) => a)()"),
+            ("const none = [];", "xs.reduce((a, x) => a, ...none)()"),
+            // The callback returns its input.
+            ("", "xs.reduce((a, x) => x, seed)()"),
+            // The seed is an input.
+            ("", "xs.reduce((a, x) => a, xs[0])()"),
+        ] {
+            let found = reached(&format!("const xs = [input];\n{body}\n{call};"), call);
+            assert!(found.contains("function input() {}"), "{call}");
+        }
+        let replaced = "const xs = [input];
+xs.reduce = function (f, a) { return f(this[0], a); };
+xs.reduce((a, x) => { a(); return a; }, seed);";
+        assert!(
+            reached(replaced, "a()").contains("function input() {}"),
+            "a replaced reduce calls the callback with an input"
+        );
+    }
+
+    /// The model cannot see that a computed store replaced `reduce`, so the
+    /// call in the callback may have a target it does not name.
+    #[test]
+    fn a_computed_override_of_reduce_leaves_the_accumulator_open() {
+        let source = format!(
+            "{SEED_AND_INPUT}function replace(xs, key) {{ xs[key] = (f, a) => f(xs[0], a); }}
+const xs = [input];
+replace(xs, 'reduce');
+xs.reduce((a, x) => {{ a(); return a; }}, seed);"
+        );
+        let (output, site) = analyse(&source, "a()");
+        let rows: Vec<_> = output
+            .db
+            .refined_call_edges()
+            .iter()
+            .filter(|edge| edge.site == site)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|edge| edge.status == CallTargetStatus::Unresolved),
+            "the call stays open"
+        );
+        assert!(
+            rows.iter()
+                .all(|edge| edge.precision.tier() != ClaimTier::Exact),
+            "the call has no exact target"
+        );
     }
 
     #[test]

@@ -5748,4 +5748,99 @@ mod tests {
             Some(&BTreeSet::from([Token::Function(0, G)]))
         );
     }
+
+    /// Lowers `source` as the frontend does, so a test counts what the solve
+    /// makes of real rows.
+    #[cfg(feature = "lang-typescript")]
+    fn lowered(source: String) -> TsValueFlows {
+        use crate::analysis_api::SourceFile;
+        use crate::internal_core::{FileId, Language};
+
+        let file = SourceFile::new(
+            FileId::from_raw(0),
+            std::path::PathBuf::from("main.js"),
+            "main.js".into(),
+            Language::JavaScript,
+            source.into(),
+            "test".into(),
+        );
+        let flows = crate::ts::constraints::lower_ts_source_value_flows(&file);
+        assert!(flows.lowered);
+        flows
+    }
+
+    /// The size of every nonempty `$copied` slot.
+    #[cfg(feature = "lang-typescript")]
+    fn copied_sizes(solve: &Solve) -> Vec<usize> {
+        solve
+            .slots
+            .iter()
+            .filter(|((_, field), _)| *field == solve.copied)
+            .map(|(_, &slot)| solve.sets[slot].len())
+            .filter(|&len| len > 0)
+            .collect()
+    }
+
+    /// Counts work, not time. Were an input also a possible accumulator, each
+    /// of the n inputs would be a copy of all n: n + 1 targets and
+    /// (n + 1) * (n + 1) entries.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn seeded_reduce_copies_only_into_the_accumulator() {
+        let inputs = [100, 200, 400];
+        let work = inputs.map(|n| {
+            let flows = lowered(format!(
+                "const xs = [{}];\nxs.reduce((a, x) => Object.assign(a, x), {{}});",
+                vec!["{}"; n].join(",")
+            ));
+            let files = [&flows];
+            let mut solve = Solve::new(&files, &[]);
+            solve.seed(|_, _| true, |_, _| None);
+            solve.run();
+            let sizes = copied_sizes(&solve);
+            (sizes.len(), sizes.iter().sum::<usize>())
+        });
+        // One target: the seed. It holds the inputs and the unknown value.
+        assert_eq!(work, inputs.map(|n| (1, n + 1)), "(targets, entries)");
+    }
+
+    /// An input that became the accumulator would receive its pushes. A
+    /// collection with numeric elements then turns each computed read of the
+    /// inputs into a read of all their members.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn seeded_push_does_not_write_to_input_collections() {
+        let inputs = [100, 200, 400];
+        let work = inputs.map(|n| {
+            let objects: Vec<String> = (0..n).map(|i| format!("{{p{i}: {{}}}}")).collect();
+            let flows = lowered(format!(
+                "const xs = [new Map(), {}];
+xs.reduce((a, x) => {{ a.push(x); return a; }}, []);
+export function read(key) {{
+  for (const x of xs) {{ const v = x[key]; if (v) Object.assign(v, v); }}
+}}",
+                objects.join(", ")
+            ));
+            let files = [&flows];
+            let mut solve = Solve::new(&files, &[]);
+            solve.seed(|_, _| true, |_, _| None);
+            solve.run();
+            solve.settle_and_bound_calls();
+            let pushed_into = solve
+                .collections
+                .iter()
+                .filter(|&&token| solve.stored.contains(&(token, solve.numeric_elements)))
+                .count();
+            (
+                solve.collections.len(),
+                pushed_into,
+                copied_sizes(&solve).iter().sum::<usize>(),
+            )
+        });
+        assert_eq!(
+            work,
+            [(1, 0, 0); 3],
+            "(collections, collections pushed into, copied entries)"
+        );
+    }
 }
