@@ -368,8 +368,9 @@ pub(super) enum Rewrite {
     Unpositioned,
     /// A length change invalidates indices without moving inherited properties.
     ArrayLength,
-    /// The package may write the object through an alias the rows lost. This
-    /// weakens what is claimed of its fields and moves no value.
+    /// The package may write the object, or one it holds, through an alias
+    /// the rows lost. This weakens what is claimed of their fields and moves
+    /// no value.
     LostAlias,
 }
 

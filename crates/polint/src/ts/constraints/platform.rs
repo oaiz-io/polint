@@ -576,13 +576,14 @@ xs.push({run: input, sub: {go: input}});
 const merge = (a, x) => ({...a, ...x});
 function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
         for (merged, call) in [
+            // The model of a rest parameter makes this one heuristic.
+            ("rest({run: input}, {stop: seed})", "r.run()"),
             ("xs.reduce((a, x) => ({...a, ...x}), {})", "r.run()"),
             ("xs.reduce((a, x) => ({...x, ...a}), {})", "r.run()"),
             ("xs.reduce((a, x) => ({...x, key: 1}), {})", "r.run()"),
             ("xs.reduce((a, x) => ({run: seed, ...x}), {})", "r.run()"),
             ("xs.reduce(merge, {})", "r.run()"),
             ("xs['reduce'](merge, {})", "r.run()"),
-            ("rest({run: input}, {stop: seed})", "r.run()"),
             (
                 "xs.reduce((a, x) => ({...a, sub: {...a.sub, ...x.sub}}), {})",
                 "r.sub.go()",
@@ -602,11 +603,17 @@ function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
             ),
         ] {
             let source = format!("{SEED_AND_INPUT}{inputs}\nconst r = {merged};\n{call};");
+            let tier = if merged.starts_with("rest(") {
+                ClaimTier::Apart
+            } else {
+                ClaimTier::Conservative
+            };
             let found = edges(&source, call);
             assert!(
                 found
                     .iter()
-                    .any(|(target, _)| target == "function input() {}"),
+                    .any(|(target, precision)| target == "function input() {}"
+                        && precision.tier() == tier),
                 "{merged}"
             );
             assert!(
@@ -647,6 +654,32 @@ first.run();"
                     .iter()
                     .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
                 "{reduction}"
+            );
+        }
+    }
+
+    /// The write can go through a field of the lost alias, to an object the
+    /// program also reads by its own name.
+    #[test]
+    fn a_write_below_a_lost_alias_leaves_no_exact_claim_on_what_an_input_holds() {
+        for write in [
+            "Object.assign(a.sub, x.sub);",
+            "for (const k in x.sub) a.sub[k] = x.sub[k];",
+        ] {
+            let source = format!(
+                "{SEED_AND_INPUT}const inner = {{run: seed}};
+const xs = [{{sub: inner}}, {{sub: {{run: input}}}}];
+const start = Array.prototype.slice.call(xs)[0];
+xs.reduce((a, x) => {{ {write} return a; }}, start);
+inner.run();"
+            );
+            assert_eq!(
+                edges(&source, "inner.run()")
+                    .into_iter()
+                    .map(|(target, precision)| (target, precision.tier()))
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([("function seed() {}".to_owned(), ClaimTier::Conservative)]),
+                "{write}"
             );
         }
     }

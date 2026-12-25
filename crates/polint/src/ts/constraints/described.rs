@@ -3131,11 +3131,7 @@ impl<'a> Solve<'a> {
         // package wrote there.
         let returned = self.returned_write_targets();
         let mut rewrites = self.named_rewrites.clone();
-        for &node in &self.lost_aliases {
-            for token in self.sets[node].iter().filter(|&token| token > PRIM) {
-                rewrites[token as usize] = true;
-            }
-        }
+        self.mark_lost_aliases(&mut rewrites);
         for token in 0..self.tokens.len() {
             if !self.loads_of[token].is_empty()
                 && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
@@ -3161,6 +3157,36 @@ impl<'a> Solve<'a> {
             }
         }
         plain
+    }
+
+    /// Marks every object the package may write through an alias the rows
+    /// lost: the objects such an alias may be, and what their fields hold, at
+    /// any depth, since the write can go through a field (`a.sub.run = f`).
+    ///
+    /// The links to a prototype and to the sources of a copy are left out.
+    /// The object at their end is another one, which other objects share, and
+    /// [`Self::reads_rewritten`] follows them from the object that is read.
+    ///
+    /// This is for the claims alone. The rows do not show the write, so there
+    /// is no value to add to a field, only a field to claim less of.
+    fn mark_lost_aliases(&self, rewrites: &mut [bool]) {
+        let mut seen = HashSet::new();
+        let mut pending = self.lost_aliases.clone();
+        while let Some(node) = pending.pop() {
+            for token in self.sets[node].iter().filter(|&token| token > PRIM) {
+                if !seen.insert(token) {
+                    continue;
+                }
+                rewrites[token as usize] = true;
+                let links = [self.proto, self.copied, self.snapshot]
+                    .map(|link| self.slots.get(&(token, link)));
+                pending.extend(
+                    self.slots_of[token as usize]
+                        .iter()
+                        .filter(|&slot| !links.contains(&Some(slot))),
+                );
+            }
+        }
     }
 
     /// Whether the prototype chain of `token` reaches an object twice or runs
