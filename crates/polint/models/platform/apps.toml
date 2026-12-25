@@ -28,7 +28,7 @@ paths = [""]
 
 [[app.callbacks]]
 names = ["react#useCallback", "react#default.useCallback", "react#default.default.useCallback"]
-paths = [""]
+paths = []
 identity = true
 
 # @tanstack/react-query and @tanstack/query-core 5.108.7

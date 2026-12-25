@@ -92,6 +92,10 @@ pub struct PointsToSolveResult {
     /// the default: some value from outside may reach it, or some object
     /// reached it through a heap slot.
     pub grounds: BTreeMap<PtVarId, SetGrounds>,
+    /// For a present callee variable whose final set grew after heuristic
+    /// inputs ran, the pre-heuristic members that had stronger precision
+    /// (at most [`PointsToPrecision::LocalFlowSensitive`]) and that precision.
+    pub(crate) strong_members: BTreeMap<PtVarId, (BTreeSet<ObjectTokenId>, PointsToPrecision)>,
     pub stats: PointsToSolveStats,
 }
 
@@ -1619,6 +1623,16 @@ impl<'a> Solver<'a> {
             .map(|(_, argument)| *argument)
     }
 
+    /// True when a call through `callee` passes or returns a value. One that
+    /// does not only names the callees of other calls at its site.
+    fn binds_values(&self, callee: u32) -> bool {
+        self.passes_values(callee)
+            || self.vars[callee as usize]
+                .calls
+                .iter()
+                .any(|index| self.calls[*index as usize].result.is_some())
+    }
+
     /// True when a call through `callee` passes a receiver or an argument.
     fn passes_values(&self, callee: u32) -> bool {
         self.vars[callee as usize].calls.iter().any(|index| {
@@ -1847,9 +1861,23 @@ impl<'a> Solver<'a> {
         let incomplete = self.incomplete_variables();
         let bounded = self.bounded_variables();
         let mut precisions = self.precisions();
+        let mut strong_members = BTreeMap::new();
         for (&var, (objects, precision)) in &self.settled {
-            if self.set(var as usize).iter().eq(objects.iter().copied()) {
-                precisions[var as usize] = *precision;
+            let var_idx = var as usize;
+            if self.set(var_idx).iter().eq(objects.iter().copied()) {
+                precisions[var_idx] = *precision;
+            } else if selected(var_idx)
+                && self.binds_values(var)
+                && !incomplete[var_idx]
+                && !bounded[var_idx]
+                && *precision <= PointsToPrecision::LocalFlowSensitive
+                && !objects.is_empty()
+            {
+                let members = objects
+                    .iter()
+                    .map(|&object| self.objects[object as usize].id)
+                    .collect::<BTreeSet<_>>();
+                strong_members.insert(self.var_ids[var_idx], (members, *precision));
             }
         }
         let open = self.open_variables(&precisions);
@@ -1995,6 +2023,7 @@ impl<'a> Solver<'a> {
             budget_reasons: self.budget_reasons,
             call_bindings,
             grounds,
+            strong_members,
             stats,
         }
     }

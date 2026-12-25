@@ -84,7 +84,7 @@ A `CallGraphEdge` is one resolved candidate callee of one call site:
 
 For each site and candidate, the view keeps the strongest claim for direct
 invocation and the strongest claim for scheduled work separately. For
-example, `useCallback(useCallback, [])` has two edges to the same label,
+example, `useEffect(useEffect, [])` has two edges to the same label,
 one for the import (`Syntactic`) and one for the callback (`Model`).
 
 Unresolved call sites are not edges, and neither is an answer that names a
@@ -327,18 +327,18 @@ unknown.
 | Model | What a rule can see |
 |---|---|
 | `@oaiz/sdk` | `createClient` results carry a client identity. Calls to `from`, `rpc`, `auth.signIn`, `auth.signOut`, `auth.getUser`, `auth.getSession`, `auth.onSignOut` and `events.publish` use labels such as `@oaiz/sdk#client.auth.getUser`. Availability depends on the client overload. |
-| React | `useEffect`, `useMemo` and `useCallback` can reach their first argument. `useCallback` also passes the function through to consumers. JSX opening tags can reach components and event props such as `onClick`. |
+| React | `useEffect` and `useMemo` can reach their first argument. `useCallback` returns its first argument without invoking or scheduling it, so invocation edges appear at consumers of the returned function. JSX opening tags can reach components and event props such as `onClick`. |
 | `@tanstack/react-query` | Query hooks, including suspense and infinite variants, can reach `queryFn` on the options object. `useMutation` can reach `mutationFn`. |
 | React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
 | Timers and microtasks | `setTimeout`, `setInterval`, `setImmediate`, `process.nextTick`, `queueMicrotask` and promise handlers can reach scheduled functions. The registering call cannot establish execution order inside a callback. |
 | Web platform | An unshadowed global `fetch` gives `External("platform#fetch")`. A parameter called `fetch` or an arbitrary object's `fetch` method does not select this model. |
 
 Scheduling means the function may run later. React's `useCallback` returns
-a memoized function without invoking or scheduling it. The model includes a
-conservative registration edge for possible use by a consumer, even when
-the return value is discarded. A later call through that value can have its
-own edge to the original target. No execution order, render,
-event delivery or route match is guaranteed. JSX event prop names start with
+a memoized function without invoking or scheduling it, so memoizing a function
+does not emit a callback edge at the `useCallback` call site; an edge to the
+original target appears where a consumer calls or schedules the returned value.
+No execution order, render, event delivery or route match is guaranteed. JSX
+event prop names start with
 `on` followed by an ASCII uppercase letter, including on custom components.
 Computed keys, opaque spreads, wrapper functions and callbacks whose values
 are unavailable can leave targets unknown. A hook or SDK factory forwarded
@@ -538,8 +538,9 @@ wrappers can leave the callback unidentified. An indexed or computed getter on
 an argument list can supply a callback, including through a prototype.
 A computed property in the argument list passed through bound `apply` can
 supply the callback returned by `useCallback`. This includes a getter
-installed by `Object.defineProperties`. A separate computed lookup on
-an ordinary object, as in `useCallback(fns[k], [])`, can still be missed.
+installed by `Object.defineProperties`. A computed lookup on an ordinary
+object, such as `useCallback(fns[k], [])`, can also carry conservative
+candidates when the returned callback reaches a call site.
 Borrowed array methods such as `Array.prototype.shift.call(args)` can
 move a later argument to the first position even on a plain object. The
 model can retain both positions, including a value supplied by an
@@ -607,14 +608,40 @@ requires a binding without redeclarations whose assignments all use array
 literals. An instance with a prototype can remain a candidate because
 its constructor may be an Array subclass.
 
+A dynamic key can also select a function from an object used as a table, as in
+`handlers[name](event)`, `const f = handlers[name]; f(event)`,
+`rules[group][i](value)` or a value from `Object.entries(handlers)`. The own
+properties the package gives the object by name, and the elements of an array,
+are `Conservative` candidates and the site stays open. Inherited members are
+not candidates, so `this[name]()` does not list the methods of the class. A
+read from an unknown value that may also be one of several objects names none
+of them.
+
+These functions of a table are not listed:
+
+- a member under a symbol key;
+- the result of a getter, when another package exports the table;
+- members spread in from another package's table, as in `{ ...base, own }`;
+- the targets of `.call` and `.apply` on a function read from another package's
+  table.
+
+When a function read this way receives a list of unknown length, as in
+`handlers[name](...args)` or `f.apply(null, args)`, the graph names the function
+but does not pass it values from the list or follow its result. Conditions are
+not followed either: a test such as `if (isGetter(f))` does not narrow the
+candidates on either side.
+
 Repeated reads of `arguments` in a function and its nested arrows refer
 to the same object. In non-strict functions with simple parameters, a write to
 `arguments[0]` can replace the first parameter. This includes writes
 through helpers and borrowed array methods such as `reverse`. Assigning
 to the parameter can also change the result of reading `arguments[0]`.
-A default parameter or a strict function disables this aliasing. The
-graph can retain an earlier value after a write and can miss arguments
-beyond the declared parameters.
+A default parameter or a strict function disables this aliasing. Positional
+reads such as `arguments[1]` beyond declared formals preserve their argument
+position within a bounded prefix before merging further actuals into the
+function's rest union, and forwarding `arguments` through `apply` supplies
+those conservative candidates to the target. The graph can still retain an
+earlier value after an unmodeled write.
 A saved callback can pass through several helpers even if only one
 invokes it. When a single call can reach multiple functions, the graph
 can still miss members of an alternative receiver.

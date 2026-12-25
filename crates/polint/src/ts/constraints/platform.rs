@@ -177,7 +177,7 @@ fn parse(source: &str) -> Result<Platform, String> {
             })
             || app.callbacks.iter().any(|c| {
                 c.names.is_empty()
-                    || c.paths.is_empty()
+                    || (c.paths.is_empty() && (!c.identity || c.descend.is_some()))
                     || c.names
                         .iter()
                         .any(|n| !n.contains('#') || !selectors.insert(n))
@@ -259,6 +259,95 @@ mod tests {
         ] {
             assert!(parse(&source).is_err());
         }
+    }
+
+    #[test]
+    fn identity_only_callback_rows_accept_empty_paths_without_descend() {
+        let valid_identity = format!(
+            "{SOURCE}\n[[app.callbacks]]\nnames = [\"demo#memoizeFn\"]\npaths = []\nidentity = true\n"
+        );
+        assert!(parse(&valid_identity).is_ok());
+
+        let invalid_non_identity = format!(
+            "{SOURCE}\n[[app.callbacks]]\nnames = [\"demo#emptyNonIdentity\"]\npaths = []\n"
+        );
+        assert!(parse(&invalid_non_identity).is_err());
+
+        let invalid_identity_with_descend = format!(
+            "{SOURCE}\n[[app.callbacks]]\nnames = [\"demo#emptyDescend\"]\npaths = []\nidentity = true\ndescend = \"$elements.children\"\n"
+        );
+        assert!(parse(&invalid_identity_with_descend).is_err());
+    }
+
+    #[test]
+    fn use_callback_preserves_identity_without_scheduling_the_callback() {
+        let source = r#"import {useCallback,useMemo,useEffect} from 'react';
+function save(){} function calc(){} function setup(){}
+export function View(){const cb=useCallback(save,[]);cb();useMemo(calc,[]);useEffect(setup,[])}"#;
+        assert!(
+            edges(source, "useCallback(save,[])").is_empty(),
+            "useCallback must not invoke its callback: {:?}",
+            edges(source, "useCallback(save,[])")
+        );
+        assert!(
+            edges(source, "cb()")
+                .iter()
+                .any(|(target, _)| target == "function save(){}"),
+            "returned callback must reach save: {:?}",
+            edges(source, "cb()")
+        );
+        assert!(
+            edges(source, "useMemo(calc,[])")
+                .contains(&("function calc(){}".into(), CallPrecision::Conservative))
+        );
+        assert!(
+            edges(source, "useEffect(setup,[])")
+                .contains(&("function setup(){}".into(), CallPrecision::Conservative))
+        );
+
+        let discarded = r#"import React, { useCallback as memoFn } from "react";
+const cjs = require("react").default;
+function a() {} function b() {} function c() {} function d() {} function e() {}
+export function Forms(args) {
+    memoFn(a, []);
+    React.useCallback(b, []);
+    cjs.useCallback(c, []);
+    const bound = memoFn.bind(null, d)([]);
+    bound();
+    const fwd = Function.prototype.call.bind(memoFn)(null, e, []);
+    fwd();
+    const spread = memoFn(...[a, []]);
+    spread();
+}"#;
+        for call in [
+            "memoFn(a, [])",
+            "React.useCallback(b, [])",
+            "cjs.useCallback(c, [])",
+            "memoFn.bind(null, d)([])",
+            "Function.prototype.call.bind(memoFn)(null, e, [])",
+            "memoFn(...[a, []])",
+        ] {
+            assert!(
+                edges(discarded, call).is_empty(),
+                "{call} must not invoke its callback: {:?}",
+                edges(discarded, call)
+            );
+        }
+        assert!(
+            edges(discarded, "bound()")
+                .iter()
+                .any(|(target, _)| target == "function d() {}")
+        );
+        assert!(
+            edges(discarded, "fwd()")
+                .iter()
+                .any(|(target, _)| target == "function e() {}")
+        );
+        assert!(
+            edges(discarded, "spread()")
+                .iter()
+                .any(|(target, _)| target == "function a() {}")
+        );
     }
 
     fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {

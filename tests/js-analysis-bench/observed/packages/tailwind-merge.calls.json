@@ -1,0 +1,3376 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "dist/bundle-mjs.mjs"
+  ],
+  "instrumented_functions": 127,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "dist/bundle-mjs.mjs@1003..2452",
+      "name": "createClassGroupUtils"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@111037..112361",
+      "name": "mergeConfigs"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@112388..112521",
+      "name": "overrideProperty"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@112556..112727",
+      "name": "overrideConfigProperties"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@112759..112917",
+      "name": "mergeConfigProperties"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@112948..113151",
+      "name": "mergeArrayProperties"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@113181..113426",
+      "name": "extendTailwindMerge"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@113353..113408",
+      "name": ""
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@1171..1669",
+      "name": "getClassGroupId"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@11775..11954",
+      "name": "parseClassName"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@12452..13807",
+      "name": "createSortModifiers"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@12693..12796",
+      "name": ""
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@12808..13804",
+      "name": ""
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@13835..14094",
+      "name": "createConfigUtils"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@14137..14387",
+      "name": "createPostfixLookupClassGroupIds"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@14447..17380",
+      "name": "mergeClassList"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@1709..2380",
+      "name": "getConflictingClassGroupIds"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@17817..18142",
+      "name": "twJoin"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@18160..18497",
+      "name": "toValue"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@18527..19383",
+      "name": "createTailwindMerge"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@18674..19029",
+      "name": "initTailwindMerge"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@18732..18808",
+      "name": ""
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@19055..19287",
+      "name": "tailwindMerge"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@19336..19380",
+      "name": ""
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@19432..19593",
+      "name": "fromTheme"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@19463..19502",
+      "name": "themeGetter"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21035..21069",
+      "name": "isFraction"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21088..21136",
+      "name": "isNumber"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21156..21207",
+      "name": "isInteger"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21227..21287",
+      "name": "isPercent"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21310..21346",
+      "name": "isTshirtSize"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21362..21372",
+      "name": "isAny"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21395..21844",
+      "name": "isLengthOnly"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@21869..22089",
+      "name": "isMaskPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22107..22118",
+      "name": "isNever"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22137..22169",
+      "name": "isShadow"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22187..22218",
+      "name": "isImage"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22246..22310",
+      "name": "isAnyNonArbitrary"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22342..22597",
+      "name": "isNamedContainerQuery"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22623..22680",
+      "name": "isArbitrarySize"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22707..22747",
+      "name": "isArbitraryValue"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22775..22839",
+      "name": "isArbitraryLength"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22873..22945",
+      "name": "isArbitraryMaskPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@22973..23033",
+      "name": "isArbitraryNumber"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23061..23118",
+      "name": "isArbitraryWeight"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23150..23213",
+      "name": "isArbitraryFamilyName"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23243..23304",
+      "name": "isArbitraryPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23331..23389",
+      "name": "isArbitraryImage"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23417..23477",
+      "name": "isArbitraryShadow"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23507..23550",
+      "name": "isArbitraryVariable"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23586..23639",
+      "name": "isArbitraryVariableLength"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23681..23746",
+      "name": "isArbitraryVariableMaskPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23786..23843",
+      "name": "isArbitraryVariableFamilyName"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23881..23936",
+      "name": "isArbitraryVariablePosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@23970..24021",
+      "name": "isArbitraryVariableSize"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24056..24108",
+      "name": "isArbitraryVariableImage"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24144..24203",
+      "name": "isArbitraryVariableShadow"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24239..24298",
+      "name": "isArbitraryVariableWeight"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24339..24556",
+      "name": "getIsArbitraryValue"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24589..24824",
+      "name": "getIsArbitraryVariable"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@2480..3507",
+      "name": "getGroupRecursive"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24860..24915",
+      "name": "isLabelPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@24938..24983",
+      "name": "isLabelImage"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25005..25075",
+      "name": "isLabelSize"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25099..25126",
+      "name": "isLabelLength"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25156..25182",
+      "name": "isLabelMaskPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25206..25233",
+      "name": "isLabelNumber"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25261..25293",
+      "name": "isLabelFamilyName"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25317..25366",
+      "name": "isLabelWeight"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@25390..25417",
+      "name": "isLabelShadow"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@26170..110835",
+      "name": "getDefaultConfig"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@27550..27629",
+      "name": "scaleBreak"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@27655..28233",
+      "name": "scalePosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28272..28337",
+      "name": "scalePositionWithArbitrary"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28363..28416",
+      "name": "scaleOverflow"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28444..28477",
+      "name": "scaleOverscroll"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28513..28572",
+      "name": "scaleUnambiguousSpacing"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28595..28659",
+      "name": "scaleInset"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28697..28772",
+      "name": "scaleGridTemplateColsRows"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28811..28951",
+      "name": "scaleGridColRowStartAndEnd"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@28989..29053",
+      "name": "scaleGridColRowStartOrEnd"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29087..29170",
+      "name": "scaleGridAutoColsRows"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29204..29317",
+      "name": "scaleAlignPrimaryAxis"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29353..29423",
+      "name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29447..29491",
+      "name": "scaleMargin"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29515..29642",
+      "name": "scaleSizing"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29672..29796",
+      "name": "scaleSizingInline"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29825..29939",
+      "name": "scaleSizingBlock"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@29962..30019",
+      "name": "scaleColor"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30047..30184",
+      "name": "scaleBgPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30210..30281",
+      "name": "scaleBgRepeat"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30305..30438",
+      "name": "scaleBgSize"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30476..30539",
+      "name": "scaleGradientStopPosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30563..30686",
+      "name": "scaleRadius"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30715..30781",
+      "name": "scaleBorderWidth"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30808..30853",
+      "name": "scaleLineStyle"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@30880..31078",
+      "name": "scaleBlendMode"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31113..31198",
+      "name": "scaleMaskImagePosition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31220..31333",
+      "name": "scaleBlur"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31357..31420",
+      "name": "scaleRotate"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31443..31506",
+      "name": "scaleScale"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31528..31583",
+      "name": "scaleSkew"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@31610..31666",
+      "name": "scaleTranslate"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@4087..4200",
+      "name": "createClassMap"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@4297..4549",
+      "name": "processClassGroups"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@4585..4839",
+      "name": "processClassesRecursively"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@4954..5385",
+      "name": "processClassDefinition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@524..586",
+      "name": "createClassValidatorObject"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@5419..5645",
+      "name": "processStringDefinition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@5681..6072",
+      "name": "processFunctionDefinition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@6106..6414",
+      "name": "processObjectDefinition"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@6432..6820",
+      "name": "getPart"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@670..775",
+      "name": "createClassPartObject"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@6886..6948",
+      "name": "isThemeGetter"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7037..7839",
+      "name": "createLruCache"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7105..7120",
+      "name": "get"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7133..7141",
+      "name": "set"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7269..7458",
+      "name": "update"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7475..7698",
+      "name": "get"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@7704..7832",
+      "name": "set"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@8013..8211",
+      "name": "createResultObject"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@8242..12210",
+      "name": "createParseClassName"
+    },
+    {
+      "function": "dist/bundle-mjs.mjs@8553..11633",
+      "name": "parseClassName"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@100150..100175",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@100335..100360",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@100522..100547",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@100710..100735",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@100896..100921",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@102935..102947",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@103311..103323",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@1034..1056",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4087..4200",
+      "callee_name": "createClassMap"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111146..111198",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111202..111248",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111252..111338",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111342..111400",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112556..112727",
+      "callee_name": "overrideConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111404..111474",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112556..112727",
+      "callee_name": "overrideConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111478..111570",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112556..112727",
+      "callee_name": "overrideConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111574..111682",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112556..112727",
+      "callee_name": "overrideConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111686..111777",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111781..111870",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111874..111927",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112759..112917",
+      "callee_name": "mergeConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@111931..111996",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112759..112917",
+      "callee_name": "mergeConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112000..112087",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112759..112917",
+      "callee_name": "mergeConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112091..112194",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112759..112917",
+      "callee_name": "mergeConfigProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112198..112266",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112948..113151",
+      "callee_name": "mergeArrayProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112270..112337",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112948..113151",
+      "callee_name": "mergeArrayProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112660..112714",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112388..112521",
+      "callee_name": "overrideProperty"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@112854..112904",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@112948..113151",
+      "callee_name": "mergeArrayProperties"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@113259..113330",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18527..19383",
+      "callee_name": "createTailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@113333..113426",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18527..19383",
+      "callee_name": "createTailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@113359..113408",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@111037..112361",
+      "callee_name": "mergeConfigs"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@113372..113390",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@26170..110835",
+      "callee_name": "getDefaultConfig"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@113457..113494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18527..19383",
+      "callee_name": "createTailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@11532..11628",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@8013..8211",
+      "callee_name": "createResultObject"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@11823..11881",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@8553..11633",
+      "callee_name": "parseClassName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@11884..11954",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@8013..8211",
+      "callee_name": "createResultObject"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@13857..13889",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7037..7839",
+      "callee_name": "createLruCache"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@13909..13937",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@8242..12210",
+      "callee_name": "createParseClassName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@13956..13983",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@12452..13807",
+      "callee_name": "createSortModifiers"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@14015..14055",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@14137..14387",
+      "callee_name": "createPostfixLookupClassGroupIds"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@14062..14091",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@1003..2452",
+      "callee_name": "createClassGroupUtils"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@15207..15240",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@11775..11954",
+      "callee_name": "parseClassName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@15207..15240",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@8553..11633",
+      "callee_name": "parseClassName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@15600..15644",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@1171..1669",
+      "callee_name": "getClassGroupId"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@15994..16024",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@1171..1669",
+      "callee_name": "getClassGroupId"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@1613..1664",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@2480..3507",
+      "callee_name": "getGroupRecursive"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@16648..16672",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@12808..13804",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@17026..17087",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@1709..2380",
+      "callee_name": "getConflictingClassGroupIds"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@18017..18034",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18160..18497",
+      "callee_name": "toValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@18374..18389",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18160..18497",
+      "callee_name": "toValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@18810..18829",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@113353..113408",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@18810..18829",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@26170..110835",
+      "callee_name": "getDefaultConfig"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@18850..18875",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@13835..14094",
+      "callee_name": "createConfigUtils"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19000..19024",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19055..19287",
+      "callee_name": "tailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19095..19114",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7105..7120",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19095..19114",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7475..7698",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19192..19230",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@14447..17380",
+      "callee_name": "mergeClassList"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19236..19263",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7133..7141",
+      "callee_name": "set"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19236..19263",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7704..7832",
+      "callee_name": "set"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19349..19380",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@18674..19029",
+      "callee_name": "initTailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19349..19380",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19055..19287",
+      "callee_name": "tailwindMerge"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@19364..19379",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@17817..18142",
+      "callee_name": "twJoin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@21259..21287",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@21088..21136",
+      "callee_name": "isNumber"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22256..22279",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@22707..22747",
+      "callee_name": "isArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22284..22310",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@23507..23550",
+      "callee_name": "isArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22632..22680",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22784..22839",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22882..22945",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@22982..23033",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23070..23118",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23159..23213",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23252..23304",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23340..23389",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23426..23477",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24339..24556",
+      "callee_name": "getIsArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23595..23639",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23690..23746",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23795..23843",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23890..23936",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@23979..24021",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24065..24108",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24153..24203",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24248..24298",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24589..24824",
+      "callee_name": "getIsArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24860..24915",
+      "callee_name": "isLabelPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24938..24983",
+      "callee_name": "isLabelImage"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25005..25075",
+      "callee_name": "isLabelSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25099..25126",
+      "callee_name": "isLabelLength"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25156..25182",
+      "callee_name": "isLabelMaskPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25206..25233",
+      "callee_name": "isLabelNumber"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25261..25293",
+      "callee_name": "isLabelFamilyName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25317..25366",
+      "callee_name": "isLabelWeight"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24474..24494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25390..25417",
+      "callee_name": "isLabelShadow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@21088..21136",
+      "callee_name": "isNumber"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@21362..21372",
+      "callee_name": "isAny"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@21395..21844",
+      "callee_name": "isLengthOnly"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@21869..22089",
+      "callee_name": "isMaskPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@22107..22118",
+      "callee_name": "isNever"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@22137..22169",
+      "callee_name": "isShadow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24513..24533",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@22187..22218",
+      "callee_name": "isImage"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24860..24915",
+      "callee_name": "isLabelPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@24938..24983",
+      "callee_name": "isLabelImage"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25005..25075",
+      "callee_name": "isLabelSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25099..25126",
+      "callee_name": "isLabelLength"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25156..25182",
+      "callee_name": "isLabelMaskPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25261..25293",
+      "callee_name": "isLabelFamilyName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25317..25366",
+      "callee_name": "isLabelWeight"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@24744..24764",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@25390..25417",
+      "callee_name": "isLabelShadow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26339..26357",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26379..26396",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26418..26435",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26463..26487",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26513..26534",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26559..26579",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26607..26630",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26657..26679",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26704..26724",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26748..26767",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26791..26810",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26839..26864",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26892..26916",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26944..26968",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@26990..27007",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@27036..27060",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@27084..27103",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@27125..27142",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@27167..27187",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19432..19593",
+      "callee_name": "fromTheme"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@28282..28297",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@27655..28233",
+      "callee_name": "scalePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@2840..2906",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@2480..3507",
+      "callee_name": "getGroupRecursive"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@28633..28658",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@29465..29490",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@29616..29641",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@29770..29795",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@29913..29938",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@30057..30072",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@27655..28233",
+      "callee_name": "scalePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@31640..31665",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@33812..33824",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@27550..27629",
+      "callee_name": "scaleBreak"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@33982..33994",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@27550..27629",
+      "callee_name": "scaleBreak"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21035..21069",
+      "callee_name": "isFraction"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21088..21136",
+      "callee_name": "isNumber"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21156..21207",
+      "callee_name": "isInteger"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21227..21287",
+      "callee_name": "isPercent"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21310..21346",
+      "callee_name": "isTshirtSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@21362..21372",
+      "callee_name": "isAny"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22246..22310",
+      "callee_name": "isAnyNonArbitrary"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22342..22597",
+      "callee_name": "isNamedContainerQuery"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22623..22680",
+      "callee_name": "isArbitrarySize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22707..22747",
+      "callee_name": "isArbitraryValue"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22775..22839",
+      "callee_name": "isArbitraryLength"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@22973..23033",
+      "callee_name": "isArbitraryNumber"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23061..23118",
+      "callee_name": "isArbitraryWeight"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23150..23213",
+      "callee_name": "isArbitraryFamilyName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23243..23304",
+      "callee_name": "isArbitraryPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23331..23389",
+      "callee_name": "isArbitraryImage"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23417..23477",
+      "callee_name": "isArbitraryShadow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23507..23550",
+      "callee_name": "isArbitraryVariable"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23586..23639",
+      "callee_name": "isArbitraryVariableLength"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23786..23843",
+      "callee_name": "isArbitraryVariableFamilyName"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23881..23936",
+      "callee_name": "isArbitraryVariablePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@23970..24021",
+      "callee_name": "isArbitraryVariableSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@24056..24108",
+      "callee_name": "isArbitraryVariableImage"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@24144..24203",
+      "callee_name": "isArbitraryVariableShadow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@3399..3432",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@24239..24298",
+      "callee_name": "isArbitraryVariableWeight"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@36956..36984",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28272..28337",
+      "callee_name": "scalePositionWithArbitrary"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@37122..37137",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28363..28416",
+      "callee_name": "scaleOverflow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@37285..37300",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28363..28416",
+      "callee_name": "scaleOverflow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@37448..37463",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28363..28416",
+      "callee_name": "scaleOverflow"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@37627..37644",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28444..28477",
+      "callee_name": "scaleOverscroll"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@37818..37835",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28444..28477",
+      "callee_name": "scaleOverscroll"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@38009..38026",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28444..28477",
+      "callee_name": "scaleOverscroll"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@38329..38341",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@38498..38510",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@38666..38678",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@38915..38927",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@39123..39135",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@39368..39380",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@39574..39586",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@39750..39762",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@39924..39936",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@40072..40084",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@40226..40238",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@40383..40395",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@40534..40546",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28595..28659",
+      "callee_name": "scaleInset"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@41162..41187",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@4159..4197",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4297..4549",
+      "callee_name": "processClassGroups"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@42518..42545",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28697..28772",
+      "callee_name": "scaleGridTemplateColsRows"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@42703..42731",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28811..28951",
+      "callee_name": "scaleGridColRowStartAndEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@42887..42914",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28989..29053",
+      "callee_name": "scaleGridColRowStartOrEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@43064..43091",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28989..29053",
+      "callee_name": "scaleGridColRowStartOrEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@43255..43282",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28697..28772",
+      "callee_name": "scaleGridTemplateColsRows"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@4342..4365",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@670..775",
+      "callee_name": "createClassPartObject"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@43434..43462",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28811..28951",
+      "callee_name": "scaleGridColRowStartAndEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@43612..43639",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28989..29053",
+      "callee_name": "scaleGridColRowStartOrEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@43783..43810",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28989..29053",
+      "callee_name": "scaleGridColRowStartOrEnd"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44177..44200",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29087..29170",
+      "callee_name": "scaleGridAutoColsRows"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44356..44379",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29087..29170",
+      "callee_name": "scaleGridAutoColsRows"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44497..44522",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@4460..4523",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4585..4839",
+      "callee_name": "processClassesRecursively"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44650..44675",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44803..44828",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@44992..45015",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29204..29317",
+      "callee_name": "scaleAlignPrimaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@45192..45217",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@45398..45423",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@45592..45615",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29204..29317",
+      "callee_name": "scaleAlignPrimaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@45766..45791",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@45992..46017",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@46226..46249",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29204..29317",
+      "callee_name": "scaleAlignPrimaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@46407..46432",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@46607..46632",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29353..29423",
+      "callee_name": "scaleAlignSecondaryAxis"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@46772..46797",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@46928..46953",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47083..47108",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47245..47270",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47405..47430",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@4755..4832",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4954..5385",
+      "callee_name": "processClassDefinition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47568..47593",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47729..47754",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@47882..47907",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48037..48062",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48193..48218",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48347..48372",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48492..48505",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48634..48647",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48775..48788",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@48923..48936",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49069..49082",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49218..49231",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49365..49378",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49504..49517",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49645..49658",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49787..49800",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@49927..49940",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29447..29491",
+      "callee_name": "scaleMargin"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@50115..50140",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@50494..50519",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5064..5135",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@5419..5645",
+      "callee_name": "processStringDefinition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@50923..50936",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@51095..51114",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29672..29796",
+      "callee_name": "scaleSizingInline"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@51292..51311",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29672..29796",
+      "callee_name": "scaleSizingInline"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@51489..51508",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29672..29796",
+      "callee_name": "scaleSizingInline"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@51664..51682",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29825..29939",
+      "callee_name": "scaleSizingBlock"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@51856..51874",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29825..29939",
+      "callee_name": "scaleSizingBlock"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5204..5284",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@5681..6072",
+      "callee_name": "processFunctionDefinition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@52048..52066",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29825..29939",
+      "callee_name": "scaleSizingBlock"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@52215..52228",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@52521..52534",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5304..5382",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@6106..6414",
+      "callee_name": "processObjectDefinition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@53053..53066",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@53207..53220",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@53389..53402",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@53571..53584",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29515..29642",
+      "callee_name": "scaleSizing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5548..5589",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@6432..6820",
+      "callee_name": "getPart"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@56868..56893",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5748..5778",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@6886..6948",
+      "callee_name": "isThemeGetter"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5786..5873",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4585..4839",
+      "callee_name": "processClassesRecursively"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@57940..57952",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@58094..58106",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@5812..5834",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@19463..19502",
+      "callee_name": "themeGetter"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@58479..58495",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30808..30853",
+      "callee_name": "scaleLineStyle"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@58984..58996",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@60018..60043",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@6011..6068",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@524..586",
+      "callee_name": "createClassValidatorObject"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@62235..62252",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30047..30184",
+      "callee_name": "scaleBgPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@62405..62420",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30210..30281",
+      "callee_name": "scaleBgRepeat"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@62567..62580",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30305..30438",
+      "callee_name": "scaleBgSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@63226..63238",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@6323..6407",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@4585..4839",
+      "callee_name": "processClassesRecursively"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@63421..63448",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30476..30539",
+      "callee_name": "scaleGradientStopPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@6356..6385",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@6432..6820",
+      "callee_name": "getPart"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@63628..63655",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30476..30539",
+      "callee_name": "scaleGradientStopPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@63832..63859",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30476..30539",
+      "callee_name": "scaleGradientStopPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64029..64041",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64208..64220",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64384..64396",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64617..64630",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64790..64803",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@64961..64974",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@65132..65145",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@65305..65318",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@65479..65492",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@65651..65664",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@65832..65845",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66011..66024",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66188..66201",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66367..66380",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66545..66558",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66724..66737",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@66906..66919",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@6706..6729",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@670..775",
+      "callee_name": "createClassPartObject"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67087..67100",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30563..30686",
+      "callee_name": "scaleRadius"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67246..67264",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67423..67441",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67599..67617",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67782..67800",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@67963..67981",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@68147..68165",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@68329..68347",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@68503..68521",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@68679..68697",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@68856..68874",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@69031..69049",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@69218..69236",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@69578..69596",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@69923..69939",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30808..30853",
+      "callee_name": "scaleLineStyle"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@70138..70154",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30808..30853",
+      "callee_name": "scaleLineStyle"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@70323..70335",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@70498..70510",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@70672..70684",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@70853..70865",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71032..71044",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71214..71226",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71394..71406",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71566..71578",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71740..71752",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@71915..71927",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@72088..72100",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@72250..72262",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@72420..72436",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30808..30853",
+      "callee_name": "scaleLineStyle"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@73034..73046",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@73629..73641",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@74099..74111",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@74263..74281",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@74760..74772",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@75469..75481",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@75660..75678",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30715..30781",
+      "callee_name": "scaleBorderWidth"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@75869..75881",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@76297..76309",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@76652..76668",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30880..31078",
+      "callee_name": "scaleBlendMode"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@76868..76884",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30880..31078",
+      "callee_name": "scaleBlendMode"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@77590..77614",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@77688..77712",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@77792..77804",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@77880..77892",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@77960..77984",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@7799..7817",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@7269..7458",
+      "callee_name": "update"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78048..78072",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78142..78154",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78220..78232",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78300..78324",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78388..78412",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78482..78494",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78560..78572",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78640..78664",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78728..78752",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78822..78834",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78900..78912",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@78980..79004",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79068..79092",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79162..79174",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79240..79252",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79320..79344",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79408..79432",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79502..79514",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79580..79592",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79660..79684",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79748..79772",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79842..79854",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@79920..79932",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80113..80137",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80211..80235",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80315..80327",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80403..80415",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80728..80756",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28272..28337",
+      "callee_name": "scalePositionWithArbitrary"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@80947..80971",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@81043..81067",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31113..31198",
+      "callee_name": "scaleMaskImagePosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@81145..81157",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@81231..81243",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@81776..81793",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30047..30184",
+      "callee_name": "scaleBgPosition"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@81938..81953",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30210..30281",
+      "callee_name": "scaleBgRepeat"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@82092..82105",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@30305..30438",
+      "callee_name": "scaleBgSize"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@82897..82908",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31220..31333",
+      "callee_name": "scaleBlur"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@83774..83786",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@85169..85180",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31220..31333",
+      "callee_name": "scaleBlur"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@87425..87450",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@87622..87647",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@87819..87844",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@90270..90298",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28272..28337",
+      "callee_name": "scalePositionWithArbitrary"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@90428..90441",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31357..31420",
+      "callee_name": "scaleRotate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@90581..90594",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31357..31420",
+      "callee_name": "scaleRotate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@90734..90747",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31357..31420",
+      "callee_name": "scaleRotate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@90887..90900",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31357..31420",
+      "callee_name": "scaleRotate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91026..91038",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31443..31506",
+      "callee_name": "scaleScale"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91174..91186",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31443..31506",
+      "callee_name": "scaleScale"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91322..91334",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31443..31506",
+      "callee_name": "scaleScale"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91470..91482",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31443..31506",
+      "callee_name": "scaleScale"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91723..91734",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31528..31583",
+      "callee_name": "scaleSkew"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@91866..91877",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31528..31583",
+      "callee_name": "scaleSkew"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@92009..92020",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31528..31583",
+      "callee_name": "scaleSkew"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@92389..92417",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28272..28337",
+      "callee_name": "scalePositionWithArbitrary"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@92950..92966",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31610..31666",
+      "callee_name": "scaleTranslate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@93118..93134",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31610..31666",
+      "callee_name": "scaleTranslate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@93286..93302",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31610..31666",
+      "callee_name": "scaleTranslate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@93454..93470",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@31610..31666",
+      "callee_name": "scaleTranslate"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@94169..94181",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@94517..94529",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@96207..96219",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@96401..96413",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@29962..30019",
+      "callee_name": "scaleColor"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@96947..96972",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@97133..97158",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@97318..97343",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@97510..97535",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@97700..97725",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@97893..97918",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@98084..98109",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@98267..98292",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@98452..98477",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@98638..98663",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@98822..98847",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99001..99026",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99189..99214",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99376..99401",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99570..99595",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99762..99787",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "call",
+      "site": "dist/bundle-mjs.mjs@99957..99982",
+      "syntax": "identifier",
+      "callee": "dist/bundle-mjs.mjs@28513..28572",
+      "callee_name": "scaleUnambiguousSpacing"
+    },
+    {
+      "kind": "callback",
+      "site": "dist/bundle-mjs.mjs@12654..12797",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@12693..12796",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "dist/bundle-mjs.mjs@18708..18830",
+      "syntax": "member",
+      "callee": "dist/bundle-mjs.mjs@18732..18808",
+      "callee_name": ""
+    }
+  ]
+}

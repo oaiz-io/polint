@@ -1,0 +1,226 @@
+{
+  "schema": "polint-js-bench-observed-exports-1",
+  "node": "v24.22.3",
+  "transformed_not_instrumented": [],
+  "files": {
+    "build/modern/environmentManager.js": {
+      "system": "esm",
+      "names": [
+        "environmentManager",
+        "isServer"
+      ]
+    },
+    "build/modern/focusManager.js": {
+      "system": "esm",
+      "names": [
+        "FocusManager",
+        "focusManager"
+      ]
+    },
+    "build/modern/hydration.js": {
+      "system": "esm",
+      "names": [
+        "defaultShouldDehydrateMutation",
+        "defaultShouldDehydrateQuery",
+        "dehydrate",
+        "dehydrateQuery",
+        "hydrate"
+      ]
+    },
+    "build/modern/index.js": {
+      "system": "esm",
+      "names": [
+        "CancelledError",
+        "InfiniteQueryObserver",
+        "Mutation",
+        "MutationCache",
+        "MutationObserver",
+        "QueriesObserver",
+        "Query",
+        "QueryCache",
+        "QueryClient",
+        "QueryObserver",
+        "dataTagErrorSymbol",
+        "dataTagSymbol",
+        "defaultScheduler",
+        "defaultShouldDehydrateMutation",
+        "defaultShouldDehydrateQuery",
+        "dehydrate",
+        "dehydrateQuery",
+        "environmentManager",
+        "experimental_streamedQuery",
+        "focusManager",
+        "hashKey",
+        "hydrate",
+        "isCancelledError",
+        "isServer",
+        "keepPreviousData",
+        "matchMutation",
+        "matchQuery",
+        "noop",
+        "notifyManager",
+        "onlineManager",
+        "partialMatchKey",
+        "replaceEqualDeep",
+        "shouldThrowError",
+        "skipToken",
+        "subscribeToSnapshot",
+        "timeoutManager",
+        "unsetMarker"
+      ]
+    },
+    "build/modern/infiniteQueryBehavior.js": {
+      "system": "esm",
+      "names": [
+        "hasNextPage",
+        "hasPreviousPage",
+        "infiniteQueryBehavior"
+      ]
+    },
+    "build/modern/infiniteQueryObserver.js": {
+      "system": "esm",
+      "names": [
+        "InfiniteQueryObserver"
+      ]
+    },
+    "build/modern/mutation.js": {
+      "system": "esm",
+      "names": [
+        "Mutation",
+        "getDefaultState"
+      ]
+    },
+    "build/modern/mutationCache.js": {
+      "system": "esm",
+      "names": [
+        "MutationCache"
+      ]
+    },
+    "build/modern/mutationObserver.js": {
+      "system": "esm",
+      "names": [
+        "MutationObserver"
+      ]
+    },
+    "build/modern/notifyManager.js": {
+      "system": "esm",
+      "names": [
+        "createNotifyManager",
+        "defaultScheduler",
+        "notifyManager",
+        "subscribeToSnapshot"
+      ]
+    },
+    "build/modern/onlineManager.js": {
+      "system": "esm",
+      "names": [
+        "OnlineManager",
+        "onlineManager"
+      ]
+    },
+    "build/modern/queriesObserver.js": {
+      "system": "esm",
+      "names": [
+        "QueriesObserver"
+      ]
+    },
+    "build/modern/query.js": {
+      "system": "esm",
+      "names": [
+        "Query",
+        "fetchState"
+      ]
+    },
+    "build/modern/queryCache.js": {
+      "system": "esm",
+      "names": [
+        "QueryCache"
+      ]
+    },
+    "build/modern/queryClient.js": {
+      "system": "esm",
+      "names": [
+        "QueryClient"
+      ]
+    },
+    "build/modern/queryObserver.js": {
+      "system": "esm",
+      "names": [
+        "QueryObserver"
+      ]
+    },
+    "build/modern/removable.js": {
+      "system": "esm",
+      "names": [
+        "Removable"
+      ]
+    },
+    "build/modern/retryer.js": {
+      "system": "esm",
+      "names": [
+        "CancelledError",
+        "canFetch",
+        "createRetryer",
+        "isCancelledError"
+      ]
+    },
+    "build/modern/streamedQuery.js": {
+      "system": "esm",
+      "names": [
+        "streamedQuery"
+      ]
+    },
+    "build/modern/subscribable.js": {
+      "system": "esm",
+      "names": [
+        "Subscribable"
+      ]
+    },
+    "build/modern/timeoutManager.js": {
+      "system": "esm",
+      "names": [
+        "TimeoutManager",
+        "defaultTimeoutProvider",
+        "systemSetTimeoutZero",
+        "timeoutManager"
+      ]
+    },
+    "build/modern/types.js": {
+      "system": "esm",
+      "names": [
+        "dataTagErrorSymbol",
+        "dataTagSymbol",
+        "unsetMarker"
+      ]
+    },
+    "build/modern/utils.js": {
+      "system": "esm",
+      "names": [
+        "addConsumeAwareSignal",
+        "addToArray",
+        "ensureQueryFn",
+        "fetchSignal",
+        "functionalUpdate",
+        "hashKey",
+        "hashQueryKeyByOptions",
+        "isPlainArray",
+        "isPlainObject",
+        "isServer",
+        "isValidTimeout",
+        "keepPreviousData",
+        "matchMutation",
+        "matchQuery",
+        "noop",
+        "partialMatchKey",
+        "replaceData",
+        "replaceEqualDeep",
+        "resolveQueryValue",
+        "shallowEqualObjects",
+        "shouldThrowError",
+        "skipToken",
+        "sleep",
+        "timeUntilStale"
+      ]
+    }
+  }
+}

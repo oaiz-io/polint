@@ -114,6 +114,40 @@ sha256 = "6547214df2878ae60cc552422ef14af38b8d4e3aa613be5bfe9c52b775d96f7a"
 analysed = ["underscore-umd.js"]
 driver = "drivers/underscore.mjs"
 
+[[package]]
+name = "tailwind-merge"
+version = "3.7.3"
+format = "MJS bundle"
+licence = "MIT"
+origin = "https://registry.npmjs.org/tailwind-merge/-/tailwind-merge-3.7.3.tgz"
+integrity = "sha512-mso1nJGehpi+6B8vjy21KqSBRiH07O2gTohSaf7TjbNTYRtT8CHqKJ+6IykDEhfE8e1UpKX7Cx5WjL3QI7jbrQ=="
+sha256 = "c57a257c8b3e583e33cd72447c3b09188614fa3a72be245d4ddc3a9e6dcd7313"
+analysed = ["dist/bundle-mjs.mjs"]
+driver = "drivers/tailwind-merge.mjs"
+
+[[package]]
+name = "query-core"
+version = "5.108.6"
+format = "modern ESM"
+licence = "MIT"
+origin = "https://registry.npmjs.org/@tanstack/query-core/-/query-core-5.108.6.tgz"
+integrity = "sha512-HvF8gQzWHTd3rSQcY/0wa11qeeCXSd5AOiqzJGiE6tSnA81Y61/aEgt9j94FcBPscMNof+ViDnWPBCOOrxW2fw=="
+sha256 = "a55aadef966b3250ba8040a45731755e19311964988fc22528efcdc4f218f9fe"
+analysed = ["build/modern/*.js"]
+driver = "drivers/query-core.mjs"
+
+[[package]]
+name = "react-query"
+version = "5.108.6"
+format = "modern ESM"
+licence = "MIT"
+origin = "https://registry.npmjs.org/@tanstack/react-query/-/react-query-5.108.6.tgz"
+integrity = "sha512-kPEd8Vx2KoF80G7PhIdTJ3FHGGLtg9lUgIH4E92HlxCCIit8sa3GuKejEo4V2jezU7ebv3rmRuKMinAYXz+jPA=="
+sha256 = "6d7044f941bbb44c65e1f5981929a2d2a5ca27f3b7b4d667ee0e573618865fa2"
+analysed = ["build/modern/*.js"]
+driver = "drivers/react-query.mjs"
+modules = "drivers/react-query.package.json"
+
 # The held-out set (research/package-graphs/HELD-OUT.md). No analysis change is
 # tuned on these packages: their drivers come from each package's documentation,
 # their recordings are committed apart from analysis code, and CI refuses a pull

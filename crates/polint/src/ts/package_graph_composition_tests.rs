@@ -16,6 +16,7 @@ use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, PackageK
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::points_to::facts::{PointsToBudgetStatus, PointsToStatus};
 use crate::analysis_neutral::points_to::tiers::{Assumption, EdgeClaim, Inflow};
+use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
 use crate::analysis_neutral::solver::budget::SolverBudget;
 use crate::analysis_plan::AnalysisPlan;
@@ -4346,8 +4347,9 @@ fn configured_public_trees_compose() {
     assert_no_stronger(&popular_run.whole, &popular_run.stitched);
     assert_answers_equal(&popular_run.whole, &popular_run.stitched);
 
-    // Verify the two conservative `canStart` sites in `@tanstack/query-core/build/modern/mutation.js`
-    // remain exercised with Open(EscapedObject) and the singleton retryer target on both whole and stitched.
+    // `createRetryer` returns one literal, so its only `canStart` is the only
+    // target of both sites in `@tanstack/query-core/build/modern/mutation.js`.
+    // The sites stay open for outside code that writes the field.
     let mutation_src =
         std::fs::read_to_string(popular_root.join(mutation_rel)).expect("read mutation.js");
     let can_start_offsets: Vec<usize> = mutation_src
@@ -4377,10 +4379,9 @@ fn configured_public_trees_compose() {
             PointsToStatus::Present,
             "canStart() site must have Present status: {answer:?}"
         );
-        assert_eq!(
-            answer.claim,
-            EdgeClaim::Open(Inflow::EscapedObject),
-            "canStart() site must be Open(EscapedObject): {answer:?}"
+        assert!(
+            matches!(answer.claim, EdgeClaim::ExactOpen(_, Inflow::EscapedObject)),
+            "canStart() must be exact at an open site: {answer:?}"
         );
         assert_eq!(
             answer.targets,
@@ -6344,4 +6345,437 @@ export function start() {
         mid_name, "f",
         "default CallGraph path order must remain via `f`, matching base"
     );
+}
+
+/// A package is described on its own, and values cross into it only in the
+/// graph solve. Otherwise every package that hands objects to a shared one
+/// would be described together with all the others that do.
+#[test]
+fn packages_that_share_a_dependency_add_constraints_linearly() {
+    let field_loads = |packages: usize| {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+            std::fs::write(path, text).expect("write file");
+        };
+        let manifest = |name: &str| {
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","type":"module","exports":"./index.mjs"}}"#
+            )
+        };
+        write("package.json", r#"{"name":"app","type":"module"}"#);
+        write(
+            "main.mjs",
+            &(0..packages)
+                .map(|n| format!("import {{ C{n} }} from \"c{n}\";\nC{n}.emit(C{n});\n"))
+                .collect::<String>(),
+        );
+        write("node_modules/kit/package.json", &manifest("kit"));
+        write(
+            "node_modules/kit/index.mjs",
+            "\
+export class Emitter {
+  constructor() { this.handlers = []; }
+  on(name, fn) { this[name] = fn; this.handlers.push(fn); return this; }
+  emit(event) { return this.handlers.map((fn) => fn(event, this)); }
+}
+export function extend(base, extra) { return Object.assign(Object.create(base), extra); }
+export function wrap(value) {
+  return { value, get inner() { return value; }, with(next) { return extend(value, next); } };
+}
+",
+        );
+        for n in 0..packages {
+            let (import, child) = match n.checked_sub(1) {
+                Some(last) => (
+                    format!("import {{ C{last} }} from \"c{last}\";\n"),
+                    format!("C{last}"),
+                ),
+                None => (String::new(), "{}".to_string()),
+            };
+            write(
+                &format!("node_modules/c{n}/package.json"),
+                &manifest(&format!("c{n}")),
+            );
+            write(
+                &format!("node_modules/c{n}/index.mjs"),
+                &format!(
+                    "{import}import {{ Emitter, extend, wrap }} from \"kit\";
+class E extends Emitter {{ start(o) {{ return this.on(\"x{n}\", () => o.start(this)); }} }}
+export const C{n} = extend(new E(), {{
+  own() {{ return wrap({child}).with({{ call() {{ return this.start({child}); }} }}); }},
+}});
+C{n}.start(wrap({child}).inner);
+C{n}.own().call();
+"
+                ),
+            );
+        }
+        run(temp.path())
+            .db
+            .semantic_constraints()
+            .iter()
+            .filter(|constraint| matches!(constraint.kind, ConstraintKind::FieldLoad { .. }))
+            .count()
+    };
+    let (some, twice) = (field_loads(12), field_loads(24));
+    assert!(
+        twice <= 2 * some,
+        "{some} loads for 12 packages, {twice} for 24"
+    );
+}
+
+#[test]
+fn private_members_with_identical_spans_across_packages_and_installations_compose() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    // Both installations place `class Box { #p() ... }` at the exact same byte offsets.
+    let pkg_src_v1 = "class Box {\n  #p() { return 1; }\n  run() { return this.#p(); }\n}\nexport function runBox() { return new Box().run(); }\n";
+    let pkg_src_v2 = "class Box {\n  #p() { return 2; }\n  run() { return this.#p(); }\n}\nexport function runBox() { return new Box().run(); }\n";
+    write("package.json", r#"{"name":"app","type":"module"}"#);
+    write(
+        "main.mjs",
+        "import { runBox } from \"pkga\";\n\
+         import { runB } from \"pkgb\";\n\
+         runBox();\n\
+         runB();\n",
+    );
+    write(
+        "node_modules/pkga/package.json",
+        r#"{"name":"pkga","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write("node_modules/pkga/index.mjs", pkg_src_v1);
+    write(
+        "node_modules/pkgb/package.json",
+        r#"{"name":"pkgb","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/pkgb/index.mjs",
+        "import { runBox } from \"pkga\";\n\
+         export function runB() { return runBox(); }\n",
+    );
+    // Second independent installation of `pkga` nested under `pkgb` with identical source spans.
+    write(
+        "node_modules/pkgb/node_modules/pkga/package.json",
+        r#"{"name":"pkga","version":"2.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write("node_modules/pkgb/node_modules/pkga/index.mjs", pkg_src_v2);
+
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert!(!whole.is_empty());
+    assert_answers_equal(&whole, &stitched);
+
+    let private_offset = pkg_src_v1.find("this.#p()").expect("private call offset");
+    let a_private = answer_in(&stitched, "node_modules/pkga:index.mjs", private_offset);
+    assert_eq!(
+        a_private.targets.len(),
+        1,
+        "pkga v1 private call: {a_private:?}"
+    );
+    assert!(
+        a_private
+            .targets
+            .iter()
+            .all(|t| t.starts_with("node_modules/pkga:index.mjs@")),
+        "pkga v1 private call must not leak v2: {a_private:?}"
+    );
+    assert!(
+        matches!(
+            a_private.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..)
+        ),
+        "pkga v1 private call should stay exact: {a_private:?}"
+    );
+
+    let b_private = answer_in(
+        &stitched,
+        "node_modules/pkgb/node_modules/pkga:index.mjs",
+        private_offset,
+    );
+    assert_eq!(
+        b_private.targets.len(),
+        1,
+        "pkga v2 private call: {b_private:?}"
+    );
+    assert!(
+        b_private
+            .targets
+            .iter()
+            .all(|t| t.starts_with("node_modules/pkgb/node_modules/pkga:index.mjs@")),
+        "pkga v2 private call must not leak v1: {b_private:?}"
+    );
+    assert!(
+        matches!(
+            b_private.claim,
+            EdgeClaim::Exact(_) | EdgeClaim::ExactOpen(..)
+        ),
+        "pkga v2 private call should stay exact: {b_private:?}"
+    );
+}
+
+#[test]
+fn exported_table_dynamic_reads_and_forwarded_arguments_compose() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app","type":"module"}"#);
+    let main_src = "import { handlers, forwardApply, forwardPositional } from \"tablelib\";\n\
+         function extra() { return 3; }\n\
+         export function run(k, i) {\n\
+           handlers[k]();\n\
+           const f = handlers[k];\n\
+           f();\n\
+           const [, entryFn] = Object.entries(handlers)[i];\n\
+           entryFn();\n\
+           forwardApply(extra);\n\
+           forwardPositional(\"tag\", extra);\n\
+         }\n";
+    write("main.mjs", main_src);
+    write(
+        "node_modules/tablelib/package.json",
+        r#"{"name":"tablelib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    let lib_src = "function alpha() { return 1; }\n\
+         function beta() { return 2; }\n\
+         function invoke(fn) { return fn(); }\n\
+         export const handlers = { alpha, beta };\n\
+         export function forwardApply() { return invoke.apply(null, arguments); }\n\
+         export function forwardPositional(tag) { return arguments[1](); }\n";
+    write("node_modules/tablelib/index.mjs", lib_src);
+
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert!(!whole.is_empty());
+    assert_answers_equal(&whole, &stitched);
+
+    for needle in ["handlers[k]()", "f()", "entryFn()"] {
+        let offset = main_src.find(needle).expect("callsite offset");
+        let answer = answer_in(&stitched, ".:main.mjs", offset);
+        assert!(
+            answer.targets.iter().any(|t| t.ends_with("#alpha"))
+                && answer.targets.iter().any(|t| t.ends_with("#beta")),
+            "{needle} must reach both alpha and beta: {answer:?}"
+        );
+        assert!(
+            matches!(answer.claim, EdgeClaim::Open(_)),
+            "{needle} dynamic read must stay open: {answer:?}"
+        );
+    }
+
+    let invoke_offset = lib_src.find("fn()").expect("invoke offset");
+    let invoke_answer = answer_in(&stitched, "node_modules/tablelib:index.mjs", invoke_offset);
+    assert!(
+        invoke_answer.targets.iter().any(|t| t.ends_with("#extra")),
+        "forwardApply must carry extra into invoke: {invoke_answer:?}"
+    );
+    let pos_offset = lib_src.find("arguments[1]()").expect("positional offset");
+    let pos_answer = answer_in(&stitched, "node_modules/tablelib:index.mjs", pos_offset);
+    assert!(
+        pos_answer.targets.iter().any(|t| t.ends_with("#extra")),
+        "forwardPositional must carry extra into arguments[1](): {pos_answer:?}"
+    );
+}
+
+#[test]
+fn exported_table_variants_descriptors_and_forwarded_calls_compose() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, text).expect("write file");
+    };
+    write("package.json", r#"{"name":"app","type":"module"}"#);
+    let main_src = "\
+import { handlers, fnTable, descTable, single, withProto, mapTable, secretBox, transitive } from \"tablelib\";
+function localOnly() { return 99; }
+export function run(k, i) {
+  fnTable[k]();
+  const ff = fnTable[k];
+  ff();
+  const [, fg] = Object.entries(fnTable)[i];
+  fg();
+  fnTable.alpha();
+
+  const forwarded = handlers[k];
+  forwarded.call(null);
+  forwarded.apply(null, []);
+
+  descTable[k]();
+  const df = descTable[k];
+  df();
+  const [, dg] = Object.entries(descTable)[i];
+  dg();
+
+  single[k]();
+  withProto[k]();
+  const [, ownEntry] = Object.entries(withProto)[i];
+  ownEntry();
+  mapTable[k]();
+  secretBox[k]();
+  transitive[k]();
+  handlers.alpha();
+  localOnly();
+}
+";
+    write("main.mjs", main_src);
+    write(
+        "node_modules/tablelib/package.json",
+        r#"{"name":"tablelib","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/tablelib/index.mjs",
+        "\
+import { gamma, delta } from \"leafpkg\";
+function alpha() { return 1; }
+function beta() { return 2; }
+export const handlers = { alpha, beta };
+export function fnTable() { return 0; }
+fnTable.alpha = alpha;
+fnTable.beta = beta;
+export const descTable = {};
+descTable.alpha = alpha;
+Object.defineProperties(descTable, { [globalThis.k]: { value: beta, enumerable: true } });
+export const single = { alpha };
+const proto = { inherited: beta };
+export const withProto = Object.create(proto);
+withProto.own = alpha;
+export const mapTable = new Map([[\"a\", alpha]]);
+class SecretBox {
+  #hidden = alpha;
+  pub = beta;
+}
+export const secretBox = new SecretBox();
+export const transitive = { gamma, delta };
+",
+    );
+    write(
+        "node_modules/leafpkg/package.json",
+        r#"{"name":"leafpkg","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+    );
+    write(
+        "node_modules/leafpkg/index.mjs",
+        "export function gamma() { return 3; }\nexport function delta() { return 4; }\n",
+    );
+
+    let whole = whole_program_answers(temp.path());
+    let stitched = stitched_answers(temp.path()).expect("stitch the package graphs");
+    assert!(!whole.is_empty());
+    assert_answers_equal(&whole, &stitched);
+
+    let targets_at = |needle: &str| {
+        let offset = main_src
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        answer_in(&stitched, ".:main.mjs", offset)
+    };
+
+    // Exported function-as-table across all three dynamic forms + fixed-key control.
+    for needle in ["fnTable[k]()", "ff()", "fg()"] {
+        let answer = targets_at(needle);
+        assert!(
+            answer.targets.iter().any(|t| t.ends_with("#alpha"))
+                && answer.targets.iter().any(|t| t.ends_with("#beta")),
+            "{needle} must reach alpha and beta: {answer:?}"
+        );
+        assert!(
+            matches!(answer.claim, EdgeClaim::Open(_)),
+            "{needle} must stay Open: {answer:?}"
+        );
+    }
+    let fn_fixed = targets_at("fnTable.alpha()");
+    assert!(
+        fn_fixed.targets.iter().any(|t| t.ends_with("#alpha"))
+            && !fn_fixed.targets.iter().any(|t| t.ends_with("#beta")),
+        "fnTable.alpha() must reach only alpha: {fn_fixed:?}"
+    );
+
+    // Computed Object.defineProperties descriptor across packages.
+    // The property installed under a computed key has no name to import.
+    for needle in ["descTable[k]()", "df()", "dg()"] {
+        let answer = targets_at(needle);
+        assert!(
+            answer.targets.iter().any(|t| t.ends_with("#alpha")),
+            "{needle} must reach alpha: {answer:?}"
+        );
+        assert!(
+            matches!(answer.claim, EdgeClaim::Open(_)),
+            "{needle} must stay Open: {answer:?}"
+        );
+    }
+
+    // Singleton table stays Open.
+    let single_ans = targets_at("single[k]()");
+    assert!(
+        single_ans.targets.iter().any(|t| t.ends_with("#alpha"))
+            && matches!(single_ans.claim, EdgeClaim::Open(_)),
+        "single[k]() must reach alpha and stay Open: {single_ans:?}"
+    );
+
+    // A table is an object's own properties, however it is read.
+    let proto_dyn = targets_at("withProto[k]()");
+    assert!(
+        proto_dyn.targets.iter().any(|t| t.ends_with("#alpha"))
+            && !proto_dyn.targets.iter().any(|t| t.ends_with("#beta")),
+        "withProto[k]() must reach own alpha, not inherited beta: {proto_dyn:?}"
+    );
+    let own_only = targets_at("ownEntry()");
+    assert!(
+        own_only.targets.iter().any(|t| t.ends_with("#alpha"))
+            && !own_only.targets.iter().any(|t| t.ends_with("#beta")),
+        "Object.entries(withProto) must reach own alpha and never prototype beta: {own_only:?}"
+    );
+
+    // No Map entry leakage or private field exposure.
+    let map_ans = targets_at("mapTable[k]()");
+    assert!(
+        !map_ans.targets.iter().any(|t| t.ends_with("#alpha")),
+        "mapTable[k]() must not leak Map entries: {map_ans:?}"
+    );
+    let secret_ans = targets_at("secretBox[k]()");
+    assert!(
+        secret_ans.targets.is_empty(),
+        "an instance of another package's class is no table: {secret_ans:?}"
+    );
+
+    // Transitive 3-package table (leafpkg -> tablelib -> app).
+    let trans_ans = targets_at("transitive[k]()");
+    assert!(
+        trans_ans.targets.iter().any(|t| t.ends_with("#gamma"))
+            && trans_ans.targets.iter().any(|t| t.ends_with("#delta"))
+            && matches!(trans_ans.claim, EdgeClaim::Open(_)),
+        "transitive[k]() must reach gamma and delta Open: {trans_ans:?}"
+    );
+
+    // Fixed-key and unrelated local exact controls.
+    let fixed_ans = targets_at("handlers.alpha()");
+    assert!(
+        fixed_ans.targets.iter().any(|t| t.ends_with("#alpha"))
+            && !fixed_ans.targets.iter().any(|t| t.ends_with("#beta")),
+        "handlers.alpha() must reach only alpha: {fixed_ans:?}"
+    );
+    let local_ans = targets_at("localOnly();");
+    assert_eq!(local_ans.targets.len(), 1);
+    assert!(
+        matches!(local_ans.claim, EdgeClaim::Exact(_)),
+        "unrelated local call must stay Exact: {local_ans:?}"
+    );
+
+    // Only the graph solve knows the functions of another package's table, so
+    // a forwarded call of one stays open and names none.
+    for needle in ["forwarded.call(null)", "forwarded.apply(null, [])"] {
+        let answer = targets_at(needle);
+        assert!(
+            answer.targets.is_empty() && !matches!(answer.claim, EdgeClaim::Exact(_)),
+            "{needle} must stay open: {answer:?}"
+        );
+    }
 }

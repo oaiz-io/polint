@@ -1,0 +1,4611 @@
+{
+  "schema": "polint-js-bench-observed-calls-2",
+  "node": "v24.22.3",
+  "instrumented_files": [
+    "build/modern/environmentManager.js",
+    "build/modern/focusManager.js",
+    "build/modern/hydration.js",
+    "build/modern/index.js",
+    "build/modern/infiniteQueryBehavior.js",
+    "build/modern/infiniteQueryObserver.js",
+    "build/modern/mutation.js",
+    "build/modern/mutationCache.js",
+    "build/modern/mutationObserver.js",
+    "build/modern/notifyManager.js",
+    "build/modern/onlineManager.js",
+    "build/modern/queriesObserver.js",
+    "build/modern/query.js",
+    "build/modern/queryCache.js",
+    "build/modern/queryClient.js",
+    "build/modern/queryObserver.js",
+    "build/modern/removable.js",
+    "build/modern/retryer.js",
+    "build/modern/streamedQuery.js",
+    "build/modern/subscribable.js",
+    "build/modern/timeoutManager.js",
+    "build/modern/types.js",
+    "build/modern/utils.js"
+  ],
+  "instrumented_functions": 438,
+  "transformed_not_instrumented": [],
+  "failures": [],
+  "entered_functions": [
+    {
+      "function": "build/modern/environmentManager.js@279..297",
+      "name": "isServer"
+    },
+    {
+      "function": "build/modern/environmentManager.js@99..115",
+      "name": "isServerFn"
+    },
+    {
+      "function": "build/modern/focusManager.js@1882..2086",
+      "name": "setEventListener"
+    },
+    {
+      "function": "build/modern/focusManager.js@1976..2081",
+      "name": ""
+    },
+    {
+      "function": "build/modern/focusManager.js@2579..2689",
+      "name": "setFocused"
+    },
+    {
+      "function": "build/modern/focusManager.js@2777..2900",
+      "name": "onFocus"
+    },
+    {
+      "function": "build/modern/focusManager.js@2852..2895",
+      "name": ""
+    },
+    {
+      "function": "build/modern/focusManager.js@3067..3207",
+      "name": "isFocused"
+    },
+    {
+      "function": "build/modern/focusManager.js@324..654",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/focusManager.js@367..650",
+      "name": "setup"
+    },
+    {
+      "function": "build/modern/focusManager.js@656..732",
+      "name": "onSubscribe"
+    },
+    {
+      "function": "build/modern/focusManager.js@734..837",
+      "name": "onUnsubscribe"
+    },
+    {
+      "function": "build/modern/hydration.js@2854..3382",
+      "name": "dehydrateQuery"
+    },
+    {
+      "function": "build/modern/hydration.js@3649..3735",
+      "name": "defaultShouldDehydrateMutation"
+    },
+    {
+      "function": "build/modern/hydration.js@5056..5932",
+      "name": "dehydrate"
+    },
+    {
+      "function": "build/modern/hydration.js@5317..5392",
+      "name": ""
+    },
+    {
+      "function": "build/modern/hydration.js@5830..5925",
+      "name": ""
+    },
+    {
+      "function": "build/modern/hydration.js@7208..9400",
+      "name": "hydrate"
+    },
+    {
+      "function": "build/modern/hydration.js@7751..9396",
+      "name": ""
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@1073..1200",
+      "name": "addSignalProperty"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@1296..2096",
+      "name": "fetchPage"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@1503..1795",
+      "name": "createQueryFnContext"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@3395..3615",
+      "name": "getNextPageParam"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@3939..4116",
+      "name": "getPreviousPageParam"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@4370..4484",
+      "name": "hasNextPage"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@4763..4918",
+      "name": "hasPreviousPage"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@575..3121",
+      "name": "infiniteQueryBehavior"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@634..3116",
+      "name": "onFetch"
+    },
+    {
+      "function": "build/modern/infiniteQueryBehavior.js@970..2832",
+      "name": "fetchFn"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@1398..1481",
+      "name": "setOptions"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@2912..3031",
+      "name": "fetchNextPage"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@3932..4056",
+      "name": "fetchPreviousPage"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@4058..5120",
+      "name": "createResult"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@903..962",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/infiniteQueryObserver.js@964..1121",
+      "name": "bindMethods"
+    },
+    {
+      "function": "build/modern/mutation.js@1313..1405",
+      "name": "setOptions"
+    },
+    {
+      "function": "build/modern/mutation.js@1794..2029",
+      "name": "addObserver"
+    },
+    {
+      "function": "build/modern/mutation.js@2216..2464",
+      "name": "removeObserver"
+    },
+    {
+      "function": "build/modern/mutation.js@2286..2307",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutation.js@5446..8323",
+      "name": "execute"
+    },
+    {
+      "function": "build/modern/mutation.js@5734..5919",
+      "name": "fn"
+    },
+    {
+      "function": "build/modern/mutation.js@6253..6291",
+      "name": "canRun"
+    },
+    {
+      "function": "build/modern/mutation.js@8325..9616",
+      "name": "dispatch"
+    },
+    {
+      "function": "build/modern/mutation.js@8363..9360",
+      "name": "reducer"
+    },
+    {
+      "function": "build/modern/mutation.js@898..1180",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/mutation.js@9420..9611",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutation.js@9455..9514",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutation.js@9754..9965",
+      "name": "getDefaultState"
+    },
+    {
+      "function": "build/modern/mutationCache.js@1365..1611",
+      "name": "build"
+    },
+    {
+      "function": "build/modern/mutationCache.js@1759..2090",
+      "name": "add"
+    },
+    {
+      "function": "build/modern/mutationCache.js@2982..3040",
+      "name": "has"
+    },
+    {
+      "function": "build/modern/mutationCache.js@3304..3588",
+      "name": "canRun"
+    },
+    {
+      "function": "build/modern/mutationCache.js@3881..4121",
+      "name": "runNext"
+    },
+    {
+      "function": "build/modern/mutationCache.js@4372..4671",
+      "name": "clear"
+    },
+    {
+      "function": "build/modern/mutationCache.js@4404..4666",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@4522..4554",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@4578..4660",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@5046..5097",
+      "name": "getAll"
+    },
+    {
+      "function": "build/modern/mutationCache.js@6571..6676",
+      "name": "findAll"
+    },
+    {
+      "function": "build/modern/mutationCache.js@6625..6671",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@6814..6938",
+      "name": "notify"
+    },
+    {
+      "function": "build/modern/mutationCache.js@6852..6933",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@7125..7343",
+      "name": "resumePausedMutations"
+    },
+    {
+      "function": "build/modern/mutationCache.js@7198..7221",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@7253..7338",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationCache.js@7581..7648",
+      "name": "scopeFor"
+    },
+    {
+      "function": "build/modern/mutationCache.js@763..942",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@1263..1359",
+      "name": "bindMethods"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@2002..2589",
+      "name": "setOptions"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@2591..2742",
+      "name": "onSubscribe"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@2744..2837",
+      "name": "onUnsubscribe"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@3066..3143",
+      "name": "onMutationUpdate"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@3962..4097",
+      "name": "reset"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@4893..5191",
+      "name": "mutate"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@5193..5527",
+      "name": "updateResult"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@5529..6682",
+      "name": "notify"
+    },
+    {
+      "function": "build/modern/mutationObserver.js@5569..6677",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationObserver.js@6616..6671",
+      "name": ""
+    },
+    {
+      "function": "build/modern/mutationObserver.js@983..1126",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/notifyManager.js@1458..1635",
+      "name": "batch"
+    },
+    {
+      "function": "build/modern/notifyManager.js@1847..1950",
+      "name": "batchCalls"
+    },
+    {
+      "function": "build/modern/notifyManager.js@1873..1945",
+      "name": ""
+    },
+    {
+      "function": "build/modern/notifyManager.js@1901..1938",
+      "name": ""
+    },
+    {
+      "function": "build/modern/notifyManager.js@2378..2409",
+      "name": "setNotifyFunction"
+    },
+    {
+      "function": "build/modern/notifyManager.js@2977..3013",
+      "name": "setBatchNotifyFunction"
+    },
+    {
+      "function": "build/modern/notifyManager.js@465..3702",
+      "name": "createNotifyManager"
+    },
+    {
+      "function": "build/modern/notifyManager.js@697..812",
+      "name": "schedule"
+    },
+    {
+      "function": "build/modern/notifyManager.js@773..807",
+      "name": ""
+    },
+    {
+      "function": "build/modern/notifyManager.js@829..1044",
+      "name": "flush"
+    },
+    {
+      "function": "build/modern/notifyManager.js@921..1039",
+      "name": ""
+    },
+    {
+      "function": "build/modern/notifyManager.js@946..1033",
+      "name": ""
+    },
+    {
+      "function": "build/modern/notifyManager.js@980..1026",
+      "name": ""
+    },
+    {
+      "function": "build/modern/onlineManager.js@1016..1092",
+      "name": "onSubscribe"
+    },
+    {
+      "function": "build/modern/onlineManager.js@1094..1197",
+      "name": "onUnsubscribe"
+    },
+    {
+      "function": "build/modern/onlineManager.js@1950..2074",
+      "name": "setEventListener"
+    },
+    {
+      "function": "build/modern/onlineManager.js@2381..2537",
+      "name": "setOnline"
+    },
+    {
+      "function": "build/modern/onlineManager.js@2486..2528",
+      "name": ""
+    },
+    {
+      "function": "build/modern/onlineManager.js@2637..2675",
+      "name": "isOnline"
+    },
+    {
+      "function": "build/modern/onlineManager.js@504..1014",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/onlineManager.js@547..1010",
+      "name": "setup"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@10106..10198",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@10141..10191",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@1444..1644",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@1646..1765",
+      "name": "onSubscribe"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@1719..1760",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@1767..1831",
+      "name": "onUnsubscribe"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@1967..2098",
+      "name": "destroy"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@2051..2093",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@2698..4427",
+      "name": "setQueries"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@2865..2925",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@3114..4422",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@3268..3333",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@3383..3408",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@3449..3490",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@3610..3664",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@4250..4296",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@4776..4822",
+      "name": "getCurrentResult"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@486..612",
+      "name": "difference"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@583..608",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@8245..8597",
+      "name": "shouldSkipCombine"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@8599..9335",
+      "name": "findMatchingObservers"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@8713..8959",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@9004..9310",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@9337..9442",
+      "name": "subscribeTo"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@9383..9437",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queriesObserver.js@9444..9645",
+      "name": "onUpdate"
+    },
+    {
+      "function": "build/modern/queriesObserver.js@9647..10207",
+      "name": "notify"
+    },
+    {
+      "function": "build/modern/query.js@10742..10798",
+      "name": "getObserversCount"
+    },
+    {
+      "function": "build/modern/query.js@11035..11125",
+      "name": "invalidate"
+    },
+    {
+      "function": "build/modern/query.js@1203..1657",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/query.js@12147..16506",
+      "name": "fetch"
+    },
+    {
+      "function": "build/modern/query.js@13011..13303",
+      "name": "addSignalProperty"
+    },
+    {
+      "function": "build/modern/query.js@13323..13838",
+      "name": "fetchFn"
+    },
+    {
+      "function": "build/modern/query.js@13425..13617",
+      "name": "createQueryFnContext"
+    },
+    {
+      "function": "build/modern/query.js@13869..14092",
+      "name": "createFetchContext"
+    },
+    {
+      "function": "build/modern/query.js@15178..15188",
+      "name": "canRun"
+    },
+    {
+      "function": "build/modern/query.js@15219..16420",
+      "name": ""
+    },
+    {
+      "function": "build/modern/query.js@16508..16601",
+      "name": "scheduleGcIfCached"
+    },
+    {
+      "function": "build/modern/query.js@16603..18255",
+      "name": "dispatch"
+    },
+    {
+      "function": "build/modern/query.js@16641..18012",
+      "name": "reducer"
+    },
+    {
+      "function": "build/modern/query.js@1792..1835",
+      "name": "meta"
+    },
+    {
+      "function": "build/modern/query.js@18072..18250",
+      "name": ""
+    },
+    {
+      "function": "build/modern/query.js@18114..18164",
+      "name": ""
+    },
+    {
+      "function": "build/modern/query.js@18626..18867",
+      "name": "fetchState"
+    },
+    {
+      "function": "build/modern/query.js@19125..19298",
+      "name": "successState"
+    },
+    {
+      "function": "build/modern/query.js@19545..20209",
+      "name": "getDefaultState"
+    },
+    {
+      "function": "build/modern/query.js@2005..2051",
+      "name": "queryType"
+    },
+    {
+      "function": "build/modern/query.js@2562..3021",
+      "name": "setOptions"
+    },
+    {
+      "function": "build/modern/query.js@3509..3741",
+      "name": "setData"
+    },
+    {
+      "function": "build/modern/query.js@4081..4156",
+      "name": "setState"
+    },
+    {
+      "function": "build/modern/query.js@4656..4823",
+      "name": "cancel"
+    },
+    {
+      "function": "build/modern/query.js@5027..5093",
+      "name": "destroy"
+    },
+    {
+      "function": "build/modern/query.js@5250..5300",
+      "name": "resetState"
+    },
+    {
+      "function": "build/modern/query.js@5484..5548",
+      "name": "reset"
+    },
+    {
+      "function": "build/modern/query.js@5725..5845",
+      "name": "isActive"
+    },
+    {
+      "function": "build/modern/query.js@6209..6353",
+      "name": "isDisabled"
+    },
+    {
+      "function": "build/modern/query.js@6531..6618",
+      "name": "isFetched"
+    },
+    {
+      "function": "build/modern/query.js@6818..7041",
+      "name": "isStatic"
+    },
+    {
+      "function": "build/modern/query.js@7585..7779",
+      "name": "isStale"
+    },
+    {
+      "function": "build/modern/query.js@8438..8670",
+      "name": "isStaleByTime"
+    },
+    {
+      "function": "build/modern/query.js@8808..8946",
+      "name": "onFocus"
+    },
+    {
+      "function": "build/modern/query.js@9078..9215",
+      "name": "onOnline"
+    },
+    {
+      "function": "build/modern/query.js@9417..9639",
+      "name": "addObserver"
+    },
+    {
+      "function": "build/modern/query.js@9973..10494",
+      "name": "removeObserver"
+    },
+    {
+      "function": "build/modern/queryCache.js@2031..2462",
+      "name": "build"
+    },
+    {
+      "function": "build/modern/queryCache.js@2621..2784",
+      "name": "add"
+    },
+    {
+      "function": "build/modern/queryCache.js@3344..3537",
+      "name": "remove"
+    },
+    {
+      "function": "build/modern/queryCache.js@3690..3807",
+      "name": "clear"
+    },
+    {
+      "function": "build/modern/queryCache.js@3722..3802",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@3755..3796",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@4402..4460",
+      "name": "get"
+    },
+    {
+      "function": "build/modern/queryCache.js@4670..4721",
+      "name": "getAll"
+    },
+    {
+      "function": "build/modern/queryCache.js@5630..5789",
+      "name": "find"
+    },
+    {
+      "function": "build/modern/queryCache.js@5738..5784",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@6422..6589",
+      "name": "findAll"
+    },
+    {
+      "function": "build/modern/queryCache.js@6537..6574",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@6727..6851",
+      "name": "notify"
+    },
+    {
+      "function": "build/modern/queryCache.js@6765..6846",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@6943..7059",
+      "name": "onFocus"
+    },
+    {
+      "function": "build/modern/queryCache.js@6977..7054",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@7010..7048",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@7152..7270",
+      "name": "onOnline"
+    },
+    {
+      "function": "build/modern/queryCache.js@7187..7265",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@7220..7259",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryCache.js@984..1093",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/queryClient.js@10477..10668",
+      "name": "removeQueries"
+    },
+    {
+      "function": "build/modern/queryClient.js@10563..10663",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@10610..10657",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@1071..1412",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/queryClient.js@11370..11761",
+      "name": "resetQueries"
+    },
+    {
+      "function": "build/modern/queryClient.js@11471..11756",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@11592..11628",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@12585..12898",
+      "name": "cancelQueries"
+    },
+    {
+      "function": "build/modern/queryClient.js@12746..12838",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@12790..12837",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@13790..14157",
+      "name": "invalidateQueries"
+    },
+    {
+      "function": "build/modern/queryClient.js@13862..14152",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@13915..13956",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@15378..15957",
+      "name": "refetchQueries"
+    },
+    {
+      "function": "build/modern/queryClient.js@15550..15909",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@15597..15648",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@15654..15908",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@1758..2175",
+      "name": "mount"
+    },
+    {
+      "function": "build/modern/queryClient.js@18585..18960",
+      "name": "fetchQuery"
+    },
+    {
+      "function": "build/modern/queryClient.js@1878..1997",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@2052..2170",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@21129..21226",
+      "name": "fetchInfiniteQuery"
+    },
+    {
+      "function": "build/modern/queryClient.js@22353..22460",
+      "name": "ensureInfiniteQueryData"
+    },
+    {
+      "function": "build/modern/queryClient.js@22874..23014",
+      "name": "resumePausedMutations"
+    },
+    {
+      "function": "build/modern/queryClient.js@23365..23412",
+      "name": "getQueryCache"
+    },
+    {
+      "function": "build/modern/queryClient.js@23778..23831",
+      "name": "getMutationCache"
+    },
+    {
+      "function": "build/modern/queryClient.js@2403..2609",
+      "name": "unmount"
+    },
+    {
+      "function": "build/modern/queryClient.js@24196..24251",
+      "name": "getDefaultOptions"
+    },
+    {
+      "function": "build/modern/queryClient.js@24710..24775",
+      "name": "setDefaultOptions"
+    },
+    {
+      "function": "build/modern/queryClient.js@25514..25647",
+      "name": "setQueryDefaults"
+    },
+    {
+      "function": "build/modern/queryClient.js@26180..26457",
+      "name": "getQueryDefaults"
+    },
+    {
+      "function": "build/modern/queryClient.js@26303..26435",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@27027..27175",
+      "name": "setMutationDefaults"
+    },
+    {
+      "function": "build/modern/queryClient.js@27730..28022",
+      "name": "getMutationDefaults"
+    },
+    {
+      "function": "build/modern/queryClient.js@27862..28000",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@28568..29392",
+      "name": "defaultQueryOptions"
+    },
+    {
+      "function": "build/modern/queryClient.js@29858..30103",
+      "name": "defaultMutationOptions"
+    },
+    {
+      "function": "build/modern/queryClient.js@30472..30543",
+      "name": "clear"
+    },
+    {
+      "function": "build/modern/queryClient.js@3156..3271",
+      "name": "isFetching"
+    },
+    {
+      "function": "build/modern/queryClient.js@3722..3834",
+      "name": "isMutating"
+    },
+    {
+      "function": "build/modern/queryClient.js@4405..4552",
+      "name": "getQueryData"
+    },
+    {
+      "function": "build/modern/queryClient.js@5078..5520",
+      "name": "ensureQueryData"
+    },
+    {
+      "function": "build/modern/queryClient.js@6428..6570",
+      "name": "getQueriesData"
+    },
+    {
+      "function": "build/modern/queryClient.js@6501..6565",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@7848..8233",
+      "name": "setQueryData"
+    },
+    {
+      "function": "build/modern/queryClient.js@9237..9435",
+      "name": "setQueriesData"
+    },
+    {
+      "function": "build/modern/queryClient.js@9310..9430",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@9354..9429",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryClient.js@9831..9974",
+      "name": "getQueryState"
+    },
+    {
+      "function": "build/modern/queryObserver.js@10660..10866",
+      "name": "fetch"
+    },
+    {
+      "function": "build/modern/queryObserver.js@10795..10861",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryObserver.js@10868..11077",
+      "name": "executeFetch"
+    },
+    {
+      "function": "build/modern/queryObserver.js@11079..11235",
+      "name": "shouldScheduleTimer"
+    },
+    {
+      "function": "build/modern/queryObserver.js@11237..11675",
+      "name": "updateStaleTimeout"
+    },
+    {
+      "function": "build/modern/queryObserver.js@11677..11794",
+      "name": "computeRefetchInterval"
+    },
+    {
+      "function": "build/modern/queryObserver.js@11796..12224",
+      "name": "updateRefetchInterval"
+    },
+    {
+      "function": "build/modern/queryObserver.js@12226..12339",
+      "name": "updateTimers"
+    },
+    {
+      "function": "build/modern/queryObserver.js@12341..12499",
+      "name": "clearStaleTimeout"
+    },
+    {
+      "function": "build/modern/queryObserver.js@12501..12672",
+      "name": "clearRefetchInterval"
+    },
+    {
+      "function": "build/modern/queryObserver.js@13023..16690",
+      "name": "createResult"
+    },
+    {
+      "function": "build/modern/queryObserver.js@1459..1632",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/queryObserver.js@16975..18268",
+      "name": "updateResult"
+    },
+    {
+      "function": "build/modern/queryObserver.js@17381..17958",
+      "name": "shouldNotifyListeners"
+    },
+    {
+      "function": "build/modern/queryObserver.js@18033..18263",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryObserver.js@18088..18143",
+      "name": ""
+    },
+    {
+      "function": "build/modern/queryObserver.js@1823..1883",
+      "name": "bindMethods"
+    },
+    {
+      "function": "build/modern/queryObserver.js@18270..18628",
+      "name": "updateQuery"
+    },
+    {
+      "function": "build/modern/queryObserver.js@18769..18861",
+      "name": "onQueryUpdate"
+    },
+    {
+      "function": "build/modern/queryObserver.js@1885..2120",
+      "name": "onSubscribe"
+    },
+    {
+      "function": "build/modern/queryObserver.js@19161..19396",
+      "name": "shouldLoadOnMount"
+    },
+    {
+      "function": "build/modern/queryObserver.js@19694..19872",
+      "name": "shouldFetchOnMount"
+    },
+    {
+      "function": "build/modern/queryObserver.js@21003..21251",
+      "name": "shouldFetchOptionally"
+    },
+    {
+      "function": "build/modern/queryObserver.js@2122..2186",
+      "name": "onUnsubscribe"
+    },
+    {
+      "function": "build/modern/queryObserver.js@21526..21691",
+      "name": "isStale"
+    },
+    {
+      "function": "build/modern/queryObserver.js@3102..3266",
+      "name": "destroy"
+    },
+    {
+      "function": "build/modern/queryObserver.js@4065..5673",
+      "name": "setOptions"
+    },
+    {
+      "function": "build/modern/queryObserver.js@6185..6503",
+      "name": "getOptimisticResult"
+    },
+    {
+      "function": "build/modern/queryObserver.js@6908..6961",
+      "name": "getCurrentResult"
+    },
+    {
+      "function": "build/modern/queryObserver.js@8803..8873",
+      "name": "refetch"
+    },
+    {
+      "function": "build/modern/removable.js@1239..1355",
+      "name": "updateGcTime"
+    },
+    {
+      "function": "build/modern/removable.js@1417..1556",
+      "name": "clearGcTimeout"
+    },
+    {
+      "function": "build/modern/removable.js@630..669",
+      "name": "destroy"
+    },
+    {
+      "function": "build/modern/removable.js@839..1013",
+      "name": "scheduleGc"
+    },
+    {
+      "function": "build/modern/retryer.js@1555..1673",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/retryer.js@1876..1953",
+      "name": "isCancelledError"
+    },
+    {
+      "function": "build/modern/retryer.js@2476..5217",
+      "name": "createRetryer"
+    },
+    {
+      "function": "build/modern/retryer.js@2675..2754",
+      "name": ""
+    },
+    {
+      "function": "build/modern/retryer.js@2799..2825",
+      "name": "isResolved"
+    },
+    {
+      "function": "build/modern/retryer.js@3077..3115",
+      "name": "continueRetry"
+    },
+    {
+      "function": "build/modern/retryer.js@3272..3325",
+      "name": "canStart"
+    },
+    {
+      "function": "build/modern/retryer.js@3344..3455",
+      "name": "resolve"
+    },
+    {
+      "function": "build/modern/retryer.js@3473..3583",
+      "name": "reject"
+    },
+    {
+      "function": "build/modern/retryer.js@3890..4947",
+      "name": "run"
+    },
+    {
+      "function": "build/modern/retryer.js@4206..4942",
+      "name": ""
+    },
+    {
+      "function": "build/modern/retryer.js@433..525",
+      "name": "defaultRetryDelay"
+    },
+    {
+      "function": "build/modern/retryer.js@4980..4992",
+      "name": "status"
+    },
+    {
+      "function": "build/modern/retryer.js@5016..5065",
+      "name": "continue"
+    },
+    {
+      "function": "build/modern/retryer.js@5120..5211",
+      "name": "start"
+    },
+    {
+      "function": "build/modern/retryer.js@762..878",
+      "name": "canFetch"
+    },
+    {
+      "function": "build/modern/streamedQuery.js@1061..1096",
+      "name": ""
+    },
+    {
+      "function": "build/modern/streamedQuery.js@1129..2474",
+      "name": ""
+    },
+    {
+      "function": "build/modern/streamedQuery.js@1844..1887",
+      "name": "isStreamInactive"
+    },
+    {
+      "function": "build/modern/streamedQuery.js@2190..2253",
+      "name": ""
+    },
+    {
+      "function": "build/modern/streamedQuery.js@993..2477",
+      "name": "streamedQuery"
+    },
+    {
+      "function": "build/modern/subscribable.js@1010..1171",
+      "name": "subscribe"
+    },
+    {
+      "function": "build/modern/subscribable.js@1095..1167",
+      "name": ""
+    },
+    {
+      "function": "build/modern/subscribable.js@1343..1396",
+      "name": "hasListeners"
+    },
+    {
+      "function": "build/modern/subscribable.js@327..437",
+      "name": "constructor"
+    },
+    {
+      "function": "build/modern/timeoutManager.js@5751..5820",
+      "name": "systemSetTimeoutZero"
+    },
+    {
+      "function": "build/modern/utils.js@11107..11339",
+      "name": "addToArray"
+    },
+    {
+      "function": "build/modern/utils.js@12343..12897",
+      "name": "ensureQueryFn"
+    },
+    {
+      "function": "build/modern/utils.js@1314..1427",
+      "name": "timeUntilStale"
+    },
+    {
+      "function": "build/modern/utils.js@13754..13902",
+      "name": "shouldThrowError"
+    },
+    {
+      "function": "build/modern/utils.js@14607..15095",
+      "name": "addConsumeAwareSignal"
+    },
+    {
+      "function": "build/modern/utils.js@1779..1883",
+      "name": "resolveQueryValue"
+    },
+    {
+      "function": "build/modern/utils.js@208..226",
+      "name": "noop"
+    },
+    {
+      "function": "build/modern/utils.js@2401..3102",
+      "name": "matchQuery"
+    },
+    {
+      "function": "build/modern/utils.js@3772..4270",
+      "name": "matchMutation"
+    },
+    {
+      "function": "build/modern/utils.js@4574..4683",
+      "name": "hashQueryKeyByOptions"
+    },
+    {
+      "function": "build/modern/utils.js@5077..5282",
+      "name": "hashKey"
+    },
+    {
+      "function": "build/modern/utils.js@5139..5278",
+      "name": ""
+    },
+    {
+      "function": "build/modern/utils.js@5203..5267",
+      "name": ""
+    },
+    {
+      "function": "build/modern/utils.js@5283..5848",
+      "name": "partialMatchKey"
+    },
+    {
+      "function": "build/modern/utils.js@538..649",
+      "name": "functionalUpdate"
+    },
+    {
+      "function": "build/modern/utils.js@5897..6857",
+      "name": "replaceEqualDeep"
+    },
+    {
+      "function": "build/modern/utils.js@7066..7288",
+      "name": "shallowEqualObjects"
+    },
+    {
+      "function": "build/modern/utils.js@7496..7604",
+      "name": "isPlainArray"
+    },
+    {
+      "function": "build/modern/utils.js@7797..8251",
+      "name": "isPlainObject"
+    },
+    {
+      "function": "build/modern/utils.js@8424..8523",
+      "name": "hasObjectPrototype"
+    },
+    {
+      "function": "build/modern/utils.js@852..957",
+      "name": "isValidTimeout"
+    },
+    {
+      "function": "build/modern/utils.js@9448..10049",
+      "name": "replaceData"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "call",
+      "site": "build/modern/environmentManager.js@285..297",
+      "syntax": "identifier",
+      "callee": "build/modern/environmentManager.js@99..115",
+      "callee_name": "isServerFn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@1970..2082",
+      "syntax": "identifier",
+      "callee": "build/modern/focusManager.js@367..650",
+      "callee_name": "setup"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@2028..2052",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@2579..2689",
+      "callee_name": "setFocused"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@2667..2681",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@2777..2900",
+      "callee_name": "onFocus"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@2809..2825",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@3067..3207",
+      "callee_name": "isFocused"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@2871..2890",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@1878..1997",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@3351..3369",
+      "syntax": "new",
+      "callee": "build/modern/focusManager.js@324..654",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@342..349",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@694..728",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@1882..2086",
+      "callee_name": "setEventListener"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/focusManager.js@759..778",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5158..5184",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@24196..24251",
+      "callee_name": "getDefaultOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5274..5299",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23778..23831",
+      "callee_name": "getMutationCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5274..5308",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@5046..5097",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5331..5355",
+      "syntax": "identifier",
+      "callee": "build/modern/hydration.js@3649..3735",
+      "callee_name": "defaultShouldDehydrateMutation"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5597..5623",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@24196..24251",
+      "callee_name": "getDefaultOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5703..5729",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@24196..24251",
+      "callee_name": "getDefaultOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5790..5812",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5790..5821",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@5863..5919",
+      "syntax": "identifier",
+      "callee": "build/modern/hydration.js@2854..3382",
+      "callee_name": "dehydrateQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@7284..7309",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23778..23831",
+      "callee_name": "getMutationCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@7331..7353",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@7424..7450",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@24196..24251",
+      "callee_name": "getDefaultOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@8077..8102",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@8761..9164",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/hydration.js@8794..8820",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@24196..24251",
+      "callee_name": "getDefaultOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@1091..1194",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@14607..15095",
+      "callee_name": "addConsumeAwareSignal"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@1221..1273",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@12343..12897",
+      "callee_name": "ensureQueryFn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@1727..1760",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@1073..1200",
+      "callee_name": "addSignalProperty"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@1824..1846",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@1503..1795",
+      "callee_name": "createQueryFnContext"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@1963..2011",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@11107..11339",
+      "callee_name": "addToArray"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2030..2084",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@11107..11339",
+      "callee_name": "addToArray"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2361..2420",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@1296..2096",
+      "callee_name": "fetchPage"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2380..2409",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@3395..3615",
+      "callee_name": "getNextPageParam"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2380..2409",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@3939..4116",
+      "callee_name": "getPreviousPageParam"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2611..2644",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@3395..3615",
+      "callee_name": "getNextPageParam"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@2716..2740",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@1296..2096",
+      "callee_name": "fetchPage"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@4442..4473",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@3395..3615",
+      "callee_name": "getNextPageParam"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryBehavior.js@4872..4907",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@3939..4116",
+      "callee_name": "getPreviousPageParam"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@1452..1477",
+      "syntax": "super-member",
+      "callee": "build/modern/queryObserver.js@4065..5673",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@2946..3027",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@10660..10866",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@3970..4052",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@10660..10866",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@4139..4173",
+      "syntax": "super-member",
+      "callee": "build/modern/queryObserver.js@13023..16690",
+      "callee_name": "createResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@4748..4780",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@4370..4484",
+      "callee_name": "hasNextPage"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@4802..4838",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@4763..4918",
+      "callee_name": "hasPreviousPage"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@936..958",
+      "syntax": "super",
+      "callee": "build/modern/queryObserver.js@1459..1632",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/infiniteQueryObserver.js@982..1001",
+      "syntax": "super-member",
+      "callee": "build/modern/queryObserver.js@1823..1883",
+      "callee_name": "bindMethods"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1103..1120",
+      "syntax": "identifier",
+      "callee": "build/modern/mutation.js@9754..9965",
+      "callee_name": "getDefaultState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1124..1155",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@1313..1405",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1159..1176",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@839..1013",
+      "callee_name": "scheduleGc"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1363..1401",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1239..1355",
+      "callee_name": "updateGcTime"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1901..1922",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1417..1556",
+      "callee_name": "clearGcTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@1927..2021",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6814..6938",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@2316..2345",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@2982..3040",
+      "callee_name": "has"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@2347..2364",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@839..1013",
+      "callee_name": "scheduleGc"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@2368..2460",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6814..6938",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@5711..6296",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2476..5217",
+      "callee_name": "createRetryer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@6259..6291",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@3304..3588",
+      "callee_name": "canRun"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@6370..6388",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@3272..3325",
+      "callee_name": "canStart"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@6443..6518",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@8325..9616",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@6947..6962",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@5120..5211",
+      "callee_name": "start"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@7394..7446",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@8325..9616",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@8138..8189",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@8325..9616",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@8282..8315",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@3881..4121",
+      "callee_name": "runNext"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@9377..9396",
+      "syntax": "identifier",
+      "callee": "build/modern/mutation.js@8363..9360",
+      "callee_name": "reducer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@9400..9612",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@9475..9508",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@3066..3143",
+      "callee_name": "onMutationUpdate"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutation.js@9520..9606",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6814..6938",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@1416..1566",
+      "syntax": "new",
+      "callee": "build/modern/mutation.js@898..1180",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@1513..1551",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@29858..30103",
+      "callee_name": "defaultMutationOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@1570..1588",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@1759..2090",
+      "callee_name": "add"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@1824..1842",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@7581..7648",
+      "callee_name": "scopeFor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@2038..2086",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6814..6938",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@3339..3357",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@7581..7648",
+      "callee_name": "scopeFor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@3917..3935",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@7581..7648",
+      "callee_name": "scopeFor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@4384..4667",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@4433..4446",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@5046..5097",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@4536..4554",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@630..669",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@4598..4654",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6814..6938",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@6604..6617",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@5046..5097",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@6639..6671",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@3772..4270",
+      "callee_name": "matchMutation"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@6832..6934",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@7177..7190",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@5046..5097",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@7233..7339",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationCache.js@792..799",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@1016..1023",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@1052..1076",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@2002..2589",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@1080..1098",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@1263..1359",
+      "callee_name": "bindMethods"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@1102..1122",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@5193..5527",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@2077..2121",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@29858..30103",
+      "callee_name": "defaultMutationOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@2769..2788",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@3095..3115",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@5193..5527",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@3119..3139",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@5529..6682",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@3974..4017",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@2216..2464",
+      "callee_name": "removeObserver"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@4055..4075",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@5193..5527",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@4079..4093",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@5529..6682",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5028..5059",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23778..23831",
+      "callee_name": "getMutationCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5028..5093",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@1365..1611",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5097..5136",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@1794..2029",
+      "callee_name": "addObserver"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5147..5187",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@5446..8323",
+      "callee_name": "execute"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5259..5276",
+      "syntax": "identifier",
+      "callee": "build/modern/mutation.js@9754..9965",
+      "callee_name": "getDefaultState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/mutationObserver.js@5549..6678",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/mutation.js@9420..9611",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@4404..4666",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@6852..6933",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationCache.js@7253..7338",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/mutationObserver.js@5569..6677",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queriesObserver.js@10106..10198",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queriesObserver.js@3114..4422",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@18072..18250",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryCache.js@3722..3802",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryCache.js@6765..6846",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryCache.js@6977..7054",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryCache.js@7187..7265",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@10563..10663",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@11471..11756",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@12746..12838",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@13862..14152",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@15550..15909",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@9310..9430",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1530..1540",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@18033..18263",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1600..1607",
+      "syntax": "identifier",
+      "callee": "build/modern/notifyManager.js@829..1044",
+      "callee_name": "flush"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@1892..1939",
+      "syntax": "identifier",
+      "callee": "build/modern/notifyManager.js@697..812",
+      "callee_name": "schedule"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@3795..3816",
+      "syntax": "identifier",
+      "callee": "build/modern/notifyManager.js@465..3702",
+      "callee_name": "createNotifyManager"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@762..808",
+      "syntax": "identifier",
+      "callee": "build/modern/timeoutManager.js@5751..5820",
+      "callee_name": "systemSetTimeoutZero"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/notifyManager.js@910..1040",
+      "syntax": "identifier",
+      "callee": "build/modern/timeoutManager.js@5751..5820",
+      "callee_name": "systemSetTimeoutZero"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@1054..1088",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@1950..2074",
+      "callee_name": "setEventListener"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@1119..1138",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@2038..2070",
+      "syntax": "identifier",
+      "callee": "build/modern/onlineManager.js@547..1010",
+      "callee_name": "setup"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@2506..2522",
+      "syntax": "identifier",
+      "callee": "build/modern/queryClient.js@2052..2170",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@2822..2841",
+      "syntax": "new",
+      "callee": "build/modern/onlineManager.js@504..1014",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/onlineManager.js@522..529",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@10086..10199",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@1486..1493",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@1616..1640",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@2698..4427",
+      "callee_name": "setQueries"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@1733..1760",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@9337..9442",
+      "callee_name": "subscribeTo"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@1813..1827",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@1967..2098",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@2070..2088",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@3102..3266",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@2876..2915",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@3094..4423",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@3194..3236",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@8599..9335",
+      "callee_name": "findMatchingObservers"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@3279..3333",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@4065..5673",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@3463..3490",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@6908..6961",
+      "callee_name": "getCurrentResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@4139..4158",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@4202..4241",
+      "syntax": "identifier",
+      "callee": "build/modern/queriesObserver.js@486..612",
+      "callee_name": "difference"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@4271..4289",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@3102..3266",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@4303..4342",
+      "syntax": "identifier",
+      "callee": "build/modern/queriesObserver.js@486..612",
+      "callee_name": "difference"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@4403..4417",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@9647..10207",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9047..9088",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9171..9220",
+      "syntax": "new",
+      "callee": "build/modern/queryObserver.js@1459..1632",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9364..9438",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1010..1171",
+      "callee_name": "subscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9400..9432",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@9444..9645",
+      "callee_name": "onUpdate"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9623..9637",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@9647..10207",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9665..9684",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queriesObserver.js@9717..9742",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@8245..8597",
+      "callee_name": "shouldSkipCombine"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@10365..10391",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16508..16601",
+      "callee_name": "scheduleGcIfCached"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@10401..10486",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@11083..11121",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16603..18255",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@12227..12250",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@4980..4992",
+      "callee_name": "status"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@12421..12450",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@3077..3115",
+      "callee_name": "continueRetry"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@12507..12531",
+      "syntax": "member",
+      "callee": "build/modern/query.js@2562..3021",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@1323..1354",
+      "syntax": "member",
+      "callee": "build/modern/query.js@2562..3021",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@13350..13391",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@12343..12897",
+      "callee_name": "ensureQueryFn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@13551..13584",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@13011..13303",
+      "callee_name": "addSignalProperty"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@13645..13667",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@13425..13617",
+      "callee_name": "createQueryFnContext"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@13810..13833",
+      "syntax": "identifier",
+      "callee": "build/modern/streamedQuery.js@1129..2474",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14042..14068",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@13011..13303",
+      "callee_name": "addSignalProperty"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14112..14132",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@13869..14092",
+      "callee_name": "createFetchContext"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14136..14260",
+      "syntax": "member",
+      "callee": "build/modern/infiniteQueryBehavior.js@634..3116",
+      "callee_name": "onFetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14170..14211",
+      "syntax": "identifier",
+      "callee": "build/modern/infiniteQueryBehavior.js@575..3121",
+      "callee_name": "infiniteQueryBehavior"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@1427..1455",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14392..14467",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16603..18255",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@14503..15193",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2476..5217",
+      "callee_name": "createRetryer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@15218..16423",
+      "syntax": "expression",
+      "callee": "build/modern/query.js@15219..16420",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@1552..1581",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@19545..20209",
+      "callee_name": "getDefaultState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@15598..15616",
+      "syntax": "member",
+      "callee": "build/modern/query.js@3509..3741",
+      "callee_name": "setData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@16073..16127",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16603..18255",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@1636..1653",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@839..1013",
+      "callee_name": "scheduleGc"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@16384..16410",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16508..16601",
+      "callee_name": "scheduleGcIfCached"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@16464..16479",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@5120..5211",
+      "callee_name": "start"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@16538..16569",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@16580..16597",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@839..1013",
+      "callee_name": "scheduleGc"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@17020..17056",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@18626..18867",
+      "callee_name": "fetchState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@17172..17219",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@19125..19298",
+      "callee_name": "successState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@18029..18048",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@16641..18012",
+      "callee_name": "reducer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@18052..18251",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@18134..18158",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@18769..18861",
+      "callee_name": "onQueryUpdate"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@18170..18245",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@18740..18769",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@762..878",
+      "callee_name": "canFetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@2707..2745",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1239..1355",
+      "callee_name": "updateGcTime"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@2821..2850",
+      "syntax": "identifier",
+      "callee": "build/modern/query.js@19545..20209",
+      "callee_name": "getDefaultState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@3552..3603",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@9448..10049",
+      "callee_name": "replaceData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@3607..3722",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16603..18255",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@4101..4152",
+      "syntax": "member",
+      "callee": "build/modern/query.js@16603..18255",
+      "callee_name": "dispatch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@5041..5070",
+      "syntax": "member",
+      "callee": "build/modern/query.js@4656..4823",
+      "callee_name": "cancel"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@5074..5089",
+      "syntax": "super-member",
+      "callee": "build/modern/removable.js@630..669",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@5496..5510",
+      "syntax": "member",
+      "callee": "build/modern/query.js@5027..5093",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@5514..5544",
+      "syntax": "member",
+      "callee": "build/modern/query.js@4081..4156",
+      "callee_name": "setState"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@6230..6254",
+      "syntax": "member",
+      "callee": "build/modern/query.js@10742..10798",
+      "callee_name": "getObserversCount"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@6333..6349",
+      "syntax": "member",
+      "callee": "build/modern/query.js@6531..6618",
+      "callee_name": "isFetched"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@6885..6909",
+      "syntax": "member",
+      "callee": "build/modern/query.js@10742..10798",
+      "callee_name": "getObserversCount"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@7603..7627",
+      "syntax": "member",
+      "callee": "build/modern/query.js@10742..10798",
+      "callee_name": "getObserversCount"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@8615..8666",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1314..1427",
+      "callee_name": "timeUntilStale"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@8917..8942",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@5016..5065",
+      "callee_name": "continue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@9186..9211",
+      "syntax": "member",
+      "callee": "build/modern/retryer.js@5016..5065",
+      "callee_name": "continue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@9522..9543",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1417..1556",
+      "callee_name": "clearGcTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/query.js@9548..9631",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@1013..1020",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2141..2181",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@4574..4683",
+      "callee_name": "hashQueryKeyByOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2197..2216",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2245..2418",
+      "syntax": "new",
+      "callee": "build/modern/query.js@1203..1657",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2311..2346",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2379..2412",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@26180..26457",
+      "callee_name": "getQueryDefaults"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2423..2438",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2621..2784",
+      "callee_name": "add"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@2728..2776",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@3417..3432",
+      "syntax": "member",
+      "callee": "build/modern/query.js@5027..5093",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@3479..3529",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@3702..3803",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@3733..3746",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@3772..3790",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@3344..3537",
+      "callee_name": "remove"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@5719..5732",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@5749..5784",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@2401..3102",
+      "callee_name": "matchQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@6464..6477",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@6548..6574",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@2401..3102",
+      "callee_name": "matchQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@6745..6847",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@6957..7055",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@6988..7001",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@7027..7042",
+      "syntax": "member",
+      "callee": "build/modern/query.js@8808..8946",
+      "callee_name": "onFocus"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@7167..7266",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@7198..7211",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4670..4721",
+      "callee_name": "getAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryCache.js@7237..7253",
+      "syntax": "member",
+      "callee": "build/modern/query.js@9078..9215",
+      "callee_name": "onOnline"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@10543..10664",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@10574..10601",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@10627..10651",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@3344..3537",
+      "callee_name": "remove"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@11451..11757",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@11498..11525",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@11609..11622",
+      "syntax": "member",
+      "callee": "build/modern/query.js@5484..5548",
+      "callee_name": "reset"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@11641..11751",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@15378..15957",
+      "callee_name": "refetchQueries"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@12726..12839",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@12752..12785",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@12801..12837",
+      "syntax": "member",
+      "callee": "build/modern/query.js@4656..4823",
+      "callee_name": "cancel"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@13842..14153",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@13873..13906",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@13932..13950",
+      "syntax": "member",
+      "callee": "build/modern/query.js@11035..11125",
+      "callee_name": "invalidate"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@14035..14147",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@15378..15957",
+      "callee_name": "refetchQueries"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@15530..15910",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@15556..15589",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@15609..15627",
+      "syntax": "member",
+      "callee": "build/modern/query.js@6209..6353",
+      "callee_name": "isDisabled"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@15632..15648",
+      "syntax": "member",
+      "callee": "build/modern/query.js@6818..7041",
+      "callee_name": "isStatic"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@15684..15717",
+      "syntax": "member",
+      "callee": "build/modern/query.js@12147..16506",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@1855..1998",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1010..1171",
+      "callee_name": "subscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@18634..18667",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@18758..18804",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@18815..18888",
+      "syntax": "member",
+      "callee": "build/modern/query.js@8438..8670",
+      "callee_name": "isStaleByTime"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@18835..18887",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@18891..18920",
+      "syntax": "member",
+      "callee": "build/modern/query.js@12147..16506",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@1927..1955",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@22874..23014",
+      "callee_name": "resumePausedMutations"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@1961..1987",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6943..7059",
+      "callee_name": "onFocus"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@2028..2171",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1010..1171",
+      "callee_name": "subscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@2099..2127",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@22874..23014",
+      "callee_name": "resumePausedMutations"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@21198..21222",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@18585..18960",
+      "callee_name": "fetchQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@2133..2160",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@7152..7270",
+      "callee_name": "onOnline"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@22427..22456",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@5078..5520",
+      "callee_name": "ensureQueryData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@22906..22930",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@2637..2675",
+      "callee_name": "isOnline"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@22939..22982",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@7125..7343",
+      "callee_name": "resumePausedMutations"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@2477..2503",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1095..1167",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@2542..2569",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1095..1167",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@25578..25595",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5077..5282",
+      "callee_name": "hashKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@26330..26378",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5283..5848",
+      "callee_name": "partialMatchKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@27100..27120",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5077..5282",
+      "callee_name": "hashKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@27889..27943",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5283..5848",
+      "callee_name": "partialMatchKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@28712..28751",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@26180..26457",
+      "callee_name": "getQueryDefaults"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@28857..28923",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@4574..4683",
+      "callee_name": "hashQueryKeyByOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@30014..30059",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@27730..28022",
+      "callee_name": "getMutationDefaults"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@30484..30508",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@3690..3807",
+      "callee_name": "clear"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@30512..30539",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@4372..4671",
+      "callee_name": "clear"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@3187..3260",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@3753..3823",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6571..6676",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@4448..4486",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@4497..4536",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@5132..5165",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@5183..5229",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@5306..5330",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@18585..18960",
+      "callee_name": "fetchQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@6463..6496",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@7918..7956",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@7977..8025",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@8054..8089",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@538..649",
+      "callee_name": "functionalUpdate"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@8131..8177",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@8131..8229",
+      "syntax": "member",
+      "callee": "build/modern/query.js@3509..3741",
+      "callee_name": "setData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@9290..9431",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@9316..9349",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6422..6589",
+      "callee_name": "findAll"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@9383..9428",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@7848..8233",
+      "callee_name": "setQueryData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@9875..9913",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryClient.js@9924..9963",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@4402..4460",
+      "callee_name": "get"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@10691..10789",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@10868..11077",
+      "callee_name": "executeFetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@10806..10825",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@16975..18268",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@10900..10919",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@18270..18628",
+      "callee_name": "updateQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@10937..10989",
+      "syntax": "member",
+      "callee": "build/modern/query.js@12147..16506",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11121..11131",
+      "syntax": "identifier",
+      "callee": "build/modern/environmentManager.js@279..297",
+      "callee_name": "isServer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11263..11288",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12341..12499",
+      "callee_name": "clearStaleTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11310..11371",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11714..11781",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11837..11865",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12501..12672",
+      "callee_name": "clearRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@11959..12014",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11079..11235",
+      "callee_name": "shouldScheduleTimer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@12246..12272",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11237..11675",
+      "callee_name": "updateStaleTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@12276..12335",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11796..12224",
+      "callee_name": "updateRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@12304..12334",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11677..11794",
+      "callee_name": "computeRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1492..1499",
+      "syntax": "super",
+      "callee": "build/modern/subscribable.js@327..437",
+      "callee_name": "constructor"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@15052..15096",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@9448..10049",
+      "callee_name": "replaceData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1582..1600",
+      "syntax": "member",
+      "callee": "build/modern/infiniteQueryObserver.js@964..1121",
+      "callee_name": "bindMethods"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1582..1600",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@1823..1883",
+      "callee_name": "bindMethods"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1604..1628",
+      "syntax": "member",
+      "callee": "build/modern/infiniteQueryObserver.js@1398..1481",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1604..1628",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@4065..5673",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@16176..16193",
+      "syntax": "member",
+      "callee": "build/modern/query.js@6531..6618",
+      "callee_name": "isFetched"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@16566..16589",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@21526..21691",
+      "callee_name": "isStale"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@16631..16672",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@17055..17106",
+      "syntax": "member",
+      "callee": "build/modern/infiniteQueryObserver.js@4058..5120",
+      "callee_name": "createResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@17055..17106",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@13023..16690",
+      "callee_name": "createResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@17260..17303",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7066..7288",
+      "callee_name": "shallowEqualObjects"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@17986..18009",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@17381..17958",
+      "callee_name": "shouldNotifyListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18013..18264",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@1458..1635",
+      "callee_name": "batch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18108..18137",
+      "syntax": "identifier",
+      "callee": "build/modern/queriesObserver.js@9383..9437",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18149..18177",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18149..18258",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18303..18331",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18303..18365",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18535..18554",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18789..18808",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@16975..18268",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18816..18835",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@18837..18857",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12226..12339",
+      "callee_name": "updateTimers"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@19214..19255",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1939..1975",
+      "syntax": "member",
+      "callee": "build/modern/query.js@9417..9639",
+      "callee_name": "addObserver"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@19748..19781",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@19161..19396",
+      "callee_name": "shouldLoadOnMount"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@1984..2036",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@19694..19872",
+      "callee_name": "shouldFetchOnMount"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@2038..2058",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@10868..11077",
+      "callee_name": "executeFetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@2092..2112",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12226..12339",
+      "callee_name": "updateTimers"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@21108..21153",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@2147..2166",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@21569..21610",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@21624..21688",
+      "syntax": "member",
+      "callee": "build/modern/query.js@8438..8670",
+      "callee_name": "isStaleByTime"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@21644..21687",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@2168..2182",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@3102..3266",
+      "callee_name": "destroy"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@3162..3187",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12341..12499",
+      "callee_name": "clearStaleTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@3191..3219",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@12501..12672",
+      "callee_name": "clearRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@3223..3262",
+      "syntax": "member",
+      "callee": "build/modern/query.js@9973..10494",
+      "callee_name": "removeObserver"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4180..4221",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@28568..29392",
+      "callee_name": "defaultQueryOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4529..4548",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@18270..18628",
+      "callee_name": "updateQuery"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4552..4595",
+      "syntax": "member",
+      "callee": "build/modern/query.js@2562..3021",
+      "callee_name": "setOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4630..4676",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7066..7288",
+      "callee_name": "shallowEqualObjects"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4678..4706",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4678..4803",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6727..6851",
+      "callee_name": "notify"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4823..4842",
+      "syntax": "member",
+      "callee": "build/modern/subscribable.js@1343..1396",
+      "callee_name": "hasListeners"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4861..4940",
+      "syntax": "identifier",
+      "callee": "build/modern/queryObserver.js@21003..21251",
+      "callee_name": "shouldFetchOptionally"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@4966..4985",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@16975..18268",
+      "callee_name": "updateResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5041..5100",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5105..5163",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5167..5228",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5233..5293",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5296..5322",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11237..11675",
+      "callee_name": "updateStaleTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5354..5384",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11677..11794",
+      "callee_name": "computeRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5440..5499",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5504..5562",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@1779..1883",
+      "callee_name": "resolveQueryValue"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@5621..5669",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@11796..12224",
+      "callee_name": "updateRefetchInterval"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@6232..6260",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@6232..6289",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@2031..2462",
+      "callee_name": "build"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@6308..6341",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@13023..16690",
+      "callee_name": "createResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@6350..6402",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7066..7288",
+      "callee_name": "shallowEqualObjects"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@6370..6393",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@6908..6961",
+      "callee_name": "getCurrentResult"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/queryObserver.js@8843..8869",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@10660..10866",
+      "callee_name": "fetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/removable.js@1322..1332",
+      "syntax": "identifier",
+      "callee": "build/modern/environmentManager.js@279..297",
+      "callee_name": "isServer"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/removable.js@644..665",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1417..1556",
+      "callee_name": "clearGcTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/removable.js@856..877",
+      "syntax": "member",
+      "callee": "build/modern/removable.js@1417..1556",
+      "callee_name": "clearGcTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/removable.js@885..912",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@852..957",
+      "callee_name": "isValidTimeout"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3278..3306",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@762..878",
+      "callee_name": "canFetch"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3310..3325",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@6253..6291",
+      "callee_name": "canRun"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3310..3325",
+      "syntax": "member",
+      "callee": "build/modern/query.js@15178..15188",
+      "callee_name": "canRun"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3364..3376",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2799..2825",
+      "callee_name": "isResolved"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3493..3505",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2799..2825",
+      "callee_name": "isResolved"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@3904..3916",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2799..2825",
+      "callee_name": "isResolved"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4072..4083",
+      "syntax": "member",
+      "callee": "build/modern/infiniteQueryBehavior.js@970..2832",
+      "callee_name": "fetchFn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4072..4083",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@5734..5919",
+      "callee_name": "fn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4072..4083",
+      "syntax": "member",
+      "callee": "build/modern/query.js@13323..13838",
+      "callee_name": "fetchFn"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4226..4238",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@2799..2825",
+      "callee_name": "isResolved"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4417..4448",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@433..525",
+      "callee_name": "defaultRetryDelay"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@4663..4676",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@3473..3583",
+      "callee_name": "reject"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@5135..5145",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@3272..3325",
+      "callee_name": "canStart"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@5147..5152",
+      "syntax": "identifier",
+      "callee": "build/modern/retryer.js@3890..4947",
+      "callee_name": "run"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/retryer.js@844..868",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@2637..2675",
+      "callee_name": "isOnline"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@1249..1279",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@23365..23412",
+      "callee_name": "getQueryCache"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@1249..1337",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@5630..5789",
+      "callee_name": "find"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@1370..1387",
+      "syntax": "member",
+      "callee": "build/modern/query.js@6531..6618",
+      "callee_name": "isFetched"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@1587..1815",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@14607..15095",
+      "callee_name": "addConsumeAwareSignal"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@2051..2069",
+      "syntax": "identifier",
+      "callee": "build/modern/streamedQuery.js@1844..1887",
+      "callee_name": "isStreamInactive"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@2144..2254",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@7848..8233",
+      "callee_name": "setQueryData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@2200..2253",
+      "syntax": "identifier",
+      "callee": "build/modern/streamedQuery.js@1061..1096",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/streamedQuery.js@2377..2422",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@4405..4552",
+      "callee_name": "getQueryData"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1066..1084",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@656..732",
+      "callee_name": "onSubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1066..1084",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@2591..2742",
+      "callee_name": "onSubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1066..1084",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@1016..1092",
+      "callee_name": "onSubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1066..1084",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@1646..1765",
+      "callee_name": "onSubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1066..1084",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@1885..2120",
+      "callee_name": "onSubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1142..1162",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@734..837",
+      "callee_name": "onUnsubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1142..1162",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@2744..2837",
+      "callee_name": "onUnsubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1142..1162",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@1094..1197",
+      "callee_name": "onUnsubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1142..1162",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@1767..1831",
+      "callee_name": "onUnsubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/subscribable.js@1142..1162",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@2122..2186",
+      "callee_name": "onUnsubscribe"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@2581..2627",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@4574..4683",
+      "callee_name": "hashQueryKeyByOptions"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@2657..2698",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5283..5848",
+      "callee_name": "partialMatchKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@2759..2775",
+      "syntax": "member",
+      "callee": "build/modern/query.js@5725..5845",
+      "callee_name": "isActive"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@2920..2935",
+      "syntax": "member",
+      "callee": "build/modern/query.js@7585..7779",
+      "callee_name": "isStale"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@4061..4119",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5283..5848",
+      "callee_name": "partialMatchKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@4634..4680",
+      "syntax": "expression",
+      "callee": "build/modern/utils.js@5077..5282",
+      "callee_name": "hashKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@5151..5169",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7797..8251",
+      "callee_name": "isPlainObject"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@5640..5667",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5283..5848",
+      "callee_name": "partialMatchKey"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@6009..6024",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7496..7604",
+      "callee_name": "isPlainArray"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@6028..6043",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7496..7604",
+      "callee_name": "isPlainArray"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@6062..6078",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7797..8251",
+      "callee_name": "isPlainObject"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@6082..6098",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@7797..8251",
+      "callee_name": "isPlainObject"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@622..636",
+      "syntax": "identifier",
+      "callee": "build/modern/streamedQuery.js@2190..2253",
+      "callee_name": ""
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@6700..6741",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5897..6857",
+      "callee_name": "replaceEqualDeep"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@7831..7852",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@8424..8523",
+      "callee_name": "hasObjectPrototype"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@8081..8105",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@8424..8523",
+      "callee_name": "hasObjectPrototype"
+    },
+    {
+      "kind": "call",
+      "site": "build/modern/utils.js@9710..9742",
+      "syntax": "identifier",
+      "callee": "build/modern/utils.js@5897..6857",
+      "callee_name": "replaceEqualDeep"
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/focusManager.js@2829..2896",
+      "syntax": "member",
+      "callee": "build/modern/focusManager.js@2852..2895",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/hydration.js@5274..5393",
+      "syntax": "member",
+      "callee": "build/modern/hydration.js@5317..5392",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/hydration.js@5790..5926",
+      "syntax": "member",
+      "callee": "build/modern/hydration.js@5830..5925",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/hydration.js@7718..9397",
+      "syntax": "member",
+      "callee": "build/modern/hydration.js@7751..9396",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutation.js@2263..2308",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@2286..2307",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutation.js@9431..9515",
+      "syntax": "member",
+      "callee": "build/modern/mutation.js@9455..9514",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutationCache.js@4504..4555",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@4522..4554",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutationCache.js@4560..4661",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@4578..4660",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutationCache.js@6604..6672",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@6625..6671",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutationCache.js@7177..7222",
+      "syntax": "member",
+      "callee": "build/modern/mutationCache.js@7198..7221",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/mutationObserver.js@6593..6672",
+      "syntax": "member",
+      "callee": "build/modern/mutationObserver.js@6616..6671",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/notifyManager.js@958..1027",
+      "syntax": "member",
+      "callee": "build/modern/notifyManager.js@980..1026",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/onlineManager.js@2463..2529",
+      "syntax": "member",
+      "callee": "build/modern/onlineManager.js@2486..2528",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@10118..10192",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@10141..10191",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@1695..1761",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@1719..1760",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@2027..2094",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@2051..2093",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@2853..2926",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@2865..2925",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@3241..3334",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@3268..3333",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@3360..3409",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@3383..3408",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@3432..3491",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@3449..3490",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@3592..3665",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@3610..3664",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@4202..4297",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@4250..4296",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@569..609",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@583..608",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@8689..8960",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@8713..8959",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queriesObserver.js@8988..9311",
+      "syntax": "member",
+      "callee": "build/modern/queriesObserver.js@9004..9310",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/query.js@18083..18165",
+      "syntax": "member",
+      "callee": "build/modern/query.js@18114..18164",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryCache.js@3733..3797",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@3755..3796",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryCache.js@5719..5785",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@5738..5784",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryCache.js@6522..6575",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@6537..6574",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryCache.js@6988..7049",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@7010..7048",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryCache.js@7198..7260",
+      "syntax": "member",
+      "callee": "build/modern/queryCache.js@7220..7259",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@10574..10658",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@10610..10657",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@11576..11629",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@11592..11628",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@12752..12838",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@12790..12837",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@13873..13957",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@13915..13956",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@15556..15649",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@15597..15648",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@15556..15909",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@15654..15908",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@26286..26436",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@26303..26435",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@27845..28001",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@27862..28000",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@6463..6566",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@6501..6565",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryClient.js@9316..9430",
+      "syntax": "member",
+      "callee": "build/modern/queryClient.js@9354..9429",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/queryObserver.js@18065..18144",
+      "syntax": "member",
+      "callee": "build/modern/queryObserver.js@18088..18143",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/retryer.js@2663..2755",
+      "syntax": "new",
+      "callee": "build/modern/retryer.js@2675..2754",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/utils.js@5114..5279",
+      "syntax": "member",
+      "callee": "build/modern/utils.js@5139..5278",
+      "callee_name": ""
+    },
+    {
+      "kind": "callback",
+      "site": "build/modern/utils.js@5172..5272",
+      "syntax": "member",
+      "callee": "build/modern/utils.js@5203..5267",
+      "callee_name": ""
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/hydration.js@3292",
+      "syntax": "implicit",
+      "callee": "build/modern/query.js@1792..1835",
+      "callee_name": "meta"
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/hydration.js@3333",
+      "syntax": "implicit",
+      "callee": "build/modern/query.js@2005..2051",
+      "callee_name": "queryType"
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/hydration.js@3365",
+      "syntax": "implicit",
+      "callee": "build/modern/query.js@2005..2051",
+      "callee_name": "queryType"
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/mutation.js@7078",
+      "syntax": "implicit",
+      "callee": "build/modern/utils.js@208..226",
+      "callee_name": "noop"
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/query.js@13535",
+      "syntax": "implicit",
+      "callee": "build/modern/query.js@1792..1835",
+      "callee_name": "meta"
+    },
+    {
+      "kind": "implicit",
+      "site": "build/modern/query.js@5533",
+      "syntax": "implicit",
+      "callee": "build/modern/query.js@5250..5300",
+      "callee_name": "resetState"
+    }
+  ]
+}

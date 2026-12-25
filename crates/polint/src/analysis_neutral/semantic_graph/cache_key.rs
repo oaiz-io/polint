@@ -69,7 +69,7 @@ fn semantic_graph_digest_with_platform(platform: &str) -> Digest {
             "constraint_projection_v2",
             "ts_direct_binding_output",
             "ts_direct_binding_projection_v1",
-            "ts_value_flow_projection_v3",
+            "ts_value_flow_projection_v4",
             "ts_platform_model_projection_v1",
             "go_semantic_output_digest",
             "go_semantic_projection_v1",
@@ -114,7 +114,7 @@ mod tests {
                     "constraint_projection_v2",
                     "ts_direct_binding_output",
                     "ts_direct_binding_projection_v1",
-                    "ts_value_flow_projection_v3",
+                    "ts_value_flow_projection_v4",
                     "ts_platform_model_projection_v1",
                     "go_semantic_output_digest",
                     "go_semantic_projection_v1",
@@ -149,6 +149,37 @@ mod tests {
             ],
         );
         assert_ne!(super::semantic_graph_provider_parameter_digest(), pre_bump);
+    }
+
+    #[test]
+    fn ts_value_flow_projection_v4_invalidates_v3_digest() {
+        let v3 = Digest::from_parts(
+            DigestKind::ProviderParameters,
+            "semantic_graph_provider_parameters",
+            &[
+                "semantic-graph-facts-2",
+                "semantic_nodes",
+                "semantic_edges",
+                "semantic_constraints",
+                "node_projection_v2",
+                "edge_projection_v1",
+                "constraint_projection_v2",
+                "ts_direct_binding_output",
+                "ts_direct_binding_projection_v1",
+                "ts_value_flow_projection_v3",
+                "ts_platform_model_projection_v1",
+                "go_semantic_output_digest",
+                "go_semantic_projection_v1",
+                "ts_object_model_projection_v4",
+                "adaptation_model_v1",
+                crate::analysis_neutral::adaptation::platform::digest(
+                    crate::analysis_neutral::adaptation::platform::SOURCE,
+                )
+                .value
+                .as_str(),
+            ],
+        );
+        assert_ne!(super::semantic_graph_provider_parameter_digest(), v3);
     }
 
     #[test]

@@ -473,6 +473,85 @@ fn complete_targets_at(files: &[(&str, &str)], call: &str) -> BTreeSet<String> {
     targets_at(files, call, true)
 }
 
+fn target_tiers_at(
+    files: &[(&str, &str)],
+    call: &str,
+) -> BTreeMap<String, crate::analysis_neutral::calls::facts::ClaimTier> {
+    let repo = tempfile::tempdir().unwrap();
+    for (name, body) in files {
+        std::fs::write(repo.path().join(name), body).unwrap();
+    }
+    let sources = files.iter().copied().collect::<BTreeMap<_, _>>();
+    let main_path = if sources.contains_key("main.ts") {
+        "main.ts"
+    } else {
+        "main.js"
+    };
+    let source = sources[main_path];
+    assert_eq!(
+        source.matches(call).count(),
+        1,
+        "call snippet {call:?} must be unique in {source}"
+    );
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let paths = output
+        .db
+        .files()
+        .iter()
+        .map(|file| (file.id, file.relative_path.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let functions = output
+        .db
+        .functions()
+        .iter()
+        .map(|function| (function.id, function))
+        .collect::<BTreeMap<_, _>>();
+    let main = output
+        .db
+        .files()
+        .iter()
+        .find(|file| file.relative_path == main_path)
+        .unwrap();
+    let start = source.find(call).unwrap() as u32;
+    let site = output
+        .db
+        .call_sites()
+        .iter()
+        .filter(|site| {
+            site.file == main.id
+                && site.span.start_byte == start
+                && site.span.end_byte <= start + call.len() as u32
+        })
+        .max_by_key(|site| site.span.end_byte)
+        .unwrap_or_else(|| panic!("no call site for {call:?} in {source}"));
+    let mut tiers = BTreeMap::new();
+    for edge in output
+        .db
+        .refined_call_edges()
+        .iter()
+        .filter(|edge| edge.site == site.id && edge.status == CallTargetStatus::Resolved)
+    {
+        let Some(target) = edge.target_function.and_then(|id| functions.get(&id)) else {
+            continue;
+        };
+        let Some(path) = paths.get(&target.file) else {
+            continue;
+        };
+        let body = sources[path.as_str()];
+        let text = body[target.span.start_byte as usize..target.span.end_byte as usize].to_string();
+        tiers
+            .entry(text)
+            .and_modify(
+                |tier: &mut crate::analysis_neutral::calls::facts::ClaimTier| {
+                    *tier = (*tier).min(edge.precision.tier());
+                },
+            )
+            .or_insert_with(|| edge.precision.tier());
+    }
+    tiers
+}
+
 fn targets_at(files: &[(&str, &str)], call: &str, complete_only: bool) -> BTreeSet<String> {
     let repo = tempfile::tempdir().unwrap();
     for (name, body) in files {
@@ -1366,6 +1445,100 @@ fn many_recursive_member_calls_keep_the_row_count_linear() {
     }
 }
 
+/// The links followed from binds in a program where `classes` classes each
+/// register handlers bound in the constructor on one shared emitter.
+fn links_followed_from_binds(classes: usize) -> usize {
+    use super::described::bound_paths::LINKS_FOLLOWED;
+    let classes = (0..classes)
+        .map(|index| {
+            format!(
+                "export class C{index} {{\n\
+                 \x20 constructor() {{\n\
+                 \x20   this.open = this.open.bind(this);\n\
+                 \x20   this.close = this.close.bind(this);\n\
+                 \x20   bus.on('open', this.open);\n\
+                 \x20   bus.on('close', this.close);\n\
+                 \x20 }}\n\
+                 \x20 open() {{ this.close(); }}\n\
+                 \x20 close() {{ bus.emit('close'); }}\n\
+                 }}\nnew C{index}();\n"
+            )
+        })
+        .collect::<String>();
+    let source = format!(
+        "class Bus {{\n\
+         \x20 constructor() {{ this.handlers = {{}}; }}\n\
+         \x20 on(name, handler) {{ (this.handlers[name] ||= []).push(handler); }}\n\
+         \x20 emit(name) {{ for (const handler of this.handlers[name]) handler(); }}\n\
+         }}\n\
+         const bus = new Bus();\n{classes}"
+    );
+    let file = crate::analysis_api::SourceFile::new(
+        crate::internal_core::FileId::from_raw(0),
+        std::path::PathBuf::from("main.js"),
+        "main.js".to_string(),
+        crate::internal_core::Language::TypeScript,
+        source.into(),
+        "test-hash".to_string(),
+    );
+    let flows = super::lower_ts_source_value_flows(&file);
+    assert!(flows.lowered);
+    LINKS_FOLLOWED.set(0);
+    super::described::describe(&flows, |_| true);
+    LINKS_FOLLOWED.get()
+}
+
+/// Following each function through each bind would multiply the functions by
+/// the binds.
+#[test]
+fn many_bound_handlers_on_one_emitter_follow_each_bind_once() {
+    let single = links_followed_from_binds(25);
+    let double = links_followed_from_binds(50);
+    assert!(single > 0);
+    assert!(double < 3 * single, "{single} links grew to {double}");
+}
+
+/// An exported function can run on the module's namespace, but a class
+/// constructor only ever runs on a new object.
+#[test]
+fn only_callable_exports_run_on_the_module_namespace() {
+    const REST: &str = "function inner() {}\nexport function other() { this.go(); }\n";
+    let class = format!("{REST}export class A {{ constructor() {{ this.go = inner; }} }}\n");
+    let function = format!("{REST}export function A() {{ this.go = inner; }}\n");
+    assert!(resolved_targets_at(&[("main.js", &class)], "this.go()").is_empty());
+    assert_eq!(
+        resolved_targets_at(&[("main.js", &function)], "this.go()"),
+        BTreeSet::from(["function inner() {}".to_string()])
+    );
+}
+
+/// `arguments` passed on once keeps each value at its position. Passed on
+/// again, it holds what an `apply` of its own wrote to it before.
+#[test]
+fn forwarded_arguments_keep_their_positions() {
+    let source = |body: &str| {
+        format!(
+            "function a() {{}}\nfunction b() {{}}\nfunction late() {{}}\n\
+             function target(first, second) {{ first(); }}\n\
+             const own = {{ apply(self, list) {{ list[0] = late; }} }};\n\
+             function forward() {{ {body} }}\nforward(a, b);\n"
+        )
+    };
+    let targets = |body: &str| resolved_targets_at(&[("main.js", &source(body))], "first()");
+    let name = |name: &str| format!("function {name}() {{}}");
+    assert_eq!(
+        targets("target.apply(this, arguments);"),
+        BTreeSet::from([name("a")])
+    );
+    assert!(
+        targets("own.apply(this, arguments); target.apply(this, arguments);")
+            .contains(&name("late"))
+    );
+    assert!(
+        targets("for (const f of [own, target]) f.apply(this, arguments);").contains(&name("late"))
+    );
+}
+
 /// Repeated calls, heap updates and deep call chains reach the same shared
 /// binding places without re-entering the frontend's function bodies.
 #[test]
@@ -1527,4 +1700,1747 @@ fn an_unknown_computed_read_keeps_reachable_callback_parameters_open() {
     let files = [("main.js", source)];
     assert!(resolved_targets_at(&files, "fn()").contains("function a() {}"));
     assert!(complete_targets_at(&files, "fn()").is_empty());
+}
+
+#[test]
+fn private_members_are_lexically_scoped_to_declaring_class() {
+    // Subclass private members never override base class private members.
+    let derived = r#"
+class A { #p(){return 1} #f=()=>1; run(){this.#p();this.#f()} }
+class B extends A { #p(){return 2} #f=()=>2 }
+new B().run();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", derived)], "this.#p()"),
+        BTreeSet::from(["#p(){return 1}".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", derived)], "this.#f()"),
+        BTreeSet::from(["()=>1".to_string()])
+    );
+
+    // Mixed dispatch of two unrelated classes must not mix private members.
+    let mixed = r#"
+class A { #p(){return 1} #f=()=>1; run(){this.#p();this.#f()} }
+class B { #p(){return 2} #f=()=>2; run(){} }
+export function use(k){const x=k?new A():new B();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.#p()"),
+        BTreeSet::from(["#p(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.#f()"),
+        BTreeSet::from(["()=>1".to_string()])
+    );
+
+    // Equal class spans in different files must stay lexically separate.
+    let file_a = "export class C { #p(){return 1} #f=()=>1; run(){this.#p();this.#f()} }\n";
+    let file_b = "export class C { #p(){return 2} #f=()=>2; run(){} }\n";
+    let main_cross = r#"
+import { C as A } from "./a.js";
+import { C as B } from "./b.js";
+export function use(k) { const x = k ? new A() : new B(); x.run(); }
+"#;
+    let files = [("a.js", file_a), ("b.js", file_b), ("main.js", main_cross)];
+    let repo = tempfile::tempdir().unwrap();
+    for (name, body) in files {
+        std::fs::write(repo.path().join(name), body).unwrap();
+    }
+    let output =
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path()).unwrap();
+    let file_a_id = output
+        .db
+        .files()
+        .iter()
+        .find(|f| f.relative_path == "a.js")
+        .unwrap()
+        .id;
+    let functions: BTreeMap<_, _> = output.db.functions().iter().map(|f| (f.id, f)).collect();
+    let paths: BTreeMap<_, _> = output
+        .db
+        .files()
+        .iter()
+        .map(|f| (f.id, f.relative_path.as_str()))
+        .collect();
+    let sources: BTreeMap<_, _> = files.into_iter().collect();
+    for (needle, expected) in [("this.#p()", "#p(){return 1}"), ("this.#f()", "()=>1")] {
+        let start = file_a.find(needle).unwrap() as u32;
+        let site = output
+            .db
+            .call_sites()
+            .iter()
+            .find(|s| s.file == file_a_id && s.span.start_byte == start)
+            .unwrap();
+        let got: BTreeSet<(String, String)> = output
+            .db
+            .refined_call_edges()
+            .iter()
+            .filter(|e| e.site == site.id && e.status == CallTargetStatus::Resolved)
+            .filter_map(|e| {
+                let target = functions.get(&e.target_function?)?;
+                let path = paths[&target.file];
+                let body = sources[path];
+                Some((
+                    path.to_string(),
+                    body[target.span.start_byte as usize..target.span.end_byte as usize]
+                        .to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            BTreeSet::from([("a.js".to_string(), expected.to_string())]),
+            "cross-file equal span private {needle}"
+        );
+    }
+
+    // Nested classes: outer private name visible, shadowed private name stays local.
+    let nested = r#"
+class Outer {
+    #outer() { return 1; }
+    #same() { return 2; }
+    make() {
+        const self = this;
+        class Inner {
+            #same() { return 3; }
+            go() { self.#outer(); this.#same(); }
+        }
+        new Inner().go();
+    }
+}
+new Outer().make();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", nested)], "self.#outer()"),
+        BTreeSet::from(["#outer() { return 1; }".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", nested)], "this.#same()"),
+        BTreeSet::from(["#same() { return 3; }".to_string()])
+    );
+
+    let nested_shadow_mismatch = r#"
+class Outer {
+    #same() { return 2; }
+    make() {
+        const self = this;
+        return class Inner {
+            #same() { return 3; }
+            go() { self.#same(); }
+        };
+    }
+}
+const Inner = new Outer().make();
+new Inner().go();
+"#;
+    assert!(
+        resolved_targets_at(&[("main.js", nested_shadow_mismatch)], "self.#same()").is_empty(),
+        "inner #same must not resolve to outer #same"
+    );
+
+    // Forward references, private field writes, optional calls, and private getters.
+    let forward_and_writes = r#"
+class C {
+    run() {
+        this.#later();
+        this.#opt?.();
+        const arrow = () => this.#w();
+        arrow();
+    }
+    setWriter() { this.#w = () => 3; }
+    #later() { return 1; }
+    #opt = () => 2;
+    #w = () => 0;
+}
+const c = new C();
+c.setWriter();
+c.run();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", forward_and_writes)], "this.#later()"),
+        BTreeSet::from(["#later() { return 1; }".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", forward_and_writes)], "this.#opt?.()"),
+        BTreeSet::from(["() => 2".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", forward_and_writes)], "this.#w()"),
+        BTreeSet::from(["() => 0".to_string(), "() => 3".to_string()])
+    );
+
+    let private_getter = r#"
+class C {
+    run() { this.#g(); }
+    get #g() { return () => 4; }
+}
+new C().run();
+"#;
+    assert!(resolved_targets_at(&[("main.js", private_getter)], "this.#g()").contains("() => 4"));
+
+    // Unbranded borrow must never resolve to another class's private member.
+    let unbranded = r#"
+class A { #p(){return 1} run(){this.#p()} }
+class B { #p(){return 2} }
+const a = new A();
+a.run.call(new B());
+"#;
+    assert!(resolved_targets_at(&[("main.js", unbranded)], "this.#p()").is_empty());
+
+    // Control: public method override still reaches the subclass override.
+    let public_override = r#"
+class A { m(){return 1} run(){this.m()} }
+class B extends A { m(){return 2} }
+new B().run();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", public_override)], "this.m()"),
+        BTreeSet::from(["m(){return 2}".to_string()])
+    );
+
+    // Computed string access must not expose private fields.
+    let private_hidden = r##"
+class A {
+    #secret = () => 1;
+    pub = () => 2;
+    run(k) { this[k](); }
+}
+new A().run("#secret");
+"##;
+    assert!(!resolved_targets_at(&[("main.js", private_hidden)], "this[k]()").contains("() => 1"));
+}
+
+#[test]
+fn member_dispatch_pairs_receivers_with_their_methods() {
+    // Mixed dispatch of two unrelated classes must pair each receiver with its own run().
+    let mixed = r#"
+class A { m(){return 1} #p(){return 2} #f=()=>3; run(){this.m();this.#p();this.#f()} }
+class B { m(){return 4} #p(){return 5} #f=()=>6; run(){return 7} }
+export function use(k){const x=k?new A():new B();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "x.run()"),
+        BTreeSet::from([
+            "run(){this.m();this.#p();this.#f()}".to_string(),
+            "run(){return 7}".to_string(),
+        ])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.#p()"),
+        BTreeSet::from(["#p(){return 2}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.#f()"),
+        BTreeSet::from(["()=>3".to_string()])
+    );
+
+    // Inherited base dispatch to sibling overrides (exported outside instances).
+    let inherit_exported = r#"
+class Base{run(){this.act()}}
+export class A extends Base{act(){this.m()} m(){return 1}}
+export class B extends Base{act(){return 0} m(){return 2}}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", inherit_exported)], "this.act()"),
+        BTreeSet::from(["act(){this.m()}".to_string(), "act(){return 0}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", inherit_exported)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+    // Exported classes remain open to outside subclasses.
+    assert!(complete_targets_at(&[("main.js", inherit_exported)], "this.m()").is_empty());
+
+    // Same inheritance pattern without exports.
+    let inherit_local = r#"
+class Base{run(){this.act()}}
+class A extends Base{act(){this.m()} m(){return 1}}
+class B extends Base{act(){return 0} m(){return 2}}
+new A().run();
+new B().run();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", inherit_local)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+
+    // Candidate receiver without the called property must not pollute the other class's `this`.
+    let missing_prop = r#"
+class A { m(){return 1} run(){this.m()} }
+class B { m(){return 2} }
+export function use(k){const x=k?new A():new B();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", missing_prop)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+
+    // Control: explicit borrow via .call still reaches both methods.
+    let borrow_ok = r#"
+class A { m(){return 1} run(){this.m()} }
+class B { m(){return 2} }
+const a=new A();
+a.run();
+a.run.call(new B());
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", borrow_ok)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string(), "m(){return 2}".to_string()])
+    );
+
+    // Arrow inherits lexical `this` from paired method; nested function binds its own.
+    let arrow_and_nested = r#"
+class A {
+    m(){return 1}
+    n(){return 10}
+    run(){
+        const arrow = () => this.m();
+        arrow();
+        function inner(){ this.n(); }
+        inner();
+    }
+}
+class B { m(){return 2} n(){return 20} run(){} }
+export function use(k){const x=k?new A():new B();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", arrow_and_nested)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+    assert!(resolved_targets_at(&[("main.js", arrow_and_nested)], "this.n()").is_empty());
+
+    // Static vs instance separation when receiver can be constructor or instance.
+    let static_vs_instance = r#"
+class A {
+    static m(v){return 1}
+    m(v){return 2}
+    static run(){return this.m(1)}
+    run(){return this.m(2)}
+}
+export function use(k){const x=k?A:new A();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", static_vs_instance)], "this.m(1)"),
+        BTreeSet::from(["m(v){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", static_vs_instance)], "this.m(2)"),
+        BTreeSet::from(["m(v){return 2}".to_string()])
+    );
+
+    // Explicit method assignment keeps both receivers paired with the reassigned method.
+    let reassigned = r#"
+class A { m(){return 1} run(){this.m()} }
+class B { m(){return 2} }
+const a = new A();
+const b = new B();
+b.run = a.run;
+export function use(k){const x=k?a:b;x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", reassigned)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string(), "m(){return 2}".to_string()])
+    );
+
+    // Overridden public method on subclass reached through inherited base method.
+    let public_override = r#"
+class Base { m(){return 1} run(){this.m()} }
+class Sub extends Base { m(){return 2} }
+export function use(k){const x=k?new Base():new Sub();x.run()}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", public_override)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string(), "m(){return 2}".to_string()])
+    );
+
+    // `super.run()` keeps the subclass instance as `this`.
+    let super_call = r#"
+class Base { m(){return 1} run(){this.m()} }
+class Sub extends Base { m(){return 2} run(){super.run()} }
+new Sub().run();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", super_call)], "this.m()"),
+        BTreeSet::from(["m(){return 2}".to_string()])
+    );
+}
+
+#[test]
+fn ordered_mutable_locals_snapshot_values_at_proven_reads() {
+    // Capture before reassignment must not include the later wrapper (self-edge).
+    let capture = r#"
+export function make(flag){ let f=()=>1; if(flag){const old=f; f=()=>old()} return f }
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", capture)], "old()"),
+        BTreeSet::from(["()=>1".to_string()])
+    );
+
+    // Sequential reassignment: snapshot sees earlier value, later read sees reassigned value.
+    let seq_let = r#"
+function a(){return 1} function b(){return 2}
+let f = a;
+const g = f;
+f = b;
+g();
+f();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", seq_let)], "g()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", seq_let)], "f()"),
+        BTreeSet::from(["function b(){return 2}".to_string()])
+    );
+
+    // A function that writes the local, also one called at once, runs apart
+    // from the code around it.
+    let varfirst = r#"
+function a(){return 1} function b(){return 2}
+var f = a;
+(function(){ if (!f()) f = b; })();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", varfirst)], "f()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+
+    // Two sequential optional wrappers: first sees base only, second sees base + first wrapper.
+    let two_wrappers = r#"
+export function build(c1, c2) {
+    let f = () => 1;
+    if (c1) { const prev1 = f; f = () => prev1(); }
+    if (c2) { const prev2 = f; f = () => prev2(); }
+    return f;
+}
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", two_wrappers)], "prev1()"),
+        BTreeSet::from(["() => 1".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", two_wrappers)], "prev2()"),
+        BTreeSet::from(["() => 1".to_string(), "() => prev1()".to_string()])
+    );
+
+    // Earlier conditional assignment really can reach the copy.
+    let cond_before = r#"
+function a(){return 1} function b(){return 2} function c(){return 3}
+export function run(flag) {
+    let f = a;
+    if (flag) { f = b; }
+    const g = f;
+    f = c;
+    g();
+    f();
+}
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", cond_before)], "g()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", cond_before)], "f()"),
+        BTreeSet::from(["function c(){return 3}".to_string()])
+    );
+
+    // Direct delayed closure read must see all assignments, not lexical-time snapshot.
+    let delayed_closure = r#"
+function a(){return 1} function b(){return 2}
+let f = a;
+const read = () => f();
+f = b;
+read();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", delayed_closure)], "f()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+
+    // Deferred writer in a closure disqualifies snapshot narrowing.
+    let deferred_writer = r#"
+function a(){return 1} function b(){return 2}
+let f = a;
+function mutate() { f = b; }
+mutate();
+const g = f;
+g();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", deferred_writer)], "g()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+
+    // Loop back-edge writer disqualifies snapshot narrowing.
+    let loop_writer = r#"
+function a(){return 1} function b(){return 2}
+let f = a;
+for (let i = 0; i < 2; i++) {
+    const g = f;
+    g();
+    f = b;
+}
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", loop_writer)], "g()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+
+    // Shadowed locals keep independent snapshots.
+    let shadowed = r#"
+function a(){return 1} function b(){return 2} function c(){return 3}
+let f = a;
+{
+    let f = b;
+    const g = f;
+    f = c;
+    g();
+}
+f();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", shadowed)], "g()"),
+        BTreeSet::from(["function b(){return 2}".to_string()])
+    );
+    assert_eq!(
+        complete_targets_at(&[("main.js", shadowed)], "f()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+
+    // Object mutation through an alias is not hidden by value snapshots.
+    let object_alias = r#"
+function a(){return 1} function b(){return 2}
+let o = { fn: a };
+const alias = o;
+o.fn = b;
+alias.fn();
+"#;
+    assert_eq!(
+        complete_targets_at(&[("main.js", object_alias)], "alias.fn()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+}
+
+/// Each body runs `f` or `g` at `at`. The targets are what some run of it
+/// reaches, and no exact claim may name fewer.
+#[test]
+fn a_read_sees_only_the_writes_that_can_run_last_before_it() {
+    let target = |name: &str| format!("function {name}() {{ return \"{name}\"; }}");
+    for (body, at, runs) in [
+        // The declaration of a `var` can be skipped.
+        ("if (k) { var f = a; } else { f = b; } f();", "f()", "ab"),
+        ("if (k) { f = a; } else { var f = b; } f();", "f()", "ab"),
+        ("f = b; if (k) { var f = a; } f();", "f()", "ab"),
+        ("f = b; switch (k) { case 1: var f = a; } f();", "f()", "ab"),
+        ("f = b; try { t(k); var f = a; } catch {} f();", "f()", "ab"),
+        ("f = b; l: { if (k) break l; var f = a; } f();", "f()", "ab"),
+        ("f = b; while (k--) { var f = a; } f();", "f()", "ab"),
+        (
+            "if (k) var f = a; else if (t(k)) f = b; else f = c; f();",
+            "f()",
+            "abc",
+        ),
+        // Without an initializer it writes nothing.
+        ("f = b; var f; f();", "f()", "b"),
+        // A write inside an expression statement keeps its place.
+        ("let f = a; const g = f; (f = b); g();", "g()", "a"),
+        ("let f = a; const g = f; k && (f = b); g();", "g()", "a"),
+        ("let f = a; k && (f = b); f();", "f()", "ab"),
+        ("let f = a; k ?? (f = b); f();", "f()", "ab"),
+        ("let f = c; k ? (f = a) : (f = b); f();", "f()", "ab"),
+        ("let f = c; k ? (f = a) : 0; f();", "f()", "ac"),
+        // A jump can skip a write, and a loop can repeat one.
+        ("let f = a; l: { if (k) break l; f = b; } f();", "f()", "ab"),
+        (
+            "let f = a; l: { for (const x of k) { if (x) break l; } f = b; } f();",
+            "f()",
+            "ab",
+        ),
+        (
+            "let f = a; try { t(k); f = b; } catch { f(); }",
+            "f()",
+            "ab",
+        ),
+        (
+            "for (let i = 0, f = a; i < 2; i++) { f(); f = b; }",
+            "f()",
+            "ab",
+        ),
+        ("let f = a; do { f(); f = b; } while (k);", "f()", "ab"),
+        ("let f = a; for (const x of k) { f = b; } f();", "f()", "ab"),
+        (
+            "let f = a; (() => { if (k) return; f = b; })(); f();",
+            "f()",
+            "ab",
+        ),
+        (
+            "let f = a; (function () { f(); f = b; if (k) arguments.callee(); })();",
+            "f()",
+            "ab",
+        ),
+        // After a statement that may write it, the local holds its value from
+        // before or one written there, not one written later.
+        (
+            "let f = a; switch (k) { case 1: f = b; break; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; while (k--) { f = b; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; try { t(k); f = b; } catch {} const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; l: { if (k) break l; f = b; } const g = f; f = c; g();",
+            "g()",
+            "ab",
+        ),
+        (
+            "let f = a; try { t(k); f = b; } finally { f = c; } f();",
+            "f()",
+            "c",
+        ),
+        // The value before is not known, so every write counts.
+        (
+            "for (const x of k) { const g = f; g(); switch (x) { case 1: f = b; } f = c; } var f = a;",
+            "g()",
+            "abc",
+        ),
+        // The operands of a comma expression run in order.
+        ("let f = a; const g = f; f = c, k++; g();", "g()", "a"),
+        ("let f = a; k++, f = b, t(k); f();", "f()", "b"),
+        // A binding of the loop body starts anew each time.
+        (
+            "for (const x of k) { let f = a; const g = f; f = b; g(); }",
+            "g()",
+            "a",
+        ),
+    ] {
+        let functions = ["a", "b", "c"].map(target).join("\n");
+        let source = format!(
+            "{functions}\nfunction t(x) {{ return x; }}\nexport function run(k) {{ {body} }}\n"
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], at),
+            runs.chars().map(|name| target(&name.to_string())).collect(),
+            "{body}"
+        );
+    }
+
+    // The value keeps all its sources on the way to another function.
+    for (use_it, at) in [("return { h: f };", "run(1).h()"), ("return go(f);", "x()")] {
+        let source = format!(
+            "{}\n{}\nfunction go(x) {{ x(); }}\nfunction run(k) {{ if (k) {{ var f = a; }} else {{ f = b; }} {use_it} }}\nrun(1).h();\n",
+            target("a"),
+            target("b")
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], at),
+            BTreeSet::from([target("a"), target("b")]),
+            "{use_it}"
+        );
+    }
+}
+
+#[test]
+fn arguments_object_forwards_positional_and_rest_arguments_through_call_and_apply() {
+    // Minimal arguments[0] with .call and .apply and zero declared formals.
+    let args_min = r#"
+function fn(){return 1}
+function use(){const f=arguments[0]; f.call(null); f.apply(null,[])}
+use(fn);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args_min)], "f.call(null)"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args_min)], "f.apply(null,[])"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+
+    // Wrapper forwarding arguments[0] via .call to another function calling .apply.
+    let args2 = r#"
+function fn(){return 1}
+function wrap(f){return function(){return f.call(this,arguments[0])}}
+function use(g){g.apply(null,[])}
+wrap(use)(fn);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args2)], "f.call(this,arguments[0])"),
+        BTreeSet::from(["function use(g){g.apply(null,[])}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args2)], "g.apply(null,[])"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+
+    // Wrapper forwarding whole `arguments` object via .apply.
+    let args4 = r#"
+function fn(){return 1}
+function wrap(f){return function(){return f.apply(this,arguments)}}
+function use(g){g.call(null)}
+const partial=wrap(use);
+partial(fn);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args4)], "f.apply(this,arguments)"),
+        BTreeSet::from(["function use(g){g.call(null)}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", args4)], "g.call(null)"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+
+    // Sibling fixed indices past declared formals stay distinct (no cross-position pollution).
+    let sibling_positions = r#"
+function first(){return 1}
+function second(){return 2}
+function run(){const f=arguments[0]; const g=arguments[1]; f.call(null); g.call(null);}
+run(first, second);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", sibling_positions)], "f.call(null)"),
+        BTreeSet::from(["function first(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", sibling_positions)], "g.call(null)"),
+        BTreeSet::from(["function second(){return 2}".to_string()])
+    );
+
+    // Arrow captures enclosing function's `arguments`.
+    let arrow_capture = r#"
+function fn(){return 1}
+function run(){const inner=()=>arguments[0].call(null); inner();}
+run(fn);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", arrow_capture)], "arguments[0].call(null)"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+
+    // Explicit rest parameter plus arguments[0] still works without shifting rest.
+    let explicit_rest = r#"
+function fn(){return 1}
+function run(...xs){const f=arguments[0]; f.call(null); xs[0]();}
+run(fn);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", explicit_rest)], "f.call(null)"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", explicit_rest)], "xs[0]()"),
+        BTreeSet::from(["function fn(){return 1}".to_string()])
+    );
+
+    // Null apply argument list, receiver `this`, result flow, and user-defined `.call` method.
+    let call_semantics = r#"
+class Box { m(){return 1} }
+function target(){return 2}
+function ownCall(){return 3}
+function id(){return arguments[0]}
+function invokeOnThis(){return arguments[0].call(this)}
+function run(){
+    const fn = function(){ return this.m(); };
+    invokeOnThis.call(new Box(), fn);
+    const r = id.call(null, target);
+    r.apply(null, null);
+    const custom = { call: ownCall };
+    custom.call(null);
+}
+run();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", call_semantics)], "this.m()"),
+        BTreeSet::from(["m(){return 1}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", call_semantics)], "r.apply(null, null)"),
+        BTreeSet::from(["function target(){return 2}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", call_semantics)], "custom.call(null)"),
+        BTreeSet::from(["function ownCall(){return 3}".to_string()])
+    );
+}
+
+#[test]
+fn dynamic_table_and_nested_reads_propagate_callables() {
+    // Direct dynamic call, extracted dynamic call, and preserved fixed-key precision.
+    let table = r#"
+function a(){return 1} function b(){return 2}
+const t = {a, b};
+export function run(k){ t[k](); const f = t[k]; f(); t.a(); }
+"#;
+    let both = BTreeSet::from([
+        "function a(){return 1}".to_string(),
+        "function b(){return 2}".to_string(),
+    ]);
+    assert_eq!(resolved_targets_at(&[("main.js", table)], "t[k]()"), both);
+    assert!(complete_targets_at(&[("main.js", table)], "t[k]()").is_empty());
+    assert_eq!(resolved_targets_at(&[("main.js", table)], "f()"), both);
+    assert!(complete_targets_at(&[("main.js", table)], "f()").is_empty());
+    assert_eq!(
+        resolved_targets_at(&[("main.js", table)], "t.a()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+
+    // Nested record extracted by dynamic key then invoked by named property.
+    let row = r#"
+function a(){return 1} function b(){return 2}
+const t = {a:{validator:a}, b:{validator:b}};
+export function run(k){ const r = t[k]; r.validator(1); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", row)], "r.validator(1)"),
+        both
+    );
+    assert!(complete_targets_at(&[("main.js", row)], "r.validator(1)").is_empty());
+
+    // Multi-hop table -> array -> pushed record -> indexed read -> named property call.
+    let chain = r#"
+function a(){return 1} function b(){return 2}
+const t = {a:[a], b:[b]};
+export function run(k, i){
+    const validators = [];
+    const f = t[k][i];
+    validators.push({validator: f});
+    const r = validators[i];
+    r.validator(1);
+}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", chain)], "r.validator(1)"),
+        both
+    );
+    assert!(complete_targets_at(&[("main.js", chain)], "r.validator(1)").is_empty());
+
+    // Object.entries on a parameter-aliased object.
+    let entry_alias = r#"
+function a(){return 1} function b(){return 2}
+function get(t, i){ const [k, f] = Object.entries(t)[i]; f(); }
+get({a, b}, globalThis.i);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", entry_alias)], "f()"),
+        both
+    );
+
+    // Dynamic table lookup forwarded through .call and .apply.
+    let forward4 = r#"
+function a(){return 1} function b(){return 2}
+const t = {a, b};
+export function run(k){ const f = t[k]; f.call(null); f.apply(null, []); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", forward4)], "f.call(null)"),
+        both
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", forward4)], "f.apply(null, [])"),
+        both
+    );
+
+    // Unrelated tables with identical keys must not mix.
+    let separate_tables = r#"
+function a(){return 1} function b(){return 2}
+const t1 = {run: a};
+const t2 = {run: b};
+export function go(k){ t1[k](); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", separate_tables)], "t1[k]()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+
+    // Dynamic property write flows into later dynamic read.
+    let dynamic_write = r#"
+function a(){return 1}
+const t = {};
+export function go(k, j){ t[k] = a; t[j](); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", dynamic_write)], "t[j]()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+
+    // A table is an object's own properties, not what it inherits.
+    let inherited_vs_enum = r#"
+function a(){return 1} function b(){return 2}
+const proto = {a};
+const t = Object.create(proto);
+t.b = b;
+export function go(k, i){
+    t[k]();
+    const v = Object.values(t)[i];
+    v();
+}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", inherited_vs_enum)], "t[k]()"),
+        BTreeSet::from(["function b(){return 2}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", inherited_vs_enum)], "v()"),
+        BTreeSet::from(["function b(){return 2}".to_string()])
+    );
+
+    // Getter returns its result, not the getter function itself.
+    let getter_table = r#"
+function a(){return 1}
+const t = { get g(){ return a; } };
+export function go(k){ t[k](); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", getter_table)], "t[k]()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+
+    // Single-candidate dynamic table stays open (never exact/complete).
+    let single_open = r#"
+function a(){return 1}
+const t = {a};
+export function go(k){ t[k](); }
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", single_open)], "t[k]()"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+    assert!(complete_targets_at(&[("main.js", single_open)], "t[k]()").is_empty());
+
+    // No private field exposure and no Map entry leakage; Object.values sees
+    // only own enumerable public properties (neither prototype methods nor private).
+    let isolation = r#"
+function a(){return 1}
+class Box {
+    #secret = () => 10;
+    pub = () => 20;
+    run(k){ this[k](); }
+}
+const m = new Map([["a", a]]);
+export function go(k, i){
+    const b = new Box();
+    b.run(k);
+    const v = Object.values(b)[i];
+    v();
+    m[k]();
+}
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", isolation)], "this[k]()"),
+        BTreeSet::from(["() => 20".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", isolation)], "v()"),
+        BTreeSet::from(["() => 20".to_string()])
+    );
+    assert!(resolved_targets_at(&[("main.js", isolation)], "m[k]()").is_empty());
+}
+
+#[test]
+fn nested_tables_keep_every_element_the_literal_supplies() {
+    let source = r#"
+function a(){return 1} function b(){return 2} function c(){return 3}
+const others = [c];
+const spread = {x: [...others, a, b]};
+const rows = {x: {i: a}, y: {i: b}};
+export function run(k, i){
+    const f = spread[k][i];
+    f();
+    rows[k][i]();
+}
+"#;
+    let files = [("main.js", source)];
+    assert_eq!(
+        resolved_targets_at(&files, "f();"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+            "function c(){return 3}".to_string(),
+        ])
+    );
+    assert_eq!(
+        resolved_targets_at(&files, "rows[k][i]()"),
+        BTreeSet::from([
+            "function a(){return 1}".to_string(),
+            "function b(){return 2}".to_string(),
+        ])
+    );
+    assert!(complete_targets_at(&files, "rows[k][i]()").is_empty());
+}
+
+/// Every handler calls the table again, as in an interpreter. The reads share
+/// the members they find, so each adds a link rather than one per member.
+#[test]
+fn reads_of_one_table_share_its_members() {
+    use crate::analysis_neutral::AnalysisHost;
+    use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
+
+    let copies = |handlers: usize| {
+        let table: String = (0..handlers)
+            .map(|n| format!("k{n}(node) {{ return t[node.type](node.a); }},\n"))
+            .collect();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("main.js"),
+            format!(
+                "const t = {{\n{table}}};\nexport function run(n) {{ return t[n.type](n); }}\n"
+            ),
+        )
+        .unwrap();
+        crate::analysis_kernel::test_support::run_kernel_for_repo_for_test(repo.path())
+            .unwrap()
+            .db
+            .semantic_constraints()
+            .iter()
+            .filter(|constraint| matches!(constraint.kind, ConstraintKind::CopyEdge { .. }))
+            .count()
+    };
+    let (some, twice) = (copies(50), copies(100));
+    assert!(
+        twice <= 2 * some,
+        "{some} copies for 50 handlers, {twice} for 100"
+    );
+}
+
+#[test]
+fn forwarding_a_table_function_keeps_alternatives_and_own_properties() {
+    let mixed = r#"
+function a(){return 1} function b(){return 2}
+const t = {a};
+export function run(k, flag){
+    const f = flag ? t[k] : b;
+    f.call(null);
+    f.apply(null, []);
+}
+"#;
+    let both = BTreeSet::from([
+        "function a(){return 1}".to_string(),
+        "function b(){return 2}".to_string(),
+    ]);
+    for site in ["f.call(null)", "f.apply(null, [])"] {
+        assert_eq!(resolved_targets_at(&[("main.js", mixed)], site), both);
+        assert!(
+            target_tiers_at(&[("main.js", mixed)], site)
+                .values()
+                .all(|tier| *tier == crate::analysis_neutral::calls::facts::ClaimTier::Conservative)
+        );
+    }
+
+    // An own `call` property hides the method every function inherits.
+    let shadowed = r#"
+function a(){return 1} function b(){return 2}
+a.call = b;
+const t = {a};
+export function run(k){ const f = t[k]; f.call(null); f.apply(null, []); }
+"#;
+    assert!(
+        !resolved_targets_at(&[("main.js", shadowed)], "f.call(null)")
+            .contains("function a(){return 1}")
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", shadowed)], "f.apply(null, [])"),
+        BTreeSet::from(["function a(){return 1}".to_string()])
+    );
+}
+
+#[test]
+fn unknown_lists_name_a_table_function_without_binding_its_parameters() {
+    let source = r#"
+function visit(fn){ fn(); return fn; }
+function other(fn){ fn(1); return fn; }
+function inner(){return 1} function outer(){return 2}
+const t = {visit};
+function run(k, flag, args){
+    const f = t[k];
+    f.apply(null, args);
+    const r = f(...args);
+    r(3);
+    const g = flag ? t[k] : other;
+    g(...args);
+    f.call(null, outer);
+}
+run(globalThis.k, globalThis.flag, [inner]);
+"#;
+    let files = [("main.js", source)];
+    let visit = "function visit(fn){ fn(); return fn; }".to_string();
+    let other = "function other(fn){ fn(1); return fn; }".to_string();
+    for site in ["f.apply(null, args)", "f(...args)"] {
+        assert_eq!(
+            resolved_targets_at(&files, site),
+            BTreeSet::from([visit.clone()])
+        );
+    }
+    assert!(resolved_targets_at(&files, "r(3)").is_empty());
+    // The positional argument reaches the parameter, the unknown list does
+    // not. A function named without the table still receives the list.
+    assert_eq!(
+        resolved_targets_at(&files, "fn();"),
+        BTreeSet::from(["function outer(){return 2}".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&files, "g(...args)"),
+        BTreeSet::from([visit, other])
+    );
+    assert_eq!(
+        resolved_targets_at(&files, "fn(1)"),
+        BTreeSet::from(["function inner(){return 1}".to_string()])
+    );
+}
+
+#[test]
+fn private_field_receiver_from_constructor_parameter_reaches_exported_method() {
+    use crate::analysis_neutral::calls::facts::ClaimTier;
+
+    let exported = r#"
+export class Client {
+    lookupThing() { return 1; }
+}
+export class Observer {
+    #client;
+    constructor(c) { this.#client = c; }
+    run() { this.#client.lookupThing(); }
+}
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", exported)], "this.#client.lookupThing()"),
+        BTreeMap::from([(
+            "lookupThing() { return 1; }".to_string(),
+            ClaimTier::Conservative
+        )])
+    );
+    assert!(complete_targets_at(&[("main.js", exported)], "this.#client.lookupThing()").is_empty());
+
+    let copied_param = r#"
+export class Client {
+    lookupThing() { return 1; }
+}
+export class Observer {
+    #client;
+    constructor(c) {
+        const ref = c;
+        this.#client = ref;
+    }
+    run() { this.#client.lookupThing(); }
+}
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", copied_param)], "this.#client.lookupThing()"),
+        BTreeMap::from([(
+            "lookupThing() { return 1; }".to_string(),
+            ClaimTier::Conservative
+        )])
+    );
+
+    // Control: two concrete local clients stay separated (even when another client is exported).
+    let concrete_clients = r#"
+class ClientA {
+    lookupThing() { return 1; }
+}
+export class ClientB {
+    lookupThing() { return 2; }
+}
+class Observer {
+    #client;
+    constructor(c) { this.#client = c; }
+    run() { this.#client.lookupThing(); }
+}
+new Observer(new ClientA()).run();
+new ClientB().lookupThing();
+"#;
+    assert_eq!(
+        resolved_targets_at(
+            &[("main.js", concrete_clients)],
+            "this.#client.lookupThing()"
+        ),
+        BTreeSet::from(["lookupThing() { return 1; }".to_string()])
+    );
+}
+
+#[test]
+fn self_bound_inherited_method_read_before_own_assignment() {
+    use crate::analysis_neutral::calls::facts::ClaimTier;
+
+    let self_bind = r#"
+class Base {
+    constructor() { this.go = this.go.bind(this); }
+    go(fn) { fn(); }
+}
+class D extends Base {}
+function run() { return 1; }
+new D().go(run);
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", self_bind)], "new D().go(run)"),
+        BTreeMap::from([("go(fn) { fn(); }".to_string(), ClaimTier::Conservative)])
+    );
+    assert_eq!(
+        target_tiers_at(&[("main.js", self_bind)], "fn()"),
+        BTreeMap::from([(
+            "function run() { return 1; }".to_string(),
+            ClaimTier::Conservative
+        )])
+    );
+
+    // Exported hierarchy with constructor self-bind (like Subscribable / QueriesObserver).
+    let exported_self_bind = r#"
+export class Base {
+    constructor() { this.subscribe = this.subscribe.bind(this); }
+    subscribe(fn) { fn(); }
+}
+export class Derived extends Base {
+    start(cb) { this.subscribe(cb); }
+}
+function listener() { return 2; }
+new Derived().start(listener);
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", exported_self_bind)], "this.subscribe(cb)"),
+        BTreeMap::from([(
+            "subscribe(fn) { fn(); }".to_string(),
+            ClaimTier::Conservative
+        )])
+    );
+    assert!(
+        resolved_targets_at(&[("main.js", exported_self_bind)], "fn()")
+            .contains("function listener() { return 2; }")
+    );
+
+    // Detached read and copied property read of a self-bound method must keep
+    // the original bound receiver so `this.helper()` still resolves.
+    let detached_and_copied = r#"
+class Base {
+    constructor() { this.go = this.go.bind(this); }
+    helper() { return 1; }
+    go() { this.helper(); }
+}
+class D extends Base {}
+const d = new D();
+const f = d.go;
+f();
+const other = { go: d.go, helper() { return 2; } };
+other.go();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", detached_and_copied)], "f()"),
+        BTreeSet::from(["go() { this.helper(); }".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", detached_and_copied)], "other.go()"),
+        BTreeSet::from(["go() { this.helper(); }".to_string()])
+    );
+    assert_eq!(
+        resolved_targets_at(&[("main.js", detached_and_copied)], "this.helper()"),
+        BTreeSet::from(["helper() { return 1; }".to_string()])
+    );
+
+    // Negative control: own undefined initializer must not inherit Parent.go.
+    let undefined_override = r#"
+class Parent {
+    go() { return 1; }
+}
+class D extends Parent {
+    go = undefined;
+}
+new D().go();
+"#;
+    assert!(resolved_targets_at(&[("main.js", undefined_override)], "new D().go()").is_empty());
+}
+
+#[test]
+fn a_static_private_member_belongs_to_its_own_constructor() {
+    let source = r#"
+class A {
+    static #go() { return 1; }
+    static #field = () => 2;
+    static run() { this.#go(); this.#field(); A.#go(); }
+}
+class B extends A {}
+B.run();
+"#;
+    let files = [("main.js", source)];
+    // `this` is B here, which has neither member, so both calls throw.
+    assert!(resolved_targets_at(&files, "this.#go()").is_empty());
+    assert!(resolved_targets_at(&files, "this.#field()").is_empty());
+    assert_eq!(
+        resolved_targets_at(&files, "A.#go()"),
+        BTreeSet::from(["#go() { return 1; }".to_string()])
+    );
+    let direct = source.replace("B.run();", "A.run();");
+    assert_eq!(
+        resolved_targets_at(&[("main.js", &direct)], "this.#go()"),
+        BTreeSet::from(["#go() { return 1; }".to_string()])
+    );
+}
+
+#[test]
+fn bound_and_unbound_alternatives_each_keep_their_own_receiver() {
+    let mixed = r#"
+class A { constructor() { this.go = this.go.bind(this); } go() {} m() { return 1; } }
+class B { go() { return this.m(); } m() { return 2; } }
+function run(k) { const x = k ? new A() : new B(); return x.go(); }
+run(true);
+run(false);
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", mixed)], "this.m()"),
+        BTreeSet::from(["m() { return 2; }".to_string()])
+    );
+
+    let moved = r#"
+class A { constructor() { this.go = this.go.bind(this); } go() { return this.m(); } m() { return 1; } }
+class B { m() { return 2; } }
+const x = new A();
+const y = new B();
+y.go = x.go;
+y.go();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", moved)], "this.m()"),
+        BTreeSet::from(["m() { return 1; }".to_string()])
+    );
+}
+
+#[test]
+fn a_method_bound_to_another_object_runs_on_that_object() {
+    let other = r#"
+class A { constructor(x) { this.go = this.go.bind(x); } go() { return this.m(); } m() { return 1; } }
+class B { m() { return 2; } }
+new A(new B()).go();
+"#;
+    assert!(resolved_targets_at(&[("main.js", other)], "this.m()").contains("m() { return 2; }"));
+
+    // The object's own method hides the inherited one when it is bound.
+    for own in [
+        "class A { constructor() { this.run = own; this.run = this.run.bind(this); } run() { return 1; } }",
+        "class A { run = own; constructor() { this.run = this.run.bind(this); } run() { return 1; } }",
+    ] {
+        let source = format!("function own() {{ return 2; }}\n{own}\nnew A().run();\n");
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], "new A().run()"),
+            BTreeSet::from(["function own() { return 2; }".to_string()]),
+            "{own}"
+        );
+    }
+}
+
+/// A spread copies the fields of a constant declared later, also when a branch
+/// or a `switch` chose the constant.
+#[test]
+fn a_spread_copies_the_fields_of_each_constant_a_local_may_hold() {
+    for choose in [
+        "switch (k) { case 1: o = {}; }",
+        "if (k) o = {};",
+        "try { t(k); o = {}; } catch {}",
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function run(k) {{ let o = base; {choose} const p = {{ ...o }}; return p.m(); }}
+const base = {{ m: a }};
+run(0);
+"
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], "p.m()"),
+            BTreeSet::from(["function a() { return 1; }".to_string()]),
+            "{choose}"
+        );
+    }
+}
+
+/// A write that may not have run does not hide the method of the class. When
+/// the object escapes, that method is not named, and the claim is not exact.
+#[test]
+fn a_possible_own_write_is_no_exact_target_beside_an_inherited_method() {
+    for (hold, write, escape) in [
+        ("const o = new K();", "if (k) o.m = a; o.m();", "out(o);"),
+        ("const o = new K();", "o.m(); o.m = a;", "out(o);"),
+        (
+            "const o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return { ...o };",
+        ),
+        (
+            "const o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return Object.assign({}, o);",
+        ),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "out(o);",
+        ),
+        ("let o = null; o = new K();", "o.m(); o.m = a;", "out(o);"),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "return { ...o };",
+        ),
+        (
+            "let o = null; o = new K();",
+            "if (k) o.m = a; o.m();",
+            "o = Object.assign({}, o);",
+        ),
+    ] {
+        let source = format!(
+            "import {{ out }} from 'elsewhere';
+class K {{ m() {{ return 1; }} }}
+function a() {{ return 2; }}
+function run(k) {{ {hold} {write} {escape} }}
+run(0); run(1);
+"
+        );
+        let tiers = target_tiers_at(&[("main.js", &source)], "o.m()");
+        assert!(
+            tiers
+                .iter()
+                .all(|(_, tier)| *tier != crate::analysis_neutral::calls::facts::ClaimTier::Exact),
+            "{hold} {write} {escape}"
+        );
+    }
+}
+
+/// A reassigned local keeps the fields written through its name, also when the
+/// value it holds now comes from a call.
+#[test]
+fn a_spread_keeps_the_fields_known_by_the_name_of_a_local() {
+    for (body, copy) in [
+        ("o = norm(o);", "{ ...o }"),
+        ("o = norm(o);", "Object.assign({}, o)"),
+        ("o = norm(o); const q = o;", "{ ...q }"),
+        (
+            "o = norm(o); switch (k) { case 1: o = norm(o); }",
+            "{ ...o }",
+        ),
+        ("o = norm(o); while (k--) { o = norm(o); }", "{ ...o }"),
+        ("o = norm(o); try { o = norm(o); } catch {}", "{ ...o }"),
+        ("o = norm(o), k++;", "{ ...o }"),
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function norm(o) {{ o.z = 1; return o; }}
+function run(k) {{ let o = {{ m: a }}; {body} return {copy}; }}
+run(0).m();
+"
+        );
+        assert_eq!(
+            resolved_targets_at(&[("main.js", &source)], "run(0).m()"),
+            BTreeSet::from(["function a() { return 1; }".to_string()]),
+            "{body} {copy}"
+        );
+    }
+}
+
+/// A copy of a reassigned local also has the fields of a value the rows cannot
+/// see into, beside those known by the name of the local.
+#[test]
+fn a_copy_of_a_reassigned_local_keeps_the_fields_of_a_call_result() {
+    use crate::analysis_neutral::calls::facts::ClaimTier;
+
+    for body in [
+        "let o = { x: 1 }; o = make(k); o = Object.assign({}, o);",
+        "let o = { x: 1 }; o = make(k); o = { ...o };",
+        "let o = { x: 1 }; if (k) o = make(k); o = Object.assign({}, o);",
+        "let o = { x: 1 }; o = k ? make(k) : { y: 2 }; o = { z: 1, ...o };",
+        "let o = { x: 1 }; o = make(k); const c = o; o = Object.assign({ y: 2 }, c);",
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}
+function make() {{ return {{ m: a }}; }}
+function run(k) {{ {body} return o.m(); }}
+run(1);
+"
+        );
+        assert_eq!(
+            target_tiers_at(&[("main.js", &source)], "o.m()"),
+            BTreeMap::from([(
+                "function a() { return 1; }".to_string(),
+                ClaimTier::Conservative
+            )]),
+            "{body}"
+        );
+    }
+}
+
+/// An array a reassigned local holds is no fresh literal: a helper may have
+/// replaced its elements before they are passed on.
+#[test]
+fn an_array_held_by_a_local_passes_the_elements_written_through_an_alias() {
+    let source = "
+function a() { return 1; }
+function b() { return 2; }
+function swap(list) { list[0] = b; }
+function call(f) { f(); }
+let o = null; o = [a]; swap(o); call.apply(null, o);
+";
+    assert!(
+        resolved_targets_at(&[("main.js", source)], "f()").contains("function b() { return 2; }")
+    );
+}
+
+/// Only the class whose instance `this` is can hide its inherited method.
+#[test]
+fn a_field_of_an_outer_class_does_not_hide_an_inherited_method() {
+    let source = r#"
+class Panel {
+    onClick = () => {};
+    make() {
+        class Button {
+            constructor() { this.onClick = this.onClick.bind(this); }
+            onClick() { return 1; }
+        }
+        return new Button();
+    }
+}
+new Panel().make().onClick();
+"#;
+    assert_eq!(
+        resolved_targets_at(&[("main.js", source)], "new Panel().make().onClick()"),
+        BTreeSet::from(["onClick() { return 1; }".to_string()])
+    );
+}
+
+#[test]
+fn a_forwarded_call_names_the_field_it_reads_from_a_table_record() {
+    let source = r#"
+function a() { return 1; }
+function b() { return 2; }
+function c() { return 3; }
+const t = { x: { go: a, no: b } };
+export function run(k, d) {
+    const f = t[k].go;
+    f.call(null);
+    f.apply(null, []);
+    const g = d ? t[k].go : c;
+    g.call(null);
+}
+"#;
+    let files = [("main.js", source)];
+    let a = "function a() { return 1; }".to_string();
+    let c = "function c() { return 3; }".to_string();
+    for site in ["f.call(null)", "f.apply(null, [])"] {
+        assert_eq!(
+            resolved_targets_at(&files, site),
+            BTreeSet::from([a.clone()])
+        );
+    }
+    assert_eq!(
+        resolved_targets_at(&files, "g.call(null)"),
+        BTreeSet::from([a, c])
+    );
+}
+
+#[test]
+fn forwarded_arguments_keep_their_positions_unless_the_function_changes_them() {
+    let run = |body: &str| {
+        let source = format!(
+            "function a() {{ return 1; }}\nfunction b() {{ return 2; }}\nfunction invoke(f) {{ f(); f.call(null); }}\nfunction pass() {{ {body} }}\npass(b, a);\n"
+        );
+        ["f()", "f.call(null)"].map(|site| resolved_targets_at(&[("main.js", &source)], site))
+    };
+    let a = "function a() { return 1; }".to_string();
+    let b = "function b() { return 2; }".to_string();
+    assert_eq!(
+        run("return invoke.apply(null, arguments);"),
+        [BTreeSet::from([b.clone()]), BTreeSet::from([b.clone()])]
+    );
+    // A mutation can move any value to the first position.
+    let both = BTreeSet::from([a.clone(), b]);
+    assert_eq!(
+        run("Array.prototype.shift.call(arguments); return invoke.apply(null, arguments);"),
+        [both.clone(), both]
+    );
+
+    // Assigning the name replaces the values of the call.
+    for body in [
+        "arguments = [b]; return arguments[0]();",
+        "const set = () => { arguments = [b]; }; set(); return arguments[0]();",
+    ] {
+        let source = format!(
+            "function a() {{ return 1; }}\nfunction b() {{ return 2; }}\nfunction pass() {{ {body} }}\npass(a);\n"
+        );
+        assert!(
+            complete_targets_at(&[("main.js", &source)], "arguments[0]()").is_empty(),
+            "{body}"
+        );
+        assert!(
+            !resolved_targets_at(&[("main.js", &source)], "arguments[0]()").contains(&a),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn mixed_callee_preserves_strong_pre_heuristic_evidence() {
+    use crate::analysis_neutral::calls::facts::ClaimTier;
+
+    let mixed_apply_args = r#"
+function fallback() { return 1; }
+function user() { return 2; }
+function process(f) {
+    let cb = f;
+    if (globalThis.b) cb = fallback;
+    cb();
+}
+function pass(...list) {
+    process(...list);
+}
+pass(user);
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", mixed_apply_args)], "cb()"),
+        BTreeMap::from([
+            (
+                "function fallback() { return 1; }".to_string(),
+                ClaimTier::Conservative
+            ),
+            (
+                "function user() { return 2; }".to_string(),
+                ClaimTier::Apart
+            ),
+        ])
+    );
+
+    assert!(complete_targets_at(&[("main.js", mixed_apply_args)], "cb()").is_empty());
+
+    // Control: copied callee preserves pre-heuristic tier.
+    let copied_callee = r#"
+function fallback() { return 1; }
+function user() { return 2; }
+function process(f) {
+    let cb = f;
+    if (globalThis.b) cb = fallback;
+    const g = cb;
+    g();
+}
+function pass(...list) {
+    process(...list);
+}
+pass(user);
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", copied_callee)], "g()"),
+        BTreeMap::from([
+            (
+                "function fallback() { return 1; }".to_string(),
+                ClaimTier::Conservative
+            ),
+            (
+                "function user() { return 2; }".to_string(),
+                ClaimTier::Apart
+            ),
+        ])
+    );
+
+    // Control: direct spread preserves strong alternative.
+    let direct_spread = r#"
+function fallback() { return 1; }
+function user() { return 2; }
+function process(f) {
+    let cb = f;
+    if (globalThis.b) cb = fallback;
+    cb();
+}
+const xs = [];
+xs.push(user);
+process(...xs);
+"#;
+    let direct_tiers = target_tiers_at(&[("main.js", direct_spread)], "cb()");
+    assert_eq!(
+        direct_tiers.get("function fallback() { return 1; }"),
+        Some(&ClaimTier::Conservative)
+    );
+    assert_eq!(
+        direct_tiers.get("function user() { return 2; }"),
+        Some(&ClaimTier::Apart)
+    );
+
+    // Control: bound callee preserves strong alternative.
+    let bound_callee = r#"
+function fallback() { return 1; }
+function user() { return 2; }
+function process(f) {
+    let cb = f;
+    if (globalThis.b) cb = fallback;
+    const g = cb.bind(null);
+    g();
+}
+function pass(...list) {
+    process(...list);
+}
+pass(user);
+"#;
+    let bound_tiers = target_tiers_at(&[("main.js", bound_callee)], "g()");
+    assert_eq!(
+        bound_tiers.get("function fallback() { return 1; }"),
+        Some(&ClaimTier::Conservative)
+    );
+    assert_eq!(
+        bound_tiers.get("function user() { return 2; }"),
+        Some(&ClaimTier::Conservative)
+    );
+
+    // Heuristic value propagated one hop further through a call and a return
+    // must remain heuristic (Apart) beside a restored conservative alternative.
+    let one_hop_heuristic = r#"
+function fallback() { return 1; }
+function user() { return 2; }
+function id(x) { return x; }
+function sink(f) {
+    let cb = f;
+    if (globalThis.b) cb = fallback;
+    cb();
+}
+function relay(g) {
+    const h = id(g);
+    sink(h);
+}
+function pass(...list) {
+    relay(...list);
+}
+pass(user);
+"#;
+    assert_eq!(
+        target_tiers_at(&[("main.js", one_hop_heuristic)], "cb()"),
+        BTreeMap::from([
+            (
+                "function fallback() { return 1; }".to_string(),
+                ClaimTier::Conservative
+            ),
+            (
+                "function user() { return 2; }".to_string(),
+                ClaimTier::Apart
+            ),
+        ])
+    );
 }

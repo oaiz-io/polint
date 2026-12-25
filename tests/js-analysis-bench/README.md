@@ -48,13 +48,17 @@ failure is refused, not written, so a partial run cannot pass for a complete
 one. Drivers seed every source of randomness they use for the same reason.
 
 A package recorded through its own test suite (`tests_from`) needs the
-suite's archive and its modules. `bench.py fetch` downloads the archive, checks
-its `sha256`, unpacks the listed paths, and installs the modules with `npm ci
---ignore-scripts` from the committed manifest and lockfile, in the pinned image
-with network: npm only downloads and unpacks there, and no package code runs
-until the recorder runs it without network. The lockfile is written with
+suite's archive and its modules, and a package whose driver imports external
+runtime dependencies (`modules`) needs those driver modules without a source
+archive. `bench.py fetch` downloads any suite archive, checks its `sha256`,
+unpacks the listed paths, and installs the modules with `npm ci
+--ignore-scripts` from the committed manifest and lockfile into ignored
+staging, in the pinned image with network: npm only downloads and unpacks
+there, and no package code runs until the recorder runs it without network.
+The lockfile is written with
 `python3 tests/js-analysis-bench/bench.py lock-test-modules --only <package>`
-when the manifest changes.
+when the manifest changes, and scoped recordings are refreshed with
+`python3 tests/js-analysis-bench/bench.py record-observed --target packages --only <package>`.
 
 ## Vite + React + TypeScript apps
 
@@ -200,9 +204,12 @@ target.
   recording has no edge in those paths. One report, the first written with the
   rule, also scores zod on its globs alone (`compare_previous_set`), apart from
   every other table, so it reads against earlier reports.
-  The set covers ESM source (axios, chalk), TypeScript source (zod), CommonJS
-  only (commander), CommonJS transpiled from ESM (async), minified UMD (dayjs)
-  and a bundled UMD (underscore).
+  The set covers ESM source (axios, chalk, query-core, react-query), TypeScript
+  source (zod), CommonJS only (commander), CommonJS transpiled from ESM (async),
+  minified UMD (dayjs), bundled MJS (tailwind-merge), and bundled UMD
+  (underscore). `react-query` uses driver-only `modules` (`jsdom`, `react`,
+  `react-dom`, and the matching `@tanstack/query-core`) mounted read-only in
+  both recording modes and kept out of the analysed files.
 - The held-out packages (`held_out = true` in `inputs.toml`,
   `research/package-graphs/HELD-OUT.md`): acorn, co, express, immer, js-yaml,
   nanostores, node-forge and pako. No analysis change is tuned on them. Their

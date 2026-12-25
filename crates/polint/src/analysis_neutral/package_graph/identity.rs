@@ -24,7 +24,7 @@ pub(crate) const PACKAGE_GRAPH_PRODUCER: &str = "polint";
 
 /// Monotonic revision for graph-affecting package-analysis changes that do not
 /// bump the crate version.
-pub(crate) const PACKAGE_GRAPH_ANALYSIS_REVISION: u32 = 1;
+pub(crate) const PACKAGE_GRAPH_ANALYSIS_REVISION: u32 = 2;
 
 /// Fixed 32-byte canonical key of one stored package graph object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

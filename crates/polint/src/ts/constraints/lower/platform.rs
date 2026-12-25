@@ -1,5 +1,6 @@
 //! Instantiates validated platform operations as value-flow rows.
 
+use super::arguments::ArgumentsUse;
 use super::*;
 use crate::ts::constraints::BoundValue;
 use crate::ts::constraints::described::COPIED_FROM;
@@ -783,10 +784,17 @@ impl Lowerer<'_> {
                             }
                         } else {
                             forwarded = None;
-                            values = self.array_arguments(arg(1)).unwrap_or_else(|| {
-                                forwarded = Some(0);
-                                vec![self.apply_elements(arg(1))]
-                            });
+                            values = if let Some(positions) = self.forwarded_positions(arg(1)) {
+                                forwarded = Some(positions.len());
+                                let mut values = positions;
+                                values.push(self.apply_elements(arg(1)));
+                                values
+                            } else {
+                                self.array_arguments(arg(1)).unwrap_or_else(|| {
+                                    forwarded = Some(0);
+                                    vec![self.apply_elements(arg(1))]
+                                })
+                            };
                         }
                     }
                     self.indirect_write(site, receiver, this, &values, result);
@@ -1175,11 +1183,13 @@ impl Lowerer<'_> {
 
     /// Follows only binding copies, not properties or calls, to inspect a
     /// syntactically available shape. Unknown shapes keep their escape guard.
+    /// The kept value of a local leads to all that was written to the local.
     pub(super) fn sources(&self, value: FlowVar) -> BTreeSet<FlowVar> {
         let mut seen = BTreeSet::from([value]);
         let mut queue = vec![value];
         while let Some(value) = queue.pop() {
-            for &src in self.copy_sources.get(&value).into_iter().flatten() {
+            let copied = self.copy_sources.get(&value).into_iter().flatten();
+            for &src in copied.chain(self.kept.get(&value)) {
                 if seen.insert(src) {
                     queue.push(src);
                 }
@@ -1284,11 +1294,30 @@ impl Lowerer<'_> {
         Some(indexed.into_values().collect())
     }
 
+    /// Whether a value read from a reassigned local may be one the rows cannot
+    /// see into. The fields known of the local by name are then not all it has.
+    pub(super) fn keeps_unseen_value(&self, value: FlowVar) -> bool {
+        let mut seen = BTreeSet::from([value]);
+        let mut queue = vec![value];
+        let (mut kept, mut unseen) = (false, false);
+        while let Some(value) = queue.pop() {
+            kept |= self.kept.contains_key(&value);
+            match self.copy_sources.get(&value) {
+                Some(copied) => queue.extend(copied.iter().filter(|&&src| seen.insert(src))),
+                None => {
+                    unseen |= value != FlowVar::Prim && !self.field_sources.contains_key(&value);
+                }
+            }
+        }
+        kept && unseen
+    }
+
     fn copy_fields(&mut self, target: FlowVar, source: FlowVar) {
-        if !self.copy_known_fields(target, source, false)
-            && source != FlowVar::Prim
-            && !self.data_literals.contains(&source)
-        {
+        if self.copy_known_fields(target, source, false) {
+            if self.keeps_unseen_value(source) {
+                self.store(target, COPIED_FROM.into(), source);
+            }
+        } else if source != FlowVar::Prim && !self.data_literals.contains(&source) {
             // The rows do not know which fields the source has, so both
             // objects escape. Every field of the source may be one of the
             // target from here on: a read of a field of the target is also
@@ -1303,9 +1332,10 @@ impl Lowerer<'_> {
     /// A function can spread a module constant before the walk reaches
     /// its initializer. Read the literal's named fields from the heap so
     /// their values arrive when the binding and its stores are lowered.
+    /// The spread value can also be a join of such constants.
     pub(super) fn spread_fields(&mut self, source: FlowVar) -> BTreeMap<Box<str>, Vec<FlowVar>> {
         let mut fields = self.known_fields(source);
-        if self.frames.is_empty() || !matches!(source, FlowVar::Local(_)) {
+        if self.frames.is_empty() || !matches!(source, FlowVar::Local(_) | FlowVar::Temp(_)) {
             return fields;
         }
         for binding in self.sources(source) {
@@ -1654,6 +1684,31 @@ impl Lowerer<'_> {
             .intrinsic_roots
             .push((values, Intrinsic::ApplySource(list)));
         values
+    }
+
+    /// The leading values of `list` if it is the `arguments` of the function
+    /// around it and that function leaves them in place.
+    fn forwarded_positions(&mut self, list: FlowVar) -> Option<Vec<FlowVar>> {
+        let owner = self.frames.iter().rev().find(|frame| !frame.arrow)?;
+        if owner.arguments_object != Some(list) {
+            return None;
+        }
+        let positions = 0..owner.effective_params;
+        match owner.arguments_use {
+            // No other code has seen the object yet, so the parameters are
+            // its values. The heap would also give what other code adds to
+            // any array it cannot tell apart from this one.
+            ArgumentsUse::ForwardedOnce => {
+                let span = owner.span;
+                Some(positions.map(|at| FlowVar::Param(span, at)).collect())
+            }
+            ArgumentsUse::Forwarded => Some(
+                positions
+                    .map(|at| self.load(list, format!("exact:{at}").into()))
+                    .collect(),
+            ),
+            ArgumentsUse::Shared | ArgumentsUse::Replaced => None,
+        }
     }
 
     fn applied_arguments(&mut self, array: FlowVar) -> Vec<FlowVar> {

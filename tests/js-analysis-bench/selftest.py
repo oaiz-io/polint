@@ -48,6 +48,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import apps
+import bench
 import compare
 import held_out_guard
 import report
@@ -537,6 +538,100 @@ def check_private_apps(failures: list[str]) -> None:
             failures.append("accepted a failed private census")
 
 
+def check_driver_modules(failures: list[str]) -> None:
+    """Driver-only `modules` installs and mounts without `tests_from`, leaving suite handling intact."""
+    with tempfile.TemporaryDirectory(prefix="polint-js-bench-modtest-") as work:
+        root = Path(work)
+        observed_dir = root / "observed"
+        packages_dir = root / "packages"
+        (observed_dir / "drivers").mkdir(parents=True)
+        (observed_dir / "drivers" / "demo.mjs").write_text("export {};\n")
+        manifest = observed_dir / "drivers" / "demo.package.json"
+        lockfile = observed_dir / "drivers" / "demo.package-lock.json"
+        manifest.write_text('{"name":"demo","private":true}\n')
+        lockfile.write_text('{"name":"demo","lockfileVersion":3}\n')
+        pkg_tree = packages_dir / "demo-1.0.0"
+        pkg_tree.mkdir(parents=True)
+        (pkg_tree / "index.js").write_text("export const x = 1;\n")
+
+        driver_pkg = {
+            "name": "demo",
+            "version": "1.0.0",
+            "driver": "drivers/demo.mjs",
+            "modules": "drivers/demo.package.json",
+        }
+        suite_pkg = {
+            "name": "suite",
+            "version": "2.0.0",
+            "driver": "drivers/demo.mjs",
+            "tests_from": {
+                "repo": "example/suite",
+                "commit": "0" * 40,
+                "sha256": "a" * 64,
+                "paths": ["test"],
+                "modules": "drivers/demo.package.json",
+            },
+        }
+        with (
+            patch.object(bench, "OBSERVED", observed_dir),
+            patch.object(bench, "PACKAGES_DIR", packages_dir),
+        ):
+            check(
+                bench.module_manifest(driver_pkg) == (manifest, lockfile),
+                f"driver module manifest: {bench.module_manifest(driver_pkg)}",
+                failures,
+            )
+            check(
+                bench.module_manifest(suite_pkg) == (manifest, lockfile),
+                f"suite module manifest: {bench.module_manifest(suite_pkg)}",
+                failures,
+            )
+            check(
+                bench.tests_digest(suite_pkg) != bench.driver_modules_digest(driver_pkg),
+                "suite digest must include the archive sha256",
+                failures,
+            )
+
+            def fake_npm(_inputs, directory: Path, npm_args: list[str]) -> None:
+                check("--ignore-scripts" in npm_args, f"missing --ignore-scripts: {npm_args}", failures)
+                (directory / "node_modules" / "dep").mkdir(parents=True, exist_ok=True)
+
+            with patch.object(bench, "npm_in_container", side_effect=fake_npm) as npm_mock:
+                bench.fetch_driver_modules({"sandbox": {"image": "img"}}, driver_pkg)
+                check(npm_mock.call_count == 1, f"expected 1 npm install, got {npm_mock.call_count}", failures)
+                # Second call is a cache hit on matching digest.
+                bench.fetch_driver_modules({"sandbox": {"image": "img"}}, driver_pkg)
+                check(npm_mock.call_count == 1, f"driver modules were reinstalled: {npm_mock.call_count}", failures)
+
+            seen_modes: list[tuple[str, Path | None]] = []
+
+            def fake_sandbox(_inputs, *, mode: str, modules: Path | None = None, **_kwargs) -> str:
+                seen_modes.append((mode, modules))
+                return ""
+
+            with patch.object(bench, "sandbox_run", side_effect=fake_sandbox):
+                for mode in ("calls", "exports"):
+                    bench.record_package(
+                        {"sandbox": {"image": "img"}},
+                        driver_pkg,
+                        pkg_tree,
+                        mode,
+                        ["index.js"],
+                        root / f"{mode}.json",
+                    )
+            expected_nm = packages_dir / "demo-1.0.0-modules" / "modules" / "node_modules"
+            check(
+                seen_modes == [("calls", expected_nm), ("exports", expected_nm)],
+                f"driver modules not mounted in both modes: {seen_modes}",
+                failures,
+            )
+            check(
+                not (pkg_tree / "node_modules").exists(),
+                "driver modules leaked into the unpacked package tree",
+                failures,
+            )
+
+
 def check(condition: bool, message: str, failures: list[str]) -> None:
     if not condition:
         failures.append(message)
@@ -609,6 +704,7 @@ def main() -> int:
     check_solver_solves(failures)
     check_sequence_callee(failures)
     check_stripped_span(failures)
+    check_driver_modules(failures)
 
     for failure in failures:
         print(f"selftest: {failure}", file=sys.stderr)

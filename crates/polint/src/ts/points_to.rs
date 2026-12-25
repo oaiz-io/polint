@@ -365,16 +365,43 @@ fn solve_ts_points_to_with_output(
                     ("provenance", provenance.stable_key_fragment(interner)),
                 ],
             );
-            edges.entry(stable_key).or_insert(DerivedEdgeFact {
+            // Heuristic inputs weaken the whole set, but not what is known of
+            // the functions it held before them. The site stays open for the
+            // values they brought.
+            let strong = points_to
+                .strong_members
+                .get(&set.variable)
+                .filter(|(members, _)| {
+                    claim == EdgeClaim::Unassigned
+                        && set.status == PointsToStatus::Present
+                        && callsite.precision <= PointsToPrecision::LocalFlowSensitive
+                        && members.contains(object)
+                });
+            let (precision, claim) = match strong {
+                Some((_, precision)) => (*precision, EdgeClaim::Open(Inflow::UnknownPosition)),
+                None => (set.precision, claim.clone()),
+            };
+            let edge = DerivedEdgeFact {
                 id: DerivedEdgeId(0),
                 source: callsite.caller_node,
                 target: *target,
                 status: set.status,
-                precision: set.precision.max(callsite.precision),
+                precision: precision.max(callsite.precision),
                 stable_key,
                 provenance,
-                claim: claim.clone(),
-            });
+                claim,
+            };
+            // Copies of one function are that function: keep its best evidence.
+            match edges.entry(stable_key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(edge);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if edge.precision < entry.get().precision {
+                        entry.insert(edge);
+                    }
+                }
+            }
         }
     }
 
@@ -766,7 +793,9 @@ fn project_calls(inputs: &TsPointsToInputs) -> PointsToCallInputs {
                 spread_from,
                 result,
                 ..
-            } if receiver.is_some() || !arguments.is_empty() || result.is_some() => {
+            } => {
+                // A call that binds nothing is kept too: the solve records
+                // what each callee set held before its heuristic inputs.
                 // The callsite's set is the site's callees: the callee place
                 // copies into it, and so does the object model.
                 Some(PointsToCall {

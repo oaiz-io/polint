@@ -1,0 +1,212 @@
+{
+  "schema": "polint-js-bench-observed-exports-1",
+  "node": "v24.22.3",
+  "transformed_not_instrumented": [],
+  "files": {
+    "build/modern/HydrationBoundary.js": {
+      "system": "esm",
+      "names": [
+        "HydrationBoundary"
+      ]
+    },
+    "build/modern/IsRestoringProvider.js": {
+      "system": "esm",
+      "names": [
+        "IsRestoringProvider",
+        "useIsRestoring"
+      ]
+    },
+    "build/modern/QueryClientProvider.js": {
+      "system": "esm",
+      "names": [
+        "QueryClientContext",
+        "QueryClientProvider",
+        "useQueryClient"
+      ]
+    },
+    "build/modern/QueryErrorResetBoundary.js": {
+      "system": "esm",
+      "names": [
+        "QueryErrorResetBoundary",
+        "useQueryErrorResetBoundary"
+      ]
+    },
+    "build/modern/errorBoundaryUtils.js": {
+      "system": "esm",
+      "names": [
+        "ensurePreventErrorBoundaryRetry",
+        "getHasError",
+        "useClearResetErrorBoundary"
+      ]
+    },
+    "build/modern/index.js": {
+      "system": "esm",
+      "names": [
+        "CancelledError",
+        "HydrationBoundary",
+        "InfiniteQueryObserver",
+        "IsRestoringProvider",
+        "Mutation",
+        "MutationCache",
+        "MutationObserver",
+        "QueriesObserver",
+        "Query",
+        "QueryCache",
+        "QueryClient",
+        "QueryClientContext",
+        "QueryClientProvider",
+        "QueryErrorResetBoundary",
+        "QueryObserver",
+        "dataTagErrorSymbol",
+        "dataTagSymbol",
+        "defaultScheduler",
+        "defaultShouldDehydrateMutation",
+        "defaultShouldDehydrateQuery",
+        "dehydrate",
+        "dehydrateQuery",
+        "environmentManager",
+        "experimental_streamedQuery",
+        "focusManager",
+        "hashKey",
+        "hydrate",
+        "infiniteQueryOptions",
+        "isCancelledError",
+        "isServer",
+        "keepPreviousData",
+        "matchMutation",
+        "matchQuery",
+        "mutationOptions",
+        "noop",
+        "notifyManager",
+        "onlineManager",
+        "partialMatchKey",
+        "queryOptions",
+        "replaceEqualDeep",
+        "shouldThrowError",
+        "skipToken",
+        "subscribeToSnapshot",
+        "timeoutManager",
+        "unsetMarker",
+        "useInfiniteQuery",
+        "useIsFetching",
+        "useIsMutating",
+        "useIsRestoring",
+        "useMutation",
+        "useMutationState",
+        "usePrefetchInfiniteQuery",
+        "usePrefetchQuery",
+        "useQueries",
+        "useQuery",
+        "useQueryClient",
+        "useQueryErrorResetBoundary",
+        "useSuspenseInfiniteQuery",
+        "useSuspenseQueries",
+        "useSuspenseQuery"
+      ]
+    },
+    "build/modern/infiniteQueryOptions.js": {
+      "system": "esm",
+      "names": [
+        "infiniteQueryOptions"
+      ]
+    },
+    "build/modern/mutationOptions.js": {
+      "system": "esm",
+      "names": [
+        "mutationOptions"
+      ]
+    },
+    "build/modern/queryOptions.js": {
+      "system": "esm",
+      "names": [
+        "queryOptions"
+      ]
+    },
+    "build/modern/suspense.js": {
+      "system": "esm",
+      "names": [
+        "defaultThrowOnError",
+        "ensureSuspenseTimers",
+        "fetchOptimistic",
+        "shouldSuspend"
+      ]
+    },
+    "build/modern/types.js": {
+      "system": "esm",
+      "names": []
+    },
+    "build/modern/useBaseQuery.js": {
+      "system": "esm",
+      "names": [
+        "useBaseQuery"
+      ]
+    },
+    "build/modern/useInfiniteQuery.js": {
+      "system": "esm",
+      "names": [
+        "useInfiniteQuery"
+      ]
+    },
+    "build/modern/useIsFetching.js": {
+      "system": "esm",
+      "names": [
+        "useIsFetching"
+      ]
+    },
+    "build/modern/useMutation.js": {
+      "system": "esm",
+      "names": [
+        "useMutation"
+      ]
+    },
+    "build/modern/useMutationState.js": {
+      "system": "esm",
+      "names": [
+        "useIsMutating",
+        "useMutationState"
+      ]
+    },
+    "build/modern/usePrefetchInfiniteQuery.js": {
+      "system": "esm",
+      "names": [
+        "usePrefetchInfiniteQuery"
+      ]
+    },
+    "build/modern/usePrefetchQuery.js": {
+      "system": "esm",
+      "names": [
+        "usePrefetchQuery"
+      ]
+    },
+    "build/modern/useQueries.js": {
+      "system": "esm",
+      "names": [
+        "useQueries"
+      ]
+    },
+    "build/modern/useQuery.js": {
+      "system": "esm",
+      "names": [
+        "useQuery"
+      ]
+    },
+    "build/modern/useSuspenseInfiniteQuery.js": {
+      "system": "esm",
+      "names": [
+        "useSuspenseInfiniteQuery"
+      ]
+    },
+    "build/modern/useSuspenseQueries.js": {
+      "system": "esm",
+      "names": [
+        "useSuspenseQueries"
+      ]
+    },
+    "build/modern/useSuspenseQuery.js": {
+      "system": "esm",
+      "names": [
+        "useSuspenseQuery"
+      ]
+    }
+  }
+}

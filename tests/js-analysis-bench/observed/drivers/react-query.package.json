@@ -1,0 +1,10 @@
+{
+  "name": "polint-bench-driver-react-query",
+  "private": true,
+  "dependencies": {
+    "@tanstack/query-core": "5.108.6",
+    "jsdom": "27.2.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  }
+}

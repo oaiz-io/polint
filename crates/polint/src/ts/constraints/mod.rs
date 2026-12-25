@@ -23,17 +23,39 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 /// The field a call reads its callee `o[k]` through when the rows cannot
-/// fold `k`. Known array elements remain candidates even if their order
-/// can change. The call stays open.
+/// fold `k`. The receiver's own properties and elements remain candidates
+/// even if their order can change. The call stays open.
 pub(crate) const CALLEE_ELEMENTS: &str = "$callee_elements";
 
-/// A computed value read used only to follow possible mutation effects.
-/// It must not connect every property of an object to the result.
+/// A computed value read `o[k]`. The describe solve follows only possible
+/// mutation effects through it, and the graph solve also links the
+/// receiver's own properties and elements.
 pub(crate) const DYNAMIC_VALUE: &str = "$dynamic_value";
 
 /// An own value copied into an Object.values or Object.entries result.
-/// Like a computed read, it carries effects without naming a target.
+/// It is followed like a computed read.
 pub(crate) const ENUMERATED_VALUE: &str = "$enumerated_value";
+
+/// The accessor prefix and lexical name of a private field.
+pub(crate) fn private_name(field: &str) -> Option<(&'static str, &str)> {
+    ["", GETTER_PREFIX, SETTER_PREFIX]
+        .into_iter()
+        .find_map(|accessor| {
+            let name = field.strip_prefix(accessor)?.strip_prefix("private:")?;
+            Some((accessor, name))
+        })
+}
+
+/// Marks the name of a static private member. Only the constructor of the
+/// declaring class has it, and no subclass inherits it.
+pub(crate) const STATIC_PRIVATE: &str = "static:";
+
+/// The objects a value holds that the package itself constructs.
+pub(crate) const CONSTRUCTED: &str = "$constructed";
+
+/// The slot of a literal that holds all of its own properties and elements,
+/// for a read whose key and receiver are both unknown while describing.
+pub(crate) const TABLE_MEMBERS: &str = "$table_members";
 
 /// Own entries read by Object.create and Object.defineProperties after
 /// the descriptor map reaches the call through ordinary value flow.
