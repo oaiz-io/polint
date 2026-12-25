@@ -47,10 +47,17 @@ pub(crate) struct KernelHostSession {
     /// Opt-in flag set only by internal package-graph builds so the semantic
     /// graph provider retains pre-projection TS value flows for export.
     pub(crate) capture_ts_package_flows: bool,
+    /// True when executing an isolated single-package graph build: skips
+    /// untrusted package-local config, models, extensions, and language sidecars.
+    pub(crate) isolated_package_build: bool,
     /// Captured pre-projection TS value flows from `polint.semantic_graph`
     /// when `capture_ts_package_flows` is set.
     pub(crate) ts_package_capture:
         Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
+    /// Pre-stitched TS/JS package-graph projection prepared before provider
+    /// execution and taken once by `polint.semantic_graph`.
+    pub(crate) prepared_ts_package_projection:
+        Option<crate::ts::semantic_graph_build::PreparedTsPackageGraphProjection>,
     /// TS/JS module-resolution policy for this run (defaults to conservative).
     pub(crate) ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
 }
@@ -70,13 +77,14 @@ impl KernelHostSession {
             return Arc::clone(snapshot);
         }
         let snapshot = Arc::new(
-            crate::analysis_kernel::incremental::input_snapshot_from_run_inputs(
+            crate::analysis_kernel::incremental::input_snapshot_from_run_inputs_with_options(
                 &self.loaded,
                 db,
                 config_digest,
                 rule_digest,
                 self.plan.digest(),
                 crate::analysis_kernel::AnalysisKernel::provider_manifests(),
+                self.isolated_package_build,
             ),
         );
         self.input_snapshot = Some(Arc::clone(&snapshot));
@@ -109,7 +117,9 @@ impl From<ProviderHostSession> for KernelHostSession {
             scc_closure: session.scc_closure,
             go_semantic_prefetch: session.go_semantic_prefetch,
             capture_ts_package_flows: false,
+            isolated_package_build: false,
             ts_package_capture: None,
+            prepared_ts_package_projection: None,
             ts_resolver_config: crate::ts::module_graph::TsResolverConfig::Conservative,
         }
     }

@@ -6,11 +6,15 @@
 //! graph, before stitching, and leaves the graph as the engine wrote it: the
 //! edges it adds sit beside the graph's answers, each with its evidence.
 //!
-//! An anchor holds the identity of a function with the hash of its source
-//! text. A correction whose function's text changed no longer applies; it is
-//! reported stale. A function's text includes the functions nested in it, so
-//! an edit to a function also stales the corrections anchored to every
-//! function that encloses it.
+//! An anchor holds the portable, position-free identity of a function (path,
+//! normalized semantic name, SHA-256 of its own source text with nested
+//! functions replaced by framed markers, and duplicate ordinal) and of a call
+//! site (SHA-256 of the call expression text and occurrence ordinal within its
+//! caller). An edit to a function's own text or to a call site's text stales
+//! corrections anchored there; edits strictly above a function or inside a
+//! nested function leave outer anchors valid. When identical duplicates exist,
+//! group multiplicity is carried as correction-side context so adding or
+//! removing a duplicate stales ambiguous corrections instead of guessing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,8 +35,27 @@ const OBSERVED_CALLS_SCHEMAS: &[&str] = &[
 /// coercion, a protocol call) has no call site to anchor to.
 const OBSERVED_KINDS: &[&str] = &["call", "callback"];
 
+/// Group-size context recorded alongside a correction's anchors so a change to
+/// the multiplicity of identical duplicate functions or repeated identical call
+/// sites stales the correction instead of guessing which duplicate replaced
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AnchorMultiplicity {
+    /// Count of functions in the graph sharing the anchor function's
+    /// `(path, name, body)`.
+    pub(crate) function_group: u32,
+    /// Count of call sites in the caller sharing the call site's `text` hash,
+    /// when `anchor` is [`Anchor::CallSite`].
+    pub(crate) site_group: Option<u32>,
+    /// Count of functions in the graph sharing the target function's
+    /// `(path, name, body)`, when `op` names a target function.
+    pub(crate) target_group: Option<u32>,
+}
+
 /// One correction to the graph of a package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Correction {
     /// The graph the correction was written against. It applies to any graph
     /// of the package with the same name; its anchor decides whether it still
@@ -40,6 +63,7 @@ pub(crate) struct Correction {
     pub(crate) graph: PackageIdentity,
     pub(crate) anchor: Anchor,
     pub(crate) op: Op,
+    pub(crate) multiplicity: AnchorMultiplicity,
     pub(crate) evidence: CorrectionEvidence,
     pub(crate) stage: Stage,
     /// The engine version that built the graph the correction was written
@@ -137,6 +161,22 @@ pub(crate) fn observed_corrections<L>(
         calls.schema
     );
     let spans = Spans::new(graph);
+    let mut fn_groups = BTreeMap::<(&str, &str, &str), u32>::new();
+    for function in &graph.functions {
+        *fn_groups
+            .entry((
+                function.identity.path.as_str(),
+                function.identity.name.as_str(),
+                function.identity.body.as_str(),
+            ))
+            .or_insert(0) += 1;
+    }
+    let mut site_groups = BTreeMap::<(u32, &str), u32>::new();
+    for site in &graph.callsites {
+        *site_groups
+            .entry((site.caller, site.identity.text.as_str()))
+            .or_insert(0) += 1;
+    }
     let mut loaded = Loaded::default();
     let mut seen = BTreeSet::new();
     for edge in &calls.edges {
@@ -164,8 +204,29 @@ pub(crate) fn observed_corrections<L>(
                 .push((edge.site.clone(), edge.callee.clone(), "no function"));
             continue;
         };
+        let caller_fn = &spans.functions[&site.caller];
+        let caller_group = fn_groups
+            .get(&(
+                caller_fn.identity.path.as_str(),
+                caller_fn.identity.name.as_str(),
+                caller_fn.identity.body.as_str(),
+            ))
+            .copied()
+            .unwrap_or(1);
+        let site_group = site_groups
+            .get(&(site.caller, site.identity.text.as_str()))
+            .copied()
+            .unwrap_or(1);
+        let target_group = fn_groups
+            .get(&(
+                target.identity.path.as_str(),
+                target.identity.name.as_str(),
+                target.identity.body.as_str(),
+            ))
+            .copied()
+            .unwrap_or(1);
         let anchor = Anchor::CallSite {
-            function: spans.functions[&site.caller].identity.clone(),
+            function: caller_fn.identity.clone(),
             site: site.identity.clone(),
         };
         let op = Op::AddEdge {
@@ -176,6 +237,11 @@ pub(crate) fn observed_corrections<L>(
                 graph: graph.identity.clone(),
                 anchor,
                 op,
+                multiplicity: AnchorMultiplicity {
+                    function_group: caller_group,
+                    site_group: Some(site_group),
+                    target_group: Some(target_group),
+                },
                 evidence: CorrectionEvidence::Observed {
                     run: run.to_string(),
                     driver: driver.to_string(),
@@ -211,10 +277,12 @@ fn parse_key(key: &str) -> Option<Key<'_>> {
     Some((path, start.parse().ok()?, end.parse().ok()?))
 }
 
-/// A function of the graph with its identity.
+/// A function of the graph with its location and portable identity.
 struct Function<'a> {
     node: u32,
     name: &'a str,
+    start: u32,
+    end: u32,
     identity: &'a FunctionIdentity,
 }
 
@@ -246,6 +314,8 @@ impl<'a> Spans<'a> {
                 let entry = Function {
                     node: function.node,
                     name: &function.name,
+                    start: function.start,
+                    end: function.end,
                     identity: &function.identity,
                 };
                 (function.node, entry)
@@ -261,8 +331,8 @@ impl<'a> Spans<'a> {
                     caller: site.caller,
                     identity: &site.identity,
                     path: &caller.path,
-                    start: caller.start + site.identity.start,
-                    end: caller.start + site.identity.end,
+                    start: site.start,
+                    end: site.end,
                 })
             })
             .collect();
@@ -302,34 +372,32 @@ impl<'a> Spans<'a> {
             })
         };
         let candidates = in_file()
-            .filter(|function| function.identity.end == end)
+            .filter(|function| function.end == end)
             .collect::<Vec<_>>();
-        if let Some(exact) = candidates.iter().find(|f| f.identity.start == start) {
+        if let Some(exact) = candidates.iter().find(|f| f.start == start) {
             return Some(exact);
         }
         if let Some(enclosing) = candidates
             .iter()
-            .filter(|f| f.identity.start <= start)
-            .max_by_key(|f| f.identity.start)
+            .filter(|f| f.start <= start)
+            .max_by_key(|f| f.start)
         {
             return Some(enclosing);
         }
         if candidates.is_empty() && is_typescript(path) {
             let stripped = in_file()
-                .filter(|f| f.identity.start == start && f.identity.end > end)
-                .min_by_key(|f| f.identity.end);
+                .filter(|f| f.start == start && f.end > end)
+                .min_by_key(|f| f.end);
             if stripped.is_some() {
                 return stripped;
             }
         }
         if candidates.is_empty() && name == Some("constructor") {
             return in_file()
-                .filter(|f| f.identity.start <= start && end <= f.identity.end)
-                .min_by_key(|f| f.identity.end - f.identity.start);
+                .filter(|f| f.start <= start && end <= f.end)
+                .min_by_key(|f| f.end - f.start);
         }
-        candidates
-            .into_iter()
-            .min_by_key(|f| f.identity.end - f.identity.start)
+        candidates.into_iter().min_by_key(|f| f.end - f.start)
     }
 }
 
@@ -394,11 +462,7 @@ pub(crate) fn apply<'a, L>(
     corrections: &[Correction],
 ) -> (CorrectedGraph<'a, L>, ApplyReport) {
     let functions = FunctionIndex::new(graph);
-    let sites = graph
-        .callsites
-        .iter()
-        .map(|site| ((site.caller, &site.identity), site.node))
-        .collect::<BTreeMap<_, _>>();
+    let sites = SiteIndex::new(graph);
     let answers = graph
         .sites
         .iter()
@@ -418,10 +482,19 @@ pub(crate) fn apply<'a, L>(
             report.not_applied += 1;
             continue;
         };
+        let Some(site_group) = correction.multiplicity.site_group else {
+            report.stale.push(index);
+            continue;
+        };
+        let Some(target_group) = correction.multiplicity.target_group else {
+            report.stale.push(index);
+            continue;
+        };
         let callsite = functions
-            .find(function)
-            .and_then(|caller| sites.get(&(caller, site)).copied());
-        let (Some(callsite), Some(target)) = (callsite, functions.find(target)) else {
+            .find(function, correction.multiplicity.function_group)
+            .and_then(|caller| sites.find(caller, site, site_group));
+        let (Some(callsite), Some(target)) = (callsite, functions.find(target, target_group))
+        else {
             report.stale.push(index);
             continue;
         };
@@ -452,45 +525,88 @@ fn claims(answer: &SiteEntry, target: u32) -> bool {
     !matches!(answer.claim, EdgeClaim::Unassigned) && answer.targets.binary_search(&target).is_ok()
 }
 
-/// The functions of a graph by identity. A function whose span moved but
-/// whose text did not is still found: by its text, when no other function
-/// of its file has the same text.
+/// Indexed lookup of functions by portable [`FunctionIdentity`] and duplicate
+/// group multiplicity. Duplicate or missing identities return `None` so callers
+/// mark the correction stale instead of guessing.
 struct FunctionIndex<'a> {
-    exact: BTreeMap<&'a FunctionIdentity, u32>,
-    by_text: BTreeMap<(&'a str, &'a str), Vec<u32>>,
+    /// `Some(node)` when unique, `None` when ambiguous (duplicate identity).
+    exact: BTreeMap<&'a FunctionIdentity, Option<u32>>,
+    group_size: BTreeMap<(&'a str, &'a str, &'a str), u32>,
 }
 
 impl<'a> FunctionIndex<'a> {
     fn new<L>(graph: &'a PackageGraph<L>) -> Self {
-        let mut index = Self {
-            exact: BTreeMap::new(),
-            by_text: BTreeMap::new(),
-        };
+        let mut exact = BTreeMap::new();
+        let mut group_size = BTreeMap::new();
         for function in &graph.functions {
-            index.exact.insert(&function.identity, function.node);
-            index
-                .by_text
+            exact
+                .entry(&function.identity)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(function.node));
+            *group_size
                 .entry((
                     function.identity.path.as_str(),
+                    function.identity.name.as_str(),
                     function.identity.body.as_str(),
                 ))
-                .or_default()
-                .push(function.node);
+                .or_insert(0) += 1;
         }
-        index
+        Self { exact, group_size }
     }
 
-    fn find(&self, identity: &FunctionIdentity) -> Option<u32> {
-        if let Some(node) = self.exact.get(identity) {
-            return Some(*node);
+    fn find(&self, identity: &FunctionIdentity, expected_group: u32) -> Option<u32> {
+        if expected_group == 0 {
+            return None;
         }
-        match self
-            .by_text
-            .get(&(identity.path.as_str(), identity.body.as_str()))?
-            .as_slice()
-        {
-            [node] => Some(*node),
-            _ => None,
+        let current_group = self
+            .group_size
+            .get(&(
+                identity.path.as_str(),
+                identity.name.as_str(),
+                identity.body.as_str(),
+            ))
+            .copied()?;
+        if current_group != expected_group {
+            return None;
         }
+        self.exact.get(identity).copied().flatten()
+    }
+}
+
+/// Indexed lookup of call sites by `(caller, CallsiteIdentity)` and repeated
+/// call-text group multiplicity within that caller.
+struct SiteIndex<'a> {
+    exact: BTreeMap<(u32, &'a CallsiteIdentity), Option<u32>>,
+    group_size: BTreeMap<(u32, &'a str), u32>,
+}
+
+impl<'a> SiteIndex<'a> {
+    fn new<L>(graph: &'a PackageGraph<L>) -> Self {
+        let mut exact = BTreeMap::new();
+        let mut group_size = BTreeMap::new();
+        for site in &graph.callsites {
+            exact
+                .entry((site.caller, &site.identity))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(site.node));
+            *group_size
+                .entry((site.caller, site.identity.text.as_str()))
+                .or_insert(0) += 1;
+        }
+        Self { exact, group_size }
+    }
+
+    fn find(&self, caller: u32, identity: &CallsiteIdentity, expected_group: u32) -> Option<u32> {
+        if expected_group == 0 {
+            return None;
+        }
+        let current_group = self
+            .group_size
+            .get(&(caller, identity.text.as_str()))
+            .copied()?;
+        if current_group != expected_group {
+            return None;
+        }
+        self.exact.get(&(caller, identity)).copied().flatten()
     }
 }

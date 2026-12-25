@@ -28,9 +28,16 @@ pub(crate) fn install_of(path: &str) -> (&str, &str) {
     (&path[..end], inner)
 }
 
+/// Whether `path` is a loose file sitting directly under a `node_modules` (or
+/// `node_modules/@scope`) directory with no package directory segment of its
+/// own. Such files belong to no package install and receive no package graph.
+pub(crate) fn is_loose_node_modules_file(path: &str) -> bool {
+    install_of(path).1.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::install_of;
+    use super::{install_of, is_loose_node_modules_file};
 
     #[test]
     fn a_file_belongs_to_its_innermost_node_modules_install() {
@@ -52,6 +59,16 @@ mod tests {
             (".", "src/node_modules_x/a.js")
         );
         assert_eq!(install_of("node_modules/a"), ("node_modules/a", ""));
+        assert!(is_loose_node_modules_file("node_modules/x.js"));
+        assert!(is_loose_node_modules_file("node_modules/@scope/x.js"));
+        assert!(is_loose_node_modules_file(
+            "node_modules/a/node_modules/x.js"
+        ));
+        assert!(!is_loose_node_modules_file("main.js"));
+        assert!(!is_loose_node_modules_file("node_modules/a/index.js"));
+        assert!(!is_loose_node_modules_file(
+            "node_modules/@scope/pkg/index.js"
+        ));
     }
 
     #[test]

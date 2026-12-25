@@ -17,7 +17,33 @@ use crate::analysis_neutral::points_to::tiers::EdgeClaim;
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 
 /// The version of the stored form. It changes whenever a field changes.
-pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 4;
+pub(crate) const PACKAGE_GRAPH_SCHEMA: u32 = 5;
+
+/// Fixed byte length of the `PLPG` binary framing header.
+#[cfg(feature = "lang-typescript")]
+pub(crate) const PLPG_HEADER_LEN: usize = 92;
+
+/// Maximum compressed payload bytes stored or read in a `PLPG` object (256 MiB).
+#[cfg(feature = "lang-typescript")]
+pub(crate) const PLPG_MAX_COMPRESSED_BYTES: u64 = 256 * 1_048_576;
+
+/// Semantic role of one node in [`PackageGraph::nodes`], stored explicitly so
+/// callers never parse node text to distinguish allocation objects from places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NodeRole {
+    Function,
+    Callsite,
+    FunctionParam,
+    FunctionRest,
+    FunctionThis,
+    FunctionReturn,
+    AbstractObject,
+    Place,
+    Scope,
+    Module,
+    Package,
+}
 
 /// The call graph of one package version, its constraints and its boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +51,8 @@ pub(crate) struct PackageGraph<L = ()> {
     pub(crate) identity: PackageIdentity,
     /// The stable text of every node; a node's number is its position.
     pub(crate) nodes: Vec<String>,
+    /// Semantic role of each node in [`Self::nodes`], in identical order.
+    pub(crate) node_roles: Vec<NodeRole>,
     /// Every function, each a callable object of the solve.
     pub(crate) functions: Vec<FunctionEntry>,
     /// Every call site the solve answers, resolved or not.
@@ -44,6 +72,10 @@ pub(crate) struct PackageGraph<L = ()> {
 pub(crate) struct FunctionEntry {
     pub(crate) node: u32,
     pub(crate) name: String,
+    /// Current file-relative byte span, stored outside [`Self::identity`] so
+    /// locations can move independently of portable anchors.
+    pub(crate) start: u32,
+    pub(crate) end: u32,
     pub(crate) identity: FunctionIdentity,
 }
 
@@ -53,6 +85,9 @@ pub(crate) struct CallsiteEntry {
     /// The node of the enclosing function, whose identity anchors the
     /// site's.
     pub(crate) caller: u32,
+    /// Current file-relative byte span, stored outside [`Self::identity`].
+    pub(crate) start: u32,
+    pub(crate) end: u32,
     pub(crate) identity: CallsiteIdentity,
     pub(crate) precision: PointsToPrecision,
     /// The text of the call constraint the site's edges cite.
@@ -79,9 +114,15 @@ pub(crate) struct ConstraintEntry {
 }
 
 impl ConstraintEntry {
+    /// The node number a node id of [`ConstraintEntry::kind`] holds, returning
+    /// `None` if it exceeds `u32::MAX`.
+    pub(crate) fn try_node(id: SemanticNodeId) -> Option<u32> {
+        u32::try_from(id.0).ok()
+    }
+
     /// The node number a node id of [`ConstraintEntry::kind`] holds.
     pub(crate) fn node(id: SemanticNodeId) -> u32 {
-        u32::try_from(id.0).expect("a node number fits in u32")
+        Self::try_node(id).expect("a node number fits in u32")
     }
 }
 

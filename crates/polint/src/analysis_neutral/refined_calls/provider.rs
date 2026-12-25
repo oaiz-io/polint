@@ -662,7 +662,17 @@ fn refined_edge_from_solver_edge<'a>(
             evidence
         },
         input_stable_keys: solver_input_stable_keys(interner, edge),
-        stable_key: stable_refined_call_key_from_solver_edge(interner, site, edge),
+        stable_key: stable_refined_call_key_from_solver_edge(
+            interner,
+            site,
+            edge,
+            target_function
+                .and_then(|id| index.function_key_by_id.get(&id).copied())
+                .map(|key| format!("fn:{}", interner.resolve(key)))
+                .or_else(|| external.map(|label| format!("ext:{label}")))
+                .as_deref(),
+            model.is_some_and(|m| m.starts_with("callback:")),
+        ),
     };
     Some((refined, site))
 }
@@ -671,6 +681,7 @@ struct SolverProjectionIndex<'a> {
     platform: HashMap<StableKeyId, &'a str>,
     callsite_by_node: HashMap<crate::analysis_neutral::ids::SemanticNodeId, &'a CallSiteFact>,
     function_by_node: HashMap<crate::analysis_neutral::ids::SemanticNodeId, FunctionId>,
+    function_key_by_id: HashMap<FunctionId, StableKeyId>,
     // The host and the solver share one interner for this run. Only use
     // these handles for lookup, never for output ordering or persistence.
     callsite_by_stable_key: HashMap<StableKeyId, &'a CallSiteFact>,
@@ -695,6 +706,16 @@ impl<'a> SolverProjectionIndex<'a> {
                     return None;
                 };
                 Some((node.id, function))
+            })
+            .collect();
+        let function_key_by_id = db
+            .semantic_nodes()
+            .iter()
+            .filter_map(|node| {
+                let NodeKind::Function(function) = node.kind else {
+                    return None;
+                };
+                Some((function, node.stable_key))
             })
             .collect();
         let callsite_by_id = db
@@ -769,6 +790,7 @@ impl<'a> SolverProjectionIndex<'a> {
             platform,
             callsite_by_node,
             function_by_node,
+            function_key_by_id,
             callsite_by_stable_key,
             callsite_by_node_key,
         }
@@ -1080,12 +1102,20 @@ fn stable_refined_call_key_from_solver_edge(
     interner: &StableKeyInterner,
     site: &CallSiteFact,
     edge: &DerivedEdgeFact,
+    target_key: Option<&str>,
+    scheduled: bool,
 ) -> StableKeyId {
+    let site_target = format!(
+        "{}:{}",
+        if scheduled { "scheduled" } else { "direct" },
+        target_key.unwrap_or("")
+    );
     stable_key_from_parts(
         interner,
         FactFamily::RefinedCallEdge,
         &[
             ("tier", format!("{:?}", RefinedCallTier::PointsToAssisted)),
+            ("site_target", site_target),
             ("solver_edge", interner.resolve(edge.stable_key).to_string()),
             ("site", interner.resolve(site.stable_key).to_string()),
         ],

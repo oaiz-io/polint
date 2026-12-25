@@ -24,6 +24,22 @@ pub(crate) struct ExtensionProviderOutput {
     pub(crate) execution: ProviderExecution,
 }
 
+pub(crate) fn derive_absent_extension_provider_outputs(
+    db: &mut AnalysisDb,
+    input_snapshot: &InputSnapshot,
+    manifest: &ProviderManifest,
+) -> ExtensionProviderOutput {
+    db.replace_extension_facts(ExtensionOutput::default());
+    let mut cache_stats = CacheStats::default();
+    cache_stats.record_recompute();
+    ExtensionProviderOutput {
+        diagnostics: Vec::new(),
+        cache_stats,
+        output_digest: Some(extension_output_digest(manifest, input_snapshot, db)),
+        execution: Default::default(),
+    }
+}
+
 pub(crate) fn derive_extension_provider_outputs_with_cache_stats(
     db: &mut AnalysisDb,
     repo_root: &std::path::Path,
@@ -32,15 +48,7 @@ pub(crate) fn derive_extension_provider_outputs_with_cache_stats(
 ) -> ExtensionProviderOutput {
     let discovered = discover_local_extensions(repo_root);
     if discovered.is_empty() {
-        db.replace_extension_facts(ExtensionOutput::default());
-        let mut cache_stats = CacheStats::default();
-        cache_stats.record_recompute();
-        return ExtensionProviderOutput {
-            diagnostics: Vec::new(),
-            cache_stats,
-            output_digest: Some(extension_output_digest(manifest, input_snapshot, db)),
-            execution: Default::default(),
-        };
+        return derive_absent_extension_provider_outputs(db, input_snapshot, manifest);
     }
 
     let host = ExtensionHost::new(repo_root);

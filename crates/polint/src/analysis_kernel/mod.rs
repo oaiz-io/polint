@@ -21,6 +21,8 @@ pub(crate) mod metrics_projection;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod name_match_tests;
 mod outcome;
+#[cfg(feature = "lang-typescript")]
+pub(crate) mod package_graphs;
 mod provider;
 pub(crate) mod resource;
 mod store;
@@ -172,11 +174,12 @@ fn rule_scope_narrower_than_analysis(plan: &AnalysisPlan, db: &AnalysisDb) -> Ve
 #[cfg(feature = "lang-typescript")]
 fn ts_selection_issue_diagnostics(
     issues: &[crate::ts::module_graph::selection::SelectionIssue],
+    excluded_files: &[String],
 ) -> Vec<Diagnostic> {
     use crate::ts::module_graph::selection::SelectionOpenReason;
     let mut rows = issues
         .iter()
-        .map(|issue| {
+        .filter_map(|issue| {
             let (reason_code, detail) = match &issue.reason {
                 SelectionOpenReason::Builtin(name) => {
                     ("builtin", format!("Node built-in `{name}`"))
@@ -196,6 +199,13 @@ fn ts_selection_issue_diagnostics(
                 SelectionOpenReason::OutsideRoot => (
                     "outside_root",
                     format!("target for `{}` escapes repository root", issue.specifier),
+                ),
+                SelectionOpenReason::WorkspaceExcluded(_) => return None,
+                SelectionOpenReason::LooseNodeModulesFile(path) => (
+                    "loose_node_modules_file",
+                    format!(
+                        "loose file `{path}` directly under `node_modules` belongs to no package and has no package graph"
+                    ),
                 ),
                 SelectionOpenReason::Refused(detail) => {
                     ("refused", format!("refused input ({detail})"))
@@ -218,19 +228,33 @@ fn ts_selection_issue_diagnostics(
                 crate::analysis_api::ImportSyntax::Require => "require",
                 crate::analysis_api::ImportSyntax::DynamicImport => "dynamic_import",
             };
-            (
+            Some((
                 issue.importer.clone(),
                 issue.specifier.clone(),
                 syntax,
                 reason_code,
                 detail,
-            )
+            ))
         })
         .collect::<Vec<_>>();
     rows.sort();
     rows.dedup();
-    rows.into_iter()
-        .map(|(importer, specifier, syntax, reason_code, detail)| {
+    let mut diagnostics: Vec<Diagnostic> = excluded_files
+        .iter()
+        .map(|relative_path| {
+            Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                relative_path.clone(),
+                crate::diagnostics::TextRange::point(1, 1),
+                format!(
+                    "Entry-selected TS/JS file `{relative_path}` was omitted by `[workspace] exclude`."
+                ),
+            )
+            .with_evidence("selection_filter", "workspace_exclude")
+        })
+        .collect();
+    diagnostics.extend(rows.into_iter().map(
+        |(importer, specifier, syntax, reason_code, detail)| {
             let mut diag = Diagnostic::info(
                 SCOPE_RULE_ID.to_string(),
                 importer.clone(),
@@ -243,8 +267,9 @@ fn ts_selection_issue_diagnostics(
                 diag = diag.with_evidence("specifier", specifier);
             }
             diag
-        })
-        .collect()
+        },
+    ));
+    diagnostics
 }
 
 fn log_loaded_source_files(db: &AnalysisDb) {
@@ -349,6 +374,10 @@ fn run_scheduled_providers<'a>(
     syntax_level_rule_check: bool,
     disposable_shallow_check: bool,
     capture_ts_package_flows: bool,
+    isolated_package_build: bool,
+    prepared_ts_package_projection: Option<
+        crate::ts::semantic_graph_build::PreparedTsPackageGraphProjection,
+    >,
     ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
     diagnostics: &mut Vec<Diagnostic>,
     analysis_cache: crate::cache::analysis_cache_adapter::SharedAnalysisCache,
@@ -368,7 +397,9 @@ fn run_scheduled_providers<'a>(
             scc_closure: None,
             go_semantic_prefetch: None,
             capture_ts_package_flows,
+            isolated_package_build,
             ts_package_capture: None,
+            prepared_ts_package_projection,
             ts_resolver_config,
         },
     );
@@ -608,8 +639,10 @@ fn run_scheduled_providers<'a>(
             }
         }
         if provider_id == "polint.go.syntax" && succeeded {
-            let needs_go_semantic = enabled_providers.contains("polint.go.semantic");
+            let needs_go_semantic =
+                !isolated_package_build && enabled_providers.contains("polint.go.semantic");
             let can_use_call_cache = !capture_ts_package_flows
+                && !isolated_package_build
                 && conservative_resolver
                 && call_cache::cache_dir(input.cache).is_some()
                 && call_cache::eligible(input.plan, db, enabled_providers);
@@ -962,6 +995,17 @@ pub(crate) struct PackageKernelOutput {
     pub(crate) ts_capture: Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
 }
 
+/// Output of an isolated TS/JS package-graph build through `polint.semantic_graph`.
+///
+/// Separate from [`KernelOutput`] so a truncated export-only schedule never
+/// fabricates a full rule-check kernel report.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct IsolatedPackageBuildOutput {
+    pub(crate) db: AnalysisDb,
+    pub(crate) ts_capture: crate::ts::semantic_graph_build::TsValueFlowProjectionCapture,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
 impl AnalysisKernel {
     pub(crate) fn provider_manifests() -> &'static [ProviderManifest] {
         provider::provider_manifests()
@@ -1002,7 +1046,10 @@ impl AnalysisKernel {
 
     /// Runs the kernel over an explicit set of root-relative file paths with an
     /// explicit TS/JS resolver configuration, without walking the repository.
-    #[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, any(feature = "lang-typescript", feature = "eval"))),
+        allow(dead_code)
+    )]
     pub(crate) fn run_with_explicit_files(
         input: KernelInput<'_>,
         explicit_paths: &[String],
@@ -1018,6 +1065,133 @@ impl AnalysisKernel {
             ts_resolver_config,
             capture_ts_package_flows,
         )
+    }
+
+    /// Runs an isolated TS/JS package-graph build over `explicit_paths` rooted at
+    /// `loaded.root` without reading package-local config, models, extensions, or
+    /// language sidecars, stopping after `polint.semantic_graph` capture.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn run_for_isolated_ts_package_build(
+        loaded: &LoadedConfig,
+        explicit_paths: &[String],
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        parallel: bool,
+    ) -> anyhow::Result<IsolatedPackageBuildOutput> {
+        let (db, load_diagnostics) =
+            crate::fs::load_explicit_analysis_files(loaded, explicit_paths, false)?;
+        let loaded_paths: Vec<String> =
+            db.files().iter().map(|f| f.relative_path.clone()).collect();
+        if loaded_paths != explicit_paths {
+            anyhow::bail!(
+                "isolated package at {} loaded {} file(s) ({loaded_paths:?}) instead of expected {} selected file(s) ({explicit_paths:?})",
+                loaded.root.display(),
+                loaded_paths.len(),
+                explicit_paths.len(),
+            );
+        }
+        Self::run_isolated_ts_package_db(loaded, db, load_diagnostics, ts_resolver_config, parallel)
+    }
+
+    /// Runs an isolated TS/JS package-graph build reusing already-loaded `Arc<str>`
+    /// source buffers from the outer DB with package-relative paths and fresh local IDs.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn run_for_isolated_ts_package_build_with_sources(
+        loaded: &LoadedConfig,
+        sources: &[(
+            std::path::PathBuf,
+            String,
+            crate::internal_core::Language,
+            Arc<str>,
+            String,
+        )],
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        parallel: bool,
+    ) -> anyhow::Result<IsolatedPackageBuildOutput> {
+        let mut db = AnalysisDb::new();
+        for (abs_path, rel_path, language, source, content_hash) in sources {
+            db.add_source_file(
+                abs_path.clone(),
+                rel_path.clone(),
+                *language,
+                Arc::clone(source),
+                content_hash.clone(),
+            );
+        }
+        Self::run_isolated_ts_package_db(loaded, db, Vec::new(), ts_resolver_config, parallel)
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    fn run_isolated_ts_package_db(
+        loaded: &LoadedConfig,
+        mut db: AnalysisDb,
+        mut diagnostics: Vec<Diagnostic>,
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        parallel: bool,
+    ) -> anyhow::Result<IsolatedPackageBuildOutput> {
+        let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+        let cache = Cache::new("", false);
+        let input = KernelInput {
+            loaded,
+            cache: &cache,
+            config_digest: "isolated-package-config",
+            rule_digest: "isolated-package-rules",
+            plan: &plan,
+            parallel,
+        };
+        let enabled_providers = provider::providers_enabled_for_isolated_ts_package_build();
+        let input_snapshot = Some(Arc::new(
+            incremental::input_snapshot_from_run_inputs_with_options(
+                loaded,
+                &db,
+                input.config_digest,
+                input.rule_digest,
+                plan.digest(),
+                Self::provider_manifests(),
+                true,
+            ),
+        ));
+        let analysis_cache = crate::cache::CacheAnalysisCache::local_only(cache.clone());
+        let ScheduledProviderResults {
+            provider_tracker,
+            ts_package_capture,
+            ..
+        } = run_scheduled_providers(
+            &mut db,
+            &input,
+            input_snapshot,
+            &enabled_providers,
+            false,
+            false,
+            true,
+            true,
+            None,
+            ts_resolver_config,
+            &mut diagnostics,
+            analysis_cache,
+        )?;
+        let outcomes = provider_tracker
+            .seal(&ValidationDowngrades::default())
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let semantic_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.provider_id == "polint.semantic_graph");
+        if !matches!(
+            semantic_outcome.map(|o| o.status),
+            Some(ProviderOutcomeStatus::Succeeded)
+        ) {
+            anyhow::bail!(
+                "isolated package build failed before semantic graph capture: {:?}",
+                semantic_outcome
+            );
+        }
+        let ts_capture = ts_package_capture.ok_or_else(|| {
+            anyhow::anyhow!("isolated package build missing TS value-flow capture")
+        })?;
+        Ok(IsolatedPackageBuildOutput {
+            db,
+            ts_capture,
+            diagnostics,
+        })
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run
@@ -1149,46 +1323,128 @@ impl AnalysisKernel {
         } else {
             crate::analysis_plan::SyntaxRestoreMask::ALL
         };
+        let wants_call_graph = active_demand.contains(&FactDemand::CallGraph);
         #[cfg(feature = "lang-typescript")]
-        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config) =
-            if explicit_paths.is_none() {
-                let selection_config =
-                    crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
-                        &input.loaded.config.languages.ts,
-                    )?;
-                let (selected_paths, sel_diags) = if selection_config.is_entry_driven() {
-                    let selected = crate::ts::module_graph::selection::select_from_entries(
-                        &input.loaded.root,
-                        &selection_config.seeds,
-                        &selection_config.resolver,
-                    )?;
-                    let diags = ts_selection_issue_diagnostics(&selected.issues);
-                    (Some(selected.whole_source_files), diags)
-                } else {
-                    (None, Vec::new())
-                };
-                let resolver = if ts_resolver_config
-                    == crate::ts::module_graph::TsResolverConfig::Conservative
-                {
-                    selection_config.resolver
+        let (
+            selected_ts,
+            discovered_non_ts,
+            ts_exclude_set,
+            selection_diagnostics,
+            effective_ts_resolver_config,
+            use_package_graphs,
+        ) = if explicit_paths.is_none() {
+            let selection_config =
+                crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
+                    &input.loaded.config.languages.ts,
+                )?;
+            let use_package_graphs =
+                selection_config.package_graphs && wants_call_graph && !capture_ts_package_flows;
+            let resolver =
+                if ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative {
+                    selection_config.resolver.clone()
                 } else {
                     ts_resolver_config
                 };
-                (selected_paths, sel_diags, resolver)
+            if selection_config.is_entry_driven() {
+                let ts_exclude_set = crate::fs::build_ts_selection_exclude_set(input.loaded)?;
+                let options = crate::ts::module_graph::selection::SelectionOptions {
+                    workspace_excludes: ts_exclude_set.as_ref(),
+                    implicit_app_include: None,
+                    implicit_app_scope: None,
+                    implicit_app_allowed_files: None,
+                    omit_loose_node_modules: use_package_graphs,
+                    collect_fingerprints: use_package_graphs,
+                };
+                let selected =
+                    crate::ts::module_graph::selection::select_from_entries_with_options(
+                        &input.loaded.root,
+                        &selection_config.seeds,
+                        &resolver,
+                        &options,
+                    )?;
+                let diags =
+                    ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                (
+                    Some(selected),
+                    None,
+                    ts_exclude_set,
+                    diags,
+                    resolver,
+                    use_package_graphs,
+                )
+            } else if use_package_graphs {
+                let discovered =
+                    crate::fs::discover_workspace_files(input.loaded, rule_scope.as_ref())?;
+                let mut non_ts = Vec::new();
+                let mut implicit_seeds = Vec::new();
+                let mut discovered_app_ts = BTreeSet::new();
+                for file in discovered {
+                    if crate::fs::is_ts_js_language(crate::core::Language::from_path(&file.path)) {
+                        discovered_app_ts.insert(file.relative_path.clone());
+                        implicit_seeds.push(
+                            crate::ts::module_graph::selection::SelectionRoot::File(
+                                file.relative_path,
+                            ),
+                        );
+                    } else {
+                        non_ts.push(file);
+                    }
+                }
+                if implicit_seeds.is_empty() {
+                    // No TS roots discovered: skip package-graph work without breaking Go.
+                    (None, Some(non_ts), None, Vec::new(), resolver, false)
+                } else {
+                    let ts_exclude_set = crate::fs::build_ts_selection_exclude_set(input.loaded)?;
+                    let app_include = input.loaded.include_set()?;
+                    let options = crate::ts::module_graph::selection::SelectionOptions {
+                        workspace_excludes: ts_exclude_set.as_ref(),
+                        implicit_app_include: Some(&app_include),
+                        implicit_app_scope: rule_scope.as_ref().map(|s| &s.glob_set),
+                        implicit_app_allowed_files: Some(&discovered_app_ts),
+                        omit_loose_node_modules: true,
+                        collect_fingerprints: true,
+                    };
+                    let selected =
+                        crate::ts::module_graph::selection::select_from_entries_with_options(
+                            &input.loaded.root,
+                            &implicit_seeds,
+                            &resolver,
+                            &options,
+                        )?;
+                    let diags =
+                        ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                    (
+                        Some(selected),
+                        Some(non_ts),
+                        ts_exclude_set,
+                        diags,
+                        resolver,
+                        true,
+                    )
+                }
             } else {
-                (None, Vec::new(), ts_resolver_config)
-            };
+                (None, None, None, Vec::new(), resolver, false)
+            }
+        } else {
+            (None, None, None, Vec::new(), ts_resolver_config, false)
+        };
         #[cfg(not(feature = "lang-typescript"))]
-        let (configured_ts_paths, selection_diagnostics, effective_ts_resolver_config): (
-            Option<Vec<String>>,
-            Vec<Diagnostic>,
-            crate::ts::module_graph::TsResolverConfig,
-        ) = (None, Vec::new(), ts_resolver_config);
+        let selected_ts: Option<()> = None;
+        #[cfg(not(feature = "lang-typescript"))]
+        let discovered_non_ts: Option<Vec<crate::fs::DiscoveredFile>> = None;
+        #[cfg(not(feature = "lang-typescript"))]
+        let selection_diagnostics: Vec<Diagnostic> = Vec::new();
+        #[cfg(not(feature = "lang-typescript"))]
+        let effective_ts_resolver_config = ts_resolver_config;
+        #[cfg(not(feature = "lang-typescript"))]
+        let use_package_graphs = false;
+        let _ = (wants_call_graph, use_package_graphs);
 
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
             rule_check
                 && explicit_paths.is_none()
-                && configured_ts_paths.is_none()
+                && selected_ts.is_none()
+                && discovered_non_ts.is_none()
                 && !input.cache.semantic_store_enabled()
                 && input.loaded.config.path_contexts.pairs.is_empty()
                 && !input.plan.requests_per_point_domain_facts()
@@ -1204,7 +1460,7 @@ impl AnalysisKernel {
             changed_only = eligible_changed_only_changeset.is_some(),
             syntax_restore_masked = !syntax_restore_mask.is_all(),
             rule_scoped = rule_scope.is_some(),
-            entry_selected = configured_ts_paths.is_some(),
+            entry_selected = selected_ts.is_some(),
             "analysis kernel pipeline gate"
         );
 
@@ -1221,11 +1477,32 @@ impl AnalysisKernel {
                 );
             }
             #[cfg(feature = "lang-typescript")]
-            if let Some(ts_paths) = configured_ts_paths.as_deref() {
+            if let Some(selected) = selected_ts.as_ref() {
+                if let Some(non_ts) = discovered_non_ts {
+                    return crate::fs::load_analysis_files_from_discovered_and_ts_selection(
+                        input.loaded,
+                        non_ts,
+                        &selected.whole_source_files,
+                        ts_exclude_set.as_ref(),
+                        rule_scope.as_ref(),
+                        syntax_level_rule_check,
+                    );
+                }
                 return crate::fs::load_analysis_files_with_ts_selection(
                     input.loaded,
                     rule_scope.as_ref(),
-                    ts_paths,
+                    &selected.whole_source_files,
+                    syntax_level_rule_check,
+                );
+            }
+            #[cfg(feature = "lang-typescript")]
+            if let Some(non_ts) = discovered_non_ts {
+                return crate::fs::load_analysis_files_from_discovered_and_ts_selection(
+                    input.loaded,
+                    non_ts,
+                    &[],
+                    ts_exclude_set.as_ref(),
+                    rule_scope.as_ref(),
                     syntax_level_rule_check,
                 );
             }
@@ -1281,6 +1558,27 @@ impl AnalysisKernel {
         let (mut db, load_diagnostics) = loaded?;
         db.set_syntax_restore_mask(syntax_restore_mask);
         log_loaded_source_files(&db);
+
+        #[cfg(feature = "lang-typescript")]
+        let prepared_ts_package_projection = if use_package_graphs
+            && enabled_providers.contains("polint.semantic_graph")
+            && let Some(selected) = selected_ts.as_ref()
+        {
+            let solver_budget = provider::solver_budget_from_loaded(input.loaded);
+            package_graphs::prepare_ts_package_graph_projection(
+                input.loaded,
+                &db,
+                selected,
+                input.cache,
+                &solver_budget,
+                input.parallel,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "lang-typescript"))]
+        let prepared_ts_package_projection = None;
+
         let scope_diagnostics = if run_cross_file_analysis {
             rule_scope_narrower_than_analysis(input.plan, &db)
         } else {
@@ -1345,6 +1643,8 @@ impl AnalysisKernel {
             syntax_level_rule_check,
             disposable_shallow_check,
             capture_ts_package_flows,
+            false,
+            prepared_ts_package_projection,
             effective_ts_resolver_config,
             &mut diagnostics,
             analysis_cache,

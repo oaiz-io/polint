@@ -160,9 +160,7 @@ fn exact_targets_in(files: &[(&str, &str)], site: &str) -> ExactTargets {
                 .iter()
                 .find(|function| function.node == entry.caller)
                 .expect("a call site's caller is a function");
-            caller.identity.path == path
-                && caller.identity.start + entry.identity.start == start
-                && caller.identity.start + entry.identity.end == end
+            caller.identity.path == path && entry.start == start && entry.end == end
         })
         .map(|entry| entry.node)
         .collect::<BTreeSet<_>>();

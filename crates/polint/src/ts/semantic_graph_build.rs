@@ -14,6 +14,8 @@
 //!
 //! `TypeConstraint` is intentionally not emitted by this minimal pass.
 
+#[cfg(feature = "lang-typescript")]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -69,6 +71,493 @@ pub(crate) use value_flow::{
     TsValueFlowProjectionCapture, ValueFlowFileInput, ValueFlowProjectionHost,
     project_value_flows_shared, should_retain_base_constraint,
 };
+
+/// Prepared TS/JS stitched package-graph projection passed into
+/// `polint.semantic_graph` so checks normalize and solve once on the real DB
+/// interner without running standalone TS direct-binding/object-model/flow extraction.
+#[cfg(feature = "lang-typescript")]
+pub(crate) struct PreparedTsPackageGraphProjection {
+    pub(crate) graphs: Vec<(
+        String,
+        Arc<crate::ts::points_to::package_graph::TsPackageGraph>,
+    )>,
+    pub(crate) graph_keys: Vec<(String, crate::analysis_neutral::package_graph::GraphKey)>,
+    pub(crate) link_digest: String,
+    pub(crate) projection: crate::ts::points_to::package_graph::ProjectedStitch,
+}
+
+#[cfg(not(feature = "lang-typescript"))]
+pub(crate) struct PreparedTsPackageGraphProjection;
+
+#[cfg(all(test, feature = "lang-typescript"))]
+thread_local! {
+    static TS_DIRECT_BINDING_COLLECTION_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+pub(crate) fn take_ts_direct_binding_collection_calls_for_test() -> usize {
+    TS_DIRECT_BINDING_COLLECTION_CALLS.with(|count| count.replace(0))
+}
+
+/// Projects a semantic graph using a prepared TS/JS package-graph stitch instead
+/// of re-running TS direct bindings, object-model extraction, and standalone TS
+/// value-flow lowering.
+///
+/// Requires an explicit bijection between covered TS functions/callsites in the
+/// stitched graphs and in `db`, and preserves non-TS nodes, call edges, member
+/// edges, Go facts, and root adaptation models. Any unresolved or inconsistent
+/// mapping returns `Err` so the caller can fall back before mutating `db`.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn build_semantic_graph_with_prepared_ts_projection<H: AnalysisHost>(
+    db: &H,
+    prepared: &PreparedTsPackageGraphProjection,
+    adaptation_models: &AdaptationModelStore,
+    project_additional_facts: fn(
+        &H,
+        &mut crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
+    ),
+    excluded_language: Option<crate::internal_core::Language>,
+) -> Result<SemanticGraphOutput, String> {
+    use crate::analysis_neutral::ids::CallSiteId;
+    use crate::analysis_neutral::package_graph::NodeRole;
+
+    let projection = &prepared.projection;
+    if projection.nodes.len() != projection.node_roles.len() {
+        return Err(format!(
+            "projected node/role length mismatch: {} vs {}",
+            projection.nodes.len(),
+            projection.node_roles.len()
+        ));
+    }
+    if projection.global.len() != prepared.graphs.len() {
+        return Err(format!(
+            "projected package map length mismatch: {} vs {}",
+            projection.global.len(),
+            prepared.graphs.len()
+        ));
+    }
+
+    let interner_handle = db.stable_key_interner();
+    let interner = &interner_handle;
+    let mut builder = GraphBuilder::default();
+    if let Some(language) = excluded_language {
+        builder.inner.exclude_language(language);
+    }
+
+    builder.project_nodes(db);
+
+    let file_by_path: BTreeMap<&str, FileId> = db
+        .files()
+        .iter()
+        .filter(|file| file.language.is_ts_family())
+        .map(|file| (file.relative_path.as_str(), file.id))
+        .collect();
+    let mut covered_files = BTreeSet::new();
+    for (pkg_name, graph) in &prepared.graphs {
+        for file_boundary in &graph.boundary.language.files {
+            let whole_path = qualify_package_file_path(pkg_name, &file_boundary.path);
+            let Some(&file_id) = file_by_path.get(whole_path.as_str()) else {
+                return Err(format!(
+                    "prepared package `{pkg_name}` references TS/JS file `{whole_path}` absent from DB"
+                ));
+            };
+            if !covered_files.insert(file_id) {
+                return Err(format!(
+                    "TS/JS file `{whole_path}` covered by multiple prepared packages"
+                ));
+            }
+        }
+    }
+    if covered_files.len() != file_by_path.len() {
+        return Err(format!(
+            "prepared package graphs cover {} of {} TS/JS files in DB",
+            covered_files.len(),
+            file_by_path.len()
+        ));
+    }
+
+    builder
+        .inner
+        .project_call_edges_and_constraints_excluding(db, &covered_files);
+    project_additional_facts(db, &mut builder.inner);
+    builder.project_member_of_edges(db);
+    builder
+        .inner
+        .project_value_constraints_excluding(db, &covered_files);
+
+    let mut db_functions: BTreeMap<(FileId, u32, u32, &str), VecDeque<FunctionId>> =
+        BTreeMap::new();
+    for function in db.functions() {
+        if !function.language.is_ts_family() || !covered_files.contains(&function.file) {
+            continue;
+        }
+        db_functions
+            .entry((
+                function.file,
+                function.span.start_byte,
+                function.span.end_byte,
+                function.name.as_str(),
+            ))
+            .or_default()
+            .push_back(function.id);
+    }
+
+    let mut proj_to_db: Vec<Option<SemanticNodeId>> = vec![None; projection.nodes.len()];
+    let mut proj_fn_to_db_fn: BTreeMap<SemanticNodeId, FunctionId> = BTreeMap::new();
+
+    for (pkg_idx, (pkg_name, graph)) in prepared.graphs.iter().enumerate() {
+        let mut fn_order: Vec<usize> = (0..graph.functions.len()).collect();
+        fn_order.sort_by(|&a, &b| {
+            let fa = &graph.functions[a];
+            let fb = &graph.functions[b];
+            fa.identity
+                .path
+                .cmp(&fb.identity.path)
+                .then_with(|| fa.start.cmp(&fb.start))
+                .then_with(|| fa.end.cmp(&fb.end))
+                .then_with(|| fa.name.cmp(&fb.name))
+                .then_with(|| fa.identity.ordinal.cmp(&fb.identity.ordinal))
+                .then_with(|| fa.node.cmp(&fb.node))
+        });
+        for idx in fn_order {
+            let func = &graph.functions[idx];
+            let whole_path = qualify_package_file_path(pkg_name, &func.identity.path);
+            let Some(&file_id) = file_by_path.get(whole_path.as_str()) else {
+                return Err(format!(
+                    "prepared function `{}` in `{pkg_name}` references unknown file `{whole_path}`",
+                    func.name
+                ));
+            };
+            let Some(db_fn_id) = db_functions
+                .get_mut(&(file_id, func.start, func.end, func.name.as_str()))
+                .and_then(VecDeque::pop_front)
+            else {
+                return Err(format!(
+                    "prepared function `{}` at `{whole_path}:{}..{}` has no matching DB function",
+                    func.name, func.start, func.end
+                ));
+            };
+            let Some(db_fn_node) = builder.inner.function_node(db_fn_id) else {
+                return Err(format!(
+                    "DB function {db_fn_id:?} missing projected semantic node"
+                ));
+            };
+            let Some(&p_node) = projection.global[pkg_idx].get(func.node as usize) else {
+                return Err(format!(
+                    "prepared function node {} in `{pkg_name}` out of bounds",
+                    func.node
+                ));
+            };
+            let p_idx = usize::try_from(p_node.0)
+                .map_err(|_| format!("projected node id {:?} overflows usize", p_node))?;
+            if projection.node_roles.get(p_idx) != Some(&NodeRole::Function) {
+                return Err(format!(
+                    "projected node {p_idx} for function `{}` has role {:?}, expected Function",
+                    func.name,
+                    projection.node_roles.get(p_idx)
+                ));
+            }
+            if proj_to_db[p_idx].replace(db_fn_node).is_some() {
+                return Err(format!(
+                    "duplicate function mapping for projected node {p_idx}"
+                ));
+            }
+            proj_fn_to_db_fn.insert(p_node, db_fn_id);
+        }
+    }
+    let unmatched_functions: usize = db_functions.values().map(VecDeque::len).sum();
+    if unmatched_functions > 0 {
+        return Err(format!(
+            "{unmatched_functions} DB TS/JS function(s) were not matched by prepared package graphs"
+        ));
+    }
+
+    let mut db_callsites: BTreeMap<(FileId, u32, u32, FunctionId), VecDeque<CallSiteId>> =
+        BTreeMap::new();
+    for site in db.call_sites() {
+        if !site.language.is_ts_family() || !covered_files.contains(&site.file) {
+            continue;
+        }
+        db_callsites
+            .entry((
+                site.file,
+                site.span.start_byte,
+                site.span.end_byte,
+                site.caller,
+            ))
+            .or_default()
+            .push_back(site.id);
+    }
+
+    for (pkg_idx, (pkg_name, graph)) in prepared.graphs.iter().enumerate() {
+        let local_fn_path: foldhash::HashMap<u32, &str> = graph
+            .functions
+            .iter()
+            .map(|func| (func.node, func.identity.path.as_str()))
+            .collect();
+        let mut site_records = Vec::with_capacity(graph.callsites.len());
+        for (idx, site) in graph.callsites.iter().enumerate() {
+            let Some(&caller_p_node) = projection.global[pkg_idx].get(site.caller as usize) else {
+                return Err(format!(
+                    "prepared callsite caller {} in `{pkg_name}` out of bounds",
+                    site.caller
+                ));
+            };
+            let Some(&caller_db_fn) = proj_fn_to_db_fn.get(&caller_p_node) else {
+                return Err(format!(
+                    "prepared callsite caller node {:?} in `{pkg_name}` was not mapped to a DB function",
+                    caller_p_node
+                ));
+            };
+            let Some(&inner_path) = local_fn_path.get(&site.caller) else {
+                return Err(format!(
+                    "prepared callsite caller {} in `{pkg_name}` missing from function table",
+                    site.caller
+                ));
+            };
+            let whole_path = qualify_package_file_path(pkg_name, inner_path);
+            let Some(&file_id) = file_by_path.get(whole_path.as_str()) else {
+                return Err(format!(
+                    "prepared callsite in `{pkg_name}` references unknown file `{whole_path}`"
+                ));
+            };
+            site_records.push((
+                file_id,
+                site.start,
+                site.end,
+                caller_db_fn,
+                site.identity.ordinal,
+                site.node,
+                idx,
+            ));
+        }
+        site_records.sort_unstable();
+        for (file_id, start, end, caller_db_fn, _, _, idx) in site_records {
+            let site = &graph.callsites[idx];
+            let Some(db_site_id) = db_callsites
+                .get_mut(&(file_id, start, end, caller_db_fn))
+                .and_then(VecDeque::pop_front)
+            else {
+                return Err(format!(
+                    "prepared callsite in `{pkg_name}` at file {file_id:?}:{start}..{end} (caller {caller_db_fn:?}) has no matching DB callsite"
+                ));
+            };
+            let Some(db_site_node) = builder.inner.callsite_node(db_site_id) else {
+                return Err(format!(
+                    "DB callsite {db_site_id:?} missing projected semantic node"
+                ));
+            };
+            let Some(&p_node) = projection.global[pkg_idx].get(site.node as usize) else {
+                return Err(format!(
+                    "prepared callsite node {} in `{pkg_name}` out of bounds",
+                    site.node
+                ));
+            };
+            let p_idx = usize::try_from(p_node.0)
+                .map_err(|_| format!("projected node id {:?} overflows usize", p_node))?;
+            if projection.node_roles.get(p_idx) != Some(&NodeRole::Callsite) {
+                return Err(format!(
+                    "projected node {p_idx} for callsite has role {:?}, expected Callsite",
+                    projection.node_roles.get(p_idx)
+                ));
+            }
+            if proj_to_db[p_idx].replace(db_site_node).is_some() {
+                return Err(format!(
+                    "duplicate callsite mapping for projected node {p_idx}"
+                ));
+            }
+        }
+    }
+    let unmatched_callsites: usize = db_callsites.values().map(VecDeque::len).sum();
+    if unmatched_callsites > 0 {
+        return Err(format!(
+            "{unmatched_callsites} DB TS/JS callsite(s) were not matched by prepared package graphs"
+        ));
+    }
+
+    let mut bind_signature_node = |p_node: SemanticNodeId,
+                                   expected_role: NodeRole,
+                                   db_node: SemanticNodeId|
+     -> Result<(), String> {
+        let p_idx = usize::try_from(p_node.0)
+            .map_err(|_| format!("signature projected node {:?} overflows usize", p_node))?;
+        let Some(&role) = projection.node_roles.get(p_idx) else {
+            return Err(format!("signature projected node {p_idx} out of bounds"));
+        };
+        if role != expected_role {
+            return Err(format!(
+                "signature projected node {p_idx} has role {role:?}, expected {expected_role:?}"
+            ));
+        }
+        if let Some(existing) = proj_to_db[p_idx]
+            && existing != db_node
+        {
+            return Err(format!(
+                "conflicting signature mapping for projected node {p_idx}"
+            ));
+        }
+        proj_to_db[p_idx] = Some(db_node);
+        Ok(())
+    };
+
+    for (&p_fn_node, sig) in &projection.signatures {
+        let Some(&db_fn_id) = proj_fn_to_db_fn.get(&p_fn_node) else {
+            return Err(format!(
+                "projected signature references unmapped function node {:?}",
+                p_fn_node
+            ));
+        };
+        let Some(db_fn_node) = builder.inner.function_node(db_fn_id) else {
+            return Err(format!(
+                "DB function {db_fn_id:?} missing projected node during signature binding"
+            ));
+        };
+        let db_fn_key = interner.resolve(builder.inner.node_key_for(db_fn_node));
+        for (&position, &p_param) in &sig.params {
+            let pos_u8 = u8::try_from(position)
+                .map_err(|_| format!("parameter position {position} exceeds u8"))?;
+            let db_param = builder.intern_node(
+                interner,
+                NodeKind::FunctionParam(db_fn_id, pos_u8),
+                node_key_from_identity("function_param", &format!("{db_fn_key}#{pos_u8}")),
+            );
+            bind_signature_node(p_param, NodeRole::FunctionParam, db_param)?;
+        }
+        if let Some(p_rest) = sig.rest {
+            let db_rest = builder.intern_node(
+                interner,
+                NodeKind::FunctionRest(db_fn_id),
+                node_key_from_identity("function_rest", &db_fn_key),
+            );
+            bind_signature_node(p_rest, NodeRole::FunctionRest, db_rest)?;
+        }
+        if let Some(p_this) = sig.this {
+            let db_this = builder.intern_node(
+                interner,
+                NodeKind::FunctionThis(db_fn_id),
+                node_key_from_identity("function_this", &db_fn_key),
+            );
+            bind_signature_node(p_this, NodeRole::FunctionThis, db_this)?;
+        }
+        if let Some(p_ret) = sig.ret {
+            let db_ret = builder.intern_node(
+                interner,
+                NodeKind::FunctionReturn(db_fn_id),
+                node_key_from_identity("function_return", &db_fn_key),
+            );
+            bind_signature_node(p_ret, NodeRole::FunctionReturn, db_ret)?;
+        }
+    }
+
+    let mut referenced = vec![false; projection.nodes.len()];
+    for entry in &projection.constraints {
+        for node in entry.kind.referenced_nodes() {
+            let idx = usize::try_from(node.0)
+                .map_err(|_| format!("constraint node {:?} overflows usize", node))?;
+            let Some(slot) = referenced.get_mut(idx) else {
+                return Err(format!("constraint node {idx} out of bounds"));
+            };
+            *slot = true;
+        }
+    }
+
+    let mut unmapped_referenced = Vec::new();
+    for (p_idx, mapped) in proj_to_db.iter().enumerate() {
+        if mapped.is_some() {
+            continue;
+        }
+        match projection.node_roles[p_idx] {
+            NodeRole::Function | NodeRole::Callsite => {
+                return Err(format!(
+                    "unmapped {:?} node {p_idx} (`{}`) in prepared projection",
+                    projection.node_roles[p_idx], projection.nodes[p_idx]
+                ));
+            }
+            _ => {
+                if referenced[p_idx] {
+                    unmapped_referenced.push(p_idx);
+                }
+            }
+        }
+    }
+    unmapped_referenced.sort_by(|&a, &b| projection.nodes[a].cmp(&projection.nodes[b]));
+
+    let mut next_place = builder.inner.next_place_id();
+    let mut next_object = builder.inner.next_object_token_id();
+    for p_idx in unmapped_referenced {
+        let qualified = projection.nodes[p_idx].as_ref();
+        let db_node = match projection.node_roles[p_idx] {
+            NodeRole::AbstractObject => {
+                let token = ObjectTokenId(next_object);
+                next_object += 1;
+                builder.intern_node(
+                    interner,
+                    NodeKind::AbstractObject(token),
+                    node_key_from_identity("package_graph_object", qualified),
+                )
+            }
+            NodeRole::Place => {
+                let place = PlaceId(next_place);
+                next_place += 1;
+                builder.intern_node(
+                    interner,
+                    NodeKind::Place(place),
+                    node_key_from_identity("package_graph_place", qualified),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "referenced unmapped projected node {p_idx} (`{qualified}`) has unsupported role {other:?}"
+                ));
+            }
+        };
+        proj_to_db[p_idx] = Some(db_node);
+    }
+
+    let mut remapped_constraints = Vec::with_capacity(projection.constraints.len());
+    for entry in &projection.constraints {
+        for node in entry.kind.referenced_nodes() {
+            let idx = node.0 as usize;
+            if proj_to_db[idx].is_none() {
+                return Err(format!(
+                    "constraint `{}` references unmapped projected node {idx}",
+                    entry.key
+                ));
+            }
+        }
+        let mut kind = entry.kind.clone();
+        kind.remap_nodes(|node| proj_to_db[node.0 as usize].expect("verified mapped node"));
+        remapped_constraints.push(crate::analysis_neutral::package_graph::ConstraintEntry {
+            kind,
+            status: entry.status,
+            precision: entry.precision,
+            key: entry.key.clone(),
+        });
+    }
+    remapped_constraints.par_sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
+    remapped_constraints.dedup();
+
+    let raw_constraints = remapped_constraints
+        .into_iter()
+        .map(|entry| (entry.kind, entry.status, entry.precision, entry.key))
+        .collect();
+    builder
+        .inner
+        .push_raw_constraints(interner, raw_constraints);
+
+    builder.project_adaptation_models(interner, adaptation_models);
+    Ok(builder.into_output())
+}
+
+#[cfg(feature = "lang-typescript")]
+fn qualify_package_file_path(package: &str, inner_path: &str) -> String {
+    if package == "." {
+        inner_path.to_string()
+    } else {
+        format!("{package}/{inner_path}")
+    }
+}
 
 /// Projects a real-but-minimal semantic graph from already-stored v1.2 facts.
 ///
@@ -324,6 +813,8 @@ impl TsDirectBindingCollection {
 pub(crate) fn collect_ts_direct_binding_collection(
     db: &(impl AnalysisHost + Sync),
 ) -> TsDirectBindingCollection {
+    #[cfg(all(test, feature = "lang-typescript"))]
+    TS_DIRECT_BINDING_COLLECTION_CALLS.with(|count| count.set(count.get() + 1));
     let mut analyses = collect_ts_file_analyses(db);
     let output = collect_ts_direct_bindings_from_analyses(db, &analyses);
     // The rows are moved out of the per-file analyses, in file order, into the

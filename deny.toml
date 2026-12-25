@@ -25,6 +25,13 @@ allow = [
 ]
 confidence-threshold = 0.93
 
+# Narrow license exceptions for the upstream zstd crates (optional under `lang-typescript`).
+exceptions = [
+    { allow = ["BSD-3-Clause"], name = "zstd" },
+    { allow = ["BSD-3-Clause"], name = "zstd-safe" },
+    { allow = ["BSD-3-Clause", "BSD-2-Clause"], name = "zstd-sys" },
+]
+
 # `publish = false` workspace members (examples, polint-bench) intentionally
 # don't carry a license field — they are illustrative repo content, not crates.
 [licenses.private]

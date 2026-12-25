@@ -13,7 +13,15 @@ mod layout;
 
 pub(crate) use format::{
     Boundary, BudgetEntry, CallsiteEntry, ConstraintEntry, FunctionEntry, ImportEntry, ModuleEntry,
-    ModuleValue, PACKAGE_GRAPH_SCHEMA, PackageGraph, SignatureEntry, SiteEntry,
+    ModuleValue, NodeRole, PACKAGE_GRAPH_SCHEMA, PackageGraph, SignatureEntry, SiteEntry,
 };
-pub(crate) use identity::{CallsiteIdentity, EntryConfig, FunctionIdentity, PackageIdentity};
-pub(crate) use layout::install_of;
+#[cfg(feature = "lang-typescript")]
+pub(crate) use format::{PLPG_HEADER_LEN, PLPG_MAX_COMPRESSED_BYTES};
+pub(crate) use identity::{
+    CallsiteIdentity, CanonicalHasher, EntryConfig, FileCallsiteSpec, FileFunctionSpec,
+    FunctionIdentity, GraphKey, LocalRequestFingerprint, PACKAGE_GRAPH_ANALYSIS_REVISION,
+    PACKAGE_GRAPH_PRODUCER, PackageIdentity, compute_file_callsite_identities,
+    compute_file_function_identities, compute_package_local_fingerprint,
+    engine_identity_for_budget, normalize_anchor_name,
+};
+pub(crate) use layout::{install_of, is_loose_node_modules_file};

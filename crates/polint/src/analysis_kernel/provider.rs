@@ -450,11 +450,18 @@ impl Provider for GoSemanticProvider {
         let config_digest = ctx.config_digest;
         let go_syntax_digest = ctx.dependency_digest("polint.go.syntax");
         let sidecar_cache_dir = ctx.cache.sidecar_cache_dir();
-        // The schedule may already have started this sidecar; it is handed over
-        // here and to nowhere else.
-        let prefetch = crate::analysis_kernel::host::with_provider_host_session_mut(|session| {
-            session.go_semantic_prefetch.take()
-        });
+        let (isolated_package_build, prefetch) =
+            crate::analysis_kernel::host::with_provider_host_session_mut(|session| {
+                (
+                    session.isolated_package_build,
+                    session.go_semantic_prefetch.take(),
+                )
+            });
+        let request = if isolated_package_build {
+            crate::go::semantic::provider::GoSemanticRequest::default()
+        } else {
+            go_semantic_request(&ctx.plan, &root)
+        };
         let derivation = crate::go::semantic::provider::derive_go_semantic_with_cache_stats(
             ctx.db,
             &root,
@@ -463,9 +470,17 @@ impl Provider for GoSemanticProvider {
             self.manifest(),
             go_syntax_digest,
             crate::go::semantic::provider::GoSemanticSidecarAccess {
-                cache_dir: sidecar_cache_dir.as_deref(),
-                prefetch,
-                request: go_semantic_request(&ctx.plan, &root),
+                cache_dir: if isolated_package_build {
+                    None
+                } else {
+                    sidecar_cache_dir.as_deref()
+                },
+                prefetch: if isolated_package_build {
+                    None
+                } else {
+                    prefetch
+                },
+                request,
             },
         );
         ProviderRunResult {
@@ -770,12 +785,22 @@ impl Provider for ExtensionsProvider {
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
         let mut ctx = CtxHandle::from_ctx(ctx);
         let input_snapshot = ctx.ensure_input_snapshot();
-        let derivation = crate::analysis::extensions::provider::derive_extension_provider_outputs_with_cache_stats(
-            ctx.db,
-            &ctx.loaded.root,
-            &input_snapshot,
-            self.manifest(),
-        );
+        let isolated_package_build =
+            host::with_provider_host_session_mut(|session| session.isolated_package_build);
+        let derivation = if isolated_package_build {
+            crate::analysis::extensions::provider::derive_absent_extension_provider_outputs(
+                ctx.db,
+                &input_snapshot,
+                self.manifest(),
+            )
+        } else {
+            crate::analysis::extensions::provider::derive_extension_provider_outputs_with_cache_stats(
+                ctx.db,
+                &ctx.loaded.root,
+                &input_snapshot,
+                self.manifest(),
+            )
+        };
         ProviderRunResult {
             counts: Default::default(),
             diagnostics: derivation.diagnostics,
@@ -829,7 +854,7 @@ fn skipped_summaries(
     }
 }
 
-fn solver_budget_from_loaded(
+pub(super) fn solver_budget_from_loaded(
     loaded: &LoadedConfig,
 ) -> crate::analysis::solver::budget::SolverBudget {
     crate::analysis::solver::budget::SolverBudget {
@@ -901,8 +926,15 @@ impl Provider for SemanticGraphProvider {
         let input_snapshot = ctx.ensure_input_snapshot();
         let solver_budget = solver_budget_from_loaded(&ctx.loaded);
         let go_points_to = go_points_to_requested(&ctx.plan, ctx.db);
-        let capture_ts_package_flows =
-            host::with_provider_host_session_mut(|session| session.capture_ts_package_flows);
+        let (capture_ts_package_flows, isolated_package_build, prepared_ts_package_projection) =
+            host::with_provider_host_session_mut(|session| {
+                (
+                    session.capture_ts_package_flows,
+                    session.isolated_package_build,
+                    session.prepared_ts_package_projection.take(),
+                )
+            });
+        let go_points_to = !isolated_package_build && go_points_to;
         let derivation =
             crate::analysis::semantic_graph::provider::derive_semantic_graph_with_options(
                 ctx.db,
@@ -924,6 +956,8 @@ impl Provider for SemanticGraphProvider {
                 ctx.dependency_digest("polint.go.semantic"),
                 go_points_to,
                 capture_ts_package_flows,
+                !isolated_package_build,
+                prepared_ts_package_projection.as_ref(),
             );
         if let Some(capture) = derivation.ts_package_capture {
             host::with_provider_host_session_mut(|session| {
@@ -1416,6 +1450,26 @@ pub(crate) fn providers_enabled_by_demand(
         seeds.extend(seed_providers_for_demand(demand).iter().copied());
     }
     providers_closure_from_seeds(seeds)
+}
+
+/// Provider set for an isolated TS/JS package-graph export build: the subset of
+/// the `call_graph` capability closure needed to produce `polint.semantic_graph`
+/// and capture pre-projection value flows, stopping before `polint.solver` and
+/// downstream refinement providers so export performs one standalone solve.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn providers_enabled_for_isolated_ts_package_build() -> BTreeSet<&'static str> {
+    let call_graph_plan = AnalysisPlan::from_capability_names(&["call_graph"]);
+    let call_graph_enabled = providers_enabled_by_demand(&call_graph_plan.active_demand());
+    let mut enabled = BTreeSet::new();
+    for provider_id in scheduled_order() {
+        if provider_id != "polint.ts.types" && call_graph_enabled.contains(provider_id) {
+            enabled.insert(provider_id);
+        }
+        if provider_id == "polint.semantic_graph" {
+            break;
+        }
+    }
+    enabled
 }
 
 /// Provider set for an empty non-rule-check kernel run, preserving the

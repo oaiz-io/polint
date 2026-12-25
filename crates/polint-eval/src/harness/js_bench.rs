@@ -188,6 +188,16 @@ fn corrections_document(
     let run = recording_id(recording.calls)?;
     let loaded = observed_corrections(graph, &calls, &run, recording.driver)?;
     let (corrected, report) = apply(graph, &loaded.corrections);
+    let function_by_identity: BTreeMap<_, _> = graph
+        .functions
+        .iter()
+        .map(|entry| (&entry.identity, entry))
+        .collect();
+    let site_by_identity: BTreeMap<_, _> = graph
+        .callsites
+        .iter()
+        .map(|entry| ((entry.caller, &entry.identity), entry))
+        .collect();
     let pairs = |indices: &[usize]| -> Vec<Value> {
         let mut rows: Vec<Value> = indices
             .iter()
@@ -198,14 +208,18 @@ fn corrections_document(
                 else {
                     return None;
                 };
+                let caller_entry = function_by_identity.get(function)?;
+                let site_entry = site_by_identity.get(&(caller_entry.node, site))?;
+                let target_entry = function_by_identity.get(target)?;
                 Some(json!({
                     "site": format!(
                         "{}@{}..{}",
-                        function.path,
-                        function.start + site.start,
-                        function.start + site.end
+                        caller_entry.identity.path, site_entry.start, site_entry.end
                     ),
-                    "target": format!("{}@{}..{}", target.path, target.start, target.end),
+                    "target": format!(
+                        "{}@{}..{}",
+                        target_entry.identity.path, target_entry.start, target_entry.end
+                    ),
                 }))
             })
             .collect();

@@ -82,6 +82,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tree-sitter = "=0.26.8"
 windows-sys = "0.61.2"
+zstd = { version = "0.14.5", default-features = false }
 
 
 
