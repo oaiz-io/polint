@@ -23,6 +23,26 @@ pub(crate) fn input_snapshot_from_run_inputs(
     plan_digest: &str,
     provider_manifests: &[ProviderManifest],
 ) -> InputSnapshot {
+    input_snapshot_from_run_inputs_with_options(
+        loaded,
+        db,
+        config_digest,
+        rule_digest,
+        plan_digest,
+        provider_manifests,
+        false,
+    )
+}
+
+pub(crate) fn input_snapshot_from_run_inputs_with_options(
+    loaded: &LoadedConfig,
+    db: &AnalysisDb,
+    config_digest: &str,
+    rule_digest: &str,
+    plan_digest: &str,
+    provider_manifests: &[ProviderManifest],
+    isolated_package_build: bool,
+) -> InputSnapshot {
     #[cfg(test)]
     crate::analysis_kernel::record_input_snapshot_build_for_test();
     let mut files = db
@@ -37,13 +57,26 @@ pub(crate) fn input_snapshot_from_run_inputs(
         .map(ProviderSchemaSnapshot::from_manifest)
         .collect::<Vec<_>>();
     provider_schemas.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
-    let go_lifecycle = go_lifecycle_snapshot_from_loaded(loaded, db);
+    let go_lifecycle = if isolated_package_build {
+        go_lifecycle_absent_for_isolated_package_build()
+    } else {
+        go_lifecycle_snapshot_from_loaded(loaded, db)
+    };
     let ts_js_lifecycle = ts_js_lifecycle_snapshot_from_loaded(loaded, db);
     let mut tool_invocations = vec![
         tool_invocation_component(&go_lifecycle.components, "go.tool_invocation").clone(),
         tool_invocation_component(&ts_js_lifecycle.components, "ts_js.tool_invocation").clone(),
     ];
     tool_invocations.sort_by(|left, right| left.name.cmp(&right.name));
+    let extensions = if isolated_package_build {
+        vec![InputComponent::absent(
+            "extension.providers",
+            DigestKind::ExtensionCode,
+            "no extension providers configured",
+        )]
+    } else {
+        extension_components_from_repo(&loaded.root)
+    };
 
     InputSnapshot {
         schema_version: INPUT_SNAPSHOT_SCHEMA_VERSION.to_string(),
@@ -57,9 +90,68 @@ pub(crate) fn input_snapshot_from_run_inputs(
             DigestKind::ModelFile,
             "no model files configured",
         )],
-        extensions: extension_components_from_repo(&loaded.root),
+        extensions,
         tool_invocations,
         provider_schemas,
+    }
+}
+
+fn go_lifecycle_absent_for_isolated_package_build() -> GoLifecycleSnapshot {
+    GoLifecycleSnapshot {
+        components: sorted_components(vec![
+            InputComponent::absent("go.module_roots", DigestKind::GoLifecycle, "no values"),
+            InputComponent::absent(
+                "go.files_without_module_root",
+                DigestKind::GoLifecycle,
+                "all discovered Go files are under module roots",
+            ),
+            InputComponent::absent(
+                "go.mod",
+                DigestKind::GoLifecycle,
+                "no lifecycle files present",
+            ),
+            InputComponent::absent(
+                "go.sum",
+                DigestKind::GoLifecycle,
+                "no lifecycle files present",
+            ),
+            InputComponent::absent(
+                "go.work",
+                DigestKind::GoLifecycle,
+                "no lifecycle files present",
+            ),
+            InputComponent::absent("go.build_tags", DigestKind::GoLifecycle, "no values"),
+            values_component(
+                "go.include_tests",
+                DigestKind::GoLifecycle,
+                vec!["true".to_string()],
+            ),
+            values_component(
+                "go.offline",
+                DigestKind::GoLifecycle,
+                vec!["false".to_string()],
+            ),
+            values_component(
+                "go.rta_edges",
+                DigestKind::GoLifecycle,
+                vec!["false".to_string()],
+            ),
+            values_component(
+                "go.package_patterns",
+                DigestKind::GoLifecycle,
+                vec!["./...".to_string()],
+            ),
+            InputComponent::unsupported(
+                "go.tool_invocation",
+                DigestKind::ToolInvocation,
+                "not invoked by input snapshot",
+            ),
+            values_component(
+                "go.environment_policy",
+                DigestKind::GoLifecycle,
+                vec!["no_module_roots".to_string()],
+            ),
+        ]),
     }
 }
 

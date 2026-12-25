@@ -2229,12 +2229,39 @@ where
             .map_err(|_| RepoFileReadError::Metadata)?,
     );
     ensure_parent_identity(parent, &parent_identity)?;
-    let result = if noclobber {
-        file.persist_noclobber(target).map(|_| ())
+    if noclobber {
+        file.persist_noclobber(target)
+            .map_err(|_| RepoFileReadError::Persist)?;
+    } else if expected.is_some() {
+        file.persist(target)
+            .map_err(|_| RepoFileReadError::Persist)?;
     } else {
-        file.persist(target).map(|_| ())
-    };
-    result.map_err(|_| RepoFileReadError::Persist)?;
+        // On Windows, replacing a target file that a concurrent reader or
+        // writer briefly holds open can fail with ERROR_ACCESS_DENIED (5) or
+        // ERROR_SHARING_VIOLATION (32). Retry unconditional writes with the
+        // same prepared temp file and bounded backoff before giving up.
+        let mut pending = file;
+        let mut attempt = 0u32;
+        loop {
+            match pending.persist(target) {
+                Ok(_) => break,
+                Err(persist_err) => {
+                    let retryable = persist_err.error.kind()
+                        == std::io::ErrorKind::PermissionDenied
+                        || matches!(persist_err.error.raw_os_error(), Some(5 | 32));
+                    if !retryable || attempt >= 32 {
+                        return Err(RepoFileReadError::Persist);
+                    }
+                    attempt += 1;
+                    pending = persist_err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                        attempt.min(10),
+                    )));
+                    ensure_parent_identity(parent, &parent_identity)?;
+                }
+            }
+        }
+    }
     Ok(committed_identity)
 }
 

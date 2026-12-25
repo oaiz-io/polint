@@ -75,7 +75,7 @@ pub(crate) use digest::{Digest, DigestBuilder, DigestKind};
 pub(crate) use input_snapshot::{
     FileSnapshot, GoLifecycleSnapshot, INPUT_SNAPSHOT_SCHEMA_VERSION, InputComponent,
     InputComponentStatus, InputSnapshot, ProviderSchemaSnapshot, TsJsLifecycleSnapshot,
-    input_snapshot_from_run_inputs,
+    input_snapshot_from_run_inputs, input_snapshot_from_run_inputs_with_options,
 };
 #[cfg_attr(
     test,

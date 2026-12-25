@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 
 pub(crate) mod analysis_cache_adapter;
 pub(crate) mod keys;
+#[cfg(feature = "lang-typescript")]
+pub(crate) mod package_graphs;
 pub(crate) mod rule_timings;
 pub(crate) mod rules_budget;
 pub(crate) mod rules_store;
@@ -195,6 +197,24 @@ impl Cache {
             return parent.join("layers");
         }
         self.root.join("layers")
+    }
+
+    /// Returns the explicit override directory for stored package graphs when
+    /// `POLINT_CACHE_DIR` or an explicit test cache root is active, or `None`
+    /// when the default per-user platform cache should be used.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn package_graphs_override_dir(&self) -> Option<PathBuf> {
+        if self.repo_root.is_some() || self.root.as_os_str().is_empty() {
+            return None;
+        }
+        let base = if self.root.file_name().and_then(|name| name.to_str()) == Some("analysis")
+            && let Some(parent) = self.root.parent()
+        {
+            parent.to_path_buf()
+        } else {
+            self.root.clone()
+        };
+        Some(base.join("package-graphs").join("v1"))
     }
 
     pub(crate) fn layer_cache_store(&self) -> crate::analysis_kernel::incremental::LayerCacheStore {

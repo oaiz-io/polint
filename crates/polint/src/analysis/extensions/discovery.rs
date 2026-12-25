@@ -23,7 +23,20 @@ pub(crate) struct DiscoveredExtension {
     pub(crate) digest_input_paths: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXTENSION_DISCOVERY_ROOTS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+pub(crate) fn take_extension_discovery_roots_for_test() -> Vec<std::path::PathBuf> {
+    EXTENSION_DISCOVERY_ROOTS.with(|roots| std::mem::take(&mut *roots.borrow_mut()))
+}
+
 pub(crate) fn discover_local_extensions(root: &Path) -> Vec<DiscoveredExtension> {
+    #[cfg(test)]
+    EXTENSION_DISCOVERY_ROOTS.with(|roots| roots.borrow_mut().push(root.to_path_buf()));
     let extensions_root = root.join(EXTENSIONS_DIR);
     let Ok(entries) = fs::read_dir(&extensions_root) else {
         return Vec::new();

@@ -405,6 +405,25 @@ struct DiscoveryWalkStats {
     pruned_dirs: usize,
 }
 
+/// Discovers eligible workspace files once under `config` and optional `scope`.
+#[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
+pub(crate) fn discover_workspace_files(
+    config: &LoadedConfig,
+    scope: Option<&DiscoveryScope>,
+) -> Result<Vec<DiscoveredFile>> {
+    let jobs = crate::jobs::resolved_job_count();
+    let (files, _) = discover_files_scoped_with_jobs_and_stats(config, scope, jobs)?;
+    Ok(files)
+}
+
+/// Checks whether a normalized repo-relative path matches a compiled [`GlobSet`],
+/// using the same `./`-prefixed fallback as workspace discovery.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn glob_matches_relative_path(set: &GlobSet, relative_path: &str) -> bool {
+    let mut scratch = String::new();
+    matches_any_with_scratch(set, relative_path, &mut scratch)
+}
+
 #[cfg(test)]
 pub(crate) fn discover_files(config: &LoadedConfig) -> Result<Vec<DiscoveredFile>> {
     discover_files_scoped(config, None)
@@ -866,7 +885,7 @@ pub(crate) fn load_explicit_analysis_files(
 }
 
 #[cfg(feature = "lang-typescript")]
-fn is_ts_js_language(language: Language) -> bool {
+pub(crate) fn is_ts_js_language(language: Language) -> bool {
     matches!(
         language,
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
@@ -880,6 +899,27 @@ fn is_generic_node_modules_exclude_pattern(pattern: &str) -> bool {
         trimmed,
         "node_modules" | "node_modules/**" | "**/node_modules" | "**/node_modules/**"
     )
+}
+
+/// Compiles the non-generic `[workspace] exclude` patterns enforced during TS/JS
+/// entry selection, carving out only the four generic `node_modules` patterns.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn build_ts_selection_exclude_set(config: &LoadedConfig) -> Result<Option<GlobSet>> {
+    let non_node_modules_excludes: Vec<String> = config
+        .config
+        .workspace
+        .exclude
+        .iter()
+        .filter(|pattern| !is_generic_node_modules_exclude_pattern(pattern))
+        .cloned()
+        .collect();
+    if non_node_modules_excludes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(crate::config::build_glob_set(
+            &non_node_modules_excludes,
+        )?))
+    }
 }
 
 /// Loads normally discovered non-TS/JS files alongside explicitly entry-selected
@@ -898,8 +938,34 @@ pub(crate) fn load_analysis_files_with_ts_selection(
     selected_ts_paths: &[String],
     defer_metadata: bool,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
+    let discovered = discover_workspace_files(config, scope)?;
+    let non_ts = discovered
+        .into_iter()
+        .filter(|file| !is_ts_js_language(Language::from_path(&file.path)))
+        .collect::<Vec<_>>();
+    let ts_exclude_set = build_ts_selection_exclude_set(config)?;
+    load_analysis_files_from_discovered_and_ts_selection(
+        config,
+        non_ts,
+        selected_ts_paths,
+        ts_exclude_set.as_ref(),
+        scope,
+        defer_metadata,
+    )
+}
+
+/// Loads already-discovered non-TS/JS files alongside entry-selected TS/JS paths
+/// using a pre-compiled `ts_exclude_set`, avoiding a second workspace walk.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn load_analysis_files_from_discovered_and_ts_selection(
+    config: &LoadedConfig,
+    discovered_non_ts: Vec<DiscoveredFile>,
+    selected_ts_paths: &[String],
+    ts_exclude_set: Option<&GlobSet>,
+    scope: Option<&DiscoveryScope>,
+    defer_metadata: bool,
+) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
     let jobs = crate::jobs::resolved_job_count();
-    let (discovered, _) = discover_files_scoped_with_jobs_and_stats(config, scope, jobs)?;
 
     let canonical_root = config.root.canonicalize().map_err(|error| {
         anyhow!(
@@ -908,27 +974,13 @@ pub(crate) fn load_analysis_files_with_ts_selection(
         )
     })?;
 
-    let non_node_modules_excludes: Vec<String> = config
-        .config
-        .workspace
-        .exclude
-        .iter()
-        .filter(|pattern| !is_generic_node_modules_exclude_pattern(pattern))
-        .cloned()
-        .collect();
-    let ts_exclude_set = if non_node_modules_excludes.is_empty() {
-        None
-    } else {
-        Some(crate::config::build_glob_set(&non_node_modules_excludes)?)
-    };
-
     let mut unique_ts = BTreeSet::<&str>::new();
     for path in selected_ts_paths {
         unique_ts.insert(path.as_str());
     }
 
-    let mut entries = Vec::with_capacity(discovered.len() + unique_ts.len());
-    for file in discovered {
+    let mut entries = Vec::with_capacity(discovered_non_ts.len() + unique_ts.len());
+    for file in discovered_non_ts {
         if !is_ts_js_language(Language::from_path(&file.path)) {
             let read_path = file.path.clone();
             entries.push(ValidatedChangedFile { file, read_path });
@@ -946,7 +998,7 @@ pub(crate) fn load_analysis_files_with_ts_selection(
         if !is_ts_js_language(Language::from_path(Path::new(relative_path))) {
             continue;
         }
-        if let Some(exclude) = ts_exclude_set.as_ref()
+        if let Some(exclude) = ts_exclude_set
             && matches_any_with_scratch(exclude, relative_path, &mut dot_slash_scratch)
         {
             diagnostics.push(
@@ -979,6 +1031,23 @@ pub(crate) fn load_analysis_files_with_ts_selection(
                 "selected TS/JS analysis path `{relative_path}` escapes root {}",
                 config.root.display()
             ));
+        }
+        if let Some(exclude) = ts_exclude_set
+            && let Ok(canonical_rel) = relative_path_cow(&canonical_root, &canonical)
+            && matches_any_with_scratch(exclude, canonical_rel.as_ref(), &mut dot_slash_scratch)
+        {
+            diagnostics.push(
+                Diagnostic::info(
+                    "polint/scope".to_string(),
+                    relative_path.to_string(),
+                    TextRange::point(1, 1),
+                    format!(
+                        "Entry-selected TS/JS file `{relative_path}` was omitted by `[workspace] exclude`."
+                    ),
+                )
+                .with_evidence("selection_filter", "workspace_exclude"),
+            );
+            continue;
         }
         if !canonical.is_file() {
             return Err(anyhow!(

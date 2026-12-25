@@ -25,12 +25,12 @@ use rayon::prelude::*;
 
 use super::super::{
     TsPointsToCallsite, TsPointsToInputs, callsite_constraint_info, invocations, object_for_node,
-    read_only_objects, site_answers, solve_ts_points_to, var_for_node,
+    read_only_objects, site_answers, solve_ts_call_sites, var_for_node,
 };
 use super::TsPackageGraph;
 use crate::analysis_api::ImportSyntax;
 use crate::analysis_neutral::ids::{SemanticConstraintId, SemanticNodeId};
-use crate::analysis_neutral::package_graph::{ConstraintEntry, ModuleValue, SiteEntry};
+use crate::analysis_neutral::package_graph::{ConstraintEntry, ModuleValue, NodeRole, SiteEntry};
 use crate::analysis_neutral::points_to::facts::{
     PointsToBudgetStatus, PointsToPrecision, PointsToStatus,
 };
@@ -105,6 +105,7 @@ impl Tree {
                     import,
                     &files,
                     alternatives,
+                    None,
                 );
             }
         }
@@ -114,13 +115,25 @@ impl Tree {
     /// Builds a [`Tree`] reusing the pre-resolved request map from
     /// [`crate::ts::module_graph::selection::SelectionOutput`], falling back to
     /// `DiskResolver::with_config(&selection.resolver_config)` only for any
-    /// request not present in `selection.resolved_requests`.
+    /// request not present in `selection.resolved_requests`. Every linked target
+    /// must belong to the validated selected file partition so a fallback
+    /// resolution can never reintroduce a filtered or excluded file.
     pub(crate) fn from_selection(
         selection: &crate::ts::module_graph::selection::SelectionOutput,
         packages: &[(&str, &std::path::Path, &TsPackageGraph)],
     ) -> Self {
         use crate::ts::module_graph::DiskTarget;
         use crate::ts::module_graph::selection::SelectedRequestTarget;
+
+        let allowed_files: BTreeSet<(&str, &str)> = selection
+            .packages
+            .iter()
+            .flat_map(|pkg| {
+                pkg.source_files
+                    .iter()
+                    .map(move |inner| (pkg.name.as_str(), inner.as_str()))
+            })
+            .collect();
 
         let mut fallback_resolver: Option<crate::ts::module_graph::DiskResolver> = None;
         let mut tree = Self::default();
@@ -171,6 +184,7 @@ impl Tree {
                     import,
                     &files,
                     alternatives,
+                    Some(&allowed_files),
                 );
             }
         }
@@ -184,6 +198,7 @@ impl Tree {
         import: &crate::analysis_neutral::package_graph::ImportEntry,
         resolved_paths: &[std::path::PathBuf],
         alternatives: bool,
+        allowed_files: Option<&BTreeSet<(&str, &str)>>,
     ) {
         let files = resolved_paths
             .iter()
@@ -194,14 +209,20 @@ impl Tree {
                     .max_by_key(|(_, root, _)| root.components().count())
                     .map(|(target, root, _)| (*target, *root))?;
                 let inner = resolved.strip_prefix(root).ok()?;
-                (target != name).then(|| {
-                    let inner = inner
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    (target.to_string(), inner)
-                })
+                if target == name {
+                    return None;
+                }
+                let inner = inner
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if let Some(allowed) = allowed_files
+                    && !allowed.contains(&(target, inner.as_str()))
+                {
+                    return None;
+                }
+                Some((target.to_string(), inner))
             })
             .collect::<BTreeSet<_>>();
         if files.is_empty() && !alternatives {
@@ -256,18 +277,37 @@ pub(crate) enum StitchError {
 }
 
 #[derive(Default)]
-struct SignatureNodes {
-    params: BTreeMap<usize, SemanticNodeId>,
-    rest: Option<SemanticNodeId>,
-    this: Option<SemanticNodeId>,
-    ret: Option<SemanticNodeId>,
+pub(crate) struct ProjectedSignatureNodes {
+    pub(crate) params: BTreeMap<usize, SemanticNodeId>,
+    pub(crate) rest: Option<SemanticNodeId>,
+    pub(crate) this: Option<SemanticNodeId>,
+    pub(crate) ret: Option<SemanticNodeId>,
+}
+
+/// Shared pre-solve output of stitching package graphs: projected nodes and
+/// their explicit semantic roles, per-package local-to-projected maps,
+/// projected constraints, updated function signatures, and open imports.
+///
+/// Consumed both by the portable [`stitch_with_budget_and_timings`] parity
+/// solver and directly by `polint.semantic_graph` so production checks
+/// normalize and solve the combined graph once on the real DB interner.
+pub(crate) struct ProjectedStitch {
+    pub(crate) nodes: Vec<Arc<str>>,
+    pub(crate) node_roles: Vec<NodeRole>,
+    pub(crate) global: Vec<Vec<SemanticNodeId>>,
+    pub(crate) constraints: Vec<ConstraintEntry>,
+    pub(crate) signatures: BTreeMap<SemanticNodeId, ProjectedSignatureNodes>,
+    pub(crate) open_imports: Vec<OpenImport>,
+    pub(crate) restore_ms: u128,
+    pub(crate) project_ms: u128,
 }
 
 struct StitchProjectionHost {
     nodes: Vec<Arc<str>>,
+    node_roles: Vec<NodeRole>,
     node_index: HashMap<Arc<str>, SemanticNodeId>,
     constraints: Vec<ConstraintEntry>,
-    signatures: BTreeMap<SemanticNodeId, SignatureNodes>,
+    signatures: BTreeMap<SemanticNodeId, ProjectedSignatureNodes>,
     scratch: String,
     local_scratch: String,
 }
@@ -277,6 +317,7 @@ impl StitchProjectionHost {
         &mut self,
         owner: &str,
         node_kind: &str,
+        role: NodeRole,
         identity: &str,
     ) -> SemanticNodeId {
         write_node_key_from_identity(&mut self.local_scratch, node_kind, identity);
@@ -292,6 +333,7 @@ impl StitchProjectionHost {
         let id = SemanticNodeId(self.nodes.len() as u64);
         let qualified: Arc<str> = Arc::from(self.scratch.as_str());
         self.nodes.push(Arc::clone(&qualified));
+        self.node_roles.push(role);
         self.node_index.insert(qualified, id);
         id
     }
@@ -315,7 +357,7 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
     }
 
     fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId {
-        self.intern_qualified_identity(owner, "value_flow", identity)
+        self.intern_qualified_identity(owner, "value_flow", NodeRole::Place, identity)
     }
 
     fn intern_function_param(
@@ -327,6 +369,7 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
         let node = self.intern_qualified_identity(
             owner,
             "function_param",
+            NodeRole::FunctionParam,
             &format!("{}#{position}", function.key),
         );
         self.signatures
@@ -338,7 +381,12 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
     }
 
     fn intern_function_rest(&mut self, owner: &str, function: &FunctionHandle) -> SemanticNodeId {
-        let node = self.intern_qualified_identity(owner, "function_rest", &function.key);
+        let node = self.intern_qualified_identity(
+            owner,
+            "function_rest",
+            NodeRole::FunctionRest,
+            &function.key,
+        );
         self.signatures.entry(function.node).or_default().rest = Some(node);
         node
     }
@@ -450,12 +498,16 @@ pub(crate) fn stitch_with_timings(
     stitch_with_budget_and_timings(graphs, tree, &SolverBudget::default())
 }
 
-/// Like [`stitch_with_timings`], using an explicit [`SolverBudget`] for the union solve.
-pub(crate) fn stitch_with_budget_and_timings(
-    graphs: &[(&str, &TsPackageGraph)],
+pub(crate) type NamedTsGraph<'a> = (&'a str, &'a TsPackageGraph);
+
+/// Runs the checked restoration and shared value-flow projection across
+/// `graphs` (sorted by package name inside) along `tree`, returning the
+/// projected nodes, roles, local-to-projected maps, constraints, signatures,
+/// and open imports before any final sort/intern/solve tail.
+pub(crate) fn project_stitched_graphs<'a>(
+    graphs: &[NamedTsGraph<'a>],
     tree: &Tree,
-    budget: &SolverBudget,
-) -> Result<(Stitched, StitchTimings), StitchError> {
+) -> Result<(Vec<NamedTsGraph<'a>>, ProjectedStitch), StitchError> {
     let mut graphs = graphs.to_vec();
     graphs.sort_by_key(|(name, _)| *name);
     if let Some(pair) = graphs.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -473,12 +525,23 @@ pub(crate) fn stitch_with_budget_and_timings(
     let t0 = std::time::Instant::now();
     let total_nodes: usize = graphs.iter().map(|(_, graph)| graph.nodes.len()).sum();
     let mut initial_texts: Vec<Arc<str>> = Vec::with_capacity(total_nodes);
+    let mut initial_roles: Vec<NodeRole> = Vec::with_capacity(total_nodes);
     let mut node_index = HashMap::with_capacity(total_nodes);
     let mut global = Vec::with_capacity(graphs.len());
     let mut scratch = String::new();
     for (name, graph) in &graphs {
+        if graph.node_roles.len() != graph.nodes.len() {
+            return Err(StitchError::InvalidBoundary {
+                package: (*name).to_string(),
+                reason: format!(
+                    "node_roles length {} does not match nodes length {}",
+                    graph.node_roles.len(),
+                    graph.nodes.len()
+                ),
+            });
+        }
         let mut map = Vec::with_capacity(graph.nodes.len());
-        for text in &graph.nodes {
+        for (text, &role) in graph.nodes.iter().zip(&graph.node_roles) {
             scratch.clear();
             scratch.reserve(name.len() + 1 + text.len());
             scratch.push_str(name);
@@ -490,6 +553,7 @@ pub(crate) fn stitch_with_budget_and_timings(
                 let id = SemanticNodeId(initial_texts.len() as u64);
                 let qualified: Arc<str> = Arc::from(scratch.as_str());
                 initial_texts.push(Arc::clone(&qualified));
+                initial_roles.push(role);
                 node_index.insert(qualified, id);
                 id
             };
@@ -542,7 +606,7 @@ pub(crate) fn stitch_with_budget_and_timings(
         })
         .sum();
     let mut base_constraints = Vec::with_capacity(total_base);
-    let mut signatures = BTreeMap::<SemanticNodeId, SignatureNodes>::new();
+    let mut signatures = BTreeMap::<SemanticNodeId, ProjectedSignatureNodes>::new();
     for (at, (name, graph)) in graphs.iter().enumerate() {
         let node = |number: u32| -> Result<SemanticNodeId, StitchError> {
             global[at]
@@ -575,18 +639,28 @@ pub(crate) fn stitch_with_budget_and_timings(
                 })?
                 .clone();
             let mut failed = None;
-            entry.kind.remap_nodes(|id| {
-                let number = ConstraintEntry::node(id);
-                match node(number) {
-                    Ok(mapped) => mapped,
-                    Err(error) => {
+            entry
+                .kind
+                .remap_nodes(|id| match ConstraintEntry::try_node(id) {
+                    Some(number) => match node(number) {
+                        Ok(mapped) => mapped,
+                        Err(error) => {
+                            if failed.is_none() {
+                                failed = Some(error);
+                            }
+                            id
+                        }
+                    },
+                    None => {
                         if failed.is_none() {
-                            failed = Some(error);
+                            failed = Some(StitchError::InvalidBoundary {
+                                package: (*name).to_string(),
+                                reason: format!("constraint node id {} exceeds u32", id.0),
+                            });
                         }
                         id
                     }
-                }
-            });
+                });
             if let Some(error) = failed {
                 return Err(error);
             }
@@ -596,18 +670,28 @@ pub(crate) fn stitch_with_budget_and_timings(
         for displaced in &base.displaced {
             let mut entry = displaced.clone();
             let mut failed = None;
-            entry.kind.remap_nodes(|id| {
-                let number = ConstraintEntry::node(id);
-                match node(number) {
-                    Ok(mapped) => mapped,
-                    Err(error) => {
+            entry
+                .kind
+                .remap_nodes(|id| match ConstraintEntry::try_node(id) {
+                    Some(number) => match node(number) {
+                        Ok(mapped) => mapped,
+                        Err(error) => {
+                            if failed.is_none() {
+                                failed = Some(error);
+                            }
+                            id
+                        }
+                    },
+                    None => {
                         if failed.is_none() {
-                            failed = Some(error);
+                            failed = Some(StitchError::InvalidBoundary {
+                                package: (*name).to_string(),
+                                reason: format!("constraint node id {} exceeds u32", id.0),
+                            });
                         }
                         id
                     }
-                }
-            });
+                });
             if let Some(error) = failed {
                 return Err(error);
             }
@@ -780,6 +864,7 @@ pub(crate) fn stitch_with_budget_and_timings(
     let t_restore = t0.elapsed().as_millis();
     let mut host = StitchProjectionHost {
         nodes: initial_texts,
+        node_roles: initial_roles,
         node_index,
         constraints: base_constraints,
         signatures,
@@ -788,27 +873,58 @@ pub(crate) fn stitch_with_budget_and_timings(
     };
     project_value_flows_shared(&mut host, file_inputs);
     let t_project = t0.elapsed().as_millis().saturating_sub(t_restore);
+    open_imports.sort();
+    open_imports.dedup();
+    Ok((
+        graphs,
+        ProjectedStitch {
+            nodes: host.nodes,
+            node_roles: host.node_roles,
+            global,
+            constraints: host.constraints,
+            signatures: host.signatures,
+            open_imports,
+            restore_ms: t_restore,
+            project_ms: t_project,
+        },
+    ))
+}
+
+/// Like [`stitch_with_timings`], using an explicit [`SolverBudget`] for the union solve.
+pub(crate) fn stitch_with_budget_and_timings(
+    graphs: &[(&str, &TsPackageGraph)],
+    tree: &Tree,
+    budget: &SolverBudget,
+) -> Result<(Stitched, StitchTimings), StitchError> {
+    let t0 = std::time::Instant::now();
+    let (graphs, projected) = project_stitched_graphs(graphs, tree)?;
+    let t_restore = projected.restore_ms;
+    let t_project = projected.project_ms;
+    let mut constraints_entries = projected.constraints;
+    let nodes = projected.nodes;
+    let global = projected.global;
+    let signatures = projected.signatures;
+    let open_imports = projected.open_imports;
 
     // Sort all final qualified node texts and remap every node reference so the
     // stitched result is completely independent of input graph order.
-    let mut order = (0..host.nodes.len()).collect::<Vec<_>>();
-    order.par_sort_unstable_by(|&a, &b| host.nodes[a].cmp(&host.nodes[b]));
-    let mut remap = vec![SemanticNodeId(0); host.nodes.len()];
-    let mut final_texts = Vec::with_capacity(host.nodes.len());
+    let mut order = (0..nodes.len()).collect::<Vec<_>>();
+    order.par_sort_unstable_by(|&a, &b| nodes[a].cmp(&nodes[b]));
+    let mut remap = vec![SemanticNodeId(0); nodes.len()];
+    let mut final_texts = Vec::with_capacity(nodes.len());
     for (new_idx, old_idx) in order.into_iter().enumerate() {
         remap[old_idx] = SemanticNodeId(new_idx as u64);
-        final_texts.push(host.nodes[old_idx].to_string());
+        final_texts.push(nodes[old_idx].to_string());
     }
     let remap_node = |id: SemanticNodeId| remap[id.0 as usize];
 
-    host.constraints
+    constraints_entries
         .par_iter_mut()
         .for_each(|entry| entry.kind.remap_nodes(remap_node));
     // Single unstable sort matching `SemanticGraphOutput::normalized` stable-key
     // order while keeping identical rows adjacent for deduplication.
-    host.constraints
-        .par_sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
-    host.constraints.dedup();
+    constraints_entries.par_sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cmp(b)));
+    constraints_entries.dedup();
     let t_sort_remap = t0
         .elapsed()
         .as_millis()
@@ -817,14 +933,12 @@ pub(crate) fn stitch_with_budget_and_timings(
     let interner = StableKeyInterner::default();
     let node_keys = interner.intern_batch(&final_texts);
     let key_of = |node: SemanticNodeId| node_keys[node.0 as usize];
-    let constraint_keys: Vec<&str> = host
-        .constraints
+    let constraint_keys: Vec<&str> = constraints_entries
         .iter()
         .map(|entry| entry.key.as_str())
         .collect();
     let interned_constraint_keys = interner.intern_batch(&constraint_keys);
-    let constraints = host
-        .constraints
+    let constraints = constraints_entries
         .into_iter()
         .zip(interned_constraint_keys)
         .enumerate()
@@ -880,7 +994,7 @@ pub(crate) fn stitch_with_budget_and_timings(
             });
         }
     }
-    for (fn_node, sig) in host.signatures {
+    for (fn_node, sig) in signatures {
         let fn_node = remap_node(fn_node);
         let place = |id: SemanticNodeId| {
             let mapped = remap_node(id);
@@ -907,7 +1021,7 @@ pub(crate) fn stitch_with_budget_and_timings(
     inputs.callsites.sort_by_key(|site| site.callsite_node);
 
     let t_before_solve = t0.elapsed().as_millis();
-    let result = solve_ts_points_to(&interner, &inputs, budget);
+    let result = solve_ts_call_sites(&interner, &inputs, budget);
     if result.points_to.budget_status != PointsToBudgetStatus::WithinBudget
         || !result.points_to.budget_reasons.is_empty()
     {
@@ -931,8 +1045,6 @@ pub(crate) fn stitch_with_budget_and_timings(
         .collect();
     let t_total = t0.elapsed().as_millis();
     let t_solve = t_total.saturating_sub(t_before_solve);
-    open_imports.sort();
-    open_imports.dedup();
     Ok((
         Stitched {
             nodes: final_texts,

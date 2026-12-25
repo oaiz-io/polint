@@ -290,11 +290,6 @@ pub(crate) fn project_value_flows_shared(
     // A package's graph knows the calls of its own files alone, so only
     // those run copies: the program then answers as the stitch of its
     // packages' graphs.
-    // Factories are copied for each call site the solve finds them called
-    // from, and the program is solved again with the copies.
-    // A package's graph knows the calls of its own files alone, so only
-    // those run copies: the program then answers as the stitch of its
-    // packages' graphs.
     //
     // Because `request_target` only links same-package files and factory
     // propagation stops before cross-package outside-instance expansion,

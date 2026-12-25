@@ -10,13 +10,15 @@ use std::path::Path;
 use foldhash::HashMap;
 use serde::{Deserialize, Serialize};
 
-use super::{TsPointsToInputs, site_answers, solve_ts_points_to};
+use super::{TsPointsToInputs, site_answers, solve_ts_call_sites};
+use crate::analysis_api::TS_JS_MODULE_FUNCTION_NAME;
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::ids::SemanticNodeId;
 use crate::analysis_neutral::package_graph::{
-    Boundary, BudgetEntry, CallsiteEntry, CallsiteIdentity, ConstraintEntry, EntryConfig,
-    FunctionEntry, FunctionIdentity, ImportEntry, ModuleEntry, ModuleValue, PackageGraph,
-    PackageIdentity, SignatureEntry, SiteEntry,
+    Boundary, BudgetEntry, CallsiteEntry, ConstraintEntry, EntryConfig, FileCallsiteSpec,
+    FileFunctionSpec, FunctionEntry, ImportEntry, ModuleEntry, ModuleValue, NodeRole, PackageGraph,
+    PackageIdentity, SignatureEntry, SiteEntry, compute_file_callsite_identities,
+    compute_file_function_identities,
 };
 use crate::analysis_neutral::semantic_graph::build::node_key_from_identity;
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
@@ -125,9 +127,40 @@ pub(crate) fn export_with_entry(
     integrity: Option<&str>,
     entry: EntryConfig,
 ) -> anyhow::Result<TsPackageGraph> {
+    use sha2::{Digest as _, Sha256};
+    let file_hashes: Vec<(String, String)> = db
+        .files()
+        .iter()
+        .map(|file| {
+            let digest = Sha256::digest(file.source.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            (file.relative_path.clone(), hex)
+        })
+        .collect();
+    let identity = PackageIdentity::read_with_entry(
+        root,
+        file_hashes
+            .iter()
+            .map(|(path, sha)| (path.as_str(), sha.as_str())),
+        integrity,
+        entry,
+        &crate::analysis_neutral::adaptation::platform::digest_evidence(),
+    );
+    export_with_identity(db, capture, identity, &SolverBudget::default())
+}
+
+/// Like [`export_with_entry`], using a canonical pre-computed [`PackageIdentity`]
+/// and explicit [`SolverBudget`] so stored graphs carry the exact identity that
+/// derived their cache key.
+pub(crate) fn export_with_identity(
+    db: &impl AnalysisHost,
+    capture: TsValueFlowProjectionCapture,
+    identity: PackageIdentity,
+    budget: &SolverBudget,
+) -> anyhow::Result<TsPackageGraph> {
     let interner = db.stable_key_interner();
     let inputs = TsPointsToInputs::from_db(db);
-    let result = solve_ts_points_to(&interner, &inputs, &SolverBudget::default());
+    let result = solve_ts_call_sites(&interner, &inputs, budget);
 
     let db_node_by_key: HashMap<_, _> = db
         .semantic_nodes()
@@ -312,56 +345,133 @@ pub(crate) fn export_with_entry(
         .iter()
         .map(|node| (node.id, node.kind.clone()))
         .collect::<BTreeMap<_, _>>();
+    let node_roles = texts
+        .iter()
+        .map(|(_, node_id)| {
+            let kind = kind_of
+                .get(node_id)
+                .ok_or_else(|| anyhow::anyhow!("referenced node {node_id:?} missing kind"))?;
+            Ok(match kind {
+                NodeKind::Function(_) => NodeRole::Function,
+                NodeKind::Callsite(_) => NodeRole::Callsite,
+                NodeKind::FunctionParam(_, _) => NodeRole::FunctionParam,
+                NodeKind::FunctionRest(_) => NodeRole::FunctionRest,
+                NodeKind::FunctionThis(_) => NodeRole::FunctionThis,
+                NodeKind::FunctionReturn(_) => NodeRole::FunctionReturn,
+                NodeKind::AbstractObject(_) => NodeRole::AbstractObject,
+                NodeKind::Place(_) => NodeRole::Place,
+                NodeKind::Scope(_) => NodeRole::Scope,
+                NodeKind::Module(_) => NodeRole::Module,
+                NodeKind::Package(_) => NodeRole::Package,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut function_identity = BTreeMap::new();
-    let mut functions = Vec::new();
+    let mut seen_function_nodes = BTreeSet::new();
+    let mut functions_by_file = BTreeMap::<
+        crate::internal_core::FileId,
+        Vec<(SemanticNodeId, &crate::analysis_api::FunctionFact)>,
+    >::new();
     for (node, _) in inputs.callable_objects.values() {
+        if !seen_function_nodes.insert(*node) {
+            continue;
+        }
         let Some(NodeKind::Function(id)) = kind_of.get(node) else {
             continue;
         };
-        let (Some(function), Some(file)) = (
-            function_facts.get(id),
-            function_facts.get(id).and_then(|f| files.get(&f.file)),
-        ) else {
+        let Some(function) = function_facts.get(id) else {
             continue;
         };
-        let identity = FunctionIdentity::new(
-            &file.relative_path,
-            function.span.start_byte,
-            function.span.end_byte,
-            &file.source,
-        );
-        function_identity.insert(*node, identity.clone());
-        functions.push(FunctionEntry {
-            node: number_of(*node),
-            name: function.name.clone(),
-            identity,
-        });
+        if !files.contains_key(&function.file) {
+            continue;
+        }
+        functions_by_file
+            .entry(function.file)
+            .or_default()
+            .push((*node, *function));
+    }
+
+    let mut function_file_by_node = BTreeMap::<SemanticNodeId, crate::internal_core::FileId>::new();
+    let mut functions = Vec::new();
+    for (file_id, file_fns) in functions_by_file {
+        let file = files[&file_id];
+        let specs: Vec<FileFunctionSpec<'_>> = file_fns
+            .iter()
+            .map(|(node, func)| FileFunctionSpec {
+                start: func.span.start_byte,
+                end: func.span.end_byte,
+                raw_name: func.name.as_str(),
+                is_module: func.name == TS_JS_MODULE_FUNCTION_NAME,
+                tie_breaker: texts[number_of(*node) as usize].0.as_str(),
+            })
+            .collect();
+        let identities =
+            compute_file_function_identities(&file.relative_path, &file.source, &specs)?;
+        for ((node, func), identity) in file_fns.into_iter().zip(identities) {
+            function_file_by_node.insert(node, file_id);
+            functions.push(FunctionEntry {
+                node: number_of(node),
+                name: func.name.clone(),
+                start: func.span.start_byte,
+                end: func.span.end_byte,
+                identity,
+            });
+        }
     }
     functions.sort_by_key(|function| function.node);
 
-    let mut callsites = inputs
-        .callsites
-        .iter()
-        .filter_map(|site| {
-            let Some(NodeKind::Callsite(id)) = kind_of.get(&site.callsite_node) else {
-                return None;
-            };
-            let fact = callsite_facts.get(id)?;
-            let caller = function_identity.get(&site.caller_node)?;
-            Some(CallsiteEntry {
+    let mut callsites_by_file = BTreeMap::<
+        crate::internal_core::FileId,
+        Vec<(
+            &crate::ts::points_to::TsPointsToCallsite,
+            &crate::analysis_neutral::calls::facts::CallSiteFact,
+        )>,
+    >::new();
+    for site in &inputs.callsites {
+        let Some(NodeKind::Callsite(id)) = kind_of.get(&site.callsite_node) else {
+            continue;
+        };
+        let Some(fact) = callsite_facts.get(id) else {
+            continue;
+        };
+        let Some(&caller_file) = function_file_by_node.get(&site.caller_node) else {
+            continue;
+        };
+        if fact.file != caller_file || !files.contains_key(&fact.file) {
+            continue;
+        }
+        callsites_by_file
+            .entry(fact.file)
+            .or_default()
+            .push((site, *fact));
+    }
+
+    let mut callsites = Vec::new();
+    for (file_id, file_sites) in callsites_by_file {
+        let file = files[&file_id];
+        let specs: Vec<FileCallsiteSpec<'_>> = file_sites
+            .iter()
+            .map(|(site, fact)| FileCallsiteSpec {
+                caller: number_of(site.caller_node),
+                start: fact.span.start_byte,
+                end: fact.span.end_byte,
+                tie_breaker: texts[number_of(site.callsite_node) as usize].0.as_str(),
+            })
+            .collect();
+        let identities =
+            compute_file_callsite_identities(&file.relative_path, &file.source, &specs)?;
+        for ((site, fact), identity) in file_sites.into_iter().zip(identities) {
+            callsites.push(CallsiteEntry {
                 node: number_of(site.callsite_node),
                 caller: number_of(site.caller_node),
-                identity: CallsiteIdentity::within(
-                    caller,
-                    fact.span.start_byte,
-                    fact.span.end_byte,
-                ),
+                start: fact.span.start_byte,
+                end: fact.span.end_byte,
+                identity,
                 precision: site.precision,
                 constraint: interner.resolve(site.constraint_stable_key).to_string(),
-            })
-        })
-        .collect::<Vec<_>>();
+            });
+        }
+    }
     callsites.sort_by_key(|site| site.node);
 
     let mut signature_entries = signatures
@@ -467,15 +577,6 @@ pub(crate) fn export_with_entry(
         .collect::<Vec<_>>();
     sites.sort_by_key(|site| site.callsite);
 
-    let identity = PackageIdentity::read_with_entry(
-        root,
-        db.files()
-            .iter()
-            .map(|file| (file.relative_path.as_str(), file.content_hash.as_str())),
-        integrity,
-        entry,
-        &crate::analysis_neutral::adaptation::platform::digest_evidence(),
-    );
     let boundary = boundary(
         &texts,
         &constraint_entries,
@@ -488,6 +589,7 @@ pub(crate) fn export_with_entry(
     Ok(PackageGraph {
         identity,
         nodes: texts.into_iter().map(|(text, _)| text).collect(),
+        node_roles,
         functions,
         callsites,
         signatures: signature_entries,
@@ -675,11 +777,11 @@ pub(crate) fn build_selected_package_graphs(
     plan: &crate::analysis_plan::AnalysisPlan,
     parallel: bool,
 ) -> anyhow::Result<SelectedTreeBuild> {
-    use crate::analysis_kernel::{AnalysisKernel, KernelInput};
-    use crate::cache::Cache;
-    use crate::config::load_config;
+    use crate::analysis_kernel::AnalysisKernel;
+    use crate::config::LoadedConfig;
     use crate::ts::module_graph::selection::select_from_entries;
 
+    let _ = plan;
     let sel_started = std::time::Instant::now();
     let selection = select_from_entries(root, seeds, config)?;
     let selection_ms = sel_started.elapsed().as_millis();
@@ -695,46 +797,19 @@ pub(crate) fn build_selected_package_graphs(
             continue;
         }
         let entry = EntryConfig::read(&pkg.root, &conditions);
-        let mut pkg_loaded = load_config(&pkg.root)?;
-        pkg_loaded.respect_gitignore = false;
-        let pkg_out = AnalysisKernel::run_with_explicit_files(
-            KernelInput {
-                loaded: &pkg_loaded,
-                cache: &Cache::new("", false),
-                config_digest: "config",
-                rule_digest: "rules",
-                plan,
-                parallel,
-            },
+        let pkg_loaded = LoadedConfig::for_isolated_package_unit(&pkg.root);
+        let pkg_out = AnalysisKernel::run_for_isolated_ts_package_build(
+            &pkg_loaded,
             &pkg.source_files,
             config.clone(),
-            true,
+            parallel,
         )?;
-        let loaded_pkg_paths: Vec<String> = pkg_out
-            .output
-            .db
-            .files()
-            .iter()
-            .map(|f| f.relative_path.clone())
-            .collect();
-        if loaded_pkg_paths != pkg.source_files {
-            anyhow::bail!(
-                "package `{}` loaded {} file(s) ({loaded_pkg_paths:?}) instead of expected {} selected file(s) ({:?})",
-                pkg.name,
-                loaded_pkg_paths.len(),
-                pkg.source_files.len(),
-                pkg.source_files
-            );
-        }
-        let capture = pkg_out
-            .ts_capture
-            .ok_or_else(|| anyhow::anyhow!("package build missing TS value-flow capture"))?;
-        let graph = export_with_entry(&pkg_out.output.db, capture, &pkg.root, None, entry)?;
+        let graph = export_with_entry(&pkg_out.db, pkg_out.ts_capture, &pkg.root, None, entry)?;
         packages.push(SelectedPackageGraph {
             name: pkg.name.clone(),
             root: pkg.root.clone(),
             graph,
-            diagnostics: pkg_out.output.diagnostics,
+            diagnostics: pkg_out.diagnostics,
         });
     }
     let packages_ms = pkg_started.elapsed().as_millis();
@@ -757,31 +832,12 @@ pub(crate) fn build_selected_package_graphs(
     })
 }
 
-/// Builds and stitches every package graph reached from `seeds` under `config`.
 #[cfg(feature = "lang-typescript")]
-#[cfg_attr(not(any(test, feature = "eval")), allow(dead_code))]
-pub(crate) fn stitch_selected_tree(
-    root: &Path,
-    seeds: &[crate::ts::module_graph::selection::SelectionRoot],
-    config: &crate::ts::module_graph::TsResolverConfig,
-    plan: &crate::analysis_plan::AnalysisPlan,
-    parallel: bool,
-) -> anyhow::Result<(SelectedTreeBuild, Stitched, StitchTimings)> {
-    let build = build_selected_package_graphs(root, seeds, config, plan, parallel)?;
-    let named = build
-        .packages
-        .iter()
-        .map(|pkg| (pkg.name.as_str(), &pkg.graph))
-        .collect::<Vec<_>>();
-    let (stitched, timings) =
-        stitch_with_timings(&named, &build.tree).map_err(|err| anyhow::anyhow!("{err}"))?;
-    Ok((build, stitched, timings))
-}
-
+pub(crate) mod codec;
 mod stitch;
 pub(crate) use stitch::{
-    OpenImport, StitchError, StitchTimings, Stitched, Tree, stitch, stitch_with_budget_and_timings,
-    stitch_with_timings,
+    OpenImport, ProjectedSignatureNodes, ProjectedStitch, StitchError, StitchTimings, Stitched,
+    Tree, project_stitched_graphs, stitch, stitch_with_budget_and_timings, stitch_with_timings,
 };
 
 // The tests export a TS/JS fixture, which only the TypeScript frontend reads.
