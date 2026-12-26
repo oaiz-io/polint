@@ -267,8 +267,9 @@ pub enum FlowUnknown {
     /// A tracked value went where the analysed code does not show what happens
     /// to it: into a function without a body or a model, or out of a function
     /// that code outside the program can call. An answer has the first place for
-    /// each `function` and `callee`, a flow every place in the functions it
-    /// passes. TypeScript and JavaScript only.
+    /// each `function` and `callee`, a flow every place in the functions its path
+    /// is in, which leaves out a helper that only gave a value back or wrote it to
+    /// a variable. TypeScript and JavaScript only.
     LeavesProgram {
         /// The function the value leaves.
         function: String,
@@ -287,8 +288,9 @@ pub enum FlowUnknown {
         line: u32,
     },
     /// A function that holds a tracked value uses a construct the analysis does
-    /// not follow, or a file has code the analysis did not read. TypeScript and
-    /// JavaScript only.
+    /// not follow or writes the value to an object that another place can hold,
+    /// or a file has code the analysis did not read. TypeScript and JavaScript
+    /// only.
     UntrackedValue {
         /// The function, or the file for code that was not read.
         function: String,
@@ -296,6 +298,13 @@ pub enum FlowUnknown {
         line: u32,
         /// The construct, such as `eval` or `syntax error`.
         construct: String,
+    },
+    /// The question names a kind of source or sink that TypeScript and
+    /// JavaScript have no model for, so no such value or call was looked for
+    /// there.
+    NoModel {
+        /// The kind the question names.
+        kind: String,
     },
 }
 
@@ -393,6 +402,7 @@ impl FlowAnswer {
                     | FlowUnknown::LeavesProgram { .. }
                     | FlowUnknown::UnknownOrigin { .. }
                     | FlowUnknown::UntrackedValue { .. }
+                    | FlowUnknown::NoModel { .. }
             )
         })
     }
@@ -435,6 +445,7 @@ fn unknown_label(unknown: &FlowUnknown) -> String {
             line,
             construct,
         } => format!("untracked value: {function} line {line} uses {construct}"),
+        FlowUnknown::NoModel { kind } => format!("no TypeScript model of kind {kind}"),
         FlowUnknown::NoProgram => "no flow program for a scanned language".to_string(),
     }
 }

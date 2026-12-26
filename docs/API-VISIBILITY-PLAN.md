@@ -254,7 +254,7 @@ propagators beyond the built-in ones are data (`[[go_flow_*]]` and
 | `Flow` | preview | Source, sink, sink argument, steps, precision, unknowns; `diagnostic` with located path evidence (SARIF code flows). Probe witness `_assert_flow`. |
 | `FlowStep` | preview | File, path, line, column, function. Probe witness `_assert_flowstep`. |
 | `FlowPrecision` | preview | Non-exhaustive: exact, setup-aware, conservative, heuristic. Probe witness `_assert_flowprecision`. |
-| `FlowUnknown` | preview | Non-exhaustive: unit budget, deadline, call depth, unresolved call, no flow program for a scanned language; for TypeScript and JavaScript also a value that leaves the program, a sink's value of unknown origin, and a construct that is not followed. Probe witness `_assert_flowunknown`. |
+| `FlowUnknown` | preview | Non-exhaustive: unit budget, deadline, call depth, unresolved call, no flow program for a scanned language; for TypeScript and JavaScript also a value that leaves the program, a sink's value of unknown origin, a construct or write that is not followed, and a kind without a model. Probe witness `_assert_flowunknown`. |
 
 The `ALLOWED_PRELUDE` count moved `143 -> 152` for these additions.
 `flows` returns the paths of every scanned language. It reports `NoProgram` when

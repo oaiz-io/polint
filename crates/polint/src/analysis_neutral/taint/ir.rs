@@ -4,6 +4,7 @@
 //! its MIR, one slot per assignment).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// A function body's index in its [`FlowProgram`].
 pub(crate) type FnId = u32;
@@ -203,6 +204,31 @@ pub(crate) struct Unsure {
     pub(crate) exposed: bool,
     /// Constructs that can use any value of the body unseen, with their lines.
     pub(crate) untracked: BTreeSet<(u32, String)>,
+    /// What is particular about a call, by its statement.
+    pub(crate) calls: BTreeMap<u32, CallShape>,
+}
+
+/// What a frontend knows about how a call is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallShape {
+    /// The first argument a spread can move: the ones from here on take any
+    /// position from here on.
+    pub(crate) spread: Option<u16>,
+    /// Argument 0 is not written: a function called by its name, or the object
+    /// `new` creates.
+    pub(crate) bare: bool,
+    /// The callee is known by the name of a method only, on an object that may
+    /// have another method of that name.
+    pub(crate) by_name: bool,
+    /// The type of the object the method is called on is guessed.
+    pub(crate) guessed: bool,
+    /// Other statements already move what the call moves. It only names the
+    /// function.
+    pub(crate) translated: bool,
+    /// Other statements move what the call moves, but for a model's propagators.
+    pub(crate) settled: bool,
+    /// The result can be, or hold, a part of an argument.
+    pub(crate) shares: bool,
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
@@ -239,6 +265,45 @@ impl FlowFunction {
     /// Whether the body is a method: its first parameter is the receiver.
     pub(crate) fn is_method(&self) -> bool {
         self.name.starts_with('(')
+    }
+
+    pub(crate) fn call_shape(&self, stmt: u32) -> CallShape {
+        self.unsure.calls.get(&stmt).copied().unwrap_or_default()
+    }
+
+    /// The parameters of `callee` that argument `position` of a call can be.
+    pub(crate) fn parameters_of(
+        &self,
+        stmt: u32,
+        position: u16,
+        callee: &FlowFunction,
+    ) -> Range<u16> {
+        let rest = callee.unsure.rest.unwrap_or(u16::MAX);
+        match self.call_shape(stmt).spread {
+            Some(first) if position >= first => first.min(rest)..callee.params.len() as u16,
+            _ => {
+                let position = position.min(rest);
+                position..position + 1
+            }
+        }
+    }
+
+    /// The arguments of a call with `count` of them that parameter `position`
+    /// of `callee` can hold.
+    pub(crate) fn arguments_of(
+        &self,
+        stmt: u32,
+        count: usize,
+        callee: &FlowFunction,
+        position: u16,
+    ) -> Range<usize> {
+        let first = self.call_shape(stmt).spread.unwrap_or(u16::MAX);
+        let from = usize::from(position.min(first)).min(count);
+        if position >= first || callee.unsure.rest == Some(position) {
+            from..count
+        } else {
+            from..(from + 1).min(count)
+        }
     }
 }
 

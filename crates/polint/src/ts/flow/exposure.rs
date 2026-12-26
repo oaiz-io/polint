@@ -22,6 +22,12 @@ pub(super) fn settle(lowering: &mut Lowering<'_>, index: &ProgramIndex) {
     let methods = methods_of(lowering);
     let mut exposure = Exposure::new(&lowering.program, index, &methods);
     exposure.seed();
+    // Code that lists or copies an object's properties runs its accessors.
+    for name in &lowering.outside_calls {
+        if let Some(body) = lowering.program.by_name.get(name) {
+            exposure.called(*body);
+        }
+    }
     exposure.run();
     let Exposure {
         slots,
@@ -150,7 +156,7 @@ impl<'p> Exposure<'p> {
             for slot in &function.unsure.outside {
                 self.expose(id, *slot);
             }
-            if self.index.callers[id as usize].is_empty() {
+            if self.index.callers[id as usize].is_empty() && !function.file.is_empty() {
                 self.called(id);
             }
             for (at, stmt) in function.stmts.iter().enumerate() {
@@ -162,6 +168,9 @@ impl<'p> Exposure<'p> {
                         builtin: None,
                         ..
                     } => {
+                        if function.call_shape(at as u32).translated {
+                            continue;
+                        }
                         let known = !callees.is_empty()
                             && callees
                                 .iter()
@@ -283,29 +292,20 @@ impl<'p> Exposure<'p> {
                     }
                 }
                 let callee = &program.functions[*target as usize];
-                let position = match callee.unsure.rest {
-                    Some(rest) => (*position).min(rest),
-                    None => *position,
-                };
-                if let Some(parameter) = callee.params.get(position as usize) {
-                    self.expose(*target, *parameter);
+                for position in function.parameters_of(*stmt, *position, callee) {
+                    if let Some(parameter) = callee.params.get(position as usize) {
+                        self.expose(*target, *parameter);
+                    }
                 }
             }
         }
         if let Some(position) = body.param_of[slot as usize] {
             for (caller, stmt) in &index.callers[id as usize] {
-                let StmtKind::Call { args, .. } =
-                    &program.functions[*caller as usize].stmts[*stmt as usize].kind
-                else {
+                let calling = &program.functions[*caller as usize];
+                let StmtKind::Call { args, .. } = &calling.stmts[*stmt as usize].kind else {
                     continue;
                 };
-                let rest = function.unsure.rest == Some(position);
-                let last = if rest {
-                    args.len()
-                } else {
-                    (position as usize + 1).min(args.len())
-                };
-                for arg in args.get(position as usize..last).unwrap_or_default() {
+                for arg in &args[calling.arguments_of(*stmt, args.len(), function, position)] {
                     if let Some(arg) = arg.slot() {
                         self.expose(*caller, arg);
                     }

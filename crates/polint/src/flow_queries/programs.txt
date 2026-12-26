@@ -1,4 +1,4 @@
-=== spread arguments | may flow | conservative, open
+=== spread: arguments | may flow | conservative
 function r(a:string,b:string){exec(b);} export function a(){const x=[input(),input()] as any; r(...(x as [string,string]));}
 === rest parameter | may flow | conservative
 function r(...xs:string[]){exec(xs[1]);} export function a(){r("ls",input());}
@@ -40,7 +40,7 @@ export function a(){const o:any={c:input()}; exec(o?.c);}
 export function a(){exec((0,input()));}
 === tagged | may flow | exact
 function t(s:any,v:string){exec(v);} export function a(){t`x${input()}`;}
-=== getter | flow | conservative
+=== getter | flow | conservative, open
 export function a(){const o={get c(){return input();}}; exec(o.c);}
 === private | flow | conservative
 class A{#c=""; set(){this.#c=input();} run(){exec(this.#c);}} export function a(){const x=new A();x.set();x.run();}
@@ -72,7 +72,7 @@ export function a(){exec(["ls",input()].join(" "));}
 export function a(){const m=new Map<string,string>(); m.set("a",input()); exec(m.get("a")!);}
 === Object.assignment | may flow | none, open
 export function a(){const o:any={}; Object.assign(o,{c:input()}); exec(o.c);}
-=== json | may flow | exact
+=== json | may flow | conservative
 export function a(){exec(JSON.parse(input()).c);}
 === call | may flow | none, open
 function r(s:string){exec(s);} export function a(){r.call(null,input());}
@@ -206,7 +206,7 @@ export function a(){let x="ls"; try{x=input();}catch{} exec(x);}
 export function a(b:boolean){let x=input(); if(b){exec("ls"); return;} x="ls"; exec(x);}
 === sanitizer: one branch | flow | exact
 export function a(b:boolean){let x:any=input(); if(b){x=parseInt(x,10);} exec("kill "+x);}
-=== encode | flow | exact
+=== encode | flow | conservative
 export function a(){exec("ls "+encodeURIComponent(input()));}
 === package | may flow | conservative, open
 import {clean} from "some-package"; export function a(){exec(clean(input()));}
@@ -244,7 +244,7 @@ export function a(){let x=input(); const f=()=>{x="ls";}; f(); exec(x);}
 export function a(){r(input());} function r(x:string){arguments[0]="ls"; exec(x);}
 === rest index | flow | conservative
 function r(...xs:string[]){exec(xs[0]);} export function a(){r("ls",input());}
-=== spread position | flow | conservative, open
+=== spread: position | flow | conservative
 function r(a:string,b:string){exec(a);} export function a(){r(...(["ls",input()] as [string,string]));}
 === eval kills | flow | conservative, open
 export function a(){let x=input(); eval("x='ls'"); exec(x);}
@@ -555,7 +555,7 @@ export function a(){const o:any={0:input()}; exec(o["0"]);}
 export function a(){const o:any={length:input()}; exec(o.length);}
 === typed length | no flow | none
 export function a(){const xs=[input()]; exec("x"+xs.length);}
-=== getter by unknown key | flow | conservative
+=== getter: by unknown key | flow | conservative, open
 export function a(k:string){const o:any={get c(){return input();}}; exec(o[k]);}
 === toString | may flow | none, open
 export function a(){const o={toString(){return input();}}; exec("ls "+o);}
@@ -640,7 +640,7 @@ export function a(b:boolean){let s; if(b) s=input(); else s="x"; exec(s);}
 export function a(b:boolean){let s=input(); if(b){s="x"; exec(s);}}
 === validated | flow | exact
 export function a(){const s=input(); if(!/^[a-z]+$/.test(s)) return; exec(s);}
-=== try json | flow | exact
+=== try json | flow | conservative
 export function a(){let o:any; try{o=JSON.parse(input());}catch(e){return;} exec(o.cmd);}
 === promise chain | flow | conservative, open
 import {readFile} from "fs/promises"; async function g(){return input();} export function a(){return g().then(x=>x.trim()).then(y=>exec(y)).catch(()=>{});}
@@ -842,7 +842,7 @@ export async function a(){const r=await fetch("http://x"); exec(await r.text());
 import {readFileSync} from "fs"; export function a(){exec(readFileSync("x","utf8"));}
 === readline | may flow | none, open
 import rl from "readline"; rl.createInterface({input:process.stdin}).on("line",(l)=>exec(l));
-=== global this property | may flow | conservative
+=== global this property | may flow | conservative, open
 (globalThis as any).c=input(); export function a(){exec((globalThis as any).c);}
 === sink in constructor | flow | exact
 class A{constructor(c:string){exec(c);}} export function a(){new A(input());}
@@ -946,3 +946,212 @@ function r(p:string,q:string){exec(p);} export function a(){let x="ls"; r(x,x=in
 export function a(){const x=[input()]; let s="x"; x.forEach((v)=>{s=v;}); exec(s);}
 === helper writes module variable | flow | conservative
 let s="x"; function put(v:string){s=v;} export function a(){put(input()); exec(s);}
+=== recursion: own result | flow | exact | argument 0
+function countdown(value: any, left: number): any { if (left > 0) exec(countdown(value, left - 1)); return value; }
+countdown(input(), 2);
+=== recursion: own result text | flow | exact
+function repeat(value: any, left: number): any { const inner: any = left > 0 ? repeat(value, left - 1) : ""; exec("ls " + inner); return value; }
+repeat(input(), 2);
+=== recursion: async | flow | exact
+async function retry(value: any, left: number): Promise<any> { if (left > 0) { const again = await retry(value, left - 1); exec(again); } return value; }
+retry(input(), 2);
+=== recursion: method | flow | exact
+class Tree { visit(value: any, depth: number): any { if (depth > 0) { exec(this.visit(value, depth - 1)); } return value; } }
+new Tree().visit(input(), 2);
+=== recursion: array | flow | conservative, open
+function flat(list: any[], depth: number): any[] { const out: any[] = []; for (const item of list) { if (Array.isArray(item)) out.push(...flat(item, depth + 1)); else out.push(item); } if (depth > 0) exec(out[0]); return out; }
+flat([[input()]], 0);
+=== recursion: object merge | flow | conservative
+function merge(into: any, from: any): any { for (const key of Object.keys(from)) { if (typeof from[key] === "object") into[key] = merge({}, from[key]); else into[key] = from[key]; } return into; }
+exec(merge({}, { a: { b: input() } }).a.b);
+=== returned object: getter | flow | none, open
+const state: any = {}; function current() { return state; }
+current().command = input(); exec(state.command);
+=== returned object: twice | flow | none, open
+const state: any = {}; function current() { return state; }
+current().command = input(); exec(current().command);
+=== returned object: identity | flow | none, open
+const same = (x: any) => x; const box: any = {};
+same(box).command = input(); exec(box.command);
+=== returned object: this | flow | none, open
+class Builder { parts: any = {}; me() { return this; } }
+const b = new Builder(); b.me().parts = input(); exec(b.parts);
+=== returned object: async | flow | none, open
+const state: any = {}; async function current() { return state; }
+async function go() { (await current()).command = input(); exec(state.command); }
+go();
+=== returned object: made entry | flow | none, open
+const table: any = {}; function entry(k: string) { return table[k] ??= {}; }
+entry("a").command = input(); exec(table.a.command);
+=== returned object: find | flow | none, open
+const users: any[] = [{ id: 1, name: "ls" }]; function user(id: number) { return users.find((u) => u.id === id); }
+user(1).name = input(); exec(users[0].name);
+=== returned object: static | flow | none, open
+class Registry { static one: any = {}; static get() { return Registry.one; } }
+Registry.get().command = input(); exec(Registry.one.command);
+=== returned object: closure | flow | none, open
+function store() { const held: any = {}; return { state: () => held }; }
+const s = store(); s.state().command = input(); exec(s.state().command);
+=== returned object: initializer helper | flow | none, open
+function setup(o: any) { o.ready = true; return o; }
+const options: any = {}; const same = setup(options); same.command = input(); exec(options.command);
+=== returned object: other field | no flow | none, open
+const state: any = {}; function current() { return state; }
+current().command = input(); exec(state.other);
+=== returned object: second return | flow | none, open
+const a: any = {}, b: any = {}; function pick(first: boolean) { if (first) return a; return b; }
+pick(true).x = input(); pick(false).x = "ls"; exec(a.x);
+=== returned object: map | flow | none, open
+const rows: any[] = [{ c: "ls" }]; rows.map((r) => r)[0].c = input(); exec(rows[0].c);
+=== returned object: slice | flow | none, open
+const rows: any[] = [{ c: "ls" }]; rows.slice(0)[0].c = input(); exec(rows[0].c);
+=== returned object: values | flow | none, open
+const rows: any = { a: { c: "ls" } }; Object.values<any>(rows)[0].c = input(); exec(rows.a.c);
+=== below a property: constructor | flow | none, open
+class Wrap { inner: any; constructor(inner: any) { this.inner = inner; } }
+const o: any = {}; const w = new Wrap(o); w.inner.command = input(); exec(o.command);
+=== below a property: method | flow | none, open
+class Wrap { inner: any; constructor(inner: any) { this.inner = inner; } put(v: any) { this.inner.command = v; } }
+const o: any = {}; new Wrap(o).put(input()); exec(o.command);
+=== below a property: deep | flow | conservative, open
+function put(o: any, v: any) { o.a.b.c = v; }
+const c: any = {}; const o = { a: { b: c } }; put(o, input()); exec(c.c);
+=== method by name: test package | may flow | none, open
+--- app.ts
+import { make } from "some-package";
+import { exec } from "child_process";
+export function input(): string { return process.argv[2]; }
+const client = make(); client.test(input()); exec("ls");
+=== method by name: join parameter | may flow | none, open
+export function enter(room: any) { room.join(input()); }
+=== method by name: replace parameter | may flow | none, open
+export function go(router: any) { router.replace(input()); }
+=== method by name: result unknown | may flow | none, open
+export function go(client: any) { exec(client.test("a")); }
+=== method by name: text receiver | no flow | none
+const text: string = "ls -l"; if (text.includes(input())) exec("ls");
+=== method by name: regexp | no flow | none
+const allowed = /^[a-z]+$/; function ok(v: string) { return allowed.test(v); }
+if (ok(input())) exec("ls");
+=== method by name: array | no flow | none
+const names = ["a", "b"]; if (names.includes(input())) exec("ls");
+=== method by name: array join | flow | conservative
+const words = ["ls"]; exec(words.join(input()));
+=== method by name: receiver | flow | conservative
+exec(input().trim().toLowerCase());
+=== method by name: replacement | flow | conservative | argument 0
+exec("ls x".replace("x", input()));
+=== method by name: pattern | no flow | none
+exec("ls x".replace(input(), "y"));
+=== spread: before | flow | conservative | argument 0
+function show(a: any) { exec(a); }
+(show as any)(...[], input());
+=== spread: before one | flow | conservative | argument 0
+function show(a: any, b: any) { exec(b); }
+(show as any)(...["ok"], input());
+=== spread: before sink | flow | conservative | argument 1
+(exec as any)(...[], input());
+=== spread: fixed first | no flow | none
+function show(a: any, b?: any) { exec(a); }
+(show as any)("ls", ...[input()]);
+=== spread: into rest | flow | conservative
+function show(...all: any[]) { exec(all[1]); }
+show(...["ok"], input());
+=== spread: many | flow | conservative
+function last(...all: any[]) { exec(all[all.length - 1]); }
+last(...["1", "2", "3", "4", "5", "6", "7", "8", "9"], input());
+=== spread: written back | flow | conservative | argument 0
+function fill(a: any, b: any) { b.x = input(); }
+const o: any = {}; (fill as any)(...[1], o); exec(o.x);
+=== spread: push | flow | conservative, open
+const list: any[] = []; list.push(...["a"], input()); exec(list[1]);
+=== literal: field order | flow | conservative | argument 0
+let x = input(); const o = { a: x, b: (x = "ls") }; exec(o.a);
+=== literal: computed order | flow | conservative
+let x = input(); const o: any = { a: x, [(x = "b")]: 1 }; exec(o.a);
+=== literal: text order | flow | conservative
+let x = input(); const o = { a: x + "!", b: (x = "ls") }; exec(o.a);
+=== literal: array text order | flow | conservative
+let x = input(); const o = [x + "!", (x = "ls")]; exec(o[0]);
+=== literal: spread order | flow | conservative
+let x: any = { v: input() }; const o: any = { ...x, b: (x = { v: "ls" }) }; exec(o.v);
+=== literal: key own value | flow | conservative
+let x = input(); const o: any = { [x]: (x = "ls") }; exec(Object.keys(o)[0]);
+=== literal: prototype | flow | none, open
+const base = { command: input() }; const o: any = { __proto__: base }; exec(o.command);
+=== literal: prototype write | flow | none, open
+class A { command: any; } delete (A.prototype as any).command; (A.prototype as any).run = input(); exec((new A() as any).run);
+=== library: parse | may flow | conservative
+const o = JSON.parse(JSON.stringify({ title: "ls", other: input() })); exec(o.title);
+=== library: second argument | no flow | none
+exec((String as any)("ls", input()));
+=== library: absolute | may flow | conservative
+--- app.ts
+import { exec } from "child_process";
+import { resolve } from "path";
+export function input(): string { return process.argv[2]; }
+exec(resolve(input(), "/ls"));
+=== library: indent | flow | conservative
+exec(JSON.stringify({ a: 1 }, null, input()));
+=== library: replacer | may flow | none, open
+exec(JSON.stringify({ a: 1 }, (k, v) => (k ? input() : v)));
+=== getter: listed | flow | none, open
+const o = { get title() { return input(); } }; const seen = o.title; exec(JSON.stringify(o));
+=== getter: function out | may flow | none, open
+--- app.ts
+import { create } from "some-package";
+import { exec } from "child_process";
+function show(text: any) { exec(text); }
+show("ls"); const o = { get show() { return show; } }; const seen = o.show; create().use(o);
+=== getter: computed | flow | conservative, open | argument 0, line 4 into the caller
+const k = "title"; const o: any = { get [k]() { return input(); } }; const a = o[k]; exec(o.title);
+=== getter: two classes | flow | conservative, open | argument 0, line 4 into the caller
+class A { get title() { return input(); } } class B { get title() { return "ls"; } }
+exec(new A().title);
+=== setter shared | flow | conservative
+let held: any; class A { set title(v: any) { held = v; } } class B { set title(v: any) {} }
+new A().title = input(); exec(held);
+=== getter: spread | flow | conservative, open
+const o = { get title() { return input(); } }; const p = { ...o }; exec(p.title);
+=== process: chained | flow | conservative, open
+exec((process.argv[2] as string).trim());
+=== shared object: whole and below | flow | none, open
+export function go(c: boolean) { const shared: any = {}; let o: any = shared; if (c) o = input(); o.x = input(); exec(shared.x); }
+=== shared object: property and below | flow | conservative
+const inner: any = {}; const o: any = { p: inner }; function swap(c: boolean) { if (c) o.p = input(); }
+swap(false); o.p.x = input(); exec(inner.x);
+=== shared object: filled below | may flow | none, open
+--- app.ts
+import { exec } from "child_process";
+import { fill } from "some-package";
+export function input(): string { return process.argv[2]; }
+const inner: any = { x: "ls" }; const o: any = { p: inner }; fill(o); exec(inner.x);
+=== shared object: filled deep | may flow | none, open
+--- app.ts
+import { exec } from "child_process";
+import { fill } from "some-package";
+export function input(): string { return process.argv[2]; }
+const inner: any = { x: "ls" }; const o: any = { p: { q: inner } }; fill(o); exec(inner.x);
+=== shared object: cut deep | flow | none, open
+function put(o: any, v: any) { o.a.b.c.d = v; }
+const w: any = {}; const o = { a: { b: { c: w } } }; put(o, input()); exec(w.d);
+=== shared object: spread values | no flow | none
+const user: any = { cmd: "ls" }; const body: any = JSON.parse(input()); const o = { ...body, user }; exec(user.cmd);
+=== flow beside outside call | flow | exact, open | argument 0, line 6 into some-package#send
+--- app.ts
+import { exec } from "child_process";
+import { send } from "some-package";
+export function input(): string { return process.argv[2]; }
+export function run() {
+  const x = input();
+  send(x);
+  exec("ls", x);
+  exec(x);
+}
+=== flow through constructor argument | flow | conservative | argument 0
+class Job { constructor(public name: any) {} }
+const job = new Job(input());
+exec(job.name);
+=== flow into spread arguments | flow | conservative | argument 0
+const all: any[] = [input()];
+(exec as any)(...all);

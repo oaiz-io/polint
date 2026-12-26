@@ -1,11 +1,11 @@
 //! Per-body indexes the solver reads: the moves between slots as edges, and
 //! where each slot is passed, returned or bound, all indexed by slot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::analysis_neutral::taint::ir::{
-    Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind,
+    Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind, Sym,
 };
 use crate::analysis_neutral::taint::path::Path;
 
@@ -92,6 +92,12 @@ pub(crate) struct BodyIndex {
     pub(crate) closure_uses: Vec<Vec<u32>>,
     /// Where a slot is returned: (statement, result position).
     pub(crate) returns: Vec<Vec<(u32, u16)>>,
+    /// The returned slots in order: (slot, statement, result position).
+    pub(crate) returned: Vec<(Slot, u32, u16)>,
+    /// The calls whose result each slot is.
+    pub(crate) results: Vec<Vec<u32>>,
+    /// The first slot that stands for each global.
+    pub(crate) global_slots: FxHashMap<u32, Slot>,
     /// The parameter, free variable and global each slot is, if any.
     pub(crate) param_of: Vec<Option<u16>>,
     pub(crate) free_of: Vec<Option<u16>>,
@@ -113,6 +119,7 @@ impl BodyIndex {
             arg_uses: vec![Vec::new(); slots],
             closure_uses: vec![Vec::new(); slots],
             returns: vec![Vec::new(); slots],
+            results: vec![Vec::new(); slots],
             param_of: vec![None; slots],
             free_of: vec![None; slots],
             global_of: vec![None; slots],
@@ -126,7 +133,11 @@ impl BodyIndex {
             index.free_of[*slot as usize] = Some(position as u16);
         }
         for (slot, name) in &function.globals {
-            index.global_of[*slot as usize] = global_ids.get(name).copied();
+            let global = global_ids.get(name).copied();
+            index.global_of[*slot as usize] = global;
+            if let Some(global) = global {
+                index.global_slots.entry(global).or_insert(*slot);
+            }
         }
         let path = |steps: &[Step]| Path::limited(steps.iter().copied(), usize::MAX);
         for (stmt_index, stmt) in function.stmts.iter().enumerate() {
@@ -200,7 +211,12 @@ impl BodyIndex {
                         }
                     }
                 }
-                StmtKind::Call { args, closure, .. } => {
+                StmtKind::Call {
+                    dst, args, closure, ..
+                } => {
+                    if let Some(dst) = dst {
+                        index.results[*dst as usize].push(stmt_id);
+                    }
                     for (position, arg) in args.iter().enumerate() {
                         if let Operand::Slot(slot) = arg {
                             index.arg_uses[*slot as usize].push((stmt_id, position as u16));
@@ -219,7 +235,190 @@ impl BodyIndex {
                 }
             }
         }
+        for (slot, uses) in index.returns.iter().enumerate() {
+            let slot = slot as Slot;
+            index
+                .returned
+                .extend(uses.iter().map(|(stmt, at)| (slot, *stmt, *at)));
+        }
         index
+    }
+
+    /// The properties the body uses of the object a slot refers to, or none when
+    /// it can use any part of the object: it passes the object on, stores it, or
+    /// names a property by a value. The slot is a call's `result` or stands for
+    /// a global that holds the object.
+    pub(crate) fn fields_used(&self, slot: Slot, result: bool) -> Option<BTreeSet<Sym>> {
+        /// What a slot is: the global, the object's reference, the object.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Is {
+            Global,
+            Reference,
+            Object,
+        }
+        let mut fields = BTreeSet::new();
+        let mut work = vec![(slot, if result { Is::Reference } else { Is::Global })];
+        while let Some((slot, is)) = work.pop() {
+            let at = slot as usize;
+            let passed = !self.arg_uses[at].is_empty()
+                || !self.closure_uses[at].is_empty()
+                || !self.returns[at].is_empty()
+                || self.param_of[at].is_some()
+                || self.free_of[at].is_some()
+                || (is != Is::Global && self.global_of[at].is_some())
+                || self.results[at].len() > usize::from(result && is == Is::Reference);
+            if passed {
+                return None;
+            }
+            for edge in &self.by_src[at] {
+                let edge = &self.edges[*edge as usize];
+                match (is, edge.src_path.steps(), edge.dst_path.steps()) {
+                    (Is::Global, [Step::Deref], []) => work.push((edge.dst, Is::Reference)),
+                    (Is::Reference, [Step::Deref], []) => work.push((edge.dst, Is::Object)),
+                    (Is::Reference, [], []) => work.push((edge.dst, Is::Reference)),
+                    (Is::Object, [Step::Field(field)], []) => {
+                        fields.insert(*field);
+                    }
+                    _ => return None,
+                }
+            }
+            // A slot that also gets another value is not only this object.
+            let mut values = 0;
+            for edge in &self.by_dst[at] {
+                let edge = &self.edges[*edge as usize];
+                match (is, edge.dst_path.steps()) {
+                    (Is::Reference, [Step::Deref, Step::Field(field), ..]) => {
+                        fields.insert(*field);
+                    }
+                    (Is::Reference | Is::Object, []) if values == 0 => values += 1,
+                    _ => return None,
+                }
+            }
+            if result && values > 0 && self.results[at].len() == 1 {
+                return None;
+            }
+        }
+        Some(fields)
+    }
+
+    /// The slots, and those whose value the body stores below them.
+    pub(crate) fn stored_in(&self, mut slots: Vec<Slot>) -> Vec<Slot> {
+        let mut seen = FxHashSet::default();
+        let mut found = Vec::new();
+        while let Some(slot) = slots.pop() {
+            if seen.insert(slot) {
+                found.push(slot);
+                let into = self.by_dst[slot as usize].iter();
+                let into = into.map(|edge| &self.edges[*edge as usize]);
+                slots.extend(
+                    into.filter(|edge| edge.src_path.is_empty())
+                        .map(|edge| edge.src),
+                );
+            }
+        }
+        found
+    }
+
+    /// Which of the objects a body returns it makes itself and keeps nowhere
+    /// else.
+    fn returned_objects(&self, function: &FlowFunction) -> Returned {
+        let mut made = FxHashSet::default();
+        for stmt in &function.stmts {
+            if let StmtKind::Alloc { dst } = &stmt.kind {
+                made.insert(*dst);
+            }
+        }
+        // The value itself, or what a promise of it settles to.
+        let value = |path: &Path| matches!(path.steps(), [] | [Step::Settled]);
+        let mut seen = FxHashSet::default();
+        // The returned objects first, and then what is stored below them.
+        let mut work: Vec<Slot> = self.returned.iter().map(|(slot, _, _)| *slot).collect();
+        let mut below = Vec::new();
+        for kept in [Returned::Shared, Returned::NewOutside] {
+            while let Some(slot) = work.pop() {
+                let at = slot as usize;
+                let plain = function.unsure.text.contains(&slot) || self.closure_of[at].is_some();
+                if plain || !seen.insert(slot) {
+                    continue;
+                }
+                let edge = |id: &u32| &self.edges[*id as usize];
+                let (sources, stores): (Vec<&Edge>, Vec<&Edge>) = self.by_dst[at]
+                    .iter()
+                    .map(edge)
+                    .partition(|edge| value(&edge.dst_path));
+                let (copies, kept_in): (Vec<&Edge>, Vec<&Edge>) = self.by_src[at]
+                    .iter()
+                    .map(edge)
+                    .partition(|edge| value(&edge.dst_path));
+                let passed = !self.arg_uses[at].is_empty()
+                    || !self.closure_uses[at].is_empty()
+                    || !self.results[at].is_empty()
+                    || kept_in.iter().any(|edge| !seen.contains(&edge.dst));
+                let copied = sources.iter().all(|edge| value(&edge.src_path));
+                let known = made.contains(&slot) || !sources.is_empty();
+                if passed || !copied || !known {
+                    return kept;
+                }
+                work.extend(sources.iter().map(|edge| edge.src));
+                work.extend(copies.iter().map(|edge| edge.dst));
+                below.extend(stores.iter().map(|edge| edge.src));
+            }
+            work = std::mem::take(&mut below);
+        }
+        Returned::New
+    }
+
+    /// Where the body stores an object below one of its parameters.
+    fn storing(&self, program: &FlowProgram, id: FnId) -> Vec<Storing> {
+        let function = &program.functions[id as usize];
+        let mut found = Vec::new();
+        for (parameter, slot) in function.params.iter().enumerate() {
+            let parameter = parameter as u16;
+            let mut seen = FxHashSet::default();
+            let mut work = vec![(*slot, None)];
+            while let Some((slot, at)) = work.pop() {
+                if !seen.insert((slot, at)) {
+                    continue;
+                }
+                for edge in &self.by_src[slot as usize] {
+                    let edge = &self.edges[*edge as usize];
+                    if !edge.dst_path.is_empty() {
+                        continue;
+                    }
+                    // What a copy or a read gives is the object or in it.
+                    let steps = edge.src_path.steps().iter();
+                    let step = steps.copied().find(|step| *step != Step::Deref);
+                    work.push((edge.dst, at.or(step.map(StoredAt::of))));
+                }
+                for edge in &self.by_dst[slot as usize] {
+                    let edge = &self.edges[*edge as usize];
+                    let steps = edge.dst_path.steps().iter();
+                    let step = steps.copied().find(|step| *step != Step::Deref);
+                    if !function.unsure.text.contains(&edge.src)
+                        && let Some(step) = step
+                    {
+                        found.push(Storing::Here(parameter, at.unwrap_or(StoredAt::of(step))));
+                    }
+                }
+                for (stmt, position) in &self.arg_uses[slot as usize] {
+                    let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind
+                    else {
+                        continue;
+                    };
+                    for callee in callees {
+                        if let Callee::Body(callee) = callee {
+                            let target = &program.functions[*callee as usize];
+                            let arguments = function.parameters_of(*stmt, *position, target);
+                            found.extend(
+                                arguments
+                                    .map(|argument| Storing::In(parameter, at, *callee, argument)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn edge(
@@ -260,6 +459,76 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
+    /// Where a strict program's bodies store an object below a parameter.
+    pub(crate) stored: FxHashSet<(FnId, u16, StoredAt)>,
+    /// What a strict program's bodies return.
+    pub(crate) returned_objects: Vec<Returned>,
+}
+
+/// The first step to where a value is stored below an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StoredAt {
+    Field(Sym),
+    /// An element, or a property whose name is not known.
+    Element,
+}
+
+impl StoredAt {
+    pub(crate) fn of(step: Step) -> StoredAt {
+        match step {
+            Step::Field(field) => StoredAt::Field(field),
+            _ => StoredAt::Element,
+        }
+    }
+}
+
+/// Whether the object a body returns can also be reached another way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Returned {
+    Shared,
+    /// The object is new, but an object stored below it need not be.
+    NewOutside,
+    /// The object and all below it are new.
+    New,
+}
+
+/// A body's store of an object below a parameter, or a call that can make one.
+enum Storing {
+    Here(u16, StoredAt),
+    /// Below this argument of a callee: at a known place of the caller's object,
+    /// or where the callee stores one.
+    In(u16, Option<StoredAt>, FnId, u16),
+}
+
+/// Finds where bodies store objects: follows each parameter through copies and
+/// reads, and into the calls it is passed to.
+fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId, u16, StoredAt)> {
+    let mut stored = FxHashSet::default();
+    // For each parameter, the calls that pass one of their own on to it.
+    type Passed = (FnId, u16, Option<StoredAt>);
+    let mut waiting: FxHashMap<(FnId, u16), Vec<Passed>> = FxHashMap::default();
+    let mut work = Vec::new();
+    for (id, body) in bodies.iter().enumerate() {
+        for storing in body.storing(program, id as FnId) {
+            match storing {
+                Storing::Here(parameter, at) => work.push((id as FnId, parameter, at)),
+                Storing::In(parameter, at, callee, argument) => {
+                    let waiting = waiting.entry((callee, argument)).or_default();
+                    waiting.push((id as FnId, parameter, at));
+                }
+            }
+        }
+    }
+    while let Some((id, parameter, at)) = work.pop() {
+        if stored.insert((id, parameter, at)) {
+            let callers = waiting.get(&(id, parameter)).into_iter().flatten();
+            work.extend(
+                callers
+                    .map(|(caller, parameter, place)| (*caller, *parameter, place.unwrap_or(at))),
+            );
+        }
+    }
+    stored
 }
 
 impl ProgramIndex {
@@ -300,7 +569,16 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
+            stored: FxHashSet::default(),
+            returned_objects: Vec::new(),
         };
+        if program.strict {
+            index.stored = stored_places(program, &index.bodies);
+            let bodies = program.functions.iter().zip(&index.bodies);
+            index.returned_objects = bodies
+                .map(|(function, body)| body.returned_objects(function))
+                .collect();
+        }
         for (caller, function) in program.functions.iter().enumerate() {
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 match &stmt.kind {

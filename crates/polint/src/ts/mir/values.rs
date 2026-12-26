@@ -15,6 +15,7 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::Span;
 
 use super::lower::{call_site_for_span, property_init_function_span};
+use super::plain::plain_receivers;
 use crate::analysis_neutral::ids::{CallSiteId, MirBodyId};
 use crate::analysis_neutral::mir_body::MirOutput;
 use crate::ts::object_method_function_span;
@@ -93,6 +94,8 @@ pub(crate) struct FileSyntax {
     pub(crate) classes: BTreeMap<Bytes, ClassShape>,
     /// Calls that create an object.
     pub(crate) constructions: BTreeSet<CallSiteId>,
+    /// Method calls on text, a regular expression or an array.
+    pub(crate) plain_receivers: BTreeSet<CallSiteId>,
     /// Every call and callable written in the file, to find what was not lowered.
     pub(crate) calls: BTreeMap<CallSiteId, Span>,
 }
@@ -106,6 +109,7 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
         functions: Vec::new(),
     };
     reader.visit_program(program);
+    reader.out.plain_receivers = plain_receivers(program, source);
     reader.out
 }
 

@@ -24,17 +24,25 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub(crate) fn matches(&self, qualified: &str) -> bool {
+    /// Whether it names a function. With `verbatim` a bracket in a name is part
+    /// of it (`app/[id]/route.ts#GET`), and otherwise the start of its type
+    /// arguments.
+    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
+        let name = |name: &str| {
+            if verbatim {
+                name.to_string()
+            } else {
+                strip_type_args(name)
+            }
+        };
         if let Some((receiver, method)) = split_method(qualified) {
+            let receiver = name(receiver);
             return self.methods.iter().any(|wanted| wanted == method)
                 && self.receivers.iter().any(|wanted| wanted == &receiver);
         }
-        // A name may hold a bracket of its own (`app/[id]/route.ts#GET`).
-        self.names(qualified) || self.names(&strip_type_args(qualified))
-    }
-
-    fn names(&self, name: &str) -> bool {
-        self.function.as_deref() == Some(name) || self.functions.iter().any(|wanted| wanted == name)
+        let name = name(qualified);
+        self.function.as_deref() == Some(name.as_str())
+            || self.functions.iter().any(|wanted| wanted == &name)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -42,17 +50,17 @@ impl Target {
     }
 }
 
-/// `(*pkg/path.Type[T]).Method` → (`pkg/path.Type`, `Method`).
-pub(crate) fn split_method(qualified: &str) -> Option<(String, &str)> {
+/// `(*pkg/path.Type[T]).Method` → (`pkg/path.Type[T]`, `Method`).
+fn split_method(qualified: &str) -> Option<(&str, &str)> {
     let rest = qualified.strip_prefix('(')?;
     let close = rest.find(").")?;
     let receiver = rest[..close].trim_start_matches('*');
     let method = &rest[close + 2..];
-    Some((strip_type_args(receiver), method))
+    Some((receiver, method))
 }
 
 /// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`).
-pub(crate) fn strip_type_args(name: &str) -> String {
+fn strip_type_args(name: &str) -> String {
     match name.find('[') {
         Some(open) => name[..open].to_string(),
         None => name.to_string(),

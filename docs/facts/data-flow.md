@@ -249,8 +249,8 @@ package's step budget (`UnitBudget`), the question's deadline (`Deadline`),
 calls nested too deep or a recursive cycle that did not settle (`CallDepth`),
 dynamic calls with no known callee (`UnresolvedCall`), and a missing flow
 program for a scanned language (`NoProgram`). TypeScript and JavaScript add
-three more (see [Unknown values](#unknown-values)). If a budget, deadline or
-depth limit cuts the search short, a program is missing, or one of those three
+four more (see [Unknown values](#unknown-values)). If a budget, deadline or
+depth limit cuts the search short, a program is missing, or one of those four
 is present, `is_complete()` is false. An empty answer then leaves the question
 open.
 
@@ -314,14 +314,17 @@ type as `express#Request`, or `Request` for a global one.
 What each precision means:
 
 - `Exact`: every step is a local copy, text built with `+` or a template, a read
-  out of a tracked value, an awaited promise, or a modelled function named by its
-  import or global; every call has one exact callee; and the sink gets the value
-  itself, not an object or promise that holds it.
+  out of a tracked value, or an awaited promise; every call has one exact callee;
+  and the sink gets the value itself, not an object or promise that holds it. No
+  library function is passed: its result is a new value, which can leave out what
+  went in (`basename(x + "/fixed")`, one field of `JSON.parse(x)`).
 - `Conservative`: the path also passes a property or element that was written, a
   captured or module variable, a callback, an unknown key, several callees, a
-  method known by its name only, or a function without a model; or the value
+  library function, with or without a model, or an argument after or in a
+  spread, which can be at any position from there on; or the value
   arrives only if some operation throws.
-- `Heuristic`: the source is a request only by its parameters' names. In plain
+- `Heuristic`: the source is a request, or a method of one, only by its
+  parameters' names. In plain
   JavaScript a handler has no types, so a parameter named `req` or `request` that
   is followed by `res` or `response` is taken for a request. **A rule that keeps
   only `Exact` flows does not see plain JavaScript handlers.**
@@ -336,13 +339,24 @@ TypeScript and JavaScript answers say which:
   was thrown or yielded, or left a function that code outside the program can
   call. An answer names the first such place of each function and called
   function, because a model of the called one settles all of them. The unknowns
-  of a flow name every place in the functions it passes.
+  of a flow name every place in the functions its path is in; a helper that only
+  gave a value back or wrote it to a variable is not one of them.
+  An argument of a method that is known by its name only (`client.test(x)`) is
+  reported too, unless the object is written as text, a regular expression or an
+  array: another object can have a method of that name.
 - `UnknownOrigin`: a sink of the question gets a value, and the program does not
   show where it comes from: a parameter of a function nothing in the program
   calls or that was handed to a library, the result of a function without a
   model, or a name that nothing defines. The sinks of a found flow are left out.
-- `UntrackedValue`: a function that holds a tracked value uses `eval` or `with`,
-  or a file has a syntax error or code the analysis did not read.
+- `UntrackedValue`: a function that holds a tracked value uses `eval`, `with` or
+  JSX or sets a prototype, or a file has a syntax error or code the analysis did
+  not read. It also reports, once for each function, a tracked value that is
+  written below an object another place can hold and that is not followed there:
+  what a function of the program returned (`current().name = x`), what a
+  constructor stored (`wrap.inner.name = x`), or what a variable or property
+  shares.
+- `NoModel`: the question names a kind of source or sink that TypeScript has no
+  model for, such as `sql` until a `[[ts_flow_sink]]` table adds one.
 
 `is_complete()` is true only without any of them: every tracked value was
 followed to its end, and every sink gets only values whose origin the program
@@ -369,7 +383,11 @@ no tracked value leaves the program. Test a rule on a flow you know.
   followed.
 - `length` is a number, unless the program writes a property of that name.
   An `enum` member is a value of unknown origin.
-- A function that holds a tracked value and JSX is an `UntrackedValue`.
+- A write below an object that a third function stored there is neither followed
+  nor reported: `a.inner = b` in one function and `a.inner.name = x` in another,
+  read as `b.name`.
+- A getter counts as called by code outside the program too, which can list or
+  copy an object's properties. What it returns is `LeavesProgram`.
 - A function the program exports and also calls counts as called only there. A
   scan of a library therefore misses what its users pass.
 - `untracked(FlowValueKind::Number)` and the other kinds have no effect: there are

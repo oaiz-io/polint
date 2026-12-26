@@ -5717,7 +5717,29 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 fn write_ts_dataflow_rule_repo(root: &Path) {
     write_file(
         &root.join(".polint.toml"),
-        "[workspace]\ninclude = [\"src/**\"]\nexclude = []\n\n[rules]\npaths = [\".polint/rules\"]\n",
+        "[workspace]\ninclude = [\"src/**\"]\nexclude = []\n\n[rules]\npaths = [\".polint/rules\"]\n\n[languages.ts]\npackage_graphs = true\nloader = \"node\"\n",
+    );
+    write_file(
+        &root.join("package.json"),
+        r#"{"name":"server","version":"1.0.0","dependencies":{"label-text":"1.0.0"}}"#,
+    );
+    write_file(
+        &root.join("node_modules/label-text/package.json"),
+        r#"{"name":"label-text","version":"1.0.0","main":"index.js"}"#,
+    );
+    write_file(
+        &root.join("node_modules/label-text/index.js"),
+        "exports.label = function label(text) { return \"item \" + text; };\n",
+    );
+    write_file(
+        &root.join("src/labels.js"),
+        r#"const db = require("some-database");
+const { label } = require("label-text");
+
+exports.labelled = function (req, res) {
+  res.send(db.query(label(req.query.name)));
+};
+"#,
     );
     write_file(
         &root.join("src/handlers.js"),
@@ -11868,33 +11890,53 @@ pub(crate) fn coverage(
     #[test]
     fn dataflow_flows_answer_an_outside_rule_over_plain_javascript() {
         let temp = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
         write_ts_dataflow_rule_repo(temp.path());
         let check = |options: &[&str]| {
             stdout_json(
                 polint_cmd()
                     .current_dir(temp.path())
+                    .env("POLINT_CACHE_DIR", cache_dir.path())
                     .args(["check", "--format", "json", "--fail-on", "none"])
                     .args(options)
                     .assert()
                     .success(),
             )
         };
-        // Without stored package graphs, writing them, and reading them.
+        let stored = || {
+            let store = cache_dir.path().join("package-graphs/v1");
+            let mut graphs: Vec<_> = std::fs::read_dir(store)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.expect("a stored file").path())
+                .filter(|path| path.extension().is_some_and(|ending| ending == "plpg"))
+                .collect();
+            graphs.sort();
+            graphs
+        };
         let json = check(&["--no-cache"]);
-        for run in ["cold", "warm"] {
-            assert_eq!(
-                check(&[])["diagnostics"],
-                json["diagnostics"],
-                "a {run} store changes no flow"
-            );
-        }
+        assert!(stored().is_empty(), "nothing is stored without a cache");
+        let same = |run: &str| {
+            assert_eq!(check(&[])["diagnostics"], json["diagnostics"], "{run}");
+        };
+        same("writing the graphs changes no flow");
+        let graphs = stored();
+        assert_eq!(graphs.len(), 2, "the server and the package: {graphs:?}");
+        same("reading the graphs changes no flow");
+        // A run that reads a graph finds and repairs a damaged one.
+        let mut damaged = std::fs::read(&graphs[0]).expect("a stored graph");
+        *damaged.last_mut().expect("a graph has bytes") ^= 0xaa;
+        std::fs::write(&graphs[0], &damaged).expect("damage the graph");
+        same("repairing a graph changes no flow");
+        let repaired = std::fs::read(&graphs[0]).expect("the graph again");
+        assert_ne!(repaired, damaged, "the stored graph was read");
 
         let reports = diagnostics_for_rule(&json, "local/request-to-sql");
         let flows = reports
             .iter()
             .filter(|report| report["severity"] == "error")
             .collect::<Vec<_>>();
-        assert_eq!(flows.len(), 2, "a number is no SQL text: {json:#?}");
+        assert_eq!(flows.len(), 3, "a number is no SQL text: {json:#?}");
         assert_eq!(
             flows[0]["message"],
             "request data builds SQL text in src/handlers.js#find"
@@ -11902,6 +11944,10 @@ pub(crate) fn coverage(
         assert!(
             diagnostic_has_evidence(flows[0], "flow_precision", "heuristic"),
             "only the parameters' names say that this is a request: {json:#?}"
+        );
+        assert!(
+            flows.iter().any(|flow| flow["file"] == "src/labels.js"),
+            "a flow goes through the package: {json:#?}"
         );
         let steps = flows[0]["evidence_v1"]["paths"][0]["edges"]
             .as_array()

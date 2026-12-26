@@ -1394,7 +1394,7 @@ mod messages {
         ("host/Done", "fdcff3f8314366400f8b9153259f1be8"),
         ("engine/Violations", "f005e96d660282529bc762e98ae139ad"),
         ("engine/Outcomes", "fa410b286cfa15a308009623d2246a86"),
-        ("engine/Flows", "ca83952f9725cb53a1e4cf715e994116"),
+        ("engine/Flows", "d50734ea4bb15ca9acdabeeeaedec9b0"),
         ("host-info/Embedded", "bcb381deea9f723f2c24c253a25830ea"),
         ("host-info/ThinSdk", "56e51597f24e065fda763da12e40b626"),
     ];
@@ -1673,6 +1673,9 @@ mod messages {
                 function: "src/app.ts#handle".to_string(),
                 line: 15,
                 construct: "eval".to_string(),
+            },
+            FlowUnknown::NoModel {
+                kind: "sql".to_string(),
             },
         ])
     }

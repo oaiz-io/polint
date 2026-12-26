@@ -2968,10 +2968,16 @@ impl<'source> FunctionLowering<'source> {
             Expression::ObjectExpression(object) => {
                 // The names computed keys give the object's properties.
                 let mut computed = Vec::new();
+                let changes = if self.values {
+                    last_change_in_object(object)
+                } else {
+                    0
+                };
                 let mut fields = object
                     .properties
                     .iter()
-                    .filter_map(|property| match property {
+                    .enumerate()
+                    .filter_map(|(at, property)| match property {
                         ObjectPropertyKind::ObjectProperty(property) => {
                             if property.computed {
                                 let key = self.lower_expression(
@@ -2983,8 +2989,14 @@ impl<'source> FunctionLowering<'source> {
                                     false,
                                 );
                                 self.implicit_throw(interner, operations, property.key.span());
-                                if let Some(key) = self.part(places, key.as_ref(), names()) {
-                                    computed.push((None, ValueDraft::PlaceKey(key.key)));
+                                if self.values {
+                                    let span = property.key.span();
+                                    let key = moved(key.as_ref(), "computed key");
+                                    let changed = at < changes || assigns(&property.value);
+                                    let key =
+                                        self.kept(interner, places, operations, span, key, changed);
+                                    let named = self.named(places, operations, interner, span, key);
+                                    computed.push((None, named));
                                 }
                             }
                             let name = constant_property_key(&property.key);
@@ -3015,7 +3027,21 @@ impl<'source> FunctionLowering<'source> {
                                 && !property.method
                                 && property.kind == oxc_ast::ast::PropertyKind::Init
                                 && name.as_deref() == Some("__proto__");
-                            (!prototype).then_some((name, value))
+                            if prototype {
+                                let span = property.span;
+                                self.untracked(
+                                    interner,
+                                    operations,
+                                    unsupported,
+                                    span,
+                                    "__proto__",
+                                );
+                                return None;
+                            }
+                            let span = property.value.span();
+                            let value =
+                                self.kept(interner, places, operations, span, value, at < changes);
+                            Some((name, value))
                         }
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             let value = self
@@ -4080,6 +4106,24 @@ impl<'source> FunctionLowering<'source> {
             AssignMode::Overwrite,
         );
         match self.part(places, Some(&whole), spread_values()) {
+            Some(part) => ValueDraft::PlaceKey(part.key),
+            None => ValueDraft::PlaceKey(whole.key),
+        }
+    }
+
+    /// The names of the properties a computed key's value gives an object.
+    fn named(
+        &self,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        interner: &crate::internal_core::StableKeyInterner,
+        span: oxc_span::Span,
+        key: ValueDraft,
+    ) -> ValueDraft {
+        let whole = self.temporary_shape(places, span);
+        let into = whole.key.clone();
+        self.push_assign(interner, operations, span, into, key, AssignMode::Overwrite);
+        match self.part(places, Some(&whole), names()) {
             Some(part) => ValueDraft::PlaceKey(part.key),
             None => ValueDraft::PlaceKey(whole.key),
         }
@@ -5907,7 +5951,12 @@ impl<'source> FunctionLowering<'source> {
         value: ValueDraft,
         changes: bool,
     ) -> ValueDraft {
-        if !changes || !matches!(value, ValueDraft::PlaceKey(_)) {
+        if !changes
+            || matches!(
+                value,
+                ValueDraft::Literal { .. } | ValueDraft::Closure { .. }
+            )
+        {
             return value;
         }
         let kept = self.temporary_shape(places, span);
@@ -6381,6 +6430,17 @@ fn named_or_unknown(name: Option<String>) -> PlaceProjection {
 
 fn iterated() -> PlaceProjection {
     index_unknown(ITERATED)
+}
+
+/// The position of the last property whose key or value assigns a variable.
+fn last_change_in_object(object: &oxc_ast::ast::ObjectExpression<'_>) -> usize {
+    let changes = |property: &ObjectPropertyKind<'_>| match property {
+        ObjectPropertyKind::ObjectProperty(property) => {
+            assigns(&property.value) || (property.computed && assigns(property.key.to_expression()))
+        }
+        ObjectPropertyKind::SpreadProperty(spread) => assigns(&spread.argument),
+    };
+    object.properties.iter().rposition(changes).unwrap_or(0)
 }
 
 fn spread_values() -> PlaceProjection {

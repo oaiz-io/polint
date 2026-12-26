@@ -8,14 +8,15 @@ use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
 use crate::core::AnalysisDb;
-use crate::flow_queries::{DEADLINE, ExternalModels, query, solve};
+use crate::flow_queries::{DEADLINE, Models, query, solve};
 use crate::sdk::dataflow::{
-    FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec, FlowUnknown,
+    Flow, FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec, FlowUnknown,
 };
 
 /// Small programs with what is true of them and what the analysis says:
 /// `=== name | truth | answer`, then the program, or `--- path` before each of
-/// its files. A program of one file starts with [`HEAD`].
+/// its files. A program of one file starts with [`HEAD`]. Some titles end with
+/// the first flow's sink argument and the places it names where a value leaves.
 const PROGRAMS: &str = include_str!("programs.txt");
 
 const HEAD: &str = "import { exec } from \"child_process\";
@@ -27,6 +28,7 @@ struct Program {
     name: &'static str,
     truth: &'static str,
     answer: &'static str,
+    detail: Option<&'static str>,
     files: Vec<(String, String)>,
 }
 
@@ -34,13 +36,15 @@ fn programs() -> Vec<Program> {
     let mut programs: Vec<Program> = Vec::new();
     for line in PROGRAMS.lines() {
         if let Some(title) = line.strip_prefix("=== ") {
-            let [name, truth, answer] = title.split(" | ").collect::<Vec<_>>()[..] else {
+            let parts: Vec<_> = title.split(" | ").collect();
+            let [name, truth, answer, detail @ ..] = &parts[..] else {
                 panic!("a title is `name | truth | answer`: {title}");
             };
             programs.push(Program {
                 name,
                 truth,
                 answer,
+                detail: detail.first().copied(),
                 files: Vec::new(),
             });
             continue;
@@ -83,6 +87,21 @@ fn ask(files: &[(String, String)], source: FlowSource, sink: FlowSink) -> FlowAn
     crate::flow_queries::flows(&db, &FlowSpec::new().source(source).sink(sink))
 }
 
+/// A flow's sink argument and the places it names where a value leaves.
+fn detail(flow: &Flow) -> String {
+    let mut text = match flow.sink_argument {
+        Some(argument) => format!("argument {argument}"),
+        None => "returned".to_string(),
+    };
+    for unknown in &flow.unknowns {
+        if let FlowUnknown::LeavesProgram { line, callee, .. } = unknown {
+            let callee = callee.as_deref().unwrap_or("the caller");
+            text.push_str(&format!(", line {line} into {callee}"));
+        }
+    }
+    text
+}
+
 /// The most certain flow, and `open` for an answer that is not complete.
 fn summary(answer: &FlowAnswer) -> String {
     let flow = match answer.flows.iter().map(|flow| flow.precision).min() {
@@ -103,6 +122,8 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
             let source =
                 if program.name.starts_with("request: ") || program.name.starts_with("origin: ") {
                     FlowSource::model("http_request")
+                } else if program.name.starts_with("process: ") {
+                    FlowSource::model("process_input")
                 } else {
                     FlowSource::call_result("input")
                 };
@@ -113,10 +134,12 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                 "no flow" => answer.flows.is_empty(),
                 truth => panic!("unknown truth `{truth}`"),
             };
-            (summary != program.answer || !honest).then(|| {
+            let detail = answer.flows.first().map(detail);
+            let expected = program.detail.is_none() || program.detail == detail.as_deref();
+            (summary != program.answer || !honest || !expected).then(|| {
                 format!(
-                    "{}: expected {}, got {summary}",
-                    program.name, program.answer
+                    "{}: expected {} {:?}, got {summary} {detail:?}",
+                    program.name, program.answer, program.detail
                 )
             })
         })
@@ -344,27 +367,105 @@ fn interpreter(cases: usize) -> Vec<(String, String)> {
     files
 }
 
+/// One file per case: a request handler that fills its own property of one
+/// shared object, reached as `store` says, and one that reads it.
+fn shared_store(cases: usize, store: &str) -> Vec<(String, String)> {
+    let mut files = vec![(
+        "store.ts".to_string(),
+        "export const store: any = {};\nexport function current() { return store; }\n".to_string(),
+    )];
+    for case in 0..cases {
+        files.push((
+            format!("handler{case}.ts"),
+            format!(
+                "import {{ store, current }} from \"./store\";\n{HEAD}\
+                 export function put() {{ {store}.name{case} = input(); }}\n\
+                 export function get() {{ exec({store}.name{case}); }}\n"
+            ),
+        ));
+    }
+    files
+}
+
+/// Classes that all have a getter of one name, each read once.
+fn shared_getter(cases: usize) -> Vec<(String, String)> {
+    let mut text = HEAD.to_string();
+    for case in 0..cases {
+        text.push_str(&format!(
+            "export class Card{case} {{ get title() {{ return input(); }} \
+             show() {{ exec(this.title); }} }}\n"
+        ));
+    }
+    vec![("app.ts".to_string(), text)]
+}
+
+/// One function with many sources, method calls and sinks.
+fn large_function(cases: usize) -> Vec<(String, String)> {
+    let mut text = format!("{HEAD}export function run() {{\n");
+    for case in 0..cases {
+        text.push_str(&format!(
+            "  const text{case} = input();\n  exec(text{case}.trim());\n"
+        ));
+    }
+    text.push_str("}\n");
+    vec![("app.ts".to_string(), text)]
+}
+
+/// Functions that pass their own result to a sink.
+fn self_recursive(cases: usize) -> Vec<(String, String)> {
+    let mut text = HEAD.to_string();
+    for case in 0..cases {
+        text.push_str(&format!(
+            "function walk{case}(value: any, left: number): any {{ \
+             if (left > 0) exec(walk{case}(value, left - 1)); return value; }}\n\
+             walk{case}(input(), 2);\n"
+        ));
+    }
+    vec![("app.ts".to_string(), text)]
+}
+
 #[test]
-fn module_variables_a_cycle_writes_do_not_multiply_the_work() {
-    let work = |cases: usize| {
+fn work_grows_no_faster_than_the_program() {
+    let work = |files: &[(String, String)]| {
         let root = tempfile::tempdir().expect("a directory");
-        let db = analyze(root.path(), &interpreter(cases));
+        let db = analyze(root.path(), files);
         let spec = FlowSpec::new()
             .source(FlowSource::call_result("input"))
             .sink(FlowSink::model("exec"));
+        let models = db.ts_flow_models().map(|loaded| &loaded.models);
+        let external = models.map(Models::external).unwrap_or_default();
         let lowered = db.ts_flow_program();
-        let query = query(&spec, None, Instant::now() + DEADLINE);
-        let output = solve(
-            lowered.program(),
-            lowered.index(),
-            &ExternalModels::default(),
-            &query,
-        );
-        assert!(output.steps > cases as u64, "every case gets the value");
-        output.steps + output.exits_read
+        let query = query(&spec, models, Instant::now() + DEADLINE);
+        let output = solve(lowered.program(), lowered.index(), &external, &query);
+        (output.steps + output.visits, output.flows.len())
     };
-    let (small, large) = (work(15), work(60));
-    assert!(large < 5 * small, "{small} for 15 cases, {large} for 60");
+    // Each shape with the flows each of its cases has.
+    type Shape = (&'static str, fn(usize) -> Vec<(String, String)>, usize);
+    let shapes: [Shape; 6] = [
+        ("module variables a cycle writes", interpreter, 0),
+        (
+            "a store with a property per handler",
+            |cases| shared_store(cases, "store"),
+            1,
+        ),
+        (
+            "a store behind a function",
+            |cases| shared_store(cases, "current()"),
+            0,
+        ),
+        ("getters of one name", shared_getter, 1),
+        ("one large function", large_function, 1),
+        ("functions that use their own result", self_recursive, 1),
+    ];
+    for (shape, files, flows) in shapes {
+        let ((small, _), (large, found)) = (work(&files(15)), work(&files(60)));
+        assert!(large > 60, "{shape}: every case gets the value");
+        assert_eq!(found, 60 * flows, "{shape}");
+        assert!(
+            large < 5 * small,
+            "{shape}: {small} for 15 cases, {large} for 60"
+        );
+    }
 }
 
 #[test]
@@ -455,4 +556,145 @@ fn a_value_that_leaves_is_reported_once_for_each_outside_function_of_a_body() {
             place("store", 9)
         ]
     );
+}
+
+#[test]
+fn a_sink_that_is_a_function_of_the_language_matches() {
+    for call in [
+        "setTimeout",
+        "process.nextTick",
+        "Promise.resolve",
+        "Object.freeze",
+    ] {
+        let answer = ask(
+            &[("app.ts".to_string(), format!("{HEAD}{call}(input(), 1);\n"))],
+            FlowSource::call_result("input"),
+            FlowSink::call(call),
+        );
+        let arguments: Vec<_> = answer.flows.iter().map(|flow| flow.sink_argument).collect();
+        assert_eq!(arguments, [Some(0)], "{call}");
+    }
+}
+
+#[test]
+fn a_new_object_is_no_argument_of_its_constructor() {
+    for text in [
+        "class Card { title: any; constructor() { this.title = input(); } }\nnew Card();\n",
+        "class Card { title: any; }\nconst card = new Card(); card.title = input();\n",
+    ] {
+        let answer = ask(
+            &[("app.ts".to_string(), format!("{HEAD}{text}"))],
+            FlowSource::call_result("input"),
+            FlowSink::call("Card"),
+        );
+        assert!(answer.flows.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_callback_parameter_is_counted_as_written() {
+    for (callback, used) in [
+        ("(first, second) => exec(first)", 0),
+        ("(first, second) => exec(second)", 1),
+        ("function (first: any, second: any) { exec(first); }", 0),
+        ("named", 1),
+    ] {
+        let text = format!(
+            "{HEAD}declare function load(done: any): void;\n\
+             function named(first: any, second: any) {{ exec(second); }}\n\
+             load({callback});\n"
+        );
+        for parameter in [0, 1] {
+            let answer = ask(
+                &[("app.ts".to_string(), text.clone())],
+                FlowSource::callback_parameter("load", 0, parameter),
+                FlowSink::model("exec"),
+            );
+            let found = usize::from(parameter == used);
+            assert_eq!(
+                answer.flows.len(),
+                found,
+                "{callback}, parameter {parameter}"
+            );
+        }
+    }
+    let text = format!(
+        "{HEAD}declare function load(done: any): void;\n\
+         export function run(done: any) {{ load(done); }}\n"
+    );
+    let answer = ask(
+        &[("app.ts".to_string(), text)],
+        FlowSource::callback_parameter("load", 0, 0),
+        FlowSink::model("exec"),
+    );
+    assert!(!answer.is_complete(), "the callback is not in the program");
+}
+
+#[test]
+fn a_kind_without_a_model_is_named() {
+    let files = [(
+        "app.ts".to_string(),
+        "export function find(db: any, req: any, res: any) { \
+         db.query(\"select \" + req.query.name); }\n"
+            .to_string(),
+    )];
+    let missing = |kind: &str| FlowUnknown::NoModel {
+        kind: kind.to_string(),
+    };
+    let answer = ask(
+        &files,
+        FlowSource::model("http_request"),
+        FlowSink::model("sql"),
+    );
+    assert_eq!(answer.unknowns, [missing("sql")]);
+    let answer = ask(
+        &files,
+        FlowSource::model("message_payload"),
+        FlowSink::model("exec"),
+    );
+    assert!(answer.unknowns.contains(&missing("message_payload")));
+    assert!(!answer.is_complete());
+}
+
+#[test]
+fn values_of_the_process_are_sources_however_they_are_read() {
+    let lines = [
+        "exec(process.env.NAME!.trim());",
+        "exec(process.argv[2].slice(1));",
+        "exec(env.NAME!);",
+        "exec(env.NAME!.trim());",
+        "exec(argv[2]);",
+        "const { NAME } = env; exec(NAME!);",
+        "exec(node.env.NAME!);",
+    ];
+    for line in lines {
+        let text = format!(
+            "import {{ exec }} from \"child_process\";\n\
+             import {{ env, argv }} from \"node:process\";\n\
+             import * as node from \"process\";\n{line}\n"
+        );
+        let answer = ask(
+            &[("app.ts".to_string(), text)],
+            FlowSource::model("process_input"),
+            FlowSink::model("exec"),
+        );
+        assert_eq!(answer.flows.len(), 1, "{line}");
+    }
+}
+
+#[test]
+fn a_method_of_a_guessed_request_is_a_guess() {
+    let ask = |text: &str| {
+        let text = format!("{HEAD}{text}");
+        summary(&ask(
+            &[("app.ts".to_string(), text)],
+            FlowSource::model("http_request"),
+            FlowSink::model("exec"),
+        ))
+    };
+    let guessed = "export function handle(req: any, res: any) { exec(req.get(\"name\")); }\n";
+    assert!(ask(guessed).starts_with("heuristic"));
+    let written = "import { Request } from \"express\";\n\
+                   export function handle(r: Request) { exec(r.get(\"name\")!); }\n";
+    assert!(ask(written).starts_with("conservative"));
 }

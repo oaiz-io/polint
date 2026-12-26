@@ -22,7 +22,8 @@ use crate::analysis_neutral::lowering_index::LoweringIndex;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, Callee, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt, StmtKind, Sym,
+    Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt,
+    StmtKind, Sym,
 };
 use crate::internal_core::{FileId, FunctionId};
 use crate::ts::PARSER_RECOVERY_CONSTRUCT;
@@ -88,6 +89,8 @@ struct Lowering<'db> {
     loaded: Vec<(FnId, Slot, String)>,
     handlers: HashMap<FunctionId, Handler>,
     accessors: Accessors,
+    /// Bodies code outside the program can always call.
+    outside_calls: Vec<String>,
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<(FnId, Length)>,
@@ -122,12 +125,15 @@ struct Handler {
     certain: bool,
 }
 
-/// The bodies that run when a property of a name is read or written.
+/// The bodies that run when a property of a name is read or written. One whose
+/// name is computed can be behind any name.
 #[derive(Default)]
 struct Accessors {
-    getters: BTreeMap<Sym, Vec<String>>,
-    setters: BTreeMap<Sym, Vec<String>>,
+    getters: Bodies,
+    setters: Bodies,
 }
+
+type Bodies = BTreeMap<Option<Sym>, Vec<String>>;
 
 /// `dst` gets property `step` of `base`.
 struct PropertyRead {
@@ -334,6 +340,7 @@ impl<'db> Lowering<'db> {
             loaded: Vec::new(),
             handlers,
             accessors: Accessors::default(),
+            outside_calls: Vec::new(),
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
@@ -442,23 +449,27 @@ impl<'db> Lowering<'db> {
     }
 
     /// Reading a property that a getter of its name defines may run the getter,
-    /// and writing it a setter.
+    /// and writing it a setter. The accessors of one name share a body that
+    /// calls them all, so a read adds one call however many there are.
     fn call_accessors(&mut self) {
-        if self.accessors.getters.is_empty() && self.accessors.setters.is_empty() {
-            return;
+        let accessors = std::mem::take(&mut self.accessors);
+        for bodies in accessors.getters.values().chain(accessors.setters.values()) {
+            self.outside_calls.extend(bodies.iter().cloned());
         }
+        let getters = self.share_accessors("get", &accessors.getters, 1);
+        let setters = self.share_accessors("set", &accessors.setters, 2);
         let mut calls = Vec::new();
         for read in &self.reads {
-            for getter in named(&self.accessors.getters, read.field) {
+            if let Some(getter) = getters.of(read.field) {
                 let pos =
                     self.program.functions[read.function as usize].stmts[read.stmt as usize].pos;
-                let call = accessor_call(getter, vec![read.base], Some(read.dst));
+                let call = accessor_call(vec![getter], vec![read.base], Some(read.dst));
                 calls.push((read.function, call, pos));
             }
         }
         for write in &self.writes {
-            for setter in named(&self.accessors.setters, write.field) {
-                let call = accessor_call(setter, vec![write.base, write.value], None);
+            if let Some(setter) = setters.of(write.field) {
+                let call = accessor_call(vec![setter], vec![write.base, write.value], None);
                 calls.push((write.function, call, write.pos));
             }
         }
@@ -468,24 +479,92 @@ impl<'db> Lowering<'db> {
                 .push(Stmt { kind, pos });
         }
     }
+
+    /// Adds a shared body for each accessor name, for the accessors with a
+    /// computed name, and for all of them.
+    fn share_accessors(&mut self, kind: &str, accessors: &Bodies, params: u32) -> SharedAccessors {
+        let mut shared = SharedAccessors::default();
+        if accessors.is_empty() {
+            return shared;
+        }
+        let mut all = Vec::new();
+        // The computed names come first.
+        for (name, bodies) in accessors {
+            let own = match name {
+                Some(name) => format!("{kind} {}", self.program.symbols[*name as usize]),
+                None => format!("{kind} [computed]"),
+            };
+            let mut callees = bodies.clone();
+            if name.is_some() {
+                callees.extend(shared.computed.clone());
+            }
+            self.share_accessor(&own, callees, params);
+            all.push(own.clone());
+            match name {
+                Some(name) => {
+                    shared.named.insert(*name, own);
+                }
+                None => shared.computed = Some(own),
+            }
+        }
+        let any = format!("{kind} [any]");
+        self.share_accessor(&any, all, params);
+        shared.any = Some(any);
+        shared
+    }
+
+    /// A body without source text that passes its arguments to every callee and
+    /// returns what they give.
+    fn share_accessor(&mut self, name: &str, callees: Vec<String>, params: u32) {
+        let result = params;
+        let args = (0..params).map(Operand::Slot).collect();
+        let pos = Pos::default();
+        self.program.add(FlowFunction {
+            name: name.to_string(),
+            unit: name.to_string(),
+            results: 1,
+            params: (0..params).collect(),
+            param_types: vec![String::new(); params as usize],
+            slots: params + 1,
+            stmts: vec![
+                Stmt {
+                    kind: accessor_call(callees, args, Some(result)),
+                    pos,
+                },
+                Stmt {
+                    kind: StmtKind::Return {
+                        values: vec![Operand::Slot(result)],
+                    },
+                    pos,
+                },
+            ],
+            ..FlowFunction::default()
+        });
+    }
 }
 
-/// The accessors of a property's name, or of any name for an unknown one.
-fn named(
-    accessors: &BTreeMap<Sym, Vec<String>>,
-    field: Option<Sym>,
-) -> impl Iterator<Item = &String> {
-    let names = match field {
-        Some(name) => accessors.range(name..=name),
-        None => accessors.range(..),
-    };
-    names.flat_map(|(_, bodies)| bodies)
+/// The shared bodies for the accessors of one kind.
+#[derive(Default)]
+struct SharedAccessors {
+    named: BTreeMap<Sym, String>,
+    computed: Option<String>,
+    any: Option<String>,
 }
 
-fn accessor_call(accessor: &str, args: Vec<Operand>, dst: Option<Slot>) -> StmtKind {
+impl SharedAccessors {
+    /// The body to call for a property's name, or for a name that is not known.
+    fn of(&self, field: Option<Sym>) -> Option<String> {
+        match field {
+            Some(name) => self.named.get(&name).or(self.computed.as_ref()).cloned(),
+            None => self.any.clone(),
+        }
+    }
+}
+
+fn accessor_call(accessors: Vec<String>, args: Vec<Operand>, dst: Option<Slot>) -> StmtKind {
     StmtKind::Call {
         dst,
-        callees: vec![Callee::External(accessor.to_string())],
+        callees: accessors.into_iter().map(Callee::External).collect(),
         algorithm: Algorithm::Cha,
         builtin: None,
         closure: None,

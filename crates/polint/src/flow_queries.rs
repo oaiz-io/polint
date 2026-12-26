@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Operand, Pos, StmtKind, ValueKinds};
+use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Pos, ValueKinds};
 use crate::analysis_neutral::taint::models::Models;
 use crate::analysis_neutral::taint::solver::{
     self, Arguments, ExternalModels, Matcher, Precision, Query, SinkSpec, Solver, SourceSpec,
@@ -71,6 +71,9 @@ fn ts_flows(_: &AnalysisDb, _: &FlowSpec, answer: &mut FlowAnswer) {
 #[cfg(feature = "lang-typescript")]
 fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
     let models = db.ts_flow_models().map(|loaded| &loaded.models);
+    let missing = unmodelled_kinds(spec, models);
+    let missing = missing.map(|kind| FlowUnknown::NoModel { kind });
+    answer.unknowns.extend(missing);
     let external = models.map(Models::external).unwrap_or_default();
     let query = query(spec, models, Instant::now() + DEADLINE);
     if query.sinks.is_empty() {
@@ -135,6 +138,35 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
     }
 }
 
+/// The kinds a question names that the models have no source or sink of.
+#[cfg(feature = "lang-typescript")]
+fn unmodelled_kinds<'a>(
+    spec: &'a FlowSpec,
+    models: Option<&'a Models>,
+) -> impl Iterator<Item = String> + 'a {
+    let sources = spec.sources.iter().filter_map(move |source| {
+        let FlowSourceKind::Model(kind) = &source.kind else {
+            return None;
+        };
+        models
+            .is_none_or(|models| models.sources_of_kind(kind).is_empty())
+            .then_some(kind)
+    });
+    let sinks = spec.sinks.iter().filter_map(move |sink| {
+        let FlowSinkKind::Model(kind) = &sink.kind else {
+            return None;
+        };
+        models
+            .is_none_or(|models| models.sinks_of_kind(kind).is_empty())
+            .then_some(kind)
+    });
+    sources
+        .chain(sinks)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+}
+
 /// Adds one program's flows and what limited the search for them.
 fn add_output(
     db: &AnalysisDb,
@@ -173,7 +205,7 @@ fn solve(
         summaries = output.summaries_computed,
         recomputed = output.summaries_recomputed,
         steps = output.steps,
-        exits_read = output.exits_read,
+        visits = output.visits,
         "data-flow question answered"
     );
     output
@@ -275,14 +307,12 @@ fn sdk_flow(program: &FlowProgram, files: &BTreeMap<&str, FileId>, flow: &solver
     Flow {
         source: step(flow.source_function, flow.source_pos),
         sink: step(flow.sink_function, flow.sink_pos),
-        sink_argument: flow.sink_argument.map(|position| {
-            // A strict program's call has a receiver even where none is written.
-            let written = !program.strict || has_receiver(program, flow);
-            usize::from(if written { position } else { position - 1 })
-        }),
+        sink_argument: flow.sink_argument.map(usize::from),
+        // A body without a file is one the analysis added.
         steps: flow
             .steps
             .iter()
+            .filter(|(function, _)| !program.function(*function).file.is_empty())
             .map(|(function, pos)| step(*function, *pos))
             .collect(),
         precision: match flow.precision {
@@ -293,31 +323,6 @@ fn sdk_flow(program: &FlowProgram, files: &BTreeMap<&str, FileId>, flow: &solver
         },
         unknowns: flow.unknowns.iter().map(sdk_unknown).collect(),
     }
-}
-
-/// Whether a flow's sink is a call on an object: a method, and not a function
-/// that a module or a global only names, nor `new`, whose object is its result.
-fn has_receiver(program: &FlowProgram, flow: &solver::Flow) -> bool {
-    let stmts = &program.function(flow.sink_function).stmts;
-    stmts.iter().any(|stmt| {
-        let StmtKind::Call {
-            dst,
-            args,
-            builtin: None,
-            ..
-        } = &stmt.kind
-        else {
-            return false;
-        };
-        let Some(object @ Operand::Slot(_)) = args.first() else {
-            return false;
-        };
-        let created = stmts.iter().any(|stmt| {
-            matches!(&stmt.kind, StmtKind::Copy { dst: made, src }
-                if Some(*made) == *dst && src == object)
-        });
-        stmt.pos == flow.sink_pos && !created
-    })
 }
 
 fn sdk_unknown(unknown: &Unknown) -> FlowUnknown {

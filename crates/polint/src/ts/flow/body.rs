@@ -14,7 +14,7 @@ use crate::analysis_neutral::mir_op::{
 use crate::analysis_neutral::places::{PlaceFact, PlaceProjection, PlaceRoot};
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, Callee, FlowFunction, Operand, Pos, Slot, Step, Stmt, StmtKind,
+    Algorithm, CallMode, CallShape, Callee, FlowFunction, Operand, Pos, Slot, Step, Stmt, StmtKind,
 };
 use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
@@ -39,11 +39,14 @@ const OPAQUE_CONSTRUCTS: &[&str] = &[
     "unresolved continue",
 ];
 
-/// Its attributes and children go to a component, and it can hold them.
+/// Constructs that take a value of the body they are in: the attributes and
+/// children a component gets, and the prototype an object reads from.
 const JSX: &str = "jsx";
+const PROTOTYPE: &str = "__proto__";
 
-/// The most arguments a spread argument stands for.
-const SPREAD_POSITIONS: usize = 8;
+/// The most arguments of a platform method, whose model numbers them. A spread
+/// argument can be any of them.
+const PLATFORM_ARGUMENTS: usize = 8;
 
 /// What a name written in a body means there.
 enum Binding<'db> {
@@ -106,8 +109,7 @@ pub(super) fn lower_file(lowering: &mut Lowering<'_>, source: &SourceFile, mir: 
             _ => None,
         };
         if let Some((name, getter)) = accessors {
-            let name = name.as_deref().unwrap_or("computed name");
-            let symbol = lowering.program.symbol(name);
+            let symbol = name.as_deref().map(|name| lowering.program.symbol(name));
             let table = if getter {
                 &mut lowering.accessors.getters
             } else {
@@ -118,7 +120,7 @@ pub(super) fn lower_file(lowering: &mut Lowering<'_>, source: &SourceFile, mir: 
                 .or_default()
                 .push(file.names[body].clone());
             if !getter {
-                lowering.assigned.insert(symbol);
+                lowering.assigned.extend(symbol);
             }
         }
     }
@@ -194,8 +196,8 @@ impl<'a, 'db> File<'a, 'db> {
             opaque: vec![BTreeSet::new(); bodies.len()],
         };
         for row in &mir.output.unsupported {
-            if let (JSX, Some(body)) = (row.construct.as_str(), row.body) {
-                let construct = (row.span.start_line, JSX.to_string());
+            if let (JSX | PROTOTYPE, Some(body)) = (row.construct.as_str(), row.body) {
+                let construct = (row.span.start_line, row.construct.clone());
                 file.opaque[body.0 as usize].insert(construct);
             }
             if OPAQUE_CONSTRUCTS.contains(&row.construct.as_str()) {
@@ -740,6 +742,8 @@ struct Body<'l, 'db, 'a> {
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<Length>,
+    /// Writes to the prototype every object of a class reads from.
+    prototypes: BTreeSet<(u32, String)>,
     this: Slot,
     arguments: Option<Slot>,
     pos: Pos,
@@ -804,6 +808,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            prototypes: BTreeSet::new(),
             this: 0,
             arguments: None,
             pos: position(&body.span),
@@ -1010,7 +1015,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
         }
         self.out.unsure.untracked = self.file.opaque[self.at].clone();
-        let opaque = |(_, construct): &(u32, String)| construct != JSX;
+        self.out.unsure.untracked.extend(self.prototypes);
+        let opaque = |(_, construct): &(u32, String)| {
+            !matches!(construct.as_str(), JSX | PROTOTYPE | "prototype")
+        };
         let opaque = self.out.unsure.untracked.iter().any(opaque);
         if opaque || self.file.shapes[self.at].generator {
             self.out.unsure.may = (0..self.out.stmts.len() as u32).collect();
@@ -1478,16 +1486,34 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         {
             projections = &projections[1..];
         }
+        let named = self.named_projections(place);
+        if count >= named && named == 0 {
+            self.model_source(place, 0, base);
+        }
         for (at, projection) in projections.iter().enumerate() {
             base = self.part(base, projection);
             if at == 0 {
-                self.model_source(place, base);
+                self.model_source(place, 1, base);
             }
         }
-        if projections.is_empty() && count == 0 {
-            self.model_source(place, base);
+        if projections.is_empty() && count == 0 && named > 0 {
+            self.model_source(place, 1, base);
         }
         base
+    }
+
+    /// How many projections of a place still name what a module exports: none
+    /// for a name imported by itself, and one for a member of a module or global.
+    fn named_projections(&self, place: &PlaceFact) -> usize {
+        let imported = match &place.root {
+            PlaceRoot::Unknown { evidence: name }
+            | PlaceRoot::Global { name, .. }
+            | PlaceRoot::Local { name, .. } => self.file.imported(self.at, name),
+            _ => None,
+        };
+        usize::from(!imported.is_some_and(|(module, export, _)| {
+            module.file.is_none() && !matches!(export, "*" | "default")
+        }))
     }
 
     fn is_module_object(&self, root: &PlaceRoot) -> bool {
@@ -1497,12 +1523,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
 
     /// Reading a member of a global or of another module gives it the name a
     /// source model can use (`process.argv`), as a call without arguments.
-    fn model_source(&mut self, place: &PlaceFact, value: Operand) {
+    fn model_source(&mut self, place: &PlaceFact, projections: usize, value: Operand) {
         let Operand::Slot(dst) = value else {
             return;
         };
         let mut member = place.clone();
-        member.projections.truncate(1);
+        member.projections.truncate(projections);
         if let Some(external) = self.file.external(self.at, &member) {
             let algorithm = if external.certain {
                 Algorithm::Static
@@ -1530,6 +1556,15 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         {
             self.write_root(&place.root, None, value);
             return;
+        }
+        let prototype = |projection: Option<&PlaceProjection>| matches!(projection, Some(PlaceProjection::Property(name)) if name == "prototype");
+        if (prototype(before.last()) || prototype(Some(last)))
+            && !value
+                .slot()
+                .is_some_and(|slot| self.closures.contains(&slot))
+        {
+            let construct = (self.pos.line, "prototype".to_string());
+            self.prototypes.insert(construct);
         }
         let base = self.read_part(place, before.len());
         let (step, certain) = self.step(last);
@@ -1754,19 +1789,15 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         };
         let external = place.and_then(|place| file.external(self.at, place));
         let mut args = vec![self.receiver(place, external.is_some())];
-        let mut spread = false;
+        let mut spread = None;
         for argument in arguments {
             let value = self.read(*argument);
-            args.push(value);
             if matches!(file.places[argument].projections.last(),
                 Some(PlaceProjection::IndexUnknown { evidence }) if evidence == SPREAD_ARGUMENT)
             {
-                // The elements take this position and the ones after it.
-                spread = true;
-                while args.len() <= SPREAD_POSITIONS {
-                    args.push(value);
-                }
+                spread.get_or_insert(args.len() as u16);
             }
+            args.push(value);
         }
         let creates = file.mir.syntax.constructions.contains(&site);
         if creates {
@@ -1776,7 +1807,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.copy(dst, Operand::Slot(object));
         }
         let mut targets = self.targets(operation, external.is_some());
-        targets.open |= spread;
         let method = place.and_then(|place| match place.projections.last() {
             Some(PlaceProjection::Property(name)) => Some(name.as_str()),
             _ => None,
@@ -1788,15 +1818,16 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 format!("{kind}:{}", external.name)
             })
             .or_else(|| method.map(|method| format!("member:{method}")));
-        if self.platform_call(
+        let numbered = self.platform_arguments(&args, spread);
+        let (applied, translated) = self.platform_call(
             &mut targets,
             model.as_deref(),
             external.as_ref(),
-            &args,
+            &numbered,
             dst,
-        ) {
-            return;
-        }
+        );
+        let (receiver, guessed) = self.receiver_type(place);
+        let label = |method: &str| format!("({receiver}).{method}");
         let name = match (&external, method, callee) {
             (Some(external), ..) => {
                 if targets.callees.is_empty() {
@@ -1808,16 +1839,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                         .callees
                         .push(Callee::External(external.name.clone()));
                 }
-                None
+                // A method of a value a module or global holds.
+                method.filter(|_| args[0] != NOTHING && !creates).map(label)
             }
-            (None, Some(method), _) => Some(format!("({}).{method}", self.receiver_type(place))),
+            (None, Some(method), _) => Some(label(method)),
             (None, None, MirValue::Unknown { evidence }) => {
                 targets.open = true;
                 Some(evidence.clone())
             }
             (None, None, _) => None,
         };
-        if targets.callees.is_empty() {
+        // The model of an array's method is about any array.
+        let plain = file.mir.syntax.plain_receivers.contains(&site);
+        let settled = applied && plain && !targets.open && targets.callees.is_empty();
+        if targets.callees.is_empty() && !settled {
             targets.open = true;
         }
         let called = if targets.open && external.is_none() {
@@ -1826,6 +1861,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             None
         };
         let by_name = targets.callees.is_empty();
+        let named = by_name || external.is_some();
+        let unknown = name.is_some() && named && receiver == "?" && !plain;
+        let shape = CallShape {
+            spread,
+            bare: creates || external.is_some() || method.is_none(),
+            by_name: unknown,
+            guessed,
+            translated,
+            settled,
+            shares: model.as_deref().is_some_and(shares_arguments),
+        };
         let stmt = self.push(StmtKind::Call {
             dst: Some(dst),
             algorithm: if targets.exact && !targets.callees.is_empty() {
@@ -1833,19 +1879,35 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             } else {
                 Algorithm::Cha
             },
-            interface: name.filter(|_| by_name),
+            interface: name.filter(|_| named),
             callees: targets.callees,
             builtin: None,
             closure: called,
             args,
             mode: CallMode::Call,
         });
-        if targets.open {
+        self.out.unsure.calls.insert(stmt, shape);
+        if targets.open && !translated {
             self.out.unsure.open.insert(stmt);
         }
-        if by_name {
+        if by_name || spread.is_some() {
             self.out.unsure.may.insert(stmt);
         }
+    }
+
+    /// The arguments by the positions a platform method numbers them with.
+    fn platform_arguments(&mut self, args: &[Operand], spread: Option<u16>) -> Vec<Operand> {
+        let Some(first) = spread else {
+            return args.to_vec();
+        };
+        let (certain, moved) = args.split_at(first as usize);
+        let any = self.slot();
+        for slot in moved.iter().filter_map(|arg| arg.slot()) {
+            self.copy_maybe(any, slot);
+        }
+        let mut numbered = certain.to_vec();
+        numbered.resize(numbered.len().max(PLATFORM_ARGUMENTS), Operand::Slot(any));
+        numbered
     }
 
     /// The object a call is made on. A module or global that only names the
@@ -1853,6 +1915,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn receiver(&mut self, place: Option<&PlaceFact>, external: bool) -> Operand {
         match place {
             Some(place) if !place.projections.is_empty() && !external => {
+                self.read_part(place, place.projections.len() - 1)
+            }
+            // `process.argv.slice()` is a method of the value `process.argv`.
+            Some(place) if place.projections.len() > self.named_projections(place) => {
                 self.read_part(place, place.projections.len() - 1)
             }
             // `super(...)` runs the parent's constructor on the same object.
@@ -1863,18 +1929,22 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
     }
 
-    /// The written or recognised type of the parameter a method is called on,
-    /// or `?`.
-    fn receiver_type(&self, place: Option<&PlaceFact>) -> String {
+    /// The type of the parameter a method is called on, or `?`, and whether it
+    /// is guessed and not written.
+    fn receiver_type(&self, place: Option<&PlaceFact>) -> (String, bool) {
         let label = place.and_then(|place| match (&place.root, place.projections.len()) {
             (PlaceRoot::Parameter { index, .. }, 1) => {
                 let at = *index as usize + 1;
                 let written = self.out.param_types.get(at).filter(|ty| !ty.is_empty());
-                written.or_else(|| self.out.unsure.guessed.get(self.out.params.get(at)?))
+                if let Some(written) = written {
+                    return Some((written.clone(), false));
+                }
+                let guessed = self.out.unsure.guessed.get(self.out.params.get(at)?)?;
+                Some((guessed.clone(), true))
             }
             _ => None,
         });
-        label.map_or_else(|| "?".to_string(), Clone::clone)
+        label.unwrap_or_else(|| ("?".to_string(), false))
     }
 
     /// The functions of the program a call reaches. A heuristic edge claims
@@ -1947,8 +2017,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         targets
     }
 
-    /// Translates a method of the language itself from the platform model, and
-    /// says whether nothing about the call is left open.
+    /// Translates a method of the language itself from the platform model. Says
+    /// whether it did, and whether nothing about the call is left open.
     fn platform_call(
         &mut self,
         targets: &mut Targets,
@@ -1956,10 +2026,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         external: Option<&External>,
         args: &[Operand],
         dst: Slot,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(platform) = platform::embedded() else {
             targets.open |= targets.unresolved || !targets.callbacks.is_empty();
-            return false;
+            return (false, false);
         };
         let mut handled = false;
         let callbacks = std::mem::take(&mut targets.callbacks);
@@ -1991,16 +2061,16 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         targets.open |= std::mem::take(&mut targets.unresolved);
         if handled {
-            return !targets.open && targets.callees.is_empty();
+            return (true, !targets.open && targets.callees.is_empty());
         }
         if !targets.callees.is_empty() {
-            return false;
+            return (false, false);
         }
         let Some(model) = name.and_then(|name| modelled(platform, name)) else {
-            return false;
+            return (false, false);
         };
         if !model.calls.is_empty() {
-            return false;
+            return (false, false);
         }
         // A method found by its name alone is the platform's only on an object
         // the program is seen to create.
@@ -2009,7 +2079,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             None => false,
         };
         self.apply(model, &[], args, dst);
-        certain && !targets.open
+        (true, certain && !targets.open)
     }
 
     /// Runs one platform method: its callbacks, stores and result.
@@ -2123,6 +2193,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         value
     }
+}
+
+/// Whether a platform method's result can be, or hold, a part of an argument.
+fn shares_arguments(name: &str) -> bool {
+    platform::embedded().is_some_and(|platform| {
+        let mut methods = platform.methods.iter();
+        methods.any(|method| method.names.iter().any(|known| known == name))
+    })
 }
 
 /// The platform model's method when its whole effect is translated.
